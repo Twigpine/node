@@ -1379,7 +1379,7 @@ mod lock_pool_shed_tests {
         state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
             std::path::PathBuf::from("/tmp/gitlawb-issue-unavail"),
             crate::git::repo_store::build_lock_pool(&pool, 2, std::time::Duration::from_secs(1)),
-            crate::git::tigris::TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            crate::storage::archive::RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
         state
             .db
@@ -1707,7 +1707,7 @@ mod lock_pool_shed_tests {
         state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
             disk.path().to_path_buf(),
             crate::git::repo_store::build_lock_pool(&pool, 2, std::time::Duration::from_secs(1)),
-            crate::git::tigris::TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            crate::storage::archive::RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
 
         let shed = create_issue(
@@ -2316,7 +2316,7 @@ exec git "$@"
         repo_name: &str,
         hold: std::time::Duration,
         git_timeout_secs: u64,
-        tigris: Option<crate::git::tigris::TigrisClient>,
+        tigris: Option<crate::storage::archive::RepoArchive>,
         after_commit: &str,
     ) -> (
         AppState,
@@ -2654,7 +2654,7 @@ exec git "$@"
         state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
             disk.path().to_path_buf(),
             crate::git::repo_store::build_lock_pool(&pool, 2, std::time::Duration::from_secs(1)),
-            crate::git::tigris::TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            crate::storage::archive::RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
         state
             .db

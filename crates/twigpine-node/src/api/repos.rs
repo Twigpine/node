@@ -6300,7 +6300,7 @@ pub async fn fork_repo(
         .await
     {
         match e {
-            crate::git::tigris::UploadError::PreconditionLost { status } => {
+            crate::git::publish::UploadError::PreconditionLost { status } => {
                 // One reconciliation before refusing: an SDK-level retry, or a
                 // duplicated dispatch, can land THIS attempt's bytes and then see
                 // the create-only fence refuse the second copy. The stored object
@@ -6353,12 +6353,12 @@ pub async fn fork_repo(
                     }
                 }
             }
-            crate::git::tigris::UploadError::NotPublished(other) => {
+            crate::git::publish::UploadError::NotPublished(other) => {
                 // Proven not to have committed. Dropping the clone (on the
                 // guard's Drop) is safe, and the fork name is left free.
                 return Err(AppError::Git(format!("fork upload failed: {other:#}")));
             }
-            crate::git::tigris::UploadError::Ambiguous { source, .. } => {
+            crate::git::publish::UploadError::Ambiguous { source, .. } => {
                 // THE DURABLE FAILURE MODE. The create-only PUT can commit and
                 // the response can still be lost or unparseable. Compensating
                 // that as a definite failure dropped the only local clone and
@@ -18890,7 +18890,7 @@ mod tests {
         tmp: &std::path::Path,
         owner: &str,
         name: &str,
-        gate: Arc<crate::git::tigris::BlockingGate>,
+        gate: Arc<crate::storage::archive::BlockingGate>,
         report_ok: bool,
     ) -> (
         AppState,
@@ -18926,7 +18926,7 @@ mod tests {
         state.repo_store = crate::git::repo_store::RepoStore::new(
             repos_dir.clone(),
             Some(
-                crate::git::tigris::TigrisClient::for_testing_with_endpoint(
+                crate::storage::archive::RepoArchive::for_testing_s3_endpoint(
                     "test-bucket",
                     &endpoint,
                 )
@@ -18983,7 +18983,7 @@ mod tests {
     ) {
         let tmp = tempfile::TempDir::new().unwrap();
         // Shut: every compression from this store parks until the gate opens.
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let (state, log, puts, server) =
             p3_compression_gated_state(pool, tmp.path(), "z6p3comp", "c1", Arc::clone(&gate), true)
                 .await;
@@ -19051,7 +19051,7 @@ mod tests {
     async fn receive_pack_that_completes_its_publish_still_runs_the_tail(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
         // Open from the start: this control must publish for real.
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         gate.open();
         let (state, log, puts, server) =
             p3_compression_gated_state(pool, tmp.path(), "z6p3ctrl", "c1", gate, true).await;
@@ -19118,7 +19118,7 @@ mod tests {
     #[sqlx::test]
     async fn receive_pack_cancelled_during_compression_leaves_no_servable_refs(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let (state, log, puts, server) = p3_compression_gated_state(
             pool,
             tmp.path(),
@@ -19203,7 +19203,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let (mut state, _log, _puts, server) = p3_compression_gated_state(
             pool,
             tmp.path(),
@@ -19301,7 +19301,7 @@ exit 0
     #[sqlx::test]
     async fn receive_pack_read_inside_the_reap_window_serves_no_abandoned_refs(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let (mut state, _log, _puts, server) = p3_compression_gated_state(
             pool.clone(),
             tmp.path(),
@@ -19424,7 +19424,7 @@ exit 0
     #[sqlx::test]
     async fn receive_pack_that_completes_its_publish_leaves_the_tree_servable(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         gate.open();
         let (state, _log, puts, server) =
             p3_compression_gated_state(pool, tmp.path(), "z6p3serv", "c1", gate, false).await;
@@ -21467,7 +21467,7 @@ exit 0
                 FORK_SRC_OWNER,
                 FORK_SRC_NAME,
                 &bare,
-                crate::git::tigris::UploadPrecondition::Unconditional,
+                crate::git::publish::UploadPrecondition::Unconditional,
             )
             .await
             .expect("seeding the source archive");

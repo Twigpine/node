@@ -338,8 +338,8 @@ pub struct Config {
     )]
     pub heartbeat_interval_hours: u64,
 
-    /// Tigris (S3-compatible) bucket for repo storage.
-    /// Leave empty to disable Tigris and use local-only storage.
+    /// Legacy alias for `TWIGPINE_S3_BUCKET` (S3/Tigris repo archive bucket).
+    /// Leave both empty to disable S3 repo storage.
     #[arg(
         long,
         env = "TWIGPINE_TIGRIS_BUCKET",
@@ -348,6 +348,51 @@ pub struct Config {
     )]
     pub tigris_bucket: String,
 
+    /// Durable repo-archive storage backend: `s3` or `fs`.
+    /// Empty auto-detects `s3` when a bucket is set, else `fs` when
+    /// `TWIGPINE_STORAGE_FS_DIR` is set, else local-only.
+    #[arg(
+        long,
+        env = "TWIGPINE_STORAGE_BACKEND",
+        default_value = "",
+        global = true
+    )]
+    pub storage_backend: String,
+
+    /// Bucket name for the `s3` repo-archive backend. Requires an S3-compatible
+    /// endpoint that enforces conditional `PutObject` (`If-Match`,
+    /// `If-None-Match: *`) and conditional `DeleteObject` (`If-Match`) (e.g.,
+    /// AWS S3, or Tigris / S3-compatible stores verified with the live probe;
+    /// endpoints like Cloudflare R2 that ignore `If-Match` on `DeleteObject`
+    /// cannot enforce guarded archive deletion fences). Takes precedence over
+    /// legacy `TWIGPINE_TIGRIS_BUCKET`.
+    #[arg(long, env = "TWIGPINE_S3_BUCKET", default_value = "", global = true)]
+    pub s3_bucket: String,
+
+    /// Optional S3 endpoint URL override for the `s3` repo-archive backend.
+    /// Leave empty to use `AWS_ENDPOINT_URL_S3`.
+    #[arg(long, env = "TWIGPINE_S3_ENDPOINT", default_value = "", global = true)]
+    pub s3_endpoint: String,
+
+    /// Use path-style S3 addressing for the `s3` repo-archive backend
+    /// (required by MinIO and some S3-compatible providers).
+    #[arg(
+        long,
+        env = "TWIGPINE_S3_FORCE_PATH_STYLE",
+        default_value_t = false,
+        global = true
+    )]
+    pub s3_force_path_style: bool,
+
+    /// Directory for the `fs` (local/mounted filesystem) repo-archive backend.
+    #[arg(
+        long,
+        env = "TWIGPINE_STORAGE_FS_DIR",
+        default_value = "",
+        global = true
+    )]
+    pub storage_fs_dir: String,
+
     /// Maximum compressed Tigris repo archive size accepted on download, in bytes.
     /// Independent of the per-push pack ceiling: a repository accumulated over
     /// many pushes can be larger than any one push. Default: 2 GiB. `global` so
@@ -355,7 +400,7 @@ pub struct Config {
     #[arg(
         long,
         env = "TWIGPINE_MAX_TIGRIS_ARCHIVE_BYTES",
-        default_value_t = crate::git::tigris::DEFAULT_MAX_ARCHIVE_BYTES,
+        default_value_t = crate::storage::archive::DEFAULT_MAX_ARCHIVE_BYTES,
         global = true
     )]
     pub max_tigris_archive_bytes: u64,
@@ -1725,7 +1770,7 @@ mod tests {
     fn tigris_archive_cap_defaults_and_parses() {
         assert_eq!(
             Config::parse_from(["twigpine-node"]).max_tigris_archive_bytes,
-            crate::git::tigris::DEFAULT_MAX_ARCHIVE_BYTES
+            crate::storage::archive::DEFAULT_MAX_ARCHIVE_BYTES
         );
         assert_eq!(
             Config::parse_from(["twigpine-node", "--max-tigris-archive-bytes", "12345"])

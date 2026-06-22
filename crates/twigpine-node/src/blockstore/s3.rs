@@ -217,7 +217,7 @@ impl S3BlockStore {
     /// the object was not committed? Only a refusal the server took before
     /// storing (a 4xx) or a request that never left the client proves that;
     /// anything else may have committed while the answer was lost, and the
-    /// honest answer is `Unknown`. Same rule as `git::tigris`'s dispatch
+    /// honest answer is `Unknown`. Same rule as `storage::s3`'s dispatch
     /// classifier, including the cautious fallback for the `#[non_exhaustive]`
     /// error enum.
     fn classify_complete_failure<E: ProvideErrorMetadata>(err: &SdkError<E>) -> BlockStoreError {

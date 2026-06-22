@@ -22,13 +22,12 @@
 //!   which HTTP status came back. Destructive compensation is licensed only by
 //!   [`UploadError::proves_not_published`].
 //!
-//! # Porting note (#79)
+//! # Backend independence
 //!
-//! PR #79 (`feat/storage-abstraction`) deletes `git/tigris.rs` and replaces it
-//! with a `BlobStore`/`RepoArchive` layer. Everything in this file is
-//! backend-agnostic on purpose and is meant to survive that swap unchanged: a new
-//! backend supplies its own error classifier (the one in `tigris.rs` is a single
-//! private function) and keeps these types as the contract its callers read.
+//! All types in this file are backend-agnostic and shared across every
+//! [`crate::storage::BlobStore`] implementation (`s3`, `fs`): each backend
+//! supplies its own failure classifier and surfaces these types through
+//! [`crate::storage::archive::RepoArchive`].
 
 use std::sync::Mutex;
 
@@ -231,9 +230,9 @@ impl Default for PublishStageCell {
 /// What the client knows about whether a request it could not complete ever
 /// reached the wire.
 ///
-/// The classifier that produces this is the ONLY backend-aware code in the
-/// publish path; a pluggable store (#79) supplies its own and every caller below
-/// keeps working off [`UploadError`].
+/// The classifier that produces this is the backend-specific piece of each
+/// [`crate::storage::BlobStore`] publish path; callers above it work purely off
+/// [`UploadError`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchKnowledge {
     /// The request could not be built or sent. The store cannot hold these bytes.

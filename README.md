@@ -529,7 +529,12 @@ Important node settings:
 | `TWIGPINE_GRAPHQL_WS_RATE_LIMIT` | Max `/graphql/ws` upgrade requests per client IP per minute, separate from the write and task-read budgets. An upgrade shed for the connection cap is not charged. Uses the verified trusted-proxy configuration to resolve the client IP. 0 disables this rate limit only. Default 60. |
 | `TWIGPINE_MAX_GRAPHQL_WS_CONNECTIONS_PER_CLIENT` | Max open GraphQL WebSocket connections per client IP. Excess upgrades get a retryable 503. Default 8. |
 | `TWIGPINE_GRAPHQL_WS_IDLE_TIMEOUT_SECS` | Close a GraphQL WebSocket after this many seconds without an inbound message, including before `connection_init`. Clients keeping a quiet subscription open should send heartbeats more often than this. Default 120. |
-| `TWIGPINE_TIGRIS_BUCKET` | Optional S3/Tigris shared repo storage bucket. |
+| `TWIGPINE_STORAGE_BACKEND` | Optional durable repo-archive backend: `s3` or `fs`. Empty auto-detects `s3` (when a bucket is set), else `fs` (when `TWIGPINE_STORAGE_FS_DIR` is set), else local-only. |
+| `TWIGPINE_S3_BUCKET` | Bucket for the `s3` repo-archive backend. Requires an S3-compatible endpoint that enforces conditional `PutObject` (`If-Match`, `If-None-Match: *`) and conditional `DeleteObject` (`If-Match`) (e.g., AWS S3 or verified Tigris/S3-compatible endpoints; endpoints such as Cloudflare R2 that ignore `If-Match` on `DeleteObject` cannot enforce guarded deletion fences). Takes precedence over legacy `TWIGPINE_TIGRIS_BUCKET`. |
+| `TWIGPINE_S3_ENDPOINT` | Optional S3 endpoint URL override. Leave empty to use `AWS_ENDPOINT_URL_S3`. |
+| `TWIGPINE_S3_FORCE_PATH_STYLE` | Use path-style S3 addressing (`true`/`false`, required by MinIO and some S3-compatible providers). Default `false`. |
+| `TWIGPINE_STORAGE_FS_DIR` | Directory for the `fs` (local/mounted filesystem) repo-archive backend. |
+| `TWIGPINE_TIGRIS_BUCKET` | Legacy alias for `TWIGPINE_S3_BUCKET`. |
 | `TWIGPINE_PINATA_JWT` | Optional Pinata/IPFS warm-storage pinning. |
 | `TWIGPINE_IRYS_URL` | Optional Irys/Arweave permanent anchoring. |
 

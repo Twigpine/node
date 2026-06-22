@@ -15699,6 +15699,8 @@ mod tests {
             "acquire_fresh",
             "acquire_write",
             "RepoStore",
+            "RepoArchive",
+            "BlobStore",
             "TigrisClient",
             ".download(",
             "tigris",
