@@ -92,7 +92,9 @@ impl EgressPolicy {
 }
 
 /// The `http.curloptResolve` entries pinning `host:port` to `addrs`, the
-/// validated answer set, which [`EgressPolicy::resolve`] never passes empty.
+/// validated answer set. Callers must pass a non-empty set; nothing here
+/// checks it, and [`EgressPolicy::resolve`], the only caller, refuses an empty
+/// answer before calling.
 ///
 /// There is deliberately no `+` prefix: that expiring-entry form arrived in
 /// libcurl 7.75, and an older libcurl reads the `+` as part of the hostname,
