@@ -1037,6 +1037,65 @@ esac
 
     #[cfg(unix)]
     #[test]
+    fn real_git_dials_the_pinned_address_for_an_unresolvable_host() {
+        // `pin.invalid` has no DNS answer, so the listener is reachable only
+        // through the resolver entries the fetch config carries. A pin that git
+        // or libcurl ignores falls back to DNS and the listener sees nothing.
+        // The two-address case binds the second address, so it passes only if
+        // libcurl kept the full list rather than the single lowest address
+        // (libcurl 7.59+; older versions keep the single entry by design).
+        for (bind, pinned) in [
+            ("127.0.0.1", vec!["127.0.0.1"]),
+            ("127.0.0.2", vec!["127.0.0.1", "127.0.0.2"]),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let init = fixture_git(repo.path())
+                .args(["init", "--bare"])
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+
+            let listener = std::net::TcpListener::bind((bind, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let accepted = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok(_) => return true,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("accepting pinned-Git transport probe: {error}"),
+                    }
+                }
+                false
+            });
+            let upstream = PinnedUpstream {
+                url: format!("https://pin.invalid:{port}/org/repo.git"),
+                curlopt_resolve: resolve_pins(
+                    "pin.invalid",
+                    port,
+                    pinned.iter().map(|ip| ip.parse().unwrap()).collect(),
+                ),
+            };
+            let error = run_fetch(
+                "git",
+                repo.path(),
+                &upstream,
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(600),
+            )
+            .unwrap_err();
+            assert!(
+                accepted.join().unwrap(),
+                "real Git must dial the pinned {bind} for pin.invalid; got {error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hardened_real_git_reaches_https_transport_for_equals_path() {
         let repo = tempfile::tempdir().unwrap();
         let init = fixture_git(repo.path())
