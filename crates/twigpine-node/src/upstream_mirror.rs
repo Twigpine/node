@@ -905,6 +905,34 @@ esac
             .iter()
             .filter(|(key, value)| key.ends_with("curloptResolve") && !value.is_empty())
             .all(|(_, value)| !value.starts_with('+')));
+        // An empty value clears git's multi-valued resolver list, so each
+        // scope's reset must come before that scope's first pin or it would
+        // silently drop every pin.
+        for key in [
+            "http.curloptResolve",
+            "http.https://github.example/org/repo.git.curloptResolve",
+        ] {
+            let position = |want_empty: bool| {
+                command
+                    .config
+                    .iter()
+                    .position(|(k, v)| k == key && v.is_empty() == want_empty)
+                    .unwrap_or_else(|| panic!("{key} entry missing"))
+            };
+            assert!(
+                position(true) < position(false),
+                "{key} reset must precede its pins"
+            );
+            assert_eq!(
+                command
+                    .config
+                    .iter()
+                    .filter(|(k, v)| k == key && v.is_empty())
+                    .count(),
+                1,
+                "{key} must be reset exactly once"
+            );
+        }
         assert!(has_config(
             "credential.https://github.example/org/repo.git.helper",
             ""
