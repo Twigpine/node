@@ -91,7 +91,8 @@ impl EgressPolicy {
     }
 }
 
-/// The `http.curloptResolve` entries pinning `host:port` to `addrs`.
+/// The `http.curloptResolve` entries pinning `host:port` to `addrs`, the
+/// validated answer set, which [`EgressPolicy::resolve`] never passes empty.
 ///
 /// There is deliberately no `+` prefix: that expiring-entry form arrived in
 /// libcurl 7.75, and an older libcurl reads the `+` as part of the hostname,
@@ -105,23 +106,27 @@ impl EgressPolicy {
 /// checked address in the middle, so each generation keeps a valid pin:
 /// pre-7.59 rejects both lists and keeps the single address, 7.59/7.60 keep
 /// the first list, and 7.61+ keep the last. None can fall back to DNS.
+///
+/// The single-address entry writes an IPv6 address without brackets: libcurl
+/// before 7.57 rejects `[addr]`, which would leave an IPv6-only answer with no
+/// pin, and every version accepts the bare form in a single-address entry. The
+/// lists keep brackets because only 7.59+ reads them.
 fn resolve_pins(host: &str, port: u16, mut addrs: Vec<IpAddr>) -> Vec<String> {
     addrs.sort_unstable();
-    let formatted = addrs
+    let single = format!("{host}:{port}:{}", addrs[0]);
+    if addrs.len() == 1 {
+        return vec![single];
+    }
+    let list = addrs
         .iter()
         .map(|ip| match ip {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
         })
-        .collect::<Vec<_>>();
-    let full = format!("{host}:{port}:{}", formatted.join(","));
-    let mut pins = Vec::with_capacity(3);
-    if formatted.len() > 1 {
-        pins.push(full.clone());
-        pins.push(format!("{host}:{port}:{}", formatted[0]));
-    }
-    pins.push(full);
-    pins
+        .collect::<Vec<_>>()
+        .join(",");
+    let full = format!("{host}:{port}:{list}");
+    vec![full.clone(), single, full]
 }
 
 fn normalize_policy_host(host: &str) -> String {
@@ -735,6 +740,39 @@ esac
 
         let single = resolve_pins("forge.example", 8080, vec!["8.8.4.4".parse().unwrap()]);
         assert_eq!(single, vec!["forge.example:8080:8.8.4.4".to_string()]);
+    }
+
+    #[test]
+    fn resolve_pins_keep_an_ipv6_only_answer_pinned_before_libcurl_7_57() {
+        // libcurl before 7.57 rejects `[addr]`, so a bracketed single entry
+        // leaves an IPv6-only answer with no pin at all. Every version accepts
+        // a bare IPv6 address in a single-address entry.
+        let pins = resolve_pins(
+            "v6.example",
+            443,
+            vec![
+                "2606:4700:4700::1111".parse().unwrap(),
+                "2606:4700:4700::1001".parse().unwrap(),
+            ],
+        );
+        assert_eq!(
+            pins,
+            vec![
+                "v6.example:443:[2606:4700:4700::1001],[2606:4700:4700::1111]".to_string(),
+                "v6.example:443:2606:4700:4700::1001".to_string(),
+                "v6.example:443:[2606:4700:4700::1001],[2606:4700:4700::1111]".to_string(),
+            ]
+        );
+
+        let single = resolve_pins(
+            "v6.example",
+            443,
+            vec!["2606:4700:4700::1111".parse().unwrap()],
+        );
+        assert_eq!(
+            single,
+            vec!["v6.example:443:2606:4700:4700::1111".to_string()]
+        );
     }
 
     #[test]
