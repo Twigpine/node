@@ -342,6 +342,7 @@ GET /api/v1/contracts
 GET /api/v1/repos
 GET /api/v1/repos/{owner}/{repo}
 GET /api/v1/repos/{owner}/{repo}/tags
+GET /api/v1/repos/{owner}/{repo}/commits?limit=&before=
 GET /api/v1/repos/{owner}/{repo}/tree
 GET /api/v1/repos/{owner}/{repo}/blob/{path}
 GET /api/v1/repos/{owner}/{repo}/issues
