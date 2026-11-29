@@ -386,6 +386,20 @@ pub struct AppState {
     /// client IP via `push_limiter_trust`; layered on the HF route group
     /// via `rate_limit_by_ip`.
     pub hf_read_rate_limiter: RateLimiter,
+    /// Bounds concurrent encrypted-blob serves node-wide. Each serve buffers an
+    /// envelope of up to `MAX_SERVED_ENVELOPE_BYTES`, and the permit lives in the
+    /// response body, so resident envelope memory from this route stays under
+    /// `MAX_CONCURRENT_ENCRYPTED_SERVES` times that ceiling for as long as any
+    /// response is still being sent. A full pool sheds a retryable 503.
+    pub encrypted_serve_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Per-source share of `encrypted_serve_semaphore`, keyed on the resolved
+    /// client IP, so one source cannot hold every serve slot. A request with no
+    /// resolvable key is bounded by the global pool only.
+    pub encrypted_serve_per_caller: crate::rate_limit::PerCallerConcurrency,
+    /// Per-client-IP rate brake for the encrypted-blob serve, in a bucket of its
+    /// own: a clone fetches one envelope per withheld blob, so sharing the hourly
+    /// `/ipfs` bucket would cut a large clone off partway through.
+    pub encrypted_blob_rate_limiter: RateLimiter,
     /// The `git` executable the served-git withheld-blob walk spawns. Production is
     /// `"git"` (resolved via PATH); injectable so a fake `git` can drive the walk's
     /// process-group teardown in handler tests without mutating the process-global
@@ -451,6 +465,7 @@ impl AppState {
         self.task_read_rate_limiter.cleanup().await;
         self.federated_rate_limiter.cleanup().await;
         self.hf_read_rate_limiter.cleanup().await;
+        self.encrypted_blob_rate_limiter.cleanup().await;
     }
 
     /// Legacy-probe budget wired from the `TWIGPINE_IPFS_MAX_LEGACY_PROBES` operator

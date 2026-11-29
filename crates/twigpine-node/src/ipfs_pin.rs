@@ -2799,7 +2799,6 @@ mod tests {
             .mock("POST", mockito::Matcher::Regex(r"^/api/v0/cat".to_string()))
             .with_status(200)
             .with_chunked_body(|w| {
-                use std::io::Write;
                 let chunk = [1u8; 4096];
                 for _ in 0..64 {
                     w.write_all(&chunk)?;
