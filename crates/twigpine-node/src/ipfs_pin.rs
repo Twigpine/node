@@ -1737,6 +1737,14 @@ pub async fn cat(ipfs_api: &str, cid: &str, max_bytes: usize) -> Result<Vec<u8>>
                 "ipfs cat {cid}: body exceeds the {max_bytes} byte ceiling"
             ));
         }
+        // Grow geometrically but never past the ceiling, so the buffer the
+        // caller keeps holds at most `max_bytes` of capacity, not the next
+        // power of two above it.
+        let needed = body.len() + chunk.len();
+        if needed > body.capacity() {
+            let target = body.capacity().saturating_mul(2).max(needed).min(max_bytes);
+            body.reserve_exact(target.saturating_sub(body.len()));
+        }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
@@ -2838,6 +2846,33 @@ mod tests {
         .await
         .expect("an over-ceiling Content-Length must be refused without waiting on the body");
         assert!(result.is_err(), "a declared oversize must be refused");
+    }
+
+    /// With no declared length the buffer grows as chunks arrive. Its capacity
+    /// must stay within the ceiling too, or a body just past a power of two
+    /// holds nearly twice the bytes the ceiling promises.
+    #[tokio::test]
+    async fn cat_keeps_a_chunked_buffer_within_the_ceiling() {
+        let max_bytes = 1_100_000;
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", mockito::Matcher::Regex(r"^/api/v0/cat".to_string()))
+            .with_status(200)
+            .with_chunked_body(|w| {
+                for _ in 0..105 {
+                    w.write_all(&[3u8; 10_000])?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let bytes = cat(&server.url(), "bafkreiaaaa", max_bytes).await.unwrap();
+        assert_eq!(bytes.len(), 1_050_000);
+        assert!(
+            bytes.capacity() <= max_bytes,
+            "buffer capacity {} exceeds the {max_bytes} byte ceiling",
+            bytes.capacity()
+        );
     }
 
     /// The ceiling is inclusive: a body of exactly `max_bytes` is returned whole.

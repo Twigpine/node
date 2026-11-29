@@ -153,9 +153,12 @@ pub async fn get_encrypted_blob(
         },
         ENCRYPTED_SERVE_SEND_DEADLINE,
     ));
-    response
-        .headers_mut()
-        .insert(axum::http::header::CONTENT_LENGTH, len.into());
+    let headers = response.headers_mut();
+    headers.insert(axum::http::header::CONTENT_LENGTH, len.into());
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/octet-stream"),
+    );
     Ok(response)
 }
 
@@ -272,6 +275,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/octet-stream",
+            "the envelope is served as raw bytes, as before"
+        );
         assert_eq!(body_of(resp).await, b"ENVELOPE-BYTES");
     }
 
