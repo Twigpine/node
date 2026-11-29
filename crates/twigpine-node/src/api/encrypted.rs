@@ -113,6 +113,7 @@ pub async fn get_encrypted_blob(
     auth: Option<Extension<AuthenticatedDid>>,
     Path((owner, repo, oid)): Path<(String, String, String)>,
 ) -> Result<axum::response::Response> {
+    let key = crate::rate_limit::client_key(&headers, peer, state.push_limiter_trust);
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
@@ -122,21 +123,32 @@ pub async fn get_encrypted_blob(
         .await?
         .ok_or_else(|| AppError::RepoNotFound(format!("{owner}/{repo}/{oid}")))?;
     // Admission is taken after the read gate, so a denied caller never holds a
-    // slot, and before Kubo, so a full pool sheds without buying a read.
-    let global = state
-        .encrypted_serve_semaphore
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
+    // slot, and before Kubo, so a full pool sheds without buying a read. A shed
+    // is retried by clients, so it also refunds the route brake the middleware
+    // already spent; denials and upstream failures stay debited.
+    let global = match state.encrypted_serve_semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
             tracing::warn!("encrypted-blob serve cap reached; shedding request with 503");
-            AppError::Overloaded("encrypted blob service at capacity, retry shortly".into())
-        })?;
-    let per_source = match crate::rate_limit::client_key(&headers, peer, state.push_limiter_trust)
-    {
-        Some(ip) => Some(state.encrypted_serve_per_caller.try_acquire(&ip).ok_or_else(|| {
-            tracing::warn!(key = %ip, "encrypted-blob per-source serve cap reached; shedding request with 503");
-            AppError::Overloaded("encrypted blob service at capacity for this source, retry shortly".into())
-        })?),
+            if let Some(key) = key.as_deref() {
+                state.encrypted_blob_rate_limiter.refund(key).await;
+            }
+            return Err(AppError::Overloaded(
+                "encrypted blob service at capacity, retry shortly".into(),
+            ));
+        }
+    };
+    let per_source = match key.as_deref() {
+        Some(ip) => match state.encrypted_serve_per_caller.try_acquire(ip) {
+            Some(permit) => Some(permit),
+            None => {
+                tracing::warn!(key = %ip, "encrypted-blob per-source serve cap reached; shedding request with 503");
+                state.encrypted_blob_rate_limiter.refund(ip).await;
+                return Err(AppError::Overloaded(
+                    "encrypted blob service at capacity for this source, retry shortly".into(),
+                ));
+            }
+        },
         None => None,
     };
     // Opaque on purpose: the error text names the node's Kubo endpoint and the
@@ -413,6 +425,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(freed.status(), StatusCode::OK);
+    }
+
+    /// A serve shed because the global pool is full is retried by clients, so
+    /// it must hand its brake slot back rather than letting one withheld blob
+    /// spend the whole allowance without serving bytes.
+    #[sqlx::test]
+    async fn a_global_shed_does_not_spend_the_brake(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"E".to_vec()).await;
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(2, std::time::Duration::from_secs(60), 10);
+        let held = state
+            .encrypted_serve_semaphore
+            .clone()
+            .acquire_many_owned(super::MAX_CONCURRENT_ENCRYPTED_SERVES as u32)
+            .await
+            .unwrap();
+        let router = crate::server::build_router(state);
+        for _ in 0..5 {
+            let resp = router
+                .clone()
+                .oneshot(get_from(&path, "203.0.113.20"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        drop(held);
+        let resp = router
+            .oneshot(get_from(&path, "203.0.113.20"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A per-source shed is a retryable refusal too: it must not debit the
+    /// source's request brake while its first response is still unread.
+    #[sqlx::test]
+    async fn a_per_source_shed_does_not_spend_the_brake(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"E".to_vec()).await;
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(2, std::time::Duration::from_secs(60), 10);
+        let router = crate::server::build_router(state);
+        let first = router
+            .clone()
+            .oneshot(get_from(&path, "203.0.113.21"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        for _ in 0..5 {
+            let resp = router
+                .clone()
+                .oneshot(get_from(&path, "203.0.113.21"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        drop(first);
+        let resp = router
+            .oneshot(get_from(&path, "203.0.113.21"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Denied lookups and upstream failures really cost the caller: refunding
+    /// them would let existence probing or Kubo pressure escape the brake.
+    #[sqlx::test]
+    async fn denials_and_kubo_failures_stay_braked(pool: sqlx::PgPool) {
+        let kubo = mockito::Server::new_async().await;
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(2, std::time::Duration::from_secs(60), 10);
+        let missing_path = path.replace(OID, "missingoid");
+        let router = crate::server::build_router(state.clone());
+        for (attempt, expected) in [
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = router
+                .clone()
+                .oneshot(get_from(&missing_path, "203.0.113.22"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "missing oid attempt {attempt}");
+        }
+
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 500, b"kubo internal detail".to_vec()).await;
+        let mut config = (*state.config).clone();
+        config.ipfs_api = kubo.url();
+        state.config = std::sync::Arc::new(config);
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(2, std::time::Duration::from_secs(60), 10);
+        let router = crate::server::build_router(state);
+        for (attempt, expected) in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::TOO_MANY_REQUESTS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = router
+                .clone()
+                .oneshot(get_from(&path, "203.0.113.22"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "Kubo failure attempt {attempt}");
+        }
     }
 
     /// A body still being read past its send deadline ends in an error and gives
