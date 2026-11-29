@@ -21272,7 +21272,7 @@ mod peer_authority_tests {
 /// | `prune_non_public_peers` (db/mod.rs) | a delete keyed on a computed bad-DID array; cannot repoint; boot-only caller in main.rs |
 /// | `seed_local_peer` (sync.rs) | excluded by test-module location: a deliberate `upsert_peer` bypass for `file://` fixtures, which the public-URL gate rejects |
 /// | `a_legacy_row_can_still_refresh_its_liveness` (db/mod.rs) | test-only. Seeds a PRE-GATE row by raw SQL on purpose: `upsert_peer` cannot create one, since the gate it is testing refuses exactly that DID. The fixture models what a deployed table already holds |
-/// | `manual_ping_uses_readiness_without_mutating_federation_gate` (api/peers.rs) | test-only fixture seed, same shape and same reason: the row under test must pre-exist so the assertion is about what the ping does NOT rewrite |
+/// | `seed_ping_peer_row` (api/peers.rs) | test-only fixture seed, same shape and same reason: the row under test must pre-exist so the ping tests assert what the route does not probe or rewrite |
 /// | `gossip_ping_round_never_dials_a_refused_ip_literal` (lib.rs) | test-only fixture seed for a legacy row holding an IP literal `upsert_peer` would refuse; the round must count it unready without dialing it |
 /// | `gossip_ping_round_requires_two_failures_before_persisting_unreachable` (lib.rs) | test-only fixture seed for the gossip hysteresis round; the row must pre-exist so the assertion is about when `mark_peer_ping` fires |
 /// | `seed_peer` (p2p/mod.rs) | test-only fixture seed. Raw SQL so the gossip ingest tests can drive the known-peer gate directly, including the did:web case `upsert_peer` would refuse |
@@ -21372,10 +21372,7 @@ mod peers_table_writer_guard {
             "federated_route_reports_truncated_when_peer_table_overflows",
             1,
         ),
-        (
-            "manual_ping_uses_readiness_without_mutating_federation_gate",
-            1,
-        ),
+        ("seed_ping_peer_row", 1),
         ("gossip_ping_round_never_dials_a_refused_ip_literal", 1),
         (
             "gossip_ping_round_requires_two_failures_before_persisting_unreachable",

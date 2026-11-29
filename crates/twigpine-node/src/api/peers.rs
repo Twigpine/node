@@ -604,7 +604,8 @@ pub async fn notify_sync(
 
 /// GET /api/v1/peers/{did}/ping
 ///
-/// Check if a specific peer in our list is currently reachable.
+/// Report the readiness the gossip loop last recorded for the peer. The route
+/// sends no request to the peer and writes nothing.
 pub async fn ping_peer(
     State(state): State<AppState>,
     Path(did): Path<String>,
@@ -615,19 +616,10 @@ pub async fn ping_peer(
         .find(|p| p.did == did)
         .ok_or_else(|| AppError::RepoNotFound(format!("peer {did} not found")))?;
 
-    // Use DB-aware readiness rather than process liveness: `/health` stays 200
-    // during a mid-life database outage, while `/ready` reports 503. A 404-only
-    // fallback keeps pre-readiness peers compatible. The shared helper also
-    // preserves the no-redirect SSRF guard on peer-controlled URLs.
-    let ok = crate::ping_peer_readiness(&state.http_client, &peer.http_url).await;
-
-    // This anonymous diagnostic endpoint is intentionally read-only. The
-    // periodic gossip loop owns the persisted federation-reachability gate and
-    // requires consecutive failures before marking a peer unreachable.
     Ok(Json(serde_json::json!({
         "did": did,
         "http_url": peer.http_url,
-        "reachable": ok,
+        "reachable": peer.last_ping_ok,
     })))
 }
 
@@ -1034,13 +1026,28 @@ mod tests {
         did
     }
 
+    async fn seed_ping_peer_row(pool: &PgPool, did: &str, http_url: &str, last_ping_ok: bool) {
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
+             VALUES ($1, $2, $3, $4, $3)",
+        )
+        .bind(did)
+        .bind(http_url)
+        .bind(now)
+        .bind(last_ping_ok)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     #[sqlx::test]
-    async fn manual_ping_uses_readiness_without_mutating_federation_gate(pool: PgPool) {
+    async fn ping_peer_reports_stored_ready_without_probe_or_write(pool: PgPool) {
         let mut server = mockito::Server::new_async().await;
         let ready = server
             .mock("GET", "/ready")
             .with_status(503)
-            .expect(1)
+            .expect(0)
             .create_async()
             .await;
         let health = server
@@ -1054,17 +1061,73 @@ mod tests {
         state.http_client =
             Arc::new(crate::build_http_client().expect("production HTTP client should build"));
         let did = Keypair::generate().did().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
-        sqlx::query(
-            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
-             VALUES ($1, $2, $3, TRUE, $3)",
-        )
-        .bind(&did)
-        .bind(server.url())
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
+        seed_ping_peer_row(&pool, &did, &server.url(), true).await;
+
+        let response = Router::new()
+            .route("/api/v1/peers/{did}/ping", get(super::ping_peer))
+            .with_state(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/peers/{did}/ping"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["reachable"], true);
+        let mut keys = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["did", "http_url", "reachable"]);
+        ready.assert_async().await;
+        health.assert_async().await;
+
+        let peer = state
+            .db
+            .list_peers()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|peer| peer.did == did)
+            .unwrap();
+        assert!(
+            peer.last_ping_ok,
+            "the ping route must not rewrite the federation gate"
+        );
+    }
+
+    #[sqlx::test]
+    async fn ping_peer_makes_no_outbound_request(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let ready = server
+            .mock("GET", "/ready")
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+        let health = server
+            .mock("GET", "/health")
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let mut state = test_state(pool.clone()).await;
+        state.http_client =
+            Arc::new(crate::build_http_client().expect("production HTTP client should build"));
+        let did = Keypair::generate().did().to_string();
+        seed_ping_peer_row(&pool, &did, &server.url(), false).await;
 
         let response = Router::new()
             .route("/api/v1/peers/{did}/ping", get(super::ping_peer))
@@ -1087,18 +1150,67 @@ mod tests {
         assert_eq!(json["reachable"], false);
         ready.assert_async().await;
         health.assert_async().await;
+    }
 
-        let peer = state
-            .db
-            .list_peers()
+    #[sqlx::test]
+    async fn ping_peer_private_url_makes_no_outbound_request(pool: PgPool) {
+        let mut state = test_state(pool.clone()).await;
+        state.http_client =
+            Arc::new(crate::build_http_client().expect("production HTTP client should build"));
+        let did = Keypair::generate().did().to_string();
+        seed_ping_peer_row(&pool, &did, "http://10.0.0.1:9", true).await;
+
+        let router = Router::new()
+            .route("/api/v1/peers/{did}/ping", get(super::ping_peer))
+            .with_state(state);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            router.oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/peers/{did}/ping"))
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("the ping route must not wait on the peer URL")
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
-            .unwrap()
-            .into_iter()
-            .find(|peer| peer.did == did)
             .unwrap();
-        assert!(
-            peer.last_ping_ok,
-            "an anonymous manual sample must not rewrite the federation gate"
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["reachable"], true);
+    }
+
+    #[sqlx::test]
+    async fn ping_peer_unknown_did_is_not_found_without_probe(pool: PgPool) {
+        let state = test_state(pool).await;
+        let did = Keypair::generate().did().to_string();
+
+        let response = Router::new()
+            .route("/api/v1/peers/{did}/ping", get(super::ping_peer))
+            .with_state(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/peers/{did}/ping"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["message"],
+            format!("repository 'peer {did} not found' not found")
         );
     }
 
