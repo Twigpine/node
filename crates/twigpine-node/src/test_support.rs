@@ -29,7 +29,7 @@ use crate::auth::AuthenticatedDid;
 use crate::state::AppState;
 
 #[path = "test_git_shim.rs"]
-mod git_shim;
+pub(crate) mod git_shim;
 
 /// Build an [`AppState`] over a real, migrated Postgres pool (from `#[sqlx::test]`).
 /// Runs the schema migrations first, because the per-test database starts empty.
@@ -5770,7 +5770,7 @@ mod tests {
                 repo: format!("{keypart}/evt-priv"),
                 ref_name: "refs/heads/embargo-gossip".to_string(),
                 old_sha: "0".repeat(40),
-                new_sha: "gossipSEKRET".to_string(),
+                new_sha: "5ec1e7".repeat(6) + "5ec1",
                 timestamp: Utc::now().to_rfc3339(),
                 cert_id: None,
                 received_at: Utc::now().to_rfc3339(),
@@ -5833,7 +5833,7 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&bytes).to_string();
         assert!(
-            !body.contains("gossipSEKRET"),
+            !body.contains("5ec1e75ec1e7"),
             "fail-closed response must not leak the gossip secret"
         );
     }

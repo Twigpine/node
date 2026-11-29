@@ -495,13 +495,50 @@ pub async fn notify_sync(
     auth: Option<Extension<AuthenticatedDid>>,
     Json(req): Json<NotifyRequest>,
 ) -> Result<Json<serde_json::Value>> {
+    let unsigned = auth.is_none();
     if let Some(Extension(auth)) = auth {
         if auth.0 != req.node_did {
             return Err(AppError::BadRequest(
                 "Signature keyid must match notification node_did".into(),
             ));
         }
-    } else {
+    }
+
+    // Validate every peer-supplied stored field, including the repo slug whose
+    // traversal shape is the #272 guard, before the peer lookup and
+    // before either write. The effective row values are what get validated:
+    // omitted legacy provenance stays empty, while an omitted timestamp is the
+    // server-stamped fallback the row will actually carry. An explicitly empty
+    // optional string is malformed input, not legacy omission.
+    for (field, value) in [
+        ("pusher_did", req.pusher_did.as_deref()),
+        ("old_sha", req.old_sha.as_deref()),
+    ] {
+        if matches!(value, Some("")) {
+            return Err(AppError::BadRequest(format!(
+                "{field} must not be empty when present"
+            )));
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let effective_timestamp = req.timestamp.as_deref().unwrap_or(now.as_str());
+    let wire = crate::db::RefUpdateTransportFields {
+        repo: &req.repo,
+        node_did: &req.node_did,
+        pusher_did: req.pusher_did.as_deref().unwrap_or(""),
+        owner_did: req.owner_did.as_deref(),
+        ref_name: &req.ref_name,
+        old_sha: req.old_sha.as_deref().unwrap_or(""),
+        new_sha: &req.new_sha,
+        timestamp: effective_timestamp,
+        cert_id: req.cert_id.as_deref(),
+        lag_origin: req.lag_origin.as_deref(),
+        cid: None,
+    };
+    if let Err(e) = crate::db::validate_ref_update_transport_fields(&wire) {
+        return Err(AppError::BadRequest(e));
+    }
+    if unsigned {
         tracing::warn!(
             did = %req.node_did,
             "accepted unsigned sync notify; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
@@ -516,14 +553,6 @@ pub async fn notify_sync(
             "unknown peer DID: {}",
             req.node_did
         )));
-    }
-
-    // #272: the slug reaches a PathBuf::join in the sync worker, where an extra
-    // separator or a traversal segment places the mirror outside repos_dir. Reject
-    // it here, before the queue row and the ref-update row are written. The message
-    // names the field and nothing about where repos live on disk.
-    if let Err(e) = crate::git::repo_store::validate_repo_slug(&req.repo) {
-        return Err(AppError::BadRequest(format!("invalid repo field: {e}")));
     }
 
     state
@@ -541,7 +570,6 @@ pub async fn notify_sync(
     // Mirror the gossipsub-receive handler: insert the same record we'd
     // get from the libp2p path, so /api/v1/events/ref-updates reflects
     // pushes that arrive over either transport.
-    let now = chrono::Utc::now().to_rfc3339();
     let update = crate::db::ReceivedRefUpdate {
         id: uuid::Uuid::new_v4().to_string(),
         node_did: req.node_did.clone(),
@@ -551,7 +579,7 @@ pub async fn notify_sync(
         ref_name: req.ref_name.clone(),
         old_sha: req.old_sha.clone().unwrap_or_default(),
         new_sha: req.new_sha.clone(),
-        timestamp: req.timestamp.clone().unwrap_or_else(|| now.clone()),
+        timestamp: effective_timestamp.to_string(),
         cert_id: req.cert_id.clone(),
         received_at: now,
         from_peer: format!("http:{}", req.node_did),
@@ -1326,6 +1354,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"status":"ok","queued":true,"repo":"z6Mkfoo/hello"})
+        );
         let queued = db.dequeue_pending_syncs(100).await.unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].repo, "z6Mkfoo/hello");
@@ -1338,6 +1374,211 @@ mod tests {
         assert_eq!(
             count, 1,
             "the valid path must still write the ref-update row"
+        );
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_queues_a_wrong_origin_for_the_workers_decision(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let attacker_did = seed_peer(&state).await;
+        let origin_did = "did:key:z6MkRecordedOrigin";
+        state
+            .db
+            .upsert_mirror_repo_with_origin(
+                "z6Mkfoo",
+                "hello",
+                "/mirror/hello.git",
+                None,
+                false,
+                Some(origin_did),
+            )
+            .await
+            .unwrap();
+        let router = crate::server::build_router(state);
+        let resp = router
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &notify_body("z6Mkfoo/hello", &attacker_did),
+                "198.51.100.23:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let feed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 1, "notify acceptance must not reveal mirror state");
+        assert_eq!(feed, 1, "notify acceptance must not reveal mirror state");
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_accepts_the_recorded_origin(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let origin_did = seed_peer(&state).await;
+        state
+            .db
+            .upsert_mirror_repo_with_origin(
+                "z6Mkfoo",
+                "hello",
+                "/mirror/hello.git",
+                None,
+                false,
+                Some(&origin_did),
+            )
+            .await
+            .unwrap();
+        let router = crate::server::build_router(state);
+        let resp = router
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &notify_body("z6Mkfoo/hello", &origin_did),
+                "198.51.100.24:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 1, "the recorded origin must still enqueue");
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_queues_canonical_collision_for_the_workers_decision(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let peer_did = seed_peer(&state).await;
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
+                                created_at, updated_at, disk_path)
+             VALUES ($1, $2, $3, $4, TRUE, 'main', $5, $5, $6)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind("hello")
+        .bind("did:key:z6Mkfoo")
+        .bind("canonical")
+        .bind(&now)
+        .bind("/canonical/hello.git")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let router = crate::server::build_router(state);
+        let resp = router
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &notify_body("z6Mkfoo/hello", &peer_did),
+                "198.51.100.25:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            queued, 1,
+            "notify acceptance must not reveal canonical state"
+        );
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_response_does_not_distinguish_mirror_state(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let peer_did = seed_peer(&state).await;
+        let router = crate::server::build_router(state.clone());
+        let mut responses = Vec::new();
+        for (i, ip) in [
+            "198.51.100.30:5000",
+            "198.51.100.31:5000",
+            "198.51.100.32:5000",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 1 {
+                state
+                    .db
+                    .upsert_mirror_repo_with_origin(
+                        "z6Mkfoo",
+                        "states",
+                        "/mirror/states.git",
+                        None,
+                        true,
+                        Some("did:key:z6MkOtherOrigin"),
+                    )
+                    .await
+                    .unwrap();
+            } else if i == 2 {
+                sqlx::query("DELETE FROM repos WHERE id = 'z6Mkfoo/states'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let now = chrono::Utc::now().to_rfc3339();
+                sqlx::query(
+                    "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
+                                        created_at, updated_at, disk_path)
+                     VALUES ($1, 'states', 'did:key:z6Mkfoo', 'canonical', FALSE, 'main', $2, $2, '/canonical/states.git')",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let resp = router
+                .clone()
+                .oneshot(unsigned_post(
+                    "/api/v1/sync/notify",
+                    &notify_body("z6Mkfoo/states", &peer_did),
+                    ip,
+                ))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            responses.push((status, body));
+        }
+        assert_eq!(responses[0].0, StatusCode::OK);
+        assert_eq!(responses[0], responses[1]);
+        assert_eq!(responses[0], responses[2]);
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_canonicalizes_a_full_did_queue_spelling(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let db = state.db.clone();
+        let peer_did = seed_peer(&state).await;
+        let router = crate::server::build_router(state);
+        let resp = router
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &notify_body("did:key:z6Mkfoo/hello", &peer_did),
+                "198.51.100.33:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let queued = db.dequeue_pending_syncs(100).await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].repo, "z6Mkfoo/hello");
+        let feed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates WHERE repo = $1")
+                .bind("did:key:z6Mkfoo/hello")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            feed, 1,
+            "the feed must keep the wire spelling exactly as gossip ingest does"
         );
     }
 
@@ -1388,9 +1629,11 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn sync_notify_unknown_peer_wins_over_malformed_slug(pool: PgPool) {
-        // Ordering: the slug check sits after the peer gate, so an unknown peer
-        // still gets the unknown-peer message rather than a slug complaint.
+    async fn sync_notify_field_validation_precedes_the_peer_lookup(pool: PgPool) {
+        // Ordering: wire-field validation is deliberately cheaper than the peer
+        // database lookup, so malformed input is refused before the known-peer
+        // decision even when the DID is unknown. Both answers are the same 400
+        // class; this test pins only which validation owns the reason.
         let state = test_state(pool).await;
         let stranger = Keypair::generate().did().to_string();
         let router = crate::server::build_router(state);
@@ -1408,8 +1651,167 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(
-            body.contains("unknown peer DID"),
-            "peer gate must still fire first: {body}"
+            body.contains("repo"),
+            "structural validation must fire before the peer lookup: {body}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_rejects_malformed_or_oversized_ref_update_fields(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let peer_did = seed_peer(&state).await;
+        let router = crate::server::build_router(state);
+        let oversized_ref = format!("refs/heads/{}", "x".repeat(2_000));
+        let oversized_did = format!("did:key:{}", "z".repeat(300));
+        let oversized_cert = "c".repeat(129);
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            (
+                "oversized ref_name",
+                serde_json::json!({ "ref_name": oversized_ref }),
+            ),
+            (
+                "malformed ref_name",
+                serde_json::json!({ "ref_name": "refs/heads/a..b" }),
+            ),
+            (
+                "malformed new_sha",
+                serde_json::json!({ "new_sha": "not-a-sha" }),
+            ),
+            ("malformed old_sha", serde_json::json!({ "old_sha": "0" })),
+            ("empty old_sha", serde_json::json!({ "old_sha": "" })),
+            ("empty pusher_did", serde_json::json!({ "pusher_did": "" })),
+            (
+                "oversized pusher_did",
+                serde_json::json!({ "pusher_did": oversized_did }),
+            ),
+            (
+                "unsupported owner_did",
+                serde_json::json!({ "owner_did": "did:unsupported:x" }),
+            ),
+            (
+                "malformed timestamp",
+                serde_json::json!({ "timestamp": "not-a-time" }),
+            ),
+            (
+                "malformed lag_origin",
+                serde_json::json!({ "lag_origin": "not-a-time" }),
+            ),
+            (
+                "oversized cert_id",
+                serde_json::json!({ "cert_id": oversized_cert }),
+            ),
+        ];
+
+        for (i, (label, patch)) in cases.iter().enumerate() {
+            let mut body = serde_json::json!({
+                "repo": "z6Mkfoo/hello",
+                "ref_name": "refs/heads/main",
+                "new_sha": "0000000000000000000000000000000000000000",
+                "node_did": peer_did,
+            });
+            let object = body.as_object_mut().expect("notify body object");
+            for (key, value) in patch.as_object().expect("patch object") {
+                object.insert(key.clone(), value.clone());
+            }
+            let ip = format!("198.51.100.{}:5000", 60 + i);
+            let resp = router
+                .clone()
+                .oneshot(unsigned_post("/api/v1/sync/notify", &body.to_string(), &ip))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{label} must reject before either write"
+            );
+        }
+
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let feed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0, "malformed input must not enqueue sync work");
+        assert_eq!(feed, 0, "malformed input must not seed the ref-update feed");
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_rejects_a_padded_body_before_json_parse(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let peer_did = seed_peer(&state).await;
+        let body = serde_json::json!({
+            "repo": "z6Mkfoo/hello",
+            "ref_name": "refs/heads/main",
+            "new_sha": "0000000000000000000000000000000000000000",
+            "node_did": peer_did,
+            "padding": "x".repeat(crate::db::MAX_REF_UPDATE_WIRE_BYTES),
+        })
+        .to_string();
+        assert!(body.len() > crate::db::MAX_REF_UPDATE_WIRE_BYTES);
+        let router = crate::server::build_router(state);
+
+        let resp = router
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &body,
+                "198.51.100.81:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "padded body must be refused before JSON parsing"
+        );
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let feed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0, "a padded frame must not enqueue sync work");
+        assert_eq!(feed, 0, "a padded frame must not seed the ref-update feed");
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_accepts_sha256_object_ids_and_omitted_legacy_fields(pool: PgPool) {
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let peer_did = seed_peer(&state).await;
+        let body = serde_json::json!({
+            "repo": "z6Mkfoo/sha256repo",
+            "ref_name": "refs/heads/main",
+            "new_sha": "a".repeat(64),
+            "node_did": peer_did,
+        })
+        .to_string();
+        let router = crate::server::build_router(state);
+        let resp = router
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &body,
+                "198.51.100.80:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let queued = db.dequeue_pending_syncs(10).await.unwrap();
+        assert_eq!(queued.len(), 1, "the sha256 object id must queue");
+        let feed = db
+            .list_ref_updates_keyset(Some("z6Mkfoo/sha256repo"), 10, None)
+            .await
+            .unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].new_sha.len(), 64);
+        assert_eq!(feed[0].old_sha, "", "omitted legacy old_sha stays empty");
+        assert_eq!(
+            feed[0].pusher_did, "",
+            "omitted legacy pusher_did stays empty"
         );
     }
 
