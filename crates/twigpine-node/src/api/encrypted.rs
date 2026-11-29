@@ -32,10 +32,25 @@ const ENVELOPE_HEADER_ALLOWANCE: usize = 64 * 1024;
 /// Envelope bytes per body frame.
 const SERVE_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The admission a serve holds, carried by its response body.
+/// The admission a serve holds. It lives in the envelope allocation owner, so
+/// it is released only when the last slice of that allocation is dropped.
 struct ServePermits {
     _global: tokio::sync::OwnedSemaphorePermit,
     _per_source: Option<crate::rate_limit::PerCallerPermit>,
+}
+
+/// One served envelope allocation and the admission charged for it. Field order
+/// is load-bearing: the buffer drops before the permits, so admission is not
+/// released while any slice can still retain the allocation.
+struct EnvelopeAllocation {
+    data: Vec<u8>,
+    _permits: ServePermits,
+}
+
+impl AsRef<[u8]> for EnvelopeAllocation {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 /// How long a response may take to send. Checked each time the server asks for
@@ -44,37 +59,36 @@ struct ServePermits {
 /// closes, and memory stays bounded either way because the slot is still held.
 const ENCRYPTED_SERVE_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The envelope as a streamed body that owns the serve's admission. The permits
-/// drop only when the body has been fully sent, has failed, or is dropped, so a
-/// buffered envelope a slow client is still reading keeps counting against the
-/// pool that bounds envelope memory.
+/// The envelope as a streamed body whose allocation owns the serve's admission.
+/// Every emitted slice shares that owner, so admission is held until the last
+/// slice of the allocation is dropped, including a slice hyper still holds after
+/// the body itself is gone.
 fn envelope_body(
     bytes: Vec<u8>,
     permits: ServePermits,
     deadline: std::time::Duration,
 ) -> axum::body::Body {
     let end = tokio::time::Instant::now() + deadline;
-    let frames = futures::stream::unfold(
-        Some((bytes::Bytes::from(bytes), permits)),
-        move |state| async move {
-            let (rest, permits) = state?;
-            if rest.is_empty() {
-                drop(permits);
-                return None;
-            }
-            if tokio::time::Instant::now() >= end {
-                drop(permits);
-                let late = std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "encrypted envelope send deadline passed",
-                );
-                return Some((Err(late), None));
-            }
-            let n = rest.len().min(SERVE_CHUNK_BYTES);
-            let chunk = rest.slice(..n);
-            Some((Ok(chunk), Some((rest.slice(n..), permits))))
-        },
-    );
+    let allocation = bytes::Bytes::from_owner(EnvelopeAllocation {
+        data: bytes,
+        _permits: permits,
+    });
+    let frames = futures::stream::unfold(Some(allocation), move |state| async move {
+        let rest = state?;
+        if rest.is_empty() {
+            return None;
+        }
+        if tokio::time::Instant::now() >= end {
+            let late = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "encrypted envelope send deadline passed",
+            );
+            return Some((Err(late), None));
+        }
+        let n = rest.len().min(SERVE_CHUNK_BYTES);
+        let chunk = rest.slice(..n);
+        Some((Ok(chunk), Some(rest.slice(n..))))
+    });
     axum::body::Body::from_stream(frames)
 }
 
@@ -543,6 +557,55 @@ mod tests {
         }
     }
 
+    /// A frame hyper has already buffered must keep counting its envelope
+    /// allocation against admission even when the body object itself is gone.
+    #[tokio::test]
+    async fn an_emitted_frame_keeps_the_admission_after_the_body_is_dropped() {
+        use http_body_util::BodyExt;
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = pool.clone().try_acquire_owned().unwrap();
+        let permits = super::ServePermits {
+            _global: permit,
+            _per_source: None,
+        };
+        let mut body = super::envelope_body(
+            vec![1u8; 3 * super::SERVE_CHUNK_BYTES],
+            permits,
+            std::time::Duration::from_secs(60),
+        );
+        let first = body.frame().await.unwrap().unwrap();
+        assert!(first.is_data());
+        drop(body);
+        assert_eq!(
+            pool.available_permits(),
+            0,
+            "a live frame still retains the envelope allocation"
+        );
+        drop(first);
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    /// Once every frame is read and dropped, the allocation owner is gone and
+    /// the admission is free again.
+    #[tokio::test]
+    async fn a_fully_read_body_frees_its_admission() {
+        use http_body_util::BodyExt;
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = pool.clone().try_acquire_owned().unwrap();
+        let permits = super::ServePermits {
+            _global: permit,
+            _per_source: None,
+        };
+        let body = super::envelope_body(
+            vec![1u8; 3 * super::SERVE_CHUNK_BYTES],
+            permits,
+            std::time::Duration::from_secs(60),
+        );
+        let collected = body.collect().await.unwrap();
+        drop(collected);
+        assert_eq!(pool.available_permits(), 1);
+    }
+
     /// A body still being read past its send deadline ends in an error and gives
     /// its slot back.
     #[tokio::test]
@@ -566,6 +629,7 @@ mod tests {
             body.frame().await.unwrap().is_err(),
             "past the deadline the body must error"
         );
+        drop(first);
         assert_eq!(
             pool.available_permits(),
             1,
