@@ -340,9 +340,14 @@ struct EncryptedBlobEntry {
 /// 503 or 429, so a blob gets at most this many attempts plus the first.
 const ENVELOPE_SHED_RETRIES: u32 = 3;
 
-/// The longest a single `Retry-After` is honored, so a node cannot stall a clone
-/// for as long as it likes on one blob.
+/// The longest a single `Retry-After` on a 503 shed is honored, so a node cannot
+/// stall a clone for as long as it likes on one blob.
 const ENVELOPE_RETRY_AFTER_CAP_SECS: u64 = 10;
+
+/// The longest a 429 from the per-IP brake is honored. The brake counts over a
+/// one-minute window and its `Retry-After` is the time until that window frees,
+/// so a shorter cap would retry inside the same window and skip the blob.
+const ENVELOPE_BRAKE_RETRY_AFTER_CAP_SECS: u64 = 60;
 
 /// The wait used when a shed response has no `Retry-After`, or one that is not
 /// an integer number of seconds.
@@ -366,15 +371,26 @@ async fn fetch_envelope(client: &NodeClient, path: &str) -> Result<reqwest::Resp
             return Ok(resp);
         }
         retries_left -= 1;
-        let wait = resp
+        let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(ENVELOPE_RETRY_AFTER_DEFAULT_SECS)
-            .min(ENVELOPE_RETRY_AFTER_CAP_SECS);
+            .and_then(|v| v.to_str().ok());
+        let wait = shed_retry_wait_secs(resp.status(), retry_after);
         tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
     }
+}
+
+/// How long to wait before retrying a shed envelope fetch.
+fn shed_retry_wait_secs(status: reqwest::StatusCode, retry_after: Option<&str>) -> u64 {
+    let cap = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        ENVELOPE_BRAKE_RETRY_AFTER_CAP_SECS
+    } else {
+        ENVELOPE_RETRY_AFTER_CAP_SECS
+    };
+    retry_after
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(ENVELOPE_RETRY_AFTER_DEFAULT_SECS)
+        .min(cap)
 }
 
 /// After the base clone, recover encrypted blobs the caller is authorized for
@@ -2454,6 +2470,34 @@ mod tests {
     }
 
     /// Only a shed is retried: a 404 is final and is requested exactly once.
+    /// The per-IP brake's 429 asks for up to its whole window, so the client must
+    /// be able to wait that long once, or every retry lands inside the same
+    /// window and the blob is skipped. A 503 shed stays on the short cap.
+    #[test]
+    fn shed_retry_wait_honors_a_brake_window_but_caps_a_shed() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            shed_retry_wait_secs(StatusCode::TOO_MANY_REQUESTS, Some("59")),
+            59
+        );
+        assert_eq!(
+            shed_retry_wait_secs(StatusCode::TOO_MANY_REQUESTS, Some("600")),
+            60
+        );
+        assert_eq!(
+            shed_retry_wait_secs(StatusCode::SERVICE_UNAVAILABLE, Some("59")),
+            10
+        );
+        assert_eq!(
+            shed_retry_wait_secs(StatusCode::SERVICE_UNAVAILABLE, None),
+            2
+        );
+        assert_eq!(
+            shed_retry_wait_secs(StatusCode::TOO_MANY_REQUESTS, Some("soon")),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn recover_encrypted_blobs_does_not_retry_a_404() {
         use twigpine_core::identity::Keypair;
