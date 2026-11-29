@@ -752,16 +752,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/repos/{owner}/{repo}/encrypted-blobs",
             axum::routing::get(crate::api::encrypted::list_encrypted_blobs),
         )
-        // Braked on this route alone; see `AppState::encrypted_blob_rate_limiter`.
-        .route(
-            "/api/v1/repos/{owner}/{repo}/encrypted-blob/{oid}",
-            axum::routing::get(crate::api::encrypted::get_encrypted_blob)
-                .route_layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
-                .route_layer(axum::Extension(rate_limit::IpRateLimiter {
-                    limiter: state.encrypted_blob_rate_limiter.clone(),
-                    trust: state.push_limiter_trust,
-                })),
-        )
         .route(
             "/api/v1/repos/{owner}/{repo}/encrypted-blobs/replicate",
             axum::routing::get(crate::api::encrypted::replicate_encrypted_blobs),
@@ -775,6 +765,28 @@ pub fn build_router(state: AppState) -> Router {
             auth::SignatureBodyLimit(pack_limit),
             auth::optional_signature,
         ));
+
+    // Encrypted-blob serving is braked on this route alone; see
+    // `AppState::encrypted_blob_rate_limiter`. The limiter is the outermost
+    // layer so a flood is rejected before signature verification buffers the
+    // request, and the extension MUST be attached or `rate_limit_by_ip` is a
+    // silent no-op. A GET carries no body, so this router uses the standard
+    // signed-body bound rather than the git pack ceiling.
+    let encrypted_blob_limiter = rate_limit::IpRateLimiter {
+        limiter: state.encrypted_blob_rate_limiter.clone(),
+        trust: state.push_limiter_trust,
+    };
+    let encrypted_blob_serve_routes = Router::new()
+        .route(
+            "/api/v1/repos/{owner}/{repo}/encrypted-blob/{oid}",
+            axum::routing::get(crate::api::encrypted::get_encrypted_blob),
+        )
+        .layer(middleware::from_fn_with_state(
+            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::optional_signature,
+        ))
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(encrypted_blob_limiter));
 
     // ── Model hosting routes ─────────────────────────────────────────────
     // Mounted only when the operator enabled the feature (`block_store` is
@@ -895,6 +907,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(status_read_routes)
         .merge(git_write_routes)
         .merge(git_read_routes)
+        .merge(encrypted_blob_serve_routes)
         .merge(issue_write_routes)
         .merge(read_routes)
         .merge(peer_read_routes)

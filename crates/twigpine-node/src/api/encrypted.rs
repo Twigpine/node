@@ -445,6 +445,71 @@ mod tests {
         );
     }
 
+    /// A signature header makes the signature middleware collect the request
+    /// before rejecting it, so the serve brake must debit first: the first bad
+    /// signature reaches verification, and the second is stopped by the brake.
+    #[sqlx::test]
+    async fn serve_brake_runs_before_signature_verification(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"E".to_vec()).await.expect(0);
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(1, std::time::Duration::from_secs(60), 10);
+        let router = crate::server::build_router(state);
+
+        let mut first = get_from(&path, "203.0.113.10");
+        first
+            .headers_mut()
+            .insert("signature-input", axum::http::HeaderValue::from_static("x"));
+        first
+            .headers_mut()
+            .insert("signature", axum::http::HeaderValue::from_static("y"));
+        let first = router.clone().oneshot(first).await.unwrap();
+        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+
+        let mut second = get_from(&path, "203.0.113.10");
+        second
+            .headers_mut()
+            .insert("signature-input", axum::http::HeaderValue::from_static("x"));
+        second
+            .headers_mut()
+            .insert("signature", axum::http::HeaderValue::from_static("y"));
+        let second = router.oneshot(second).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// A real RFC-9421 GET signature still passes the optional signature layer
+    /// and reaches the serve handler.
+    #[sqlx::test]
+    async fn signed_get_reaches_the_serve_handler(pool: sqlx::PgPool) {
+        use twigpine_core::http_sig::sign_request;
+        use twigpine_core::identity::Keypair;
+
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"ENVELOPE-BYTES".to_vec()).await;
+        let (state, path) = serving_state(pool, kubo.url(), true).await;
+        let signed = sign_request(&Keypair::generate(), "GET", &path, b"");
+        let mut request = get_from(&path, "203.0.113.11");
+        request.headers_mut().insert(
+            "content-digest",
+            axum::http::HeaderValue::from_str(&signed.content_digest).unwrap(),
+        );
+        request.headers_mut().insert(
+            "signature-input",
+            axum::http::HeaderValue::from_str(&signed.signature_input).unwrap(),
+        );
+        request.headers_mut().insert(
+            "signature",
+            axum::http::HeaderValue::from_str(&signed.signature).unwrap(),
+        );
+        let resp = crate::server::build_router(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_of(resp).await, b"ENVELOPE-BYTES");
+    }
+
     /// The serve route has its own per-IP brake.
     #[sqlx::test]
     async fn serve_route_brakes_a_repeating_client(pool: sqlx::PgPool) {
