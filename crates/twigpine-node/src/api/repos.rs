@@ -768,7 +768,7 @@ pub async fn git_info_refs(
     if service == "git-receive-pack" && !state.push_rate_limiter.check(&caller_key).await {
         tracing::warn!(repo = %name, key = %caller_key, "receive-pack advertisement rate limited");
         return Err(AppError::TooManyRequests(
-            "push rate limit exceeded, try again later".into(),
+            "push rate limit exceeded — try again later".into(),
         ));
     }
 

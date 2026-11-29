@@ -366,8 +366,10 @@ pub struct AppState {
     /// (keyed on the resolved source IP, never the DID — `/ipfs` admits any `did:key`
     /// unthrottled, so a DID key would be free to mint around) may hold at most
     /// `ipfs_walk_per_source` in-flight walk slots, so one source cannot monopolize
-    /// `git_ipfs_walk_semaphore` (#174 P1-3). A request with no resolvable key is
-    /// bounded by the global pool only, never this sub-cap. The key map is bounded
+    /// `git_ipfs_walk_semaphore` (#174 P1-3). The key comes from `client_key`, which
+    /// trusts forwarded headers only from a verified proxy peer; a request with no
+    /// verifiable socket peer shares the reserved `UNKNOWN_PEER_KEY` bucket under this
+    /// sub-cap. The key map is bounded
     /// (`with_default_max_keys`, reject-before-insert) so a source-key farm cannot grow
     /// it (INV-15).
     pub git_ipfs_walk_per_caller: crate::rate_limit::PerCallerConcurrency,
