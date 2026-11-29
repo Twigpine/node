@@ -351,7 +351,7 @@ pub async fn close_issue(
         state.write_rate_limiter.refund(&key).await;
         tracing::warn!(repo = %repo, key = %key, "close_issue rate limited");
         return Err(AppError::TooManyRequests(
-            "rate limit exceeded, try again later".into(),
+            crate::rate_limit::RATE_LIMIT_MESSAGE.into(),
         ));
     }
 
@@ -1459,8 +1459,11 @@ mod lock_pool_shed_tests {
         )
         .await;
         assert!(
-            matches!(res, Err(AppError::TooManyRequests(_))),
-            "close cap exhausted must 429: {:?}",
+            matches!(
+                &res,
+                Err(AppError::TooManyRequests(msg)) if msg == crate::rate_limit::RATE_LIMIT_MESSAGE
+            ),
+            "close cap exhausted must 429 with the shared rate-limit message: {:?}",
             res
         );
         assert!(
