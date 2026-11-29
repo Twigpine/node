@@ -435,6 +435,103 @@ mod tests {
         );
     }
 
+    /// The serve route has its own per-IP brake.
+    #[sqlx::test]
+    async fn serve_route_brakes_a_repeating_client(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"E".to_vec()).await;
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(1, std::time::Duration::from_secs(60), 10);
+        let router = crate::server::build_router(state);
+        let first = router
+            .clone()
+            .oneshot(get_from(&path, "203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        drop(first);
+        let second = router
+            .oneshot(get_from(&path, "203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// The brake stays on its one route: a client it has stopped can still
+    /// fetch, and `/ipfs/{cid}` traffic does not spend this route's allowance.
+    #[sqlx::test]
+    async fn serve_route_brake_is_its_own_bucket(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let _m = mock_cat(&mut kubo, 200, b"E".to_vec()).await;
+        let (mut state, path) = serving_state(pool, kubo.url(), true).await;
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(1, std::time::Duration::from_secs(60), 10);
+        state.ipfs_rate_limiter =
+            crate::rate_limit::RateLimiter::new_bounded(1, std::time::Duration::from_secs(60), 10);
+        let router = crate::server::build_router(state);
+        let short = OWNER.split(':').next_back().unwrap();
+
+        // Spend the /ipfs bucket for one IP; the serve route still admits it.
+        let cid = "/ipfs/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let _ = router
+            .clone()
+            .oneshot(get_from(cid, "203.0.113.7"))
+            .await
+            .unwrap();
+        let ipfs_again = router
+            .clone()
+            .oneshot(get_from(cid, "203.0.113.7"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ipfs_again.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the /ipfs bucket is spent"
+        );
+        let served = router
+            .clone()
+            .oneshot(get_from(&path, "203.0.113.7"))
+            .await
+            .unwrap();
+        assert_eq!(
+            served.status(),
+            StatusCode::OK,
+            "/ipfs traffic must not brake the serve route"
+        );
+        drop(served);
+
+        // Now the serve bucket is spent for that IP; clone and fetch are not braked.
+        let braked = router
+            .clone()
+            .oneshot(get_from(&path, "203.0.113.7"))
+            .await
+            .unwrap();
+        assert_eq!(braked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let refs = format!("/{short}/enc-serve/info/refs?service=git-upload-pack");
+        let info = router
+            .oneshot(get_from(&refs, "203.0.113.7"))
+            .await
+            .unwrap();
+        assert_ne!(
+            info.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "info/refs must not share the brake"
+        );
+    }
+
+    /// The periodic sweep evicts expired entries from the serve route's limiter.
+    #[tokio::test]
+    async fn cleanup_sweeps_the_serve_route_limiter() {
+        let mut state = crate::test_support::test_state_lazy();
+        state.encrypted_blob_rate_limiter =
+            crate::rate_limit::RateLimiter::new(5, std::time::Duration::from_millis(50));
+        assert!(state.encrypted_blob_rate_limiter.check("1.2.3.4").await);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        state.cleanup_rate_limiters().await;
+        assert_eq!(state.encrypted_blob_rate_limiter.tracked_keys().await, 0);
+    }
+
     /// An unreadable repo denies before any Kubo call.
     #[sqlx::test]
     async fn serve_denies_a_private_repo_before_calling_kubo(pool: sqlx::PgPool) {

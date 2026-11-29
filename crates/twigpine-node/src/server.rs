@@ -752,9 +752,17 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/repos/{owner}/{repo}/encrypted-blobs",
             axum::routing::get(crate::api::encrypted::list_encrypted_blobs),
         )
+        // Braked on this route alone, in a bucket of its own: clone and fetch in
+        // this group stay unbraked, and a clone pulls one envelope per withheld
+        // blob, so the hourly `/ipfs` bucket would cut a large clone off midway.
         .route(
             "/api/v1/repos/{owner}/{repo}/encrypted-blob/{oid}",
-            axum::routing::get(crate::api::encrypted::get_encrypted_blob),
+            axum::routing::get(crate::api::encrypted::get_encrypted_blob)
+                .route_layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+                .route_layer(axum::Extension(rate_limit::IpRateLimiter {
+                    limiter: state.encrypted_blob_rate_limiter.clone(),
+                    trust: state.push_limiter_trust,
+                })),
         )
         .route(
             "/api/v1/repos/{owner}/{repo}/encrypted-blobs/replicate",
