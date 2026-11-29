@@ -7,6 +7,18 @@ use crate::auth::AuthenticatedDid;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
+/// Hard ceiling on the envelope bytes this node reads back from IPFS, on the
+/// serve route and in the replication loop. An envelope is the sealed plaintext
+/// plus a header whose size grows with the recipient list, so the ceiling is the
+/// served-object ceiling plus room for a header sealed to the most recipients
+/// `seal_blob` accepts. A memory guard, not an operator knob.
+pub(crate) const MAX_SERVED_ENVELOPE_BYTES: usize =
+    crate::api::ipfs::MAX_SERVED_OBJECT_BYTES as usize + ENVELOPE_HEADER_ALLOWANCE;
+
+/// Room for the envelope prefix, the JSON header at the maximum recipient
+/// count, and the body's AEAD tag.
+const ENVELOPE_HEADER_ALLOWANCE: usize = 64 * 1024;
+
 /// GET /api/v1/repos/{owner}/{repo}/encrypted-blobs
 /// Returns [{oid, cid}] for every encrypted blob in the repo, to any caller who
 /// can read the repo. Not recipient-scoped: recipient identities are not stored,
@@ -48,7 +60,7 @@ pub async fn get_encrypted_blob(
         .encrypted_blob_cid(&record.id, &oid)
         .await?
         .ok_or_else(|| AppError::RepoNotFound(format!("{owner}/{repo}/{oid}")))?;
-    let bytes = crate::ipfs_pin::cat(&state.config.ipfs_api, &cid)
+    let bytes = crate::ipfs_pin::cat(&state.config.ipfs_api, &cid, MAX_SERVED_ENVELOPE_BYTES)
         .await
         .map_err(|e| AppError::Git(e.to_string()))?;
     Ok(bytes)
@@ -87,7 +99,27 @@ fn replicate_blob_json(oid: String, cid: String) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::replicate_blob_json;
+    use super::{replicate_blob_json, MAX_SERVED_ENVELOPE_BYTES};
+
+    /// The largest plaintext the node will seal, sealed to the most recipients
+    /// an envelope may carry, must still fit under the read ceiling, or a
+    /// legitimately sealed blob would be refused on the way back out.
+    #[test]
+    fn a_full_size_envelope_at_the_recipient_cap_fits_the_ceiling() {
+        use twigpine_core::encrypt::{seal_blob, MAX_RECIPIENTS};
+        use twigpine_core::identity::Keypair;
+        let keys: Vec<_> = (0..MAX_RECIPIENTS)
+            .map(|_| Keypair::generate().verifying_key())
+            .collect();
+        let plaintext = vec![7u8; crate::api::ipfs::MAX_SERVED_OBJECT_BYTES as usize];
+        let envelope = seal_blob(&plaintext, &keys).unwrap();
+        assert!(
+            envelope.len() <= MAX_SERVED_ENVELOPE_BYTES,
+            "envelope of {} bytes exceeds the {} byte ceiling",
+            envelope.len(),
+            MAX_SERVED_ENVELOPE_BYTES
+        );
+    }
 
     #[test]
     fn replicate_blob_json_omits_recipients() {

@@ -1707,17 +1707,42 @@ pub async fn pin_git_object(
     Ok(cid)
 }
 
-/// Fetch raw bytes for a CID from the local Kubo node (`/api/v0/cat`).
-pub async fn cat(ipfs_api: &str, cid: &str) -> Result<Vec<u8>> {
+/// Fetch raw bytes for a CID from the local Kubo node (`/api/v0/cat`),
+/// refusing a body larger than `max_bytes`.
+pub async fn cat(ipfs_api: &str, cid: &str, max_bytes: usize) -> Result<Vec<u8>> {
     if ipfs_api.is_empty() {
         return Err(anyhow::anyhow!("IPFS not configured"));
     }
     let url = format!("{}/api/v0/cat?arg={}", ipfs_api.trim_end_matches('/'), cid);
-    let resp = http_client().post(&url).send().await?;
+    let mut resp = http_client().post(&url).send().await?;
     if !resp.status().is_success() {
         return Err(anyhow::anyhow!("ipfs cat {cid}: {}", resp.status()));
     }
-    Ok(resp.bytes().await?.to_vec())
+    // The declared length only lets an honest oversize fail early; the running
+    // count below is the bound, since Kubo may stream with no length at all.
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(anyhow::anyhow!(
+            "ipfs cat {cid}: body exceeds the {max_bytes} byte ceiling"
+        ));
+    }
+    let capacity = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes);
+    let mut body = Vec::with_capacity(capacity);
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(anyhow::anyhow!(
+                "ipfs cat {cid}: body exceeds the {max_bytes} byte ceiling"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The batch's remaining wall-clock, or `None` once too little is left to be worth
@@ -2694,7 +2719,7 @@ mod tests {
     #[tokio::test]
     async fn cat_against_silent_endpoint_errors_within_its_own_timeout() {
         let endpoint = crate::test_support::silent_http_endpoint().await;
-        let inner = tokio::time::timeout(Duration::from_secs(30), cat(&endpoint, "bafkqaaa"))
+        let inner = tokio::time::timeout(Duration::from_secs(30), cat(&endpoint, "bafkqaaa", 1024))
             .await
             .expect(
                 "cat must return before the outer 30s timeout — an unbounded client hangs here",
@@ -2741,6 +2766,108 @@ mod tests {
             result.is_err(),
             "a Hash that is not a CID must be an add failure: {result:?}"
         );
+    }
+
+    /// #471: `cat` backs the anonymous encrypted-blob serve and the sync
+    /// replicate loop, and both buffer what it returns. A body past the served
+    /// object ceiling must be refused, not read into memory whole.
+    #[tokio::test]
+    async fn cat_refuses_a_body_over_the_served_ceiling() {
+        let ceiling = crate::api::encrypted::MAX_SERVED_ENVELOPE_BYTES;
+        let oversized = vec![0u8; ceiling + 2 * 1024 * 1024];
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", mockito::Matcher::Regex(r"^/api/v0/cat".to_string()))
+            .with_status(200)
+            .with_body(oversized)
+            .create_async()
+            .await;
+        let result = cat(&server.url(), "bafkreiaaaa", ceiling).await;
+        assert!(
+            result.is_err(),
+            "cat must refuse a body over the served ceiling, got {} bytes",
+            result.map(|b| b.len()).unwrap_or(0)
+        );
+    }
+
+    /// Kubo may stream `cat` with no Content-Length, so the byte count read so
+    /// far is the bound that has to hold, not the header.
+    #[tokio::test]
+    async fn cat_refuses_a_chunked_body_over_the_ceiling() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", mockito::Matcher::Regex(r"^/api/v0/cat".to_string()))
+            .with_status(200)
+            .with_chunked_body(|w| {
+                use std::io::Write;
+                let chunk = [1u8; 4096];
+                for _ in 0..64 {
+                    w.write_all(&chunk)?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let result = cat(&server.url(), "bafkreiaaaa", 64 * 1024).await;
+        assert!(
+            result.is_err(),
+            "a chunked body past the ceiling must be refused, got {} bytes",
+            result.map(|b| b.len()).unwrap_or(0)
+        );
+    }
+
+    /// A declared length over the ceiling is refused before any body is read:
+    /// this endpoint announces a huge body and then sends nothing, so only the
+    /// header check can answer before the client's own timeout.
+    #[tokio::test]
+    async fn cat_refuses_a_declared_oversize_before_reading_the_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n")
+                    .await;
+                held.push(sock);
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            cat(&endpoint, "bafkreiaaaa", 64 * 1024),
+        )
+        .await
+        .expect("an over-ceiling Content-Length must be refused without waiting on the body");
+        assert!(result.is_err(), "a declared oversize must be refused");
+    }
+
+    /// The ceiling is inclusive: a body of exactly `max_bytes` is returned whole.
+    #[tokio::test]
+    async fn cat_returns_a_body_exactly_at_the_ceiling() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", mockito::Matcher::Regex(r"^/api/v0/cat".to_string()))
+            .with_status(200)
+            .with_body(vec![9u8; 4096])
+            .create_async()
+            .await;
+        let bytes = cat(&server.url(), "bafkreiaaaa", 4096).await.unwrap();
+        assert_eq!(bytes, vec![9u8; 4096]);
+    }
+
+    #[tokio::test]
+    async fn cat_reports_a_kubo_error_status() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", mockito::Matcher::Regex(r"^/api/v0/cat".to_string()))
+            .with_status(500)
+            .with_body("boom")
+            .create_async()
+            .await;
+        assert!(cat(&server.url(), "bafkreiaaaa", 4096).await.is_err());
     }
 
     /// The Hash text goes into the error and `encrypted_pin` logs that error,

@@ -1252,7 +1252,13 @@ async fn replicate_encrypted_blobs(
     };
 
     for blob in blobs_needing_replication(&parsed.blobs, &have) {
-        let envelope = match crate::ipfs_pin::cat(ipfs_api, &blob.cid).await {
+        let envelope = match crate::ipfs_pin::cat(
+            ipfs_api,
+            &blob.cid,
+            crate::api::encrypted::MAX_SERVED_ENVELOPE_BYTES,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(e) => {
                 warn!(oid = %blob.oid, cid = %blob.cid, err = %e, "failed to fetch encrypted envelope over IPFS; will retry next sync");
