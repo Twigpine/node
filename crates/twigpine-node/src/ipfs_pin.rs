@@ -1720,16 +1720,13 @@ pub async fn cat(ipfs_api: &str, cid: &str, max_bytes: usize) -> Result<Vec<u8>>
     }
     // The declared length only lets an honest oversize fail early; the running
     // count below is the bound, since Kubo may stream with no length at all.
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
+    let declared = resp.content_length();
+    if declared.is_some_and(|len| len > max_bytes as u64) {
         return Err(anyhow::anyhow!(
             "ipfs cat {cid}: body exceeds the {max_bytes} byte ceiling"
         ));
     }
-    let capacity = resp
-        .content_length()
+    let capacity = declared
         .and_then(|len| usize::try_from(len).ok())
         .unwrap_or(0)
         .min(max_bytes);

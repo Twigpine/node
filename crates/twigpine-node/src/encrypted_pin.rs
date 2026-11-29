@@ -235,7 +235,7 @@ pub async fn encrypt_and_pin(
         };
         // An envelope the serve route would refuse must not be published, so a
         // blob over the served-object ceiling is left withheld with no recovery
-        // copy. The size comes from `cat-file -s`, before the object is read.
+        // copy.
         match object_size_bounded_spawn_blocking(git_bin, repo_path, oid, read_deadline).await {
             Ok(size) if size > crate::api::ipfs::MAX_SERVED_OBJECT_BYTES => {
                 tracing::warn!(
@@ -318,11 +318,8 @@ pub async fn encrypt_and_pin(
     sealed
 }
 
-/// Bounded, reaped git object read for the seal loop, run off the async thread:
-/// `read_object_bounded` is synchronous child spawn + pipe drain + watchdog
-/// join, so blocking the runtime task on it would let a hung git hold a worker
-/// thread (R1-P2). The `deadline` is the batch's shared read deadline; a child
-/// still alive at it is SIGTERM/SIGKILL group-reaped by the watchdog.
+/// Object size probe for the seal loop, under the same off-thread, reaped,
+/// shared-deadline rules as the object read below.
 async fn object_size_bounded_spawn_blocking(
     git_bin: &str,
     repo_path: &Path,
@@ -340,6 +337,11 @@ async fn object_size_bounded_spawn_blocking(
     .map_err(|e| anyhow::anyhow!("object size spawn_blocking join failed: {e}"))?
 }
 
+/// Bounded, reaped git object read for the seal loop, run off the async thread:
+/// `read_object_bounded` is synchronous child spawn + pipe drain + watchdog
+/// join, so blocking the runtime task on it would let a hung git hold a worker
+/// thread (R1-P2). The `deadline` is the batch's shared read deadline; a child
+/// still alive at it is SIGTERM/SIGKILL group-reaped by the watchdog.
 async fn read_object_bounded_spawn_blocking(
     git_bin: &str,
     repo_path: &Path,

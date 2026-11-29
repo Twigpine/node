@@ -353,9 +353,7 @@ const ENVELOPE_RETRY_AFTER_DEFAULT_SECS: u64 = 2;
 /// The node answers 503 (concurrency cap) or 429 (per-client rate brake) on this
 /// route when it is busy, both with `Retry-After` in seconds. That is transient,
 /// so skipping the blob on the first one would drop a withheld file from a clone
-/// that otherwise succeeds. Every other status and every transport error is
-/// returned as is on the first attempt; once the retries run out the last shed
-/// response is returned and the caller skips the blob with that status.
+/// that otherwise succeeds.
 async fn fetch_envelope(client: &NodeClient, path: &str) -> Result<reqwest::Response> {
     let mut retries_left = ENVELOPE_SHED_RETRIES;
     loop {

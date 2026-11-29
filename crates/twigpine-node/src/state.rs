@@ -390,7 +390,7 @@ pub struct AppState {
     /// envelope of up to `MAX_SERVED_ENVELOPE_BYTES`, and the permit lives in the
     /// response body, so resident envelope memory from this route stays under
     /// `MAX_CONCURRENT_ENCRYPTED_SERVES` times that ceiling for as long as any
-    /// response is still being sent. A full pool sheds a retryable 503.
+    /// response is still being sent.
     pub encrypted_serve_semaphore: Arc<tokio::sync::Semaphore>,
     /// Per-source share of `encrypted_serve_semaphore`, keyed on the resolved
     /// client IP, so one source cannot hold every serve slot. A request with no
