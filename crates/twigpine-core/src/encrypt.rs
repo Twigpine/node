@@ -90,7 +90,7 @@ const VERSION: u8 = 2;
 /// answer "not a recipient", so the count has to be capped rather than
 /// optimized (#419). Legitimate envelopes carry a handful of authorized
 /// readers, so 256 is far above real use.
-const MAX_RECIPIENTS: usize = 256;
+pub const MAX_RECIPIENTS: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 struct Recipient {

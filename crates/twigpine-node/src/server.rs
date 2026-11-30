@@ -45,7 +45,7 @@ async fn graphql_handler(
     // and not signature verification.
     inner = inner.data(rate_limit::TaskReadBrake {
         limiter: state.task_read_rate_limiter.clone(),
-        key: rate_limit::client_key(&headers, peer, state.push_limiter_trust),
+        key: state.client_key(&headers, peer),
         request_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     state.graphql_schema.execute(inner).await.into()
@@ -65,7 +65,7 @@ async fn graphql_ws_handler(
     }
     data.insert(rate_limit::TaskReadBrake {
         limiter: state.task_read_rate_limiter.clone(),
-        key: rate_limit::client_key(&headers, peer, state.push_limiter_trust),
+        key: state.client_key(&headers, peer),
         request_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     let schema = state.graphql_ws_schema.as_ref().clone();
@@ -167,6 +167,7 @@ pub fn build_router(state: AppState) -> Router {
     let write_ip_limiter = rate_limit::IpRateLimiter {
         limiter: state.write_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     };
 
     let graphql_http = Router::new()
@@ -217,6 +218,7 @@ pub fn build_router(state: AppState) -> Router {
     let task_read_limiter = rate_limit::IpRateLimiter {
         limiter: state.task_read_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
         // Braking reads is this limiter's job; no write-only exemption.
     };
     let task_read_routes = Router::new()
@@ -241,6 +243,7 @@ pub fn build_router(state: AppState) -> Router {
     let create_ip_limiter = rate_limit::IpRateLimiter {
         limiter: state.create_ip_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     };
     let creation_routes = add_auth_layers(
         Router::new()
@@ -326,6 +329,10 @@ pub fn build_router(state: AppState) -> Router {
                 axum::routing::delete(labels::remove_label),
             )
             .route(
+                "/api/v1/repos/{owner}/{repo}/homepage",
+                axum::routing::put(repos::set_homepage),
+            )
+            .route(
                 "/api/v1/repos/{owner}/{repo}/visibility",
                 axum::routing::put(visibility::set_visibility)
                     .delete(visibility::remove_visibility)
@@ -385,6 +392,7 @@ pub fn build_router(state: AppState) -> Router {
     .layer(axum::Extension(rate_limit::IpRateLimiter {
         limiter: state.create_ip_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     }));
 
     // ── Status claim reads — open, behind `optional_signature` so the handler
@@ -418,6 +426,7 @@ pub fn build_router(state: AppState) -> Router {
     let push_limiter = rate_limit::IpRateLimiter {
         limiter: state.push_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     };
     let git_write_routes = add_auth_layers(
         Router::new()
@@ -460,6 +469,7 @@ pub fn build_router(state: AppState) -> Router {
     let ipfs_limiter = rate_limit::IpRateLimiter {
         limiter: state.ipfs_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     };
     let ipfs_cid_routes = Router::new()
         .route("/ipfs/{cid}", get(ipfs::get_by_cid))
@@ -592,6 +602,7 @@ pub fn build_router(state: AppState) -> Router {
     .layer(axum::Extension(rate_limit::IpRateLimiter {
         limiter: state.sync_trigger_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     }));
 
     // announce + notify keep their rolling-upgrade signature behavior (unsigned
@@ -615,6 +626,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::Extension(rate_limit::IpRateLimiter {
             limiter: state.peer_write_rate_limiter.clone(),
             trust: state.push_limiter_trust,
+            trusted_peers: state.push_limiter_trusted_peers.clone(),
         }))
         // Announce and notify payloads are both small even at every field cap.
         // Keep unknown-member padding from turning the pre-validation parse
@@ -634,6 +646,7 @@ pub fn build_router(state: AppState) -> Router {
                 .route_layer(axum::Extension(rate_limit::IpRateLimiter {
                     limiter: state.federated_rate_limiter.clone(),
                     trust: state.push_limiter_trust,
+                    trusted_peers: state.push_limiter_trusted_peers.clone(),
                     // Braking reads is this limiter's job; no write-only exemption.
                 })),
         )
@@ -642,6 +655,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/repos/{owner}/{repo}/commits",
             get(repos::list_commits),
         )
+        .route("/api/v1/repos/{owner}/{repo}/tags", get(repos::list_tags))
         .route(
             "/api/v1/repos/{owner}/{repo}/tree",
             get(repos::get_tree_root),
@@ -753,10 +767,6 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::get(crate::api::encrypted::list_encrypted_blobs),
         )
         .route(
-            "/api/v1/repos/{owner}/{repo}/encrypted-blob/{oid}",
-            axum::routing::get(crate::api::encrypted::get_encrypted_blob),
-        )
-        .route(
             "/api/v1/repos/{owner}/{repo}/encrypted-blobs/replicate",
             axum::routing::get(crate::api::encrypted::replicate_encrypted_blobs),
         )
@@ -769,6 +779,29 @@ pub fn build_router(state: AppState) -> Router {
             auth::SignatureBodyLimit(pack_limit),
             auth::optional_signature,
         ));
+
+    // Encrypted-blob serving is braked on this route alone; see
+    // `AppState::encrypted_blob_rate_limiter`. The limiter is the outermost
+    // layer so a flood is rejected before signature verification buffers the
+    // request, and the extension MUST be attached or `rate_limit_by_ip` is a
+    // silent no-op. A GET carries no body, so this router uses the standard
+    // signed-body bound rather than the git pack ceiling.
+    let encrypted_blob_limiter = rate_limit::IpRateLimiter {
+        limiter: state.encrypted_blob_rate_limiter.clone(),
+        trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
+    };
+    let encrypted_blob_serve_routes = Router::new()
+        .route(
+            "/api/v1/repos/{owner}/{repo}/encrypted-blob/{oid}",
+            axum::routing::get(crate::api::encrypted::get_encrypted_blob),
+        )
+        .layer(middleware::from_fn_with_state(
+            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::optional_signature,
+        ))
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(encrypted_blob_limiter));
 
     // ── Model hosting routes ─────────────────────────────────────────────
     // Mounted only when the operator enabled the feature (`block_store` is
@@ -839,6 +872,7 @@ pub fn build_router(state: AppState) -> Router {
         let hf_limiter = rate_limit::IpRateLimiter {
             limiter: state.hf_read_rate_limiter.clone(),
             trust: state.push_limiter_trust,
+            trusted_peers: state.push_limiter_trusted_peers.clone(),
         };
         let hf = Router::new()
             .route("/hf/api/models/{owner}/{repo}", get(hf::hf_model_info))
@@ -889,6 +923,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(status_read_routes)
         .merge(git_write_routes)
         .merge(git_read_routes)
+        .merge(encrypted_blob_serve_routes)
         .merge(issue_write_routes)
         .merge(read_routes)
         .merge(peer_read_routes)

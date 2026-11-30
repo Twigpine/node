@@ -1283,6 +1283,7 @@ mod tests {
             webhook_secret_key: Arc::new(webhook_secret_key),
             ipfs_max_served_object_bytes: crate::api::ipfs::MAX_SERVED_OBJECT_BYTES,
             push_limiter_trust: crate::rate_limit::TrustedProxy::None,
+            push_limiter_trusted_peers: crate::rate_limit::TrustedProxyPeers::default(),
             sync_trigger_rate_limiter: RateLimiter::new(60, Duration::from_secs(3600)),
             peer_write_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
             federated_rate_limiter: RateLimiter::new_bounded(12, Duration::from_secs(60), 10_000),
@@ -1302,6 +1303,18 @@ mod tests {
             git_ipfs_walk_per_caller:
                 crate::rate_limit::PerCallerConcurrency::with_default_max_keys(16),
             task_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+            encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                crate::api::encrypted::MAX_CONCURRENT_ENCRYPTED_SERVES,
+            )),
+            encrypted_serve_per_caller:
+                crate::rate_limit::PerCallerConcurrency::with_default_max_keys(
+                    crate::api::encrypted::ENCRYPTED_SERVES_PER_SOURCE,
+                ),
+            encrypted_blob_rate_limiter: crate::rate_limit::RateLimiter::new_bounded(
+                crate::api::encrypted::ENCRYPTED_BLOB_RATE_PER_MINUTE,
+                std::time::Duration::from_secs(60),
+                200_000,
+            ),
             hf_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
             git_bin: "git".to_string(),
             block_store: None,

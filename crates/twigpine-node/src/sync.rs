@@ -1252,7 +1252,13 @@ async fn replicate_encrypted_blobs(
     };
 
     for blob in blobs_needing_replication(&parsed.blobs, &have) {
-        let envelope = match crate::ipfs_pin::cat(ipfs_api, &blob.cid).await {
+        let envelope = match crate::ipfs_pin::cat(
+            ipfs_api,
+            &blob.cid,
+            crate::api::encrypted::MAX_SERVED_ENVELOPE_BYTES,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(e) => {
                 warn!(oid = %blob.oid, cid = %blob.cid, err = %e, "failed to fetch encrypted envelope over IPFS; will retry next sync");
@@ -2725,6 +2731,100 @@ mod tests {
             .collect::<std::path::PathBuf>()
             .to_string_lossy()
             .replace('\\', "/")
+    }
+
+    /// A peer can advertise any CID. The replicate loop reads each envelope
+    /// through the ceiling, so an over-cap one is dropped before it is re-pinned
+    /// and the next blob still replicates.
+    #[sqlx::test]
+    async fn replicate_skips_an_envelope_over_the_ceiling(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let now = chrono::Utc::now();
+        let repo_id = uuid::Uuid::new_v4().to_string();
+        state
+            .db
+            .create_repo(&crate::db::RepoRecord {
+                id: repo_id.clone(),
+                name: "mirror".into(),
+                owner_did: "did:key:zReplicateCeiling".into(),
+                description: None,
+                is_public: true,
+                default_branch: "main".into(),
+                created_at: now,
+                updated_at: now,
+                disk_path: "/tmp/mirror".into(),
+                forked_from: None,
+                machine_id: None,
+            })
+            .await
+            .unwrap();
+
+        let big_cid = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+        let small_cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        // One mock is both the origin peer and the local Kubo.
+        let mut node = mockito::Server::new_async().await;
+        let _advert = node
+            .mock("GET", "/api/v1/repos/o/r/encrypted-blobs/replicate")
+            .with_status(200)
+            .with_body(
+                serde_json::json!({ "blobs": [
+                    { "oid": "bigoid", "cid": big_cid },
+                    { "oid": "smalloid", "cid": small_cid },
+                ]})
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let _big = node
+            .mock(
+                "POST",
+                mockito::Matcher::Regex(format!("^/api/v0/cat\\?arg={big_cid}")),
+            )
+            .with_status(200)
+            .with_body(vec![
+                b'Z';
+                crate::api::encrypted::MAX_SERVED_ENVELOPE_BYTES + 1
+            ])
+            .create_async()
+            .await;
+        let _small = node
+            .mock(
+                "POST",
+                mockito::Matcher::Regex(format!("^/api/v0/cat\\?arg={small_cid}")),
+            )
+            .with_status(200)
+            .with_body(b"small envelope")
+            .create_async()
+            .await;
+        let add = node
+            .mock("POST", mockito::Matcher::Regex("^/api/v0/add".to_string()))
+            .with_status(200)
+            .with_body(serde_json::json!({ "Hash": small_cid }).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        replicate_encrypted_blobs(
+            &reqwest::Client::new(),
+            &node.url(),
+            "o",
+            "r",
+            &state.db,
+            &repo_id,
+            &node.url(),
+        )
+        .await;
+
+        add.assert_async().await;
+        let have: Vec<String> = state
+            .db
+            .list_all_encrypted_blobs(&repo_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(oid, _)| oid)
+            .collect();
+        assert_eq!(have, vec!["smalloid".to_string()]);
     }
 
     #[sqlx::test]
