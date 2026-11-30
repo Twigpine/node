@@ -932,6 +932,8 @@ pub async fn get_blob(
     State(state): State<AppState>,
     Path((owner, name, file_path)): Path<(String, String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response> {
     use axum::http::header;
     use axum::response::IntoResponse;
@@ -953,25 +955,31 @@ pub async fn get_blob(
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, &gate_path).await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    let content = store::read_file(&disk_path, &head_ref, file_path).map_err(|e| {
-        let msg = e.to_string();
-        // `git show ref:path` on a path absent from the tree is a 404,
-        // not a server error
-        if msg.contains("does not exist in")
-            || msg.contains("invalid object name")
-            || msg.contains("exists on disk, but not in")
-        {
-            AppError::NotFound(format!("file not found: {file_path}"))
-        } else {
-            AppError::Git(msg)
-        }
-    })?;
+    let default_branch = record.default_branch.clone();
+    let repo = record.name.clone();
+    let blob_path = file_path.to_string();
+    let content = run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "blob",
+        move |git_bin, path, deadline| {
+            let fail = |e: anyhow::Error| git_read_app_error(&e, &repo);
+            // A path absent from the tree, or a head with no commit yet, is a 404.
+            let not_found = || AppError::NotFound(format!("file not found: {blob_path}"));
+            let Some(head) =
+                store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
+                    .map_err(fail)?
+            else {
+                return Err(not_found());
+            };
+            store::read_file_bounded(git_bin, path, &head, &blob_path, deadline)
+                .map_err(fail)?
+                .ok_or_else(not_found)
+        },
+    )
+    .await?;
 
     // Guess content type
     let mime = match file_path.rsplit('.').next() {
@@ -993,18 +1001,14 @@ pub async fn get_tree_root(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, "/").await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    let entries = store::ls_tree(&disk_path, &head_ref, "").unwrap_or_default();
+    let entries = read_head_tree(&state, &headers, peer, &record, String::new()).await?;
 
     Ok(Json(serde_json::json!({ "entries": entries, "path": "" })))
 }
@@ -1014,6 +1018,8 @@ pub async fn get_tree(
     State(state): State<AppState>,
     Path((owner, name, tree_path)): Path<(String, String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     // Gate on the REQUESTED subtree, not the repo root (N3) — otherwise a caller
@@ -1036,17 +1042,51 @@ pub async fn get_tree(
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, &gate_path).await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    let entries = store::ls_tree(&disk_path, &head_ref, &tree_path).unwrap_or_default();
+    let entries = read_head_tree(&state, &headers, peer, &record, tree_path.clone()).await?;
 
     Ok(Json(
         serde_json::json!({ "entries": entries, "path": tree_path }),
     ))
+}
+
+/// The tree listing at `tree_path` in the served head, read under
+/// [`run_repo_git_read`]. A git read past the deadline is a 504. Any other
+/// failure (no commit yet, a path git cannot list, an unreadable repo) is an
+/// empty listing, as it was before the reads were bounded.
+async fn read_head_tree(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    record: &RepoRecord,
+    tree_path: String,
+) -> Result<Vec<store::TreeEntry>> {
+    let default_branch = record.default_branch.clone();
+    let repo = record.name.clone();
+    run_repo_git_read(
+        state,
+        headers,
+        peer,
+        record,
+        "tree",
+        move |git_bin, path, deadline| {
+            let listing = store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
+                .and_then(|head| match head {
+                    Some(head) => store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline),
+                    None => Ok(Vec::new()),
+                });
+            match listing {
+                Ok(entries) => Ok(entries),
+                Err(e) if e.is::<smart_http::GitServiceTimeout>() => {
+                    Err(git_read_app_error(&e, &repo))
+                }
+                Err(e) => {
+                    tracing::warn!(repo = %repo, err = %format!("{e:#}"), "tree read failed; listing empty");
+                    Ok(Vec::new())
+                }
+            }
+        },
+    )
+    .await
 }
 
 // ── Git smart HTTP endpoints ──────────────────────────────────────────────
@@ -21303,6 +21343,18 @@ mod commits_tags_tests {
                 "/api/v1/repos/{owner}/{repo}/tags",
                 axum::routing::get(super::list_tags),
             )
+            .route(
+                "/api/v1/repos/{owner}/{repo}/blob/{*path}",
+                axum::routing::get(super::get_blob),
+            )
+            .route(
+                "/api/v1/repos/{owner}/{repo}/tree",
+                axum::routing::get(super::get_tree_root),
+            )
+            .route(
+                "/api/v1/repos/{owner}/{repo}/tree/{*path}",
+                axum::routing::get(super::get_tree),
+            )
             .with_state(state.clone());
         if let Some(d) = did {
             r = r.layer(axum::Extension(AuthenticatedDid(d.to_string())));
@@ -22338,5 +22390,140 @@ mod commits_tags_tests {
         let mut tokens = vec![token.to_string(), "secret-tag-name-9917".to_string()];
         tokens.extend(ids);
         assert_denied_like_missing(&fx, "tags", &[String::new()], &tokens).await;
+    }
+
+    /// `src/lib.rs` and `README.md` committed on main.
+    fn blob_tree_fixture(dir: &Path) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), b"pub fn answer() -> u32 { 42 }\n").unwrap();
+        std::fs::write(dir.join("README.md"), b"# fixture\n").unwrap();
+        git_at(dir, &["add", "."], T0);
+        git_at(dir, &["commit", "-q", "-m", "files"], T0);
+    }
+
+    async fn get(fx: &Fx, repo: &str, route: &str) -> (StatusCode, HeaderMap, String) {
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/{repo}/{route}");
+        call(&fx.state, None, Some(PEER), &uri).await
+    }
+
+    fn entry_paths(body: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no entries array in {body}"))
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[sqlx::test]
+    async fn blob_and_tree_serve_the_head_commit(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+
+        let (status, headers, body) = get(&fx, "files", "blob/src/lib.rs").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "pub fn answer() -> u32 { 42 }\n");
+        assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+
+        let (status, _, body) = get(&fx, "files", "tree").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["README.md", "src"]);
+
+        let (status, _, body) = get(&fx, "files", "tree/src").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["lib.rs"]);
+    }
+
+    #[sqlx::test]
+    async fn blob_of_a_missing_path_or_an_unborn_head_is_404(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        let (status, _, body) = get(&fx, "files", "blob/src/nope.rs").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("file not found: src/nope.rs"), "{body}");
+
+        fx.repo("unborn", true).await;
+        let (status, _, body) = get(&fx, "unborn", "blob/README.md").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("file not found: README.md"), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_of_a_missing_path_or_an_unborn_head_is_empty(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        let (status, _, body) = get(&fx, "files", "tree/nope").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+
+        fx.repo("unborn", true).await;
+        let (status, _, body) = get(&fx, "unborn", "tree").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn blob_and_tree_on_unreadable_repos_read_exactly_like_a_missing_one(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let token = "private-fixture-token-7731";
+        let mut tokens = vec![token.to_string()];
+        tokens.extend(seed_unreadable(&fx, token).await);
+        assert_denied_like_missing(&fx, "tree", &[String::new()], &tokens).await;
+        assert_denied_like_missing(&fx, "blob/README.md", &[String::new()], &tokens).await;
+    }
+
+    #[sqlx::test]
+    async fn blob_and_tree_shed_503_when_the_read_pool_is_exhausted(pool: sqlx::PgPool) {
+        let mut fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        fx.state.git_read_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        for route in ["blob/README.md", "tree", "tree/src"] {
+            let (status, headers, body) = get(&fx, "files", route).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+            assert!(headers.get("retry-after").is_some(), "{route}");
+        }
+    }
+
+    /// A wedged `git show` or `git ls-tree` is reaped at the read deadline and
+    /// answers 504, while the runtime keeps serving: a timer on the same
+    /// current-thread runtime still fires on time during the stall.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn blob_and_tree_past_the_deadline_are_504_without_stalling_the_runtime(
+        pool: sqlx::PgPool,
+    ) {
+        let mut fx = Fx::new(pool).await;
+        let dir = fx.repo("slow", true).await;
+        blob_tree_fixture(&dir);
+        let shim = tempfile::TempDir::new().unwrap();
+        fx.state.git_bin = fake_git(
+            shim.path(),
+            "#!/bin/sh\ncase \" $*\" in *\" show \"*|*\" ls-tree \"*) sleep 30;; esac\nexec git \"$@\"\n",
+        );
+        fx.set_deadline_secs(1);
+        for route in ["blob/README.md", "tree", "tree/src"] {
+            let started = std::time::Instant::now();
+            let ticker = tokio::spawn(async {
+                let t = std::time::Instant::now();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                t.elapsed()
+            });
+            let (status, _, body) = get(&fx, "slow", route).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{route}: {body}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "{route}"
+            );
+            let ticked = ticker.await.unwrap();
+            assert!(
+                ticked < std::time::Duration::from_millis(900),
+                "{route}: a 100ms timer took {ticked:?}, so the git read held the runtime"
+            );
+        }
     }
 }
