@@ -246,6 +246,17 @@ fn build_state(
         git_ipfs_walk_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(
             16,
         ),
+        encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            crate::api::encrypted::MAX_CONCURRENT_ENCRYPTED_SERVES,
+        )),
+        encrypted_serve_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(
+            crate::api::encrypted::ENCRYPTED_SERVES_PER_SOURCE,
+        ),
+        encrypted_blob_rate_limiter: crate::rate_limit::RateLimiter::new_bounded(
+            crate::api::encrypted::ENCRYPTED_BLOB_RATE_PER_MINUTE,
+            std::time::Duration::from_secs(60),
+            200_000,
+        ),
         hf_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
         git_bin: "git".to_string(),
         block_store,

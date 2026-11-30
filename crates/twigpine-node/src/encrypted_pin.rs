@@ -233,6 +233,24 @@ pub async fn encrypt_and_pin(
             }
             SealPlan::Seal { keys, tag } => (keys, tag),
         };
+        // An envelope the serve route would refuse must not be published, so a
+        // blob over the served-object ceiling is left withheld with no recovery
+        // copy.
+        match object_size_bounded_spawn_blocking(git_bin, repo_path, oid, read_deadline).await {
+            Ok(size) if size > crate::api::ipfs::MAX_SERVED_OBJECT_BYTES => {
+                tracing::warn!(
+                    oid = %oid,
+                    size,
+                    "withheld blob exceeds the served-object ceiling; skipping encrypted pin"
+                );
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(oid = %oid, err = %e, "object size probe failed; skipping encrypted pin");
+                continue;
+            }
+        }
         let data = match read_object_bounded_spawn_blocking(git_bin, repo_path, oid, read_deadline)
             .await
         {
@@ -298,6 +316,25 @@ pub async fn encrypt_and_pin(
         );
     }
     sealed
+}
+
+/// Object size probe for the seal loop, under the same off-thread, reaped,
+/// shared-deadline rules as the object read below.
+async fn object_size_bounded_spawn_blocking(
+    git_bin: &str,
+    repo_path: &Path,
+    sha256_hex: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<u64> {
+    let git_bin = git_bin.to_string();
+    let repo_path = repo_path.to_path_buf();
+    let sha256_hex = sha256_hex.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::git::store::object_size_bounded(&git_bin, &repo_path, &sha256_hex, deadline)
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("object size spawn_blocking join failed: {e}"))?
 }
 
 /// Bounded, reaped git object read for the seal loop, run off the async thread:
@@ -692,6 +729,66 @@ mod tests {
         assert!(
             !sealed.is_empty(),
             "at least the blob already in flight before the removal completes"
+        );
+    }
+
+    /// A withheld blob too large to be served back is not sealed at all, so no
+    /// public envelope exists that the serve would refuse; a small blob in the
+    /// same pass still seals.
+    #[sqlx::test]
+    async fn encrypt_and_pin_skips_a_blob_over_the_served_ceiling(pool: sqlx::PgPool) {
+        let db = crate::db::Db::for_testing(pool);
+        db.run_migrations().await.expect("migrations");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_path = tmp.path().join("seal-ceiling.git");
+        crate::git::store::init_bare(&repo_path).expect("init bare repo");
+        let hash = |content: &[u8]| -> String {
+            use std::io::Write;
+            let mut child = std::process::Command::new("git")
+                .args(["hash-object", "-w", "--stdin"])
+                .current_dir(&repo_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn git hash-object");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(content)
+                .expect("write");
+            let out = child.wait_with_output().expect("hash-object output");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let big = vec![b'x'; crate::api::ipfs::MAX_SERVED_OBJECT_BYTES as usize + 1];
+        let big_oid = hash(&big);
+        let small_oid = hash(b"small secret\n");
+
+        let reader = did_key(1);
+        let recipients: HashMap<String, BTreeSet<String>> = [big_oid.clone(), small_oid.clone()]
+            .into_iter()
+            .map(|oid| (oid, BTreeSet::from([reader.clone()])))
+            .collect();
+        let endpoint = delaying_cid_endpoint(vec![Duration::ZERO]).await;
+
+        let sealed = encrypt_and_pin(
+            &endpoint,
+            &repo_path,
+            &db,
+            &uuid::Uuid::new_v4().to_string(),
+            &SEED,
+            "git",
+            Duration::from_secs(60),
+            &recipients,
+            None,
+        )
+        .await;
+        let sealed_oids: Vec<&str> = sealed.iter().map(|(oid, _)| oid.as_str()).collect();
+        assert_eq!(
+            sealed_oids,
+            vec![small_oid.as_str()],
+            "only the servable blob may be sealed"
         );
     }
 
