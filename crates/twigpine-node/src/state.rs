@@ -399,7 +399,7 @@ pub struct AppState {
     pub encrypted_serve_semaphore: Arc<tokio::sync::Semaphore>,
     /// Per-source share of `encrypted_serve_semaphore`, keyed on the resolved
     /// client IP, so one source cannot hold every serve slot. A request with no
-    /// resolvable key is bounded by the global pool only.
+    /// verifiable socket peer shares the reserved unknown-peer bucket under this cap.
     pub encrypted_serve_per_caller: crate::rate_limit::PerCallerConcurrency,
     /// Per-client-IP rate brake for the encrypted-blob serve, in a bucket of its
     /// own: a clone fetches one envelope per withheld blob, so sharing the hourly

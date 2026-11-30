@@ -127,7 +127,7 @@ pub async fn get_encrypted_blob(
     auth: Option<Extension<AuthenticatedDid>>,
     Path((owner, repo, oid)): Path<(String, String, String)>,
 ) -> Result<axum::response::Response> {
-    let key = crate::rate_limit::client_key(&headers, peer, state.push_limiter_trust);
+    let key = state.client_key(&headers, peer);
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
@@ -144,26 +144,21 @@ pub async fn get_encrypted_blob(
         Ok(permit) => permit,
         Err(_) => {
             tracing::warn!("encrypted-blob serve cap reached; shedding request with 503");
-            if let Some(key) = key.as_deref() {
-                state.encrypted_blob_rate_limiter.refund(key).await;
-            }
+            state.encrypted_blob_rate_limiter.refund(&key).await;
             return Err(AppError::Overloaded(
                 "encrypted blob service at capacity, retry shortly".into(),
             ));
         }
     };
-    let per_source = match key.as_deref() {
-        Some(ip) => match state.encrypted_serve_per_caller.try_acquire(ip) {
-            Some(permit) => Some(permit),
-            None => {
-                tracing::warn!(key = %ip, "encrypted-blob per-source serve cap reached; shedding request with 503");
-                state.encrypted_blob_rate_limiter.refund(ip).await;
-                return Err(AppError::Overloaded(
-                    "encrypted blob service at capacity for this source, retry shortly".into(),
-                ));
-            }
-        },
-        None => None,
+    let per_source = match state.encrypted_serve_per_caller.try_acquire(&key) {
+        Some(permit) => Some(permit),
+        None => {
+            tracing::warn!(key = %key, "encrypted-blob per-source serve cap reached; shedding request with 503");
+            state.encrypted_blob_rate_limiter.refund(&key).await;
+            return Err(AppError::Overloaded(
+                "encrypted blob service at capacity for this source, retry shortly".into(),
+            ));
+        }
     };
     // Opaque on purpose: the error text names the node's Kubo endpoint and the
     // upstream status, neither of which an anonymous caller should see.
