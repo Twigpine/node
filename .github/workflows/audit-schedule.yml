@@ -120,10 +120,10 @@ jobs:
       - name: Fail if curve25519-dalek moved while its ignore remains
         run: |
           set -euo pipefail
-          versions="$(grep -A1 'name = "curve25519-dalek"' Cargo.lock | grep '^version' | cut -d'"' -f2 | sort -u | tr '\n' ' ')"
+          versions="$(grep -A1 'name = "curve25519-dalek"' Cargo.lock | grep '^version' | cut -d'"' -f2 | sort -u | tr '\n' ' ' || true)"
           echo "curve25519-dalek versions in Cargo.lock: ${versions:-not present}"
           dalek_ignore_present=false
-          if grep -q 'RUSTSEC-2026-0620' .cargo/audit.toml; then
+          if grep -qE '^[[:space:]]*"RUSTSEC-2026-0620"' .cargo/audit.toml; then
             dalek_ignore_present=true
           fi
           if [ "$dalek_ignore_present" = true ] && [ "${versions}" != "4.1.3 5.1.0 " ]; then
