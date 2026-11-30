@@ -690,10 +690,10 @@ where
     T: Send + 'static,
     F: FnOnce(&str, &std::path::Path, std::time::Instant) -> Result<T> + Send + 'static,
 {
-    let caller_key = read_caller_key(headers, peer, state.push_limiter_trust);
+    let caller_key = state.client_key(headers, peer);
     let caller_permit = acquire_read_caller_permit(
         &state.git_read_per_caller,
-        caller_key.as_deref(),
+        &caller_key,
         &record.name,
         handler,
     )?;
