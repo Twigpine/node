@@ -630,22 +630,22 @@ fn assert_all_refs_are_commits(repo_path: &Path, git_bin: &str, deadline: Instan
 /// including a blob that only ever existed
 /// in an older commit (a since-deleted file, a rotated secret whose previous version
 /// is still in history). Classifying only ref-tip trees would leave those blobs
-/// unwithheld while pin/serve still hand them out in cleartext, so we enumerate all
-/// reachable commits and walk each commit's tree.
+/// unwithheld while pin/serve still hand them out in cleartext, so we walk the
+/// whole reachable history with one `git log --raw` pass (`object_paths`).
 ///
 /// `--all` covers every ref namespace (a blob reachable only through `refs/notes/*`
-/// must not escape withholding); HEAD is added explicitly for the detached case,
-/// where HEAD reaches commits that no ref does. `git ls-tree -rz <commit>` per commit
-/// keeps every path a blob lives at (the same blob content can appear at several
-/// paths, and the per-path visibility check needs all of them). This is why it is
-/// not `git rev-list --objects`, which reports only one path per object. Pairs are
-/// de-duplicated across commits. Paths carry a leading "/" to match the glob form
-/// used by visibility rules ("/secret/**").
+/// must not escape withholding) and HEAD, so a detached HEAD that reaches commits no
+/// ref does is walked too. The raw log reports every path a blob lives at (the same
+/// blob content can appear at several paths, and the per-path visibility check needs
+/// all of them). This is why it is not `git rev-list --objects`, which reports only
+/// one path per object. Pairs are de-duplicated across commits. Paths carry a leading
+/// "/" to match the glob form used by visibility rules ("/secret/**").
 ///
-/// Fails closed: if commit enumeration, the non-commit ref walk, or any tree walk
+/// Fails closed: if the history walk, the non-commit ref walk, or any tree walk
 /// fails, returns an error so the caller aborts the serve/pin rather than producing
-/// a partial (under-withheld) set. Two phases:
-///   1. `git rev-list --all` over commits + per-commit `ls-tree -rz` — captures every
+/// a partial (under-withheld) set. A cyclic first-parent history (replace refs or
+/// grafts) is such a failure. Two phases:
+///   1. `object_paths` (`git log --all --raw`) over history, capturing every
 ///      commit-reachable blob with its path.
 ///   2. `git for-each-ref` over non-commit ref targets — captures every direct
 ///      ref-to-blob / ref-to-tree with an EMPTY path (the deny-side caller
