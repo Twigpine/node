@@ -789,6 +789,7 @@ pub fn build_router(state: AppState) -> Router {
     let encrypted_blob_limiter = rate_limit::IpRateLimiter {
         limiter: state.encrypted_blob_rate_limiter.clone(),
         trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
     };
     let encrypted_blob_serve_routes = Router::new()
         .route(
