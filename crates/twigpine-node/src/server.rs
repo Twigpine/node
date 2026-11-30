@@ -1921,6 +1921,49 @@ mod tests {
         assert_eq!(graphql_ledger_rows(&pool).await, 0);
     }
 
+    #[sqlx::test]
+    async fn graphql_resolver_refusal_still_spends_signature(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let router = build_router(state);
+        let signer = twigpine_core::identity::Keypair::generate();
+        let other = twigpine_core::identity::Keypair::generate();
+        let delegator_did = other.did().to_string();
+        let body =
+            serde_json::json!({ "query": graphql_mutation_query(&delegator_did) }).to_string();
+        let signed =
+            twigpine_core::http_sig::sign_request(&signer, "POST", "/graphql", body.as_bytes());
+        let make_request = || build_graphql_request(&body, Some(&signed));
+
+        let first_response = router.clone().oneshot(make_request()).await.unwrap();
+        assert_eq!(first_response.status(), StatusCode::OK);
+        let first_json = read_graphql_json(first_response).await;
+        assert!(
+            first_json
+                .get("errors")
+                .and_then(|errors| errors.as_array())
+                .is_some_and(|errors| errors.iter().any(|error| error
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .is_some_and(|message| message
+                        .contains("delegator_did must be the authenticated signer")))),
+            "the resolver must refuse the foreign delegator: {first_json}"
+        );
+        assert!(first_json.pointer("/data/createTask").is_none());
+        assert_eq!(graphql_task_count(&pool, &delegator_did).await, 0);
+        assert_eq!(
+            graphql_ledger_rows(&pool).await,
+            1,
+            "a signed mutation refused by its resolver must still spend its signature"
+        );
+
+        let second_response = router.oneshot(make_request()).await.unwrap();
+        assert_eq!(second_response.status(), StatusCode::OK);
+        let second_json = read_graphql_json(second_response).await;
+        assert_eq!(graphql_error_code(&second_json), Some("signature_replayed"));
+        assert_eq!(graphql_task_count(&pool, &delegator_did).await, 0);
+        assert_eq!(graphql_ledger_rows(&pool).await, 1);
+    }
+
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
 
