@@ -640,6 +640,8 @@ const BAD_BEFORE_MESSAGE: &str =
 const GIT_READ_FAILED_MESSAGE: &str = "git read failed";
 /// Cap on the git-read deadline so the `Instant` addition cannot overflow.
 const MAX_GIT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 3600);
+/// How long the post-read repo row re-check may run past the read deadline.
+const POST_READ_RECHECK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Query of `GET /api/v1/repos/:owner/:repo/commits`. Unknown keys are ignored on
 /// purpose: `gl repo commits` sends `branch`, which the server has never honored.
@@ -778,17 +780,29 @@ where
     // (a `before` cursor missing from the replacement's history is a 400 about
     // the replacement): a missing or replaced row answers like the missing-repo
     // case the gate produces, exactly as the pre-work check does. The permits
-    // went with the blocking work, so this query holds no read slot.
-    match state.db.get_repo(&record.owner_did, &record.name).await {
-        Ok(Some(current)) if current.id == record.id => {}
-        Ok(_) => {
+    // went with the blocking work, so this query holds no read slot. It is
+    // bounded by the read deadline, with a short grace so a read that spent
+    // the whole budget can still be verified instead of failing here.
+    let recheck_deadline = deadline.max(std::time::Instant::now() + POST_READ_RECHECK_GRACE);
+    match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(recheck_deadline),
+        state.db.get_repo(&record.owner_did, &record.name),
+    )
+    .await
+    {
+        Ok(Ok(Some(current))) if current.id == record.id => {}
+        Ok(Ok(_)) => {
             return Err(AppError::RepoNotFound(format!(
                 "{}/{}",
                 record.owner_did, record.name
             )));
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row post-read re-check failed");
+            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+        }
+        Err(_elapsed) => {
+            tracing::warn!(repo = %record.name, "repo row post-read re-check timed out");
             return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
         }
     }
@@ -22525,5 +22539,61 @@ mod commits_tags_tests {
                 "{route}: a 100ms timer took {ticked:?}, so the git read held the runtime"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn a_stalled_post_read_recheck_is_bounded_by_the_deadline(pool: sqlx::PgPool) {
+        use std::time::Duration;
+        let mut fx = Fx::new(pool.clone()).await;
+        let dir = fx.repo("stall", true).await;
+        blob_tree_fixture(&dir);
+        let shim = tempfile::TempDir::new().unwrap();
+        let marker = shim.path().join("show-started");
+        fx.state.git_bin = fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\ncase \" $*\" in *\" show \"*) touch '{}'; sleep 1;; esac\nexec git \"$@\"\n",
+                marker.display()
+            ),
+        );
+        fx.set_deadline_secs(2);
+
+        let state = fx.state.clone();
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/stall/blob/README.md");
+        let started = std::time::Instant::now();
+        let req = tokio::spawn(async move { call(&state, None, Some(PEER), &uri).await });
+        for _ in 0..500 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(marker.exists(), "the git read must have started");
+
+        // The pre-work re-check is done once git runs. Hold the repos table so
+        // the post-read re-check stalls the way a locked or slow database would.
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let (status, _, body) = tokio::time::timeout(Duration::from_secs(15), req)
+            .await
+            .expect("the post-read re-check must not wait on the stalled database")
+            .unwrap();
+        let elapsed = started.elapsed();
+        lock.rollback().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            !body.contains("pub fn answer"),
+            "unverified content leaked: {body}"
+        );
+        assert!(
+            elapsed
+                < Duration::from_secs(2) + super::POST_READ_RECHECK_GRACE + Duration::from_secs(2),
+            "the re-check ran {elapsed:?}, past the deadline plus grace"
+        );
     }
 }
