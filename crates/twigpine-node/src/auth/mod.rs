@@ -894,9 +894,9 @@ pub async fn consume_signature(
 }
 
 /// Charge one verified signature against the ledger: the nonce policy, then the
-/// atomic insert. Shared by [`consume_signature`] and [`LedgerTicket::spend`] so
-/// the two spenders cannot drift on policy, metrics or wire codes.
-async fn spend_signature(
+/// atomic insert. Shared by [`consume_signature`], [`LedgerTicket::spend`] and
+/// the GraphQL handler so every spender uses one policy, metrics and wire-code path.
+pub(crate) async fn spend_signature(
     state: &AppState,
     identity: &SignatureIdentity,
 ) -> std::result::Result<(), (NodeDenial, String)> {
