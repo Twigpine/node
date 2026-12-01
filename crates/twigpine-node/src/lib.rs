@@ -144,12 +144,6 @@ pub async fn run() -> Result<()> {
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
 
-    if !config.public_read {
-        warn!(
-            "TWIGPINE_PUBLIC_READ=false has no effect; reads are gated per repository by is_public and path-scoped visibility rules, not this flag"
-        );
-    }
-
     // Load or generate the node's identity keypair
     let keypair = Arc::new(load_or_create_keypair(&config)?);
     // Sealing key for the legacy-scan continuation tokens, DERIVED from the identity
