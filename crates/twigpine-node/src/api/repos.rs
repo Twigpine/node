@@ -640,6 +640,8 @@ const BAD_BEFORE_MESSAGE: &str =
 const GIT_READ_FAILED_MESSAGE: &str = "git read failed";
 /// Cap on the git-read deadline so the `Instant` addition cannot overflow.
 const MAX_GIT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 3600);
+/// How long the post-read repo row re-check may run past the read deadline.
+const POST_READ_RECHECK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Query of `GET /api/v1/repos/:owner/:repo/commits`. Unknown keys are ignored on
 /// purpose: `gl repo commits` sends `branch`, which the server has never honored.
@@ -778,17 +780,29 @@ where
     // (a `before` cursor missing from the replacement's history is a 400 about
     // the replacement): a missing or replaced row answers like the missing-repo
     // case the gate produces, exactly as the pre-work check does. The permits
-    // went with the blocking work, so this query holds no read slot.
-    match state.db.get_repo(&record.owner_did, &record.name).await {
-        Ok(Some(current)) if current.id == record.id => {}
-        Ok(_) => {
+    // went with the blocking work, so this query holds no read slot. It is
+    // bounded by the read deadline, with a short grace so a read that spent
+    // the whole budget can still be verified instead of failing here.
+    let recheck_deadline = deadline.max(std::time::Instant::now() + POST_READ_RECHECK_GRACE);
+    match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(recheck_deadline),
+        state.db.get_repo(&record.owner_did, &record.name),
+    )
+    .await
+    {
+        Ok(Ok(Some(current))) if current.id == record.id => {}
+        Ok(Ok(_)) => {
             return Err(AppError::RepoNotFound(format!(
                 "{}/{}",
                 record.owner_did, record.name
             )));
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row post-read re-check failed");
+            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+        }
+        Err(_elapsed) => {
+            tracing::warn!(repo = %record.name, "repo row post-read re-check timed out");
             return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
         }
     }
@@ -932,6 +946,8 @@ pub async fn get_blob(
     State(state): State<AppState>,
     Path((owner, name, file_path)): Path<(String, String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response> {
     use axum::http::header;
     use axum::response::IntoResponse;
@@ -953,25 +969,31 @@ pub async fn get_blob(
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, &gate_path).await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    let content = store::read_file(&disk_path, &head_ref, file_path).map_err(|e| {
-        let msg = e.to_string();
-        // `git show ref:path` on a path absent from the tree is a 404,
-        // not a server error
-        if msg.contains("does not exist in")
-            || msg.contains("invalid object name")
-            || msg.contains("exists on disk, but not in")
-        {
-            AppError::NotFound(format!("file not found: {file_path}"))
-        } else {
-            AppError::Git(msg)
-        }
-    })?;
+    let default_branch = record.default_branch.clone();
+    let repo = record.name.clone();
+    let blob_path = file_path.to_string();
+    let content = run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "blob",
+        move |git_bin, path, deadline| {
+            let fail = |e: anyhow::Error| git_read_app_error(&e, &repo);
+            // A path absent from the tree, or a head with no commit yet, is a 404.
+            let not_found = || AppError::NotFound(format!("file not found: {blob_path}"));
+            let Some(head) =
+                store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
+                    .map_err(fail)?
+            else {
+                return Err(not_found());
+            };
+            store::read_file_bounded(git_bin, path, &head, &blob_path, deadline)
+                .map_err(fail)?
+                .ok_or_else(not_found)
+        },
+    )
+    .await?;
 
     // Guess content type
     let mime = match file_path.rsplit('.').next() {
@@ -993,18 +1015,14 @@ pub async fn get_tree_root(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, "/").await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    let entries = store::ls_tree(&disk_path, &head_ref, "").unwrap_or_default();
+    let entries = read_head_tree(&state, &headers, peer, &record, String::new()).await?;
 
     Ok(Json(serde_json::json!({ "entries": entries, "path": "" })))
 }
@@ -1014,6 +1032,8 @@ pub async fn get_tree(
     State(state): State<AppState>,
     Path((owner, name, tree_path)): Path<(String, String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     // Gate on the REQUESTED subtree, not the repo root (N3) — otherwise a caller
@@ -1036,17 +1056,51 @@ pub async fn get_tree(
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, &gate_path).await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    let entries = store::ls_tree(&disk_path, &head_ref, &tree_path).unwrap_or_default();
+    let entries = read_head_tree(&state, &headers, peer, &record, tree_path.clone()).await?;
 
     Ok(Json(
         serde_json::json!({ "entries": entries, "path": tree_path }),
     ))
+}
+
+/// The tree listing at `tree_path` in the served head, read under
+/// [`run_repo_git_read`]. A git read past the deadline is a 504. Any other
+/// failure (no commit yet, a path git cannot list, an unreadable repo) is an
+/// empty listing, as it was before the reads were bounded.
+async fn read_head_tree(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    record: &RepoRecord,
+    tree_path: String,
+) -> Result<Vec<store::TreeEntry>> {
+    let default_branch = record.default_branch.clone();
+    let repo = record.name.clone();
+    run_repo_git_read(
+        state,
+        headers,
+        peer,
+        record,
+        "tree",
+        move |git_bin, path, deadline| {
+            let listing = store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
+                .and_then(|head| match head {
+                    Some(head) => store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline),
+                    None => Ok(Vec::new()),
+                });
+            match listing {
+                Ok(entries) => Ok(entries),
+                Err(e) if e.is::<smart_http::GitServiceTimeout>() => {
+                    Err(git_read_app_error(&e, &repo))
+                }
+                Err(e) => {
+                    tracing::warn!(repo = %repo, err = %format!("{e:#}"), "tree read failed; listing empty");
+                    Ok(Vec::new())
+                }
+            }
+        },
+    )
+    .await
 }
 
 // ── Git smart HTTP endpoints ──────────────────────────────────────────────
@@ -8374,7 +8428,7 @@ mod tests {
     async fn replication_walk_is_bounded_and_fails_closed_on_a_hung_git() {
         use std::time::Duration;
         let tmp = tempfile::TempDir::new().unwrap();
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  log) sleep 30 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
         let git_bin = write_fake_git(tmp.path(), body);
         // Public root (announceable) + a path-scoped rule, so the walk actually runs
         // rather than taking the has_path_scoped_rule short-circuit.
@@ -8649,7 +8703,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  log) sleep 30 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
         let fake = write_fake_git(tmp.path(), body);
 
         let mut state = crate::test_support::test_state(pool).await;
@@ -8724,7 +8778,7 @@ mod tests {
         // rev-list burns 1.2s of the 2s budget and lists no commits -> empty withheld.
         // Serve: upload-pack needs 1.2s, which does NOT fit the ~0.8s remainder but
         // WOULD fit a fresh 2s budget.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) exit 1 ;;\n  rev-list) sleep 1.2 ;;\n  upload-pack) sleep 1.2 ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) exit 1 ;;\n  rev-list) sleep 1.2 ;;\n  log) sleep 1.2 ;;\n  upload-pack) sleep 1.2 ;;\n  *) : ;;\nesac\nexit 0\n";
         let fake = write_fake_git(tmp.path(), body);
 
         let mut state = crate::test_support::test_state(pool).await;
@@ -8812,8 +8866,8 @@ mod tests {
         // repurposed this test from "the filtered serve shares the deadline" into
         // "the walk errors", losing the #174 guard while looking merely red. A
         // commit tip peels to nothing, so two columns is the whole line here; the
-        // 1.2s walk cost stays on `ls-tree` so walk and serve remain independently
-        // attributable.
+        // 1.2s walk cost stays on the walk's `log` arm so walk and serve remain
+        // independently attributable.
         let body = format!(
             "#!/bin/sh\ncase \"$1\" in\n  \
              for-each-ref) echo {commit} commit ;;\n  \
@@ -8821,6 +8875,7 @@ mod tests {
              rev-parse) echo {commit} ;;\n  \
              rev-list) echo {commit} ;;\n  \
              ls-tree) printf '100644 blob {blob}\\tsecret/f.txt' ; sleep 1.2 ;;\n  \
+             log) printf 'R{commit}  ffffffffffffffffffffffffffffffffffffffff\\0\\n:000000 100644 0000000000000000000000000000000000000000 {blob} A\\0secret/f.txt\\0' ; sleep 1.2 ;;\n  \
              pack-objects) sleep 1.2 ;;\n  \
              *) : ;;\nesac\nexit 0\n"
         );
@@ -11536,7 +11591,7 @@ mod tests {
     /// #174 U3 (P1-b, RED-before/GREEN-after): a client disconnect during the
     /// path-scoped withheld-blob walk must NOT release the read admission while the
     /// uncancellable `spawn_blocking` walk is still running. The handler takes the
-    /// global read permit, enters the walk (a fake git hangs on rev-list), then the
+    /// global read permit, enters the walk (a fake git hangs on `git log`), then the
     /// request future is dropped mid-walk. With both permits moved into the blocking
     /// task the global slot stays occupied until the walk finishes; on the pre-fix code
     /// the handler-local permits drop on future-drop and the slot frees instantly (RED),
@@ -11563,7 +11618,8 @@ mod tests {
         // Fake git: resolve refs fast, hang on rev-list (recording its pid first). The
         // ~6s sleep bounds the walk so a broken fix cannot wedge the suite.
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo $$ > \"{}\" ; sleep 6 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo $$ > \"{}\" ; sleep 6 ;;\n  log) echo $$ > \"{}\" ; sleep 6 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n",
+            revlist_pid.display(),
             revlist_pid.display()
         );
         let git_path = tmp.path().join("fakegit");
@@ -11890,7 +11946,8 @@ mod tests {
     ///
     /// Same isolation as the plain-path test above: read pool = 1, per-source cap
     /// permissive, so only the global permit can shed a replacement. The fake git
-    /// serves the withheld walk (for-each-ref/rev-parse/rev-list/ls-tree) with a blob
+    /// serves the withheld walk (for-each-ref/rev-parse/rev-list/ls-tree, now one `git
+    /// log --all --raw`) with a blob
     /// under the denied `/src/**` subtree so the filtered branch is taken, answers
     /// the pack build's rev-list fast, and hangs pack-objects in a SIGTERM-trapping
     /// descendant. The descendant hang is first-invocation-only (keyed on the
@@ -11918,6 +11975,7 @@ mod tests {
                rev-parse) echo {commit} ;;\n\
                rev-list) echo {commit} ;;\n\
                ls-tree) printf '100644 blob {blob}\\tsrc/x.txt' ;;\n\
+               log) printf 'R{commit}  ffffffffffffffffffffffffffffffffffffffff\\0\\n:000000 100644 0000000000000000000000000000000000000000 {blob} A\\0src/x.txt\\0' ;;\n\
                pack-objects)\n\
                  if [ ! -e \"{desc}\" ]; then\n\
                    sh -c 'trap \"\" TERM; echo $$ > \"{desc}\"; i=0; while [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done' &\n\
@@ -13072,7 +13130,8 @@ mod tests {
         let marker = tmp.path().join("revlist.ran");
         // Fake git records when rev-list runs (the walk's first git call).
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo ran > \"{}\" ;;\n  *) : ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo ran > \"{}\" ;;\n  log) echo ran > \"{}\" ;;\n  *) : ;;\nesac\nexit 0\n",
+            marker.display(),
             marker.display()
         );
         let git_path = tmp.path().join("fakegit");
@@ -13323,11 +13382,11 @@ mod tests {
         use tokio::sync::Semaphore;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        // Phase 1 (ls-tree) sleeps 1.5s and succeeds (empty tree); phase 2
+        // Phase 1 (`git log` without `-t`) sleeps 1.5s and succeeds (empty tree); phase 2
         // (cat-file --batch-all-objects) sleeps 1.5s. With a 2s whole-scan budget the
         // shared deadline leaves phase 2 only ~0.5s, so it is reaped; a fresh 2s budget
         // would let it finish.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) echo deadbeef ;;\n  rev-list) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  ls-tree) case \"$*\" in *-rzt*) : ;; *) sleep 1.5 ;; esac ;;\n  cat-file) case \"$*\" in *--batch-all-objects*) sleep 1.5 ;; *) : ;; esac ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) echo deadbeef ;;\n  rev-list) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  ls-tree) case \"$*\" in *-rzt*) : ;; *) sleep 1.5 ;; esac ;;\n  log) case \"$*\" in *\" -t \"*) : ;; *) sleep 1.5 ;; esac ;;\n  cat-file) case \"$*\" in *--batch-all-objects*) sleep 1.5 ;; *) : ;; esac ;;\n  *) : ;;\nesac\nexit 0\n";
         let git_bin = write_fake_git(tmp.path(), body);
         // A candidate that is NOT a blob (never appears in all_blob_oids): kept by
         // replicable_objects_fail_closed only if phase 2 actually ran to completion.
@@ -13369,7 +13428,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         // Blob ls-tree -rz sleeps 1.5s; tree ls-tree -rzt sleeps 1.5s; cat-file is
         // instant. With a 2s whole-scan budget the tree walk is reaped.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) echo deadbeef ;;\n  rev-list) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  ls-tree) case \"$*\" in *-rzt*) sleep 1.5 ;; *) sleep 1.5 ;; esac ;;\n  cat-file) : ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) echo deadbeef ;;\n  rev-list) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  ls-tree) case \"$*\" in *-rzt*) sleep 1.5 ;; *) sleep 1.5 ;; esac ;;\n  log) sleep 1.5 ;;\n  cat-file) : ;;\n  *) : ;;\nesac\nexit 0\n";
         let git_bin = write_fake_git(tmp.path(), body);
         let candidates = vec!["cccccccccccccccccccccccccccccccccccccccc".to_string()];
 
@@ -14230,7 +14289,7 @@ mod tests {
              case \"$1\" in\n\
                receive-pack) cat > /dev/null 2>/dev/null; printf '0022\\001unpack ok\\nok refs/heads/main\\n0000' ;;\n\
                rev-parse) echo deadbeef ;;\n\
-               cat-file|rev-list|ls-tree)\n\
+               cat-file|rev-list|ls-tree|log)\n\
                  if mkdir \"{lock}\" 2>/dev/null; then\n\
                    echo 1 >> \"{ran}\"\n\
                    sleep 0.15\n\
@@ -14361,7 +14420,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let marker = tmp.path().join("scan.ran");
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  receive-pack) cat > /dev/null 2>/dev/null ;;\n  cat-file|rev-list|ls-tree) echo 1 >> \"{}\" ;;\n  *) : ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  receive-pack) cat > /dev/null 2>/dev/null ;;\n  cat-file|rev-list|ls-tree|log) echo 1 >> \"{}\" ;;\n  *) : ;;\nesac\nexit 0\n",
             marker.display()
         );
         let git_bin = write_fake_git(tmp.path(), &body);
@@ -16626,14 +16685,16 @@ mod tests {
         std::fs::read_to_string(log).unwrap_or_default()
     }
 
-    /// Withheld-walk children run so far. `ls-tree` is the walk's signature child
-    /// (`blob_paths` lists every reachable commit's tree); the delta scan and the
-    /// full-scan fallback use `rev-list` / `cat-file` instead.
+    /// Withheld-walk children run so far. `log --all --raw` is the walk's signature
+    /// child (`blob_paths` enumerates history with one `git log --all --raw`); the
+    /// delta scan and the full-scan fallback use `rev-list` / `cat-file` instead,
+    /// and `root_tree_oids`'s `git log --no-walk` does not carry the `--all --raw`
+    /// prefix.
     #[cfg(unix)]
     fn f2a_walks(log: &std::path::Path) -> usize {
         f2a_log(log)
             .lines()
-            .filter(|l| l.starts_with("ls-tree"))
+            .filter(|l| l.starts_with("log --all --raw"))
             .count()
     }
 
@@ -16825,7 +16886,7 @@ mod tests {
 
     /// A `rev-list --objects` line names the tips a DELTA scan was asked to resolve,
     /// so it attributes that scan to one push's tips. The withheld walk's own
-    /// `rev-list --all` / `ls-tree` lines never carry a tip as an argument this way.
+    /// the walk's `git log --all --raw` lines never carry a tip as an argument this way.
     #[cfg(unix)]
     fn f2a_delta_scanned(log: &std::path::Path, tip: &str) -> bool {
         f2a_log(log)
@@ -16901,7 +16962,7 @@ mod tests {
     /// still spawn the task (with an empty snapshot) rather than let the guard go:
     /// dropping it discards the pending tips with a warn.
     ///
-    /// The git shim fails the FIRST `rev-list --all` (the withheld walk's commit
+    /// The git shim fails the FIRST `git log --all --raw` (the withheld walk's commit
     /// enumeration) after signalling that the walk has started and waiting for the
     /// test to inject the coalescing push, then behaves normally, so the drain that
     /// follows is a real one.
@@ -16924,7 +16985,7 @@ mod tests {
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> \"{log}\"\n\
                  case \"$*\" in\n\
-                   'rev-list --all'*)\n\
+                   'log --all --raw'*)\n\
                      if [ ! -f \"{once}\" ]; then\n\
                        : > \"{once}\"\n\
                        : > \"{started}\"\n\
@@ -17417,14 +17478,13 @@ mod tests {
     /// Round-3 P1: a successful receive-pack followed by a disconnect during
     /// `guard.release()` must still see its replication tail run. The tail is
     /// spawned above `release` (gated on `receive_result.is_ok()`), and the marker
-    /// polls for `rev-list` (the new tail's primary walk command) — the previous
-    /// `for-each-ref` marker is dead because commit 91d0578 removed the last
-    /// tail-path use of that command (it lived in `assert_all_refs_are_commits`,
-    /// which is now gone). The new marker points at a real command the tail still
-    /// executes, so a future reorder that drops the tail will be caught.
+    /// polls for `log --all --raw` (the tail's primary walk command, one
+    /// `git log --all --raw` per `object_paths` walk). The marker points at a real
+    /// command the tail still executes, so a future reorder that drops the tail
+    /// will be caught.
     ///
-    /// Load-bearing: with the spawn below `release` the walk's `rev-list` never
-    /// appears after the disconnect (RED). With it above, gated on
+    /// Load-bearing: with the spawn below `release` the walk's `log --all --raw`
+    /// never appears after the disconnect (RED). With it above, gated on
     /// `receive_result.is_ok()`, it does (GREEN).
     #[cfg(unix)]
     #[sqlx::test]
@@ -17459,14 +17519,12 @@ mod tests {
         // The disconnect: drop the handler future while `release` is still awaiting.
         drop(fut);
 
-        // Round-3 P1: marker is `rev-list`, not `for-each-ref` — the
-        // tail's primary walk is `git rev-list --objects --all` (the
-        // same call as `smart_http::rev_list_keep`); a successful
-        // re-key on the cloned path emits it from the post-receive
-        // tail. Polling for `for-each-ref` was vacuous after 91d0578
-        // removed the last tail-path use of that command.
+        // Round-3 P1: marker is the tail's primary walk. The withheld
+        // walk now enumerates history with one `git log --all --raw`
+        // (`object_paths`), so a successful re-key on the cloned path
+        // emits it from the post-receive tail.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !p2_logged(&log, "rev-list") {
+        while !p2_logged(&log, "log --all --raw") {
             assert!(
                 std::time::Instant::now() < deadline,
                 "RED: the pack landed but its replication tail never ran. A disconnect \
@@ -17535,14 +17593,12 @@ mod tests {
         drop(fut);
 
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-        // Round-3 P1: the must-not twin also runs the `rev-list`
-        // command (the actual tail walk). `for-each-ref` is dead in
-        // the tail path; the previous marker made the assertion
-        // vacuous. The new marker pins the same command the
+        // Round-3 P1: the must-not twin also runs the `log --all --raw`
+        // command (the actual tail walk). The marker pins the same command the
         // positive-control sibling above uses, so a future change
         // that drops the tail leaves both tests red together.
         assert!(
-            !p2_logged(&log, "rev-list"),
+            !p2_logged(&log, "log --all --raw"),
             "a failed receive-pack must spawn no replication tail: pinning and \
              announcing a half-applied repo is exactly what release(false) refuses \
              to upload"
@@ -18292,7 +18348,7 @@ exit 0
             &format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> \"{log}\"\n\
-                 case \"$*\" in 'rev-list --all'*) exit 1 ;; esac\n\
+                 case \"$*\" in 'log --all --raw'*) exit 1 ;; esac\n\
                  exec git \"$@\"\n",
                 log = log.display(),
             ),
@@ -18330,7 +18386,7 @@ exit 0
             || {
                 f2a_log(&log)
                     .lines()
-                    .any(|l| l.starts_with("rev-list --all"))
+                    .any(|l| l.starts_with("log --all --raw"))
             },
             "the Pinata worker's fail-closed recomputation",
         )
@@ -18607,14 +18663,12 @@ exit 0
     // ---- #174 F2b: a failed OWN walk does not buy a pin permit and a second walk ----
 
     /// Withheld-walk commit-enumeration attempts so far. Each `replication_withheld_set`
-    /// runs exactly one `rev-list --all`, so this counts the walks that were attempted
-    /// (the `ls-tree` counter above cannot: a walk whose enumeration fails never gets
-    /// to `ls-tree`).
+    /// runs exactly one `git log --all --raw`, so this counts the walks that were attempted.
     #[cfg(unix)]
     fn f2b_walk_attempts(log: &std::path::Path) -> usize {
         f2a_log(log)
             .lines()
-            .filter(|l| l.starts_with("rev-list --all"))
+            .filter(|l| l.starts_with("log --all --raw"))
             .count()
     }
 
@@ -18655,7 +18709,7 @@ exit 0
             &format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> \"{log}\"\n\
-                 case \"$*\" in 'rev-list --all'*) exit 1 ;; esac\n\
+                 case \"$*\" in 'log --all --raw'*) exit 1 ;; esac\n\
                  exec git \"$@\"\n",
                 log = log.display(),
             ),
@@ -21303,6 +21357,18 @@ mod commits_tags_tests {
                 "/api/v1/repos/{owner}/{repo}/tags",
                 axum::routing::get(super::list_tags),
             )
+            .route(
+                "/api/v1/repos/{owner}/{repo}/blob/{*path}",
+                axum::routing::get(super::get_blob),
+            )
+            .route(
+                "/api/v1/repos/{owner}/{repo}/tree",
+                axum::routing::get(super::get_tree_root),
+            )
+            .route(
+                "/api/v1/repos/{owner}/{repo}/tree/{*path}",
+                axum::routing::get(super::get_tree),
+            )
             .with_state(state.clone());
         if let Some(d) = did {
             r = r.layer(axum::Extension(AuthenticatedDid(d.to_string())));
@@ -22338,5 +22404,196 @@ mod commits_tags_tests {
         let mut tokens = vec![token.to_string(), "secret-tag-name-9917".to_string()];
         tokens.extend(ids);
         assert_denied_like_missing(&fx, "tags", &[String::new()], &tokens).await;
+    }
+
+    /// `src/lib.rs` and `README.md` committed on main.
+    fn blob_tree_fixture(dir: &Path) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), b"pub fn answer() -> u32 { 42 }\n").unwrap();
+        std::fs::write(dir.join("README.md"), b"# fixture\n").unwrap();
+        git_at(dir, &["add", "."], T0);
+        git_at(dir, &["commit", "-q", "-m", "files"], T0);
+    }
+
+    async fn get(fx: &Fx, repo: &str, route: &str) -> (StatusCode, HeaderMap, String) {
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/{repo}/{route}");
+        call(&fx.state, None, Some(PEER), &uri).await
+    }
+
+    fn entry_paths(body: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no entries array in {body}"))
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[sqlx::test]
+    async fn blob_and_tree_serve_the_head_commit(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+
+        let (status, headers, body) = get(&fx, "files", "blob/src/lib.rs").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "pub fn answer() -> u32 { 42 }\n");
+        assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+
+        let (status, _, body) = get(&fx, "files", "tree").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["README.md", "src"]);
+
+        let (status, _, body) = get(&fx, "files", "tree/src").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["lib.rs"]);
+    }
+
+    #[sqlx::test]
+    async fn blob_of_a_missing_path_or_an_unborn_head_is_404(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        let (status, _, body) = get(&fx, "files", "blob/src/nope.rs").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("file not found: src/nope.rs"), "{body}");
+
+        fx.repo("unborn", true).await;
+        let (status, _, body) = get(&fx, "unborn", "blob/README.md").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("file not found: README.md"), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_of_a_missing_path_or_an_unborn_head_is_empty(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        let (status, _, body) = get(&fx, "files", "tree/nope").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+
+        fx.repo("unborn", true).await;
+        let (status, _, body) = get(&fx, "unborn", "tree").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn blob_and_tree_on_unreadable_repos_read_exactly_like_a_missing_one(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let token = "private-fixture-token-7731";
+        let mut tokens = vec![token.to_string()];
+        tokens.extend(seed_unreadable(&fx, token).await);
+        assert_denied_like_missing(&fx, "tree", &[String::new()], &tokens).await;
+        assert_denied_like_missing(&fx, "blob/README.md", &[String::new()], &tokens).await;
+    }
+
+    #[sqlx::test]
+    async fn blob_and_tree_shed_503_when_the_read_pool_is_exhausted(pool: sqlx::PgPool) {
+        let mut fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        fx.state.git_read_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        for route in ["blob/README.md", "tree", "tree/src"] {
+            let (status, headers, body) = get(&fx, "files", route).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+            assert!(headers.get("retry-after").is_some(), "{route}");
+        }
+    }
+
+    /// A wedged `git show` or `git ls-tree` is reaped at the read deadline and
+    /// answers 504, while the runtime keeps serving: a timer on the same
+    /// current-thread runtime still fires on time during the stall.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn blob_and_tree_past_the_deadline_are_504_without_stalling_the_runtime(
+        pool: sqlx::PgPool,
+    ) {
+        let mut fx = Fx::new(pool).await;
+        let dir = fx.repo("slow", true).await;
+        blob_tree_fixture(&dir);
+        let shim = tempfile::TempDir::new().unwrap();
+        fx.state.git_bin = fake_git(
+            shim.path(),
+            "#!/bin/sh\ncase \" $*\" in *\" show \"*|*\" ls-tree \"*) sleep 30;; esac\nexec git \"$@\"\n",
+        );
+        fx.set_deadline_secs(1);
+        for route in ["blob/README.md", "tree", "tree/src"] {
+            let started = std::time::Instant::now();
+            let ticker = tokio::spawn(async {
+                let t = std::time::Instant::now();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                t.elapsed()
+            });
+            let (status, _, body) = get(&fx, "slow", route).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{route}: {body}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "{route}"
+            );
+            let ticked = ticker.await.unwrap();
+            assert!(
+                ticked < std::time::Duration::from_millis(900),
+                "{route}: a 100ms timer took {ticked:?}, so the git read held the runtime"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn a_stalled_post_read_recheck_is_bounded_by_the_deadline(pool: sqlx::PgPool) {
+        use std::time::Duration;
+        let mut fx = Fx::new(pool.clone()).await;
+        let dir = fx.repo("stall", true).await;
+        blob_tree_fixture(&dir);
+        let shim = tempfile::TempDir::new().unwrap();
+        let marker = shim.path().join("show-started");
+        fx.state.git_bin = fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\ncase \" $*\" in *\" show \"*) touch '{}'; sleep 1;; esac\nexec git \"$@\"\n",
+                marker.display()
+            ),
+        );
+        fx.set_deadline_secs(2);
+
+        let state = fx.state.clone();
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/stall/blob/README.md");
+        let started = std::time::Instant::now();
+        let req = tokio::spawn(async move { call(&state, None, Some(PEER), &uri).await });
+        for _ in 0..500 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(marker.exists(), "the git read must have started");
+
+        // The pre-work re-check is done once git runs. Hold the repos table so
+        // the post-read re-check stalls the way a locked or slow database would.
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let (status, _, body) = tokio::time::timeout(Duration::from_secs(15), req)
+            .await
+            .expect("the post-read re-check must not wait on the stalled database")
+            .unwrap();
+        let elapsed = started.elapsed();
+        lock.rollback().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            !body.contains("pub fn answer"),
+            "unverified content leaked: {body}"
+        );
+        assert!(
+            elapsed
+                < Duration::from_secs(2) + super::POST_READ_RECHECK_GRACE + Duration::from_secs(2),
+            "the re-check ran {elapsed:?}, past the deadline plus grace"
+        );
     }
 }
