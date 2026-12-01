@@ -833,3 +833,73 @@ fn no_settings_row_without_an_old_name() {
     let r = doctor_with(Some(&url), None, &[]);
     assert!(settings_row(&r).is_none(), "{}", r.stdout);
 }
+
+/// The row doctor prints when a removed public-read setting is present.
+fn public_read_row(r: &Run) -> Option<&str> {
+    r.stdout
+        .lines()
+        .find(|l| l.contains("were removed and have no effect"))
+}
+
+#[test]
+fn a_removed_public_read_setting_is_not_reported_as_working() {
+    for env in [
+        vec![("GITLAWB_PUBLIC_READ", "false")],
+        vec![("TWIGPINE_PUBLIC_READ", "true")],
+        vec![("GITLAWB_PUBLIC_READ", "")],
+        vec![
+            ("TWIGPINE_PUBLIC_READ", "true"),
+            ("GITLAWB_PUBLIC_READ", "false"),
+        ],
+    ] {
+        let (port, _) = serve(|_, _| did_ok());
+        let url = format!("http://127.0.0.1:{port}");
+        let r = doctor_with(Some(&url), None, &env);
+        let row = public_read_row(&r)
+            .unwrap_or_else(|| panic!("no removed public-read row for {env:?}:\n{}", r.stdout));
+        assert!(
+            row.contains("Reads follow each repository's visibility."),
+            "{row}"
+        );
+        assert!(
+            settings_row(&r).is_none(),
+            "the removed setting must not be reported as working ({env:?}):\n{}",
+            r.stdout
+        );
+        assert_eq!(
+            r.stdout
+                .matches("TWIGPINE_PUBLIC_READ and GITLAWB_PUBLIC_READ were removed and have no effect. Reads follow each repository's visibility.")
+                .count(),
+            1,
+            "the removal notice must appear exactly once ({env:?}):\n{}",
+            r.stdout
+        );
+    }
+}
+
+#[test]
+fn the_removed_public_read_row_does_not_hide_other_old_names() {
+    let (port, _) = serve(|_, _| did_ok());
+    let url = format!("http://127.0.0.1:{port}");
+    let r = doctor_with(
+        None,
+        None,
+        &[("GITLAWB_NODE", &url), ("GITLAWB_PUBLIC_READ", "false")],
+    );
+    let row = settings_row(&r).unwrap_or_else(|| panic!("no settings row:\n{}", r.stdout));
+    assert!(row.contains("TWIGPINE_NODE"), "{row}");
+    assert!(!row.contains("PUBLIC_READ"), "{row}");
+    assert!(
+        public_read_row(&r).is_some(),
+        "no removed public-read row:\n{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn no_public_read_row_when_unset() {
+    let (port, _) = serve(|_, _| did_ok());
+    let url = format!("http://127.0.0.1:{port}");
+    let r = doctor_with(Some(&url), None, &[]);
+    assert!(public_read_row(&r).is_none(), "{}", r.stdout);
+}

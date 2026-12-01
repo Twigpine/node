@@ -105,10 +105,20 @@ pub async fn run() -> Result<()> {
 
     let mut config = Config::parse_with_sources();
 
+    const PUBLIC_READ: &str = "TWIGPINE_PUBLIC_READ";
+    let mut legacy = twigpine_core::legacy_env::report();
+    if std::env::var_os(PUBLIC_READ).is_some() || std::env::var_os("GITLAWB_PUBLIC_READ").is_some()
+    {
+        legacy.legacy_only.retain(|name| name != PUBLIC_READ);
+        legacy.conflicts.retain(|name| name != PUBLIC_READ);
+        warn!(
+            "TWIGPINE_PUBLIC_READ and GITLAWB_PUBLIC_READ were removed and have no effect. Reads follow each repository's visibility."
+        );
+    }
+
     // Settings given under their names from before the rename still work
     // (`main` copied them over before anything read a setting). Say which, by
     // name only, so an operator can update the unit file at leisure.
-    let legacy = twigpine_core::legacy_env::report();
     if !legacy.legacy_only.is_empty() {
         info!(
             settings = %legacy.legacy_only.join(", "),
@@ -143,12 +153,6 @@ pub async fn run() -> Result<()> {
     config
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
-
-    if !config.public_read {
-        warn!(
-            "TWIGPINE_PUBLIC_READ=false has no effect; reads are gated per repository by is_public and path-scoped visibility rules, not this flag"
-        );
-    }
 
     // Load or generate the node's identity keypair
     let keypair = Arc::new(load_or_create_keypair(&config)?);

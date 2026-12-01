@@ -93,13 +93,6 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_KEY", default_value = DEFAULT_KEY_PATH)]
     pub key_path: String,
 
-    /// Reserved and currently inert: read access is enforced per repository
-    /// through `is_public` and path-scoped visibility rules, not this flag.
-    /// Setting it to false changes nothing; make a repo private through its
-    /// own visibility instead.
-    #[arg(long, env = "TWIGPINE_PUBLIC_READ", default_value_t = true)]
-    pub public_read: bool,
-
     /// Public URL of this node (for peer announcements)
     #[arg(long, env = "TWIGPINE_PUBLIC_URL")]
     pub public_url: Option<String>,
@@ -2685,26 +2678,10 @@ mod tests {
         );
     }
 
-    /// #338: TWIGPINE_PUBLIC_READ is inert, so its help must not claim read
-    /// enforcement is missing; it must tell the operator the flag changes
-    /// nothing and where the real control lives.
     #[test]
-    fn public_read_help_describes_the_flag_as_inert() {
-        use clap::CommandFactory;
-        let cmd = Config::command();
-        let arg = cmd
-            .get_arguments()
-            .find(|a| a.get_id() == "public_read")
-            .expect("the argument must exist");
-        let help = arg.get_help().map(|h| h.to_string()).unwrap_or_default();
-        assert!(
-            !help.contains("not wired"),
-            "the help still claims read enforcement is unwired: {help}"
-        );
-        assert!(
-            help.contains("inert"),
-            "the help must say the flag is inert so an operator does not rely on it: {help}"
-        );
+    fn public_read_flag_is_not_accepted() {
+        let error = Config::try_parse_from(["twigpine-node", "--public-read"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     /// The flip must not strand an operator mid-upgrade.
