@@ -4383,7 +4383,12 @@ mod tests {
             shim.parent().unwrap().join("committed").exists(),
             "the ref write must have committed before the failure, or this proves nothing"
         );
-        let issues = crate::git::issues::list_issues(&live).expect("list issues");
+        let issues = crate::git::issues::list_issues(
+            "git",
+            &live,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
+        .expect("list issues");
         assert!(
             issues.is_empty(),
             "no issue ref may survive a refused create, got {issues:?}"
