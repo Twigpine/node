@@ -1756,26 +1756,36 @@ pub fn list_tags_bounded(
     Ok((tags, truncated))
 }
 
-/// List files in a tree at the given ref and path.
-pub fn ls_tree(repo_path: &Path, refname: &str, tree_path: &str) -> Result<Vec<TreeEntry>> {
+/// List the tree at `commit_id:tree_path` (the root when `tree_path` is empty),
+/// the git child bounded by `deadline`. A path git cannot list (absent, or not a
+/// tree) is an empty listing; a deadline or spawn failure is an error.
+pub fn ls_tree_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    commit_id: &str,
+    tree_path: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<TreeEntry>> {
     let tree_spec = if tree_path.is_empty() {
-        refname.to_string()
+        commit_id.to_string()
     } else {
-        format!("{refname}:{tree_path}")
+        format!("{commit_id}:{tree_path}")
     };
 
     // Use -l to include blob sizes; standard output: "<mode> <type> <hash> <size>\t<name>"
-    let output = Command::new("git")
-        .args(["ls-tree", "-l", &tree_spec])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git ls-tree")?;
+    let (status, out, _) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin,
+        &["ls-tree", "-l", &tree_spec],
+        repo_path,
+        b"",
+        deadline,
+    )?;
 
-    if !output.status.success() {
+    if !status.success() {
         return Ok(vec![]);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&out);
     let entries = stdout
         .lines()
         .filter_map(|line| {
@@ -1799,21 +1809,37 @@ pub fn ls_tree(repo_path: &Path, refname: &str, tree_path: &str) -> Result<Vec<T
     Ok(entries)
 }
 
-/// Read the contents of a file blob at refname:path.
-pub fn read_file(repo_path: &Path, refname: &str, file_path: &str) -> Result<Vec<u8>> {
-    let spec = format!("{refname}:{file_path}");
-    let output = Command::new("git")
-        .args(["show", &spec])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git show")?;
+/// Read `commit_id:file_path` with `git show`, the git child bounded by
+/// `deadline`. `None` means the path is not in that commit's tree; any other
+/// git failure is an error.
+pub fn read_file_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    commit_id: &str,
+    file_path: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<Vec<u8>>> {
+    let spec = format!("{commit_id}:{file_path}");
+    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin,
+        &["show", &spec],
+        repo_path,
+        b"",
+        deadline,
+    )?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git show failed: {stderr}");
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err);
+        if stderr.contains("does not exist in")
+            || stderr.contains("invalid object name")
+            || stderr.contains("exists on disk, but not in")
+        {
+            return Ok(None);
+        }
+        bail!("git show failed: {}", stderr.trim());
     }
 
-    Ok(output.stdout)
+    Ok(Some(out))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
