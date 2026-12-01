@@ -9,7 +9,6 @@
 //! from the raw git object bytes, not the SHA-256 hash string.
 
 use cid::CidGeneric;
-use multihash_codetable::{Code, MultihashDigest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -30,10 +29,7 @@ impl Cid {
     /// This is the canonical mapping: git objects pushed to IPFS always
     /// produce this CID, so the content is self-verifying.
     pub fn from_git_object_bytes(bytes: &[u8]) -> Self {
-        let mh = Code::Sha2_256.digest(bytes);
-        // CIDv1 with raw codec
-        let c = CidGeneric::<64>::new_v1(RAW, mh);
-        Self(c.to_string())
+        Self::from_sha256_bytes(&sha256_bytes(bytes))
     }
 
     /// Compute a CID from an existing SHA-256 hex hash (e.g. from `git rev-parse`).
@@ -125,6 +121,14 @@ mod tests {
         let c1 = Cid::from_git_object_bytes(data);
         let c2 = Cid::from_git_object_bytes(data);
         assert_eq!(c1, c2);
+    }
+
+    #[test]
+    fn git_object_cid_matches_known_vector() {
+        assert_eq!(
+            Cid::from_git_object_bytes(b"blob 5\0hello").as_str(),
+            "bafkreiek5rheq5xykt3iruhl7shtowmphds722idztgikdfdmwirowxlma"
+        );
     }
 
     #[test]
