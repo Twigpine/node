@@ -364,7 +364,11 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
 
     // Settings still given under their names from before the rename. They
     // work; this row only appears when there is something to update.
-    if let Some(check) = legacy_settings_check(&twigpine_core::legacy_env::report()) {
+    let mut legacy = twigpine_core::legacy_env::report();
+    if let Some(check) = removed_public_read_check(&mut legacy) {
+        checks.push(check);
+    }
+    if let Some(check) = legacy_settings_check(&legacy) {
         checks.push(check);
     }
 
@@ -629,6 +633,27 @@ fn which_in_path(name: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+const REMOVED_PUBLIC_READ: &str = "TWIGPINE_PUBLIC_READ";
+
+/// Drop the removed public-read setting from the legacy report and return
+/// its own removal-notice row when either name is set, even if empty.
+fn removed_public_read_check(report: &mut twigpine_core::legacy_env::Report) -> Option<Check> {
+    if std::env::var_os("TWIGPINE_PUBLIC_READ").is_none()
+        && std::env::var_os("GITLAWB_PUBLIC_READ").is_none()
+    {
+        return None;
+    }
+    report
+        .legacy_only
+        .retain(|name| name != REMOVED_PUBLIC_READ);
+    report.conflicts.retain(|name| name != REMOVED_PUBLIC_READ);
+    Some(Check::warn(
+        "public read",
+        "TWIGPINE_PUBLIC_READ and GITLAWB_PUBLIC_READ were removed and have no effect. Reads follow each repository's visibility.",
+        "unset TWIGPINE_PUBLIC_READ and GITLAWB_PUBLIC_READ in your shell profile or service unit",
+    ))
 }
 
 /// Fetch the latest release tag from Twigpine/node (the actual release repo — see install.sh's
