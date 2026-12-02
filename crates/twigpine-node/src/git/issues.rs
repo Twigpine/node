@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Write a JSON blob for an issue and set the ref.
 pub fn create_issue(repo_path: &Path, issue_id: &str, json: &str) -> Result<()> {
@@ -289,27 +289,33 @@ pub fn delete_issue_ref(
     Ok(())
 }
 
-/// List all issue refs and return their JSON content.
-pub fn list_issues(repo_path: &Path) -> Result<Vec<String>> {
-    // List all refs under refs/gitlawb/issues/
-    let list_output = Command::new("git")
-        .args([
+/// List all issue refs and return their JSON content under one deadline.
+pub fn list_issues(
+    git_bin: &str,
+    repo_path: &Path,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>> {
+    let check_deadline = || {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            crate::git::smart_http::GitServiceTimeout
+        );
+        Ok(())
+    };
+    check_deadline()?;
+    let list_output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &[
             "for-each-ref",
             "--format=%(refname)",
             "refs/gitlawb/issues/",
-        ])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git for-each-ref")?;
+        ],
+        repo_path,
+        b"",
+        deadline,
+    )?;
 
-    // for-each-ref exits 0 with empty output when no refs match, so a nonzero
-    // exit is a real enumeration failure, not "no issues yet".
-    if !list_output.status.success() {
-        let stderr = String::from_utf8_lossy(&list_output.stderr);
-        anyhow::bail!("git for-each-ref failed: {}", stderr.trim());
-    }
-
-    let refs_str = String::from_utf8_lossy(&list_output.stdout);
+    let refs_str = String::from_utf8_lossy(&list_output);
     let refs: Vec<_> = refs_str
         .lines()
         .map(str::trim)
@@ -319,7 +325,7 @@ pub fn list_issues(repo_path: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
 
-    let mut input = Vec::with_capacity(list_output.stdout.len());
+    let mut input = Vec::with_capacity(list_output.len());
     for ref_name in &refs {
         if !issue_ref_name_is_safe(ref_name) {
             anyhow::bail!("refusing issue ref outside the issues namespace: {ref_name}");
@@ -328,40 +334,15 @@ pub fn list_issues(repo_path: &Path) -> Result<Vec<String>> {
         input.push(b'\n');
     }
 
-    // allow-unbounded-git: listing retains the existing unbounded read path.
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .current_dir(repo_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to spawn git cat-file --batch")?;
-
-    let stdin = child.stdin.take();
-    let output = std::thread::scope(|scope| {
-        // Drain output while writing requests so neither side blocks on a full pipe.
-        let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
-            stdin
-                .context("git cat-file --batch stdin unavailable")?
-                .write_all(&input)
-                .context("failed to write ref names to git cat-file stdin")
-        });
-        let output = child
-            .wait_with_output()
-            .context("git cat-file --batch failed")?;
-        writer
-            .context("failed to spawn git cat-file stdin writer")?
-            .join()
-            .map_err(|_| anyhow::anyhow!("git cat-file stdin writer panicked"))??;
-        Ok::<_, anyhow::Error>(output)
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("git cat-file --batch failed: {}", stderr.trim());
-    }
-
-    let mut stdout = output.stdout.as_slice();
+    check_deadline()?;
+    let output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &["cat-file", "--batch"],
+        repo_path,
+        &input,
+        deadline,
+    )?;
+    let mut stdout = output.as_slice();
     let mut issues = Vec::with_capacity(refs.len());
     for ref_name in refs {
         // Read the blob content. A ref that vanished between for-each-ref and
@@ -369,10 +350,12 @@ pub fn list_issues(repo_path: &Path) -> Result<Vec<String>> {
         // a degraded object store errors the listing instead of under-reporting.
         match read_batch_record(ref_name, &mut stdout)? {
             Some(content) => issues.push(content),
-            None if ref_name_resolves(repo_path, ref_name)? => {
-                anyhow::bail!("issue ref resolves but its object is unreadable: {ref_name}");
+            None => {
+                check_deadline()?;
+                if ref_name_resolves_bounded(git_bin, repo_path, ref_name, deadline)? {
+                    anyhow::bail!("issue ref resolves but its object is unreadable: {ref_name}");
+                }
             }
-            None => {}
         }
     }
     anyhow::ensure!(
@@ -840,7 +823,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let not_a_repo = dir.path().join("not-a-repo");
         std::fs::create_dir_all(&not_a_repo).unwrap();
-        assert!(list_issues(&not_a_repo).is_err());
+        assert!(list_issues("git", &not_a_repo, bounded_deadline()).is_err());
     }
 
     // #426: the same enumeration failure inside resolve_issue_id must reach
@@ -867,7 +850,7 @@ mod tests {
 
         assert!(get_issue(dir.path(), full_id).is_err());
         assert!(close_issue(dir.path(), full_id).is_err());
-        assert!(list_issues(dir.path()).is_err());
+        assert!(list_issues("git", dir.path(), bounded_deadline()).is_err());
     }
 
     fn bounded_deadline() -> std::time::Instant {
@@ -1027,8 +1010,16 @@ mod tests {
         let second = "not valid JSON\n";
         create_issue(dir.path(), "bbb00000-0000-0000-0000-000000000000", second).unwrap();
         create_issue(dir.path(), "aaa00000-0000-0000-0000-000000000000", &first).unwrap();
-        assert_eq!(list_issues(dir.path()).unwrap().len(), 2);
-        assert_eq!(list_issues(dir.path()).unwrap(), [first.as_str(), second]);
+        assert_eq!(
+            list_issues("git", dir.path(), bounded_deadline())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            list_issues("git", dir.path(), bounded_deadline()).unwrap(),
+            [first.as_str(), second]
+        );
     }
 
     #[test]

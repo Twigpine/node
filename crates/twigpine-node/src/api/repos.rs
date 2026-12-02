@@ -680,7 +680,7 @@ fn git_read_app_error(err: &anyhow::Error, repo: &str) -> AppError {
 /// `work` runs on a blocking thread with one deadline of `git_service_timeout_secs`
 /// and owns both permits, so they are released only after its last git child is
 /// reaped, even when the client disconnects first.
-async fn run_repo_git_read<T, F>(
+pub(super) async fn run_repo_git_read<T, F>(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     peer: Option<std::net::SocketAddr>,
