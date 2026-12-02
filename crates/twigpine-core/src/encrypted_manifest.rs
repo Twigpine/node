@@ -122,9 +122,6 @@ fn validate_common(
     Did::from_str(owner_did).map_err(|e| invalid(e.to_string()))?;
     validate_did_key_anchor(node_did).map_err(|e| invalid(e.to_string()))?;
     DateTime::parse_from_rfc3339(timestamp).map_err(|_| invalid("timestamp is not RFC3339"))?;
-    if blobs.len() > VERIFIER_MANIFEST_MAX_ENTRIES {
-        return Err(invalid("too many blob entries"));
-    }
     let owner_part = repo.split_once('/').map(|(owner, _)| owner).unwrap_or("");
     if canonical_owner_key(owner_did) != owner_part {
         return Err(invalid("owner DID does not canonicalize to repo owner"));
@@ -134,7 +131,7 @@ fn validate_common(
         if !is_hex_oid(&blob.oid) {
             return Err(invalid("blob oid is not a 40-or-64 hex object id"));
         }
-        if !seen.insert(blob.oid.as_str()) {
+        if !seen.insert(blob.oid.to_ascii_lowercase()) {
             return Err(invalid("duplicate blob oid"));
         }
         let parsed = blob
@@ -187,6 +184,9 @@ pub fn build_signed_manifest(
     blobs: &[EncryptedBlobRef],
     keypair: &Keypair,
 ) -> Result<Vec<u8>> {
+    if blobs.len() > VERIFIER_MANIFEST_MAX_ENTRIES {
+        return Err(invalid("too many blob entries"));
+    }
     let payload = ManifestPayload {
         schema: SCHEMA_V2.to_string(),
         repo: repo.to_string(),
@@ -221,24 +221,44 @@ pub fn build_signed_manifest_shards(
     let mut shards = Vec::new();
     let mut start = 0usize;
     while start < blobs.len() {
-        let mut end = start;
-        let mut encoded = Vec::new();
-        while end < blobs.len() && end - start < WRITER_SHARD_MAX_ENTRIES {
-            let candidate =
-                build_signed_manifest(repo, owner_did, timestamp, &blobs[start..=end], keypair)?;
-            if candidate.len() > WRITER_MANIFEST_TARGET_BYTES {
-                break;
-            }
-            end += 1;
-            encoded = candidate;
-        }
-        if end == start {
+        let max_end = blobs.len().min(start + WRITER_SHARD_MAX_ENTRIES);
+        let first = build_signed_manifest(
+            repo,
+            owner_did,
+            timestamp,
+            &blobs[start..start + 1],
+            keypair,
+        )?;
+        if first.len() > WRITER_MANIFEST_TARGET_BYTES {
             return Err(invalid(
                 "one blob entry exceeds the writer shard byte target",
             ));
         }
-        shards.push(encoded);
-        start = end;
+
+        // Entry order is fixed and every entry adds positive length, so shard
+        // size is monotonic in the entry count. Binary-search the largest
+        // fitting prefix instead of re-signing every intermediate prefix.
+        let mut low = start + 1;
+        let mut high = max_end;
+        let mut best_end = start + 1;
+        let mut best_encoded = first;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let candidate =
+                build_signed_manifest(repo, owner_did, timestamp, &blobs[start..mid], keypair)?;
+            if candidate.len() <= WRITER_MANIFEST_TARGET_BYTES {
+                best_end = mid;
+                best_encoded = candidate;
+                low = mid + 1;
+            } else {
+                if mid == start + 1 {
+                    break;
+                }
+                high = mid - 1;
+            }
+        }
+        shards.push(best_encoded);
+        start = best_end;
     }
     Ok(shards)
 }
@@ -278,6 +298,9 @@ pub fn verify_signed_manifest(
     if payload.schema != SCHEMA_V2 {
         return Err(invalid("unsupported inner schema"));
     }
+    if payload.blobs.len() > VERIFIER_MANIFEST_MAX_ENTRIES {
+        return Err(invalid("too many blob entries"));
+    }
     validate_common(
         &payload.repo,
         &payload.owner_did,
@@ -303,12 +326,23 @@ pub fn verify_signed_manifest(
     )
     .map_err(|_| invalid("signature verification failed"))?;
 
+    let blobs = payload
+        .blobs
+        .into_iter()
+        .map(|mut blob| {
+            // Git object ids are hexadecimal and case-insensitive. The wire
+            // accepts either spelling, while recovery compares against git's
+            // lowercase tree output.
+            blob.oid = blob.oid.to_ascii_lowercase();
+            blob
+        })
+        .collect();
     Ok(VerifiedManifest {
         repo: payload.repo,
         owner_did: payload.owner_did,
         node_did: payload.node_did,
         timestamp: payload.timestamp,
-        blobs: payload.blobs,
+        blobs,
     })
 }
 
@@ -631,5 +665,64 @@ mod tests {
         let repo = canonical_repo_slug(&owner, "repo");
         let v1 = br#"{"schema":"gitlawb/encrypted-manifest/v1","repo":"x","owner_did":"x","node_did":"x","timestamp":"2026-01-01T00:00:00Z","blobs":[]}"#;
         assert!(verify_signed_manifest(v1, &kp.did().to_string(), &repo).is_err());
+    }
+
+    #[test]
+    fn verifier_normalizes_uppercase_oids_and_duplicates_are_case_insensitive() {
+        let kp = keypair();
+        let owner = kp.did().to_string();
+        let repo = canonical_repo_slug(&owner, "repo");
+        let upper = vec![EncryptedBlobRef {
+            oid: oid(1).to_ascii_uppercase(),
+            cid: cid_for(1),
+        }];
+        let body =
+            build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &upper, &kp).unwrap();
+        let verified = verify_signed_manifest(&body, &kp.did().to_string(), &repo).unwrap();
+        assert_eq!(verified.blobs[0].oid, oid(1));
+
+        let duplicate = vec![
+            EncryptedBlobRef {
+                oid: oid(1).to_ascii_uppercase(),
+                cid: cid_for(1),
+            },
+            EncryptedBlobRef {
+                oid: oid(1),
+                cid: cid_for(2),
+            },
+        ];
+        assert!(
+            build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &duplicate, &kp).is_err()
+        );
+    }
+
+    #[test]
+    fn sharding_is_not_capped_by_one_manifests_verifier_entry_limit() {
+        let kp = keypair();
+        let owner = kp.did().to_string();
+        let repo = canonical_repo_slug(&owner, "repo");
+        let total = VERIFIER_MANIFEST_MAX_ENTRIES + 1;
+        let shards = build_signed_manifest_shards(
+            &repo,
+            &owner,
+            "2026-01-01T00:00:00Z",
+            &entries(total),
+            &kp,
+        )
+        .unwrap();
+        assert!(shards.len() >= 5);
+        let mut count = 0usize;
+        let mut seen = HashSet::new();
+        for shard in shards {
+            assert!(shard.len() <= WRITER_MANIFEST_TARGET_BYTES);
+            let verified = verify_signed_manifest(&shard, &kp.did().to_string(), &repo).unwrap();
+            assert!(verified.blobs.len() <= WRITER_SHARD_MAX_ENTRIES);
+            count += verified.blobs.len();
+            for blob in verified.blobs {
+                assert!(seen.insert(blob.oid));
+            }
+        }
+        assert_eq!(count, total);
+        assert_eq!(seen.len(), total);
     }
 }
