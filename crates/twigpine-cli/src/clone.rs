@@ -803,35 +803,46 @@ pub(crate) fn height_rank(h: Option<u64>) -> (u8, u64) {
     }
 }
 
-/// Merge verified per-push manifests into a single `oid -> cid` map, ranked by
-/// the composite key `(timestamp instant, block height rank, cid)`. The signed
-/// timestamp is primary because inclusion height is replayable: anyone can copy
-/// exact old public bytes into a new Arweave transaction. Timestamp strings
-/// compare as parsed RFC3339 instants rather than text. Height breaks equal-
-/// timestamp ties (pending newest, then larger height) without entering the
-/// authenticity decision, and the lexicographically larger CID is the final
-/// deterministic tie-break.
-///
+/// Incremental merge retention for verified per-push manifests. Verified
+/// entries are filtered and ranked as each manifest verifies, rather than
+/// retaining every signed body and parsed entry until a final merge pass.
 /// Entries for oids absent from the cloned tree are discarded on insertion:
 /// a fabricated oid can never become a valid recovered path, so it must not
 /// enter merge retention, trigger a `git cat-file`, or trigger an IPFS fetch.
-fn merge_authenticated(
-    manifests: Vec<(VerifiedManifest, Option<u64>)>,
-    tree_oids: &std::collections::HashMap<String, String>,
-) -> std::collections::HashMap<String, String> {
-    // oid -> (cid, height_rank, timestamp instant)
-    type BestEntry = (String, (u8, u64), chrono::DateTime<chrono::FixedOffset>);
-    let mut best: std::collections::HashMap<String, BestEntry> = std::collections::HashMap::new();
-    for (m, height) in manifests {
+// oid -> (cid, height_rank, timestamp instant)
+type BestEntry = (String, (u8, u64), chrono::DateTime<chrono::FixedOffset>);
+
+struct ManifestMerge<'a> {
+    tree_oids: &'a std::collections::HashMap<String, String>,
+    best: std::collections::HashMap<String, BestEntry>,
+}
+
+impl<'a> ManifestMerge<'a> {
+    fn new(tree_oids: &'a std::collections::HashMap<String, String>) -> Self {
+        Self {
+            tree_oids,
+            best: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Merge one verified manifest, ranked by the composite key `(timestamp
+    /// instant, block height rank, cid)`. The signed timestamp is primary
+    /// because inclusion height is replayable: anyone can copy exact old
+    /// public bytes into a new Arweave transaction. Timestamp strings compare
+    /// as parsed RFC3339 instants rather than text. Height breaks equal-
+    /// timestamp ties (pending newest, then larger height) without entering
+    /// the authenticity decision, and the lexicographically larger CID is the
+    /// final deterministic tie-break.
+    fn push(&mut self, m: VerifiedManifest, height: Option<u64>) {
         let cand_rank = height_rank(height);
         let cand_ts = chrono::DateTime::parse_from_rfc3339(&m.timestamp).unwrap_or_else(|_| {
             chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z").unwrap()
         });
         for b in m.blobs {
-            if !tree_oids.contains_key(&b.oid) {
+            if !self.tree_oids.contains_key(&b.oid) {
                 continue;
             }
-            let keep_incumbent = match best.get(&b.oid) {
+            let keep_incumbent = match self.best.get(&b.oid) {
                 // Incumbent wins iff its composite key is >= the candidate's. The
                 // `>=` (not `>`) keeps the incumbent only on a full tie, where the
                 // entries are identical anyway. A strictly-greater candidate key
@@ -843,13 +854,31 @@ fn merge_authenticated(
                 None => false,
             };
             if !keep_incumbent {
-                best.insert(b.oid, (b.cid, cand_rank, cand_ts));
+                self.best.insert(b.oid, (b.cid, cand_rank, cand_ts));
             }
         }
     }
-    best.into_iter()
-        .map(|(oid, (cid, _, _))| (oid, cid))
-        .collect()
+
+    fn finish(self) -> std::collections::HashMap<String, String> {
+        self.best
+            .into_iter()
+            .map(|(oid, (cid, _, _))| (oid, cid))
+            .collect()
+    }
+}
+
+/// Test-facing batch form of [`ManifestMerge`]. The production recovery path
+/// streams manifests into the merge as each one verifies.
+#[cfg(test)]
+fn merge_authenticated(
+    manifests: Vec<(VerifiedManifest, Option<u64>)>,
+    tree_oids: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut merge = ManifestMerge::new(tree_oids);
+    for (m, height) in manifests {
+        merge.push(m, height);
+    }
+    merge.finish()
 }
 
 /// Option B3 fallback recovery, with no dependency on a Twigpine node API.
@@ -916,6 +945,7 @@ async fn recover_from_arweave_inner(
     expected_node_did: &str,
     limits: &DiscoveryLimits,
 ) -> Result<Vec<String>> {
+    use sha2::Digest as _;
     use std::collections::HashMap;
     use std::io::Write;
     use twigpine_core::encrypt::{open_blob, MAX_ENCRYPTED_ENVELOPE_BYTES};
@@ -1040,11 +1070,33 @@ async fn recover_from_arweave_inner(
         }
     }
 
-    // 2. Fetch each manifest body through `/raw/<txid>` (the exact bytes, not
+    // 2. Map oid -> repo-relative path from the cloned tree BEFORE manifest
+    //    verification. The tree oid set is the prefilter that keeps fabricated
+    //    entries out of merge retention, `git cat-file`, and gateway fetches
+    //    entirely, and building it here lets verified entries stream into that
+    //    bounded retention instead of accumulating in an intermediate vector.
+    let ls = Command::new("git")
+        .args(["-C", dest_str, "ls-tree", "-r", "HEAD"])
+        .output()?;
+    let mut oid_to_path: HashMap<String, String> = HashMap::new();
+    for line in String::from_utf8_lossy(&ls.stdout).lines() {
+        if let Some((meta, path)) = line.split_once('\t') {
+            if let Some(oid) = meta.split_whitespace().nth(2) {
+                oid_to_path.insert(oid.to_string(), path.to_string());
+            }
+        }
+    }
+
+    // 3. Fetch each manifest body through `/raw/<txid>` (the exact bytes, not
     //    the manifest-resolving endpoint), byte-capped, and verify it against
-    //    the externally anchored node DID BEFORE anything merges. A rejection
-    //    is cheap and bounded; it never fetches or interprets a v1 body.
-    let mut manifests: Vec<(VerifiedManifest, Option<u64>)> = Vec::new();
+    //    the externally anchored node DID BEFORE it merges. A rejection is
+    //    cheap and bounded; it never fetches or interprets a v1 body. Exact
+    //    replay copies carry identical signed bytes, so dedupe them before
+    //    verification; a re-anchored copy cannot multiply merge retention or
+    //    repeated signature-verification work.
+    let mut seen_payloads: HashSet<[u8; 32]> = HashSet::new();
+    let mut merge = ManifestMerge::new(&oid_to_path);
+    let mut verified_any = false;
     for r in refs {
         if started.elapsed() >= limits.metadata_budget {
             if !budget_warned {
@@ -1078,20 +1130,27 @@ async fn recover_from_arweave_inner(
                 continue;
             }
         };
+        let payload_hash: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        if !seen_payloads.insert(payload_hash) {
+            continue;
+        }
         match verify_signed_manifest(&bytes, expected_node_did, slug) {
-            Ok(verified) => manifests.push((verified, r.height)),
+            Ok(verified) => {
+                verified_any = true;
+                merge.push(verified, r.height);
+            }
             Err(e) => {
                 warnings.warn_skip_manifest(&r.id, &format!("not a trusted signed manifest: {e}"));
             }
         }
     }
 
-    // 3. When no usable signed v2 manifest was found, run one cheap
+    // 4. When no usable signed v2 manifest was found, run one cheap
     //    metadata-only legacy probe so "unsigned legacy anchors exist but are
     //    not trusted" is said out loud instead of looking like silent absence.
     //    The probe reads one GraphQL page of v1 tags; v1 bodies are never
     //    fetched or used as recovery authority.
-    if manifests.is_empty() && started.elapsed() < limits.metadata_budget {
+    if !verified_any && started.elapsed() < limits.metadata_budget {
         let probe_body = serde_json::json!({
             "query": ARWEAVE_LEGACY_PROBE_QUERY,
             "variables": { "repo": legacy_repo_tag(slug) },
@@ -1115,25 +1174,8 @@ async fn recover_from_arweave_inner(
         }
     }
 
-    // 4. Map oid -> repo-relative path from the cloned tree BEFORE merging:
-    //    the tree oid set is the prefilter that keeps fabricated entries out
-    //    of merge retention, `git cat-file`, and gateway fetches entirely.
-    let ls = Command::new("git")
-        .args(["-C", dest_str, "ls-tree", "-r", "HEAD"])
-        .output()?;
-    let mut oid_to_path: HashMap<String, String> = HashMap::new();
-    for line in String::from_utf8_lossy(&ls.stdout).lines() {
-        if let Some((meta, path)) = line.split_once('\t') {
-            if let Some(oid) = meta.split_whitespace().nth(2) {
-                oid_to_path.insert(oid.to_string(), path.to_string());
-            }
-        }
-    }
-    // 5. Merge authenticated entries only: signed timestamp first, then height
-    //    rank as the equal-timestamp tie-break, then the larger cid.
-    let oid_cid = merge_authenticated(manifests, &oid_to_path);
-
-    // 6. Recover each missing blob the caller can decrypt.
+    // 5. Recover each missing blob the caller can decrypt.
+    let oid_cid = merge.finish();
     let mut recovered = Vec::new();
     for (oid, cid) in oid_cid {
         // Local presence check. GIT_NO_LAZY_FETCH stops git from making a wasted
