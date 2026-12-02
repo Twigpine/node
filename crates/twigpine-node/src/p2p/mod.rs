@@ -4592,8 +4592,9 @@ pub async fn start(
 
                         P2pCommand::GetDid { did, reply, permit } => {
                             let key = did_to_kad_key(&did);
-                            let query_id = swarm.behaviour_mut().kademlia.get_record(key);
-                            pending_get_did.insert(query_id, reply, permit);
+                            pending_get_did.admit_live(reply, permit, || {
+                                swarm.behaviour_mut().kademlia.get_record(key)
+                            });
                         }
                         P2pCommand::GetStatus { reply } => {
                             let topic_hash = gossipsub::IdentTopic::new(REF_UPDATES_TOPIC).hash();

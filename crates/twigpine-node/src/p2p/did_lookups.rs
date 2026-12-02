@@ -63,6 +63,21 @@ impl<K: Eq + Hash + Copy> PendingDidLookups<K> {
         );
     }
 
+    /// Admit a dequeued lookup only if its caller is still waiting. An abandoned
+    /// command drops its permit here and never starts a query.
+    pub fn admit_live(
+        &mut self,
+        reply: oneshot::Sender<DidOutcome>,
+        permit: OwnedSemaphorePermit,
+        start: impl FnOnce() -> K,
+    ) -> bool {
+        if reply.is_closed() {
+            return false;
+        }
+        self.insert(start(), reply, permit);
+        true
+    }
+
     pub fn answer(&mut self, key: &K, outcome: DidOutcome) -> bool {
         let Some(entry) = self.entries.get_mut(key) else {
             return false;
@@ -187,6 +202,32 @@ mod tests {
         pending.complete(&1, DidOutcome::NotFound);
         assert_eq!(pending.len(), 0);
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn admit_live_skips_the_query_and_frees_the_permit_when_the_caller_is_gone() {
+        let mut pending = PendingDidLookups::<u32>::default();
+        let (tx, rx, semaphore, permit) = entry();
+        drop(rx);
+        let mut started = false;
+        let admitted = pending.admit_live(tx, permit, || {
+            started = true;
+            1
+        });
+        assert!(!admitted, "an abandoned command must not be admitted");
+        assert!(!started, "no Kad query may start for an abandoned command");
+        assert_eq!(pending.len(), 0);
+        assert_eq!(semaphore.available_permits(), 1, "the permit must come back at dequeue");
+    }
+
+    #[test]
+    fn admit_live_starts_the_query_and_tracks_a_live_caller() {
+        let mut pending = PendingDidLookups::<u32>::default();
+        let (tx, _rx, semaphore, permit) = entry();
+        let admitted = pending.admit_live(tx, permit, || 7);
+        assert!(admitted);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(semaphore.available_permits(), 0, "a live lookup keeps its permit");
     }
 
     #[test]
