@@ -4122,10 +4122,10 @@ impl Db {
     }
 
     /// All repos with star counts, mirror-deduplicated via `DEDUP_CTE` and
-    /// ordered newest-first, optionally filtered to one owner. Returns the full
-    /// set (no SQL pagination): the listing surface filters by per-caller `"/"`
-    /// visibility in Rust and paginates after, so neither the page nor the count
-    /// leaks a repo the caller may not read (#97).
+    /// ordered newest-first with ties broken by repo ID, optionally filtered to
+    /// one owner. Returns the full set (no SQL pagination): the listing surface
+    /// filters by per-caller `"/"` visibility in Rust and paginates after, so
+    /// neither the page nor the count leaks a repo the caller may not read (#97).
     ///
     /// The owner filter is normalized to its did:key short form before binding so
     /// the SQL predicate matches `crate::api::did_matches`: a full `did:key:z...`
@@ -4151,7 +4151,7 @@ impl Db {
              LEFT JOIN (
                  SELECT repo_id, COUNT(*) AS cnt FROM repo_stars GROUP BY repo_id
              ) s ON s.repo_id = d.id
-             ORDER BY d.updated_at DESC",
+             ORDER BY d.updated_at DESC, d.id ASC",
             Self::dedup_cte()
         );
         let rows = sqlx::query(&sql)
