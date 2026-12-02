@@ -9,6 +9,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -594,6 +595,31 @@ async fn read_protocol_body(resp: reqwest::Response, cap: usize) -> Result<Vec<u
     Ok(raw.bytes)
 }
 
+/// POST one GraphQL query through the same timeout, byte cap, and JSON parse
+/// rules. `None` covers every gateway failure; callers decide whether that is
+/// silent absence or partial recovery.
+async fn post_graphql_json(
+    client: &reqwest::Client,
+    url: String,
+    body: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Option<serde_json::Value> {
+    let resp = client
+        .post(url)
+        .timeout(timeout)
+        .json(body)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = read_protocol_body(resp, GRAPHQL_PAGE_CAP_BYTES)
+        .await
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// Arweave transaction ids are exactly 43 base64url characters. Anything else
 /// is gateway spam and must never reach a request URL (KTD4).
 fn is_valid_txid(id: &str) -> bool {
@@ -687,10 +713,7 @@ const ARWEAVE_LEGACY_PROBE_QUERY: &str = r#"query($repo:String!){transactions(ta
 /// The legacy v1 writer's tag rule, reproduced for the presence probe only:
 /// strip characters outside the Irys tag charset and truncate to 128.
 fn legacy_repo_tag(slug: &str) -> String {
-    slug.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
-        .take(128)
-        .collect()
+    twigpine_core::encrypted_manifest::sanitize_tag_value(slug)
 }
 
 /// A parsed page of an Arweave GraphQL `transactions` response: the edge refs
@@ -797,7 +820,7 @@ pub(crate) fn height_rank(h: Option<u64>) -> (u8, u64) {
 /// enter merge retention, trigger a `git cat-file`, or trigger an IPFS fetch.
 fn merge_authenticated(
     manifests: Vec<(VerifiedManifest, Option<u64>)>,
-    tree_oids: &std::collections::HashSet<String>,
+    tree_oids: &std::collections::HashMap<String, String>,
 ) -> std::collections::HashMap<String, String> {
     // oid -> (cid, height_rank, timestamp instant)
     let mut best: std::collections::HashMap<
@@ -810,7 +833,7 @@ fn merge_authenticated(
             chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z").unwrap()
         });
         for b in m.blobs {
-            if !tree_oids.contains(&b.oid) {
+            if !tree_oids.contains_key(&b.oid) {
                 continue;
             }
             let keep_incumbent = match best.get(&b.oid) {
@@ -860,8 +883,7 @@ async fn recover_from_arweave(
     recover_from_arweave_inner(
         arweave_gateway,
         ipfs_gateway,
-        owner,
-        name,
+        &canonical_repo_slug(owner, name),
         dest,
         keypair,
         expected_node_did,
@@ -890,24 +912,21 @@ impl DiscoveryLimits {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn recover_from_arweave_inner(
     arweave_gateway: &str,
     ipfs_gateway: &str,
-    owner: &str,
-    name: &str,
+    slug: &str,
     dest: &Path,
     keypair: &twigpine_core::identity::Keypair,
     expected_node_did: &str,
     limits: &DiscoveryLimits,
 ) -> Result<Vec<String>> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::io::Write;
     use twigpine_core::encrypt::{open_blob, MAX_ENCRYPTED_ENVELOPE_BYTES};
 
     let dest_str = dest.to_str().context("dest path not utf-8")?;
-    let slug = canonical_repo_slug(owner, name);
-    let digest = repo_digest(&slug);
+    let digest = repo_digest(slug);
     let ag = arweave_gateway.trim_end_matches('/');
     let ig = ipfs_gateway.trim_end_matches('/');
     // Bound every gateway request: this runs on every clone, so a slow or hung
@@ -940,7 +959,6 @@ async fn recover_from_arweave_inner(
     let mut after: Option<String> = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut refs: Vec<TxRef> = Vec::new();
-    let mut prev_cursor: Option<String> = None;
     let mut page_num = 0usize;
     loop {
         if started.elapsed() >= limits.metadata_budget {
@@ -962,21 +980,8 @@ async fn recover_from_arweave_inner(
         // Any gateway failure (non-2xx, send error, oversized or unparseable
         // body) ends the loop.
         let remaining = limits.metadata_budget.saturating_sub(started.elapsed());
-        let response = match client
-            .post(format!("{ag}/graphql"))
-            .timeout(remaining)
-            .json(&gql_body)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                match read_protocol_body(r, GRAPHQL_PAGE_CAP_BYTES).await {
-                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
-                    Err(_) => None,
-                }
-            }
-            _ => None,
-        };
+        let response =
+            post_graphql_json(&client, format!("{ag}/graphql"), &gql_body, remaining).await;
         let value = match response {
             Some(v) => v,
             None => {
@@ -1014,8 +1019,7 @@ async fn recover_from_arweave_inner(
             Some(true) => match page.end_cursor {
                 // Advance only on a fresh cursor; a missing or repeating cursor is
                 // a degenerate gateway response and must not loop forever.
-                Some(c) if Some(&c) != prev_cursor.as_ref() => {
-                    prev_cursor = Some(c.clone());
+                Some(c) if Some(&c) != after.as_ref() => {
                     after = Some(c);
                 }
                 _ => break,
@@ -1072,7 +1076,7 @@ async fn recover_from_arweave_inner(
                 continue;
             }
         };
-        match verify_signed_manifest(&bytes, expected_node_did, &slug) {
+        match verify_signed_manifest(&bytes, expected_node_did, slug) {
             Ok(verified) => manifests.push((verified, r.height)),
             Err(e) => {
                 warnings.warn_skip_manifest(&r.id, &format!("not a trusted signed manifest: {e}"));
@@ -1088,33 +1092,20 @@ async fn recover_from_arweave_inner(
     if manifests.is_empty() && started.elapsed() < limits.metadata_budget {
         let probe_body = serde_json::json!({
             "query": ARWEAVE_LEGACY_PROBE_QUERY,
-            "variables": { "repo": legacy_repo_tag(&slug) },
+            "variables": { "repo": legacy_repo_tag(slug) },
         });
         let remaining = limits.metadata_budget.saturating_sub(started.elapsed());
-        let legacy_found = match client
-            .post(format!("{ag}/graphql"))
-            .timeout(remaining)
-            .json(&probe_body)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                match read_protocol_body(r, GRAPHQL_PAGE_CAP_BYTES).await {
-                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("data")?
-                                .get("transactions")?
-                                .get("edges")?
-                                .as_array()
-                                .map(|edges| !edges.is_empty())
-                        })
-                        .unwrap_or(false),
-                    Err(_) => false,
-                }
-            }
-            _ => false,
-        };
+        let legacy_found =
+            post_graphql_json(&client, format!("{ag}/graphql"), &probe_body, remaining)
+                .await
+                .and_then(|v| {
+                    v.get("data")?
+                        .get("transactions")?
+                        .get("edges")?
+                        .as_array()
+                        .map(|edges| !edges.is_empty())
+                })
+                .unwrap_or(false);
         if legacy_found {
             emit_warning(
                 "warning: unsigned legacy encrypted-blob manifests exist for this repo but are ignored as unauthenticated; some authorized files may not be recovered",
@@ -1136,11 +1127,9 @@ async fn recover_from_arweave_inner(
             }
         }
     }
-    let tree_oids: HashSet<String> = oid_to_path.keys().cloned().collect();
-
     // 5. Merge authenticated entries only: height rank first (pending newest),
     //    then the signed timestamp instant, then the larger cid.
-    let oid_cid = merge_authenticated(manifests, &tree_oids);
+    let oid_cid = merge_authenticated(manifests, &oid_to_path);
 
     // 6. Recover each missing blob the caller can decrypt.
     let mut recovered = Vec::new();
@@ -1893,12 +1882,12 @@ mod tests {
     }
 
     fn b3_actors() -> B3Actors {
-        let signer = twigpine_core::identity::Keypair::generate();
-        let owner_kp = twigpine_core::identity::Keypair::generate();
+        let signer = twigpine_core::identity::Keypair::from_seed(&[11; 32]).unwrap();
+        let owner_kp = twigpine_core::identity::Keypair::from_seed(&[12; 32]).unwrap();
         B3Actors {
             owner: owner_kp.did().to_string(),
             signer,
-            reader: twigpine_core::identity::Keypair::generate(),
+            reader: twigpine_core::identity::Keypair::from_seed(&[13; 32]).unwrap(),
         }
     }
 
@@ -1937,27 +1926,10 @@ mod tests {
         }
     }
 
-    fn tree(oids: &[&str]) -> std::collections::HashSet<String> {
-        oids.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn merge_latest_height_wins_per_oid() {
-        let lo = vmanifest("2026-06-10T00:00:00Z", "o1", "cidLO");
-        let mut two = vmanifest("2026-06-11T00:00:00Z", "o1", "cidHI");
-        two.blobs
-            .push(twigpine_core::encrypted_manifest::EncryptedBlobRef {
-                oid: "o2".to_string(),
-                cid: "cid2".to_string(),
-            });
-        let merged = merge_authenticated(vec![(lo, Some(1)), (two, Some(2))], &tree(&["o1", "o2"]));
-        assert_eq!(merged.get("o1").map(String::as_str), Some("cidHI"));
-        assert_eq!(merged.get("o2").map(String::as_str), Some("cid2"));
-        // Order-independence.
-        let lo2 = vmanifest("2026-06-10T00:00:00Z", "o1", "cidLO");
-        let hi2 = vmanifest("2026-06-11T00:00:00Z", "o1", "cidHI");
-        let rev = merge_authenticated(vec![(hi2, Some(2)), (lo2, Some(1))], &tree(&["o1"]));
-        assert_eq!(rev.get("o1").map(String::as_str), Some("cidHI"));
+    fn tree(oids: &[&str]) -> std::collections::HashMap<String, String> {
+        oids.iter()
+            .map(|s| (s.to_string(), s.to_string()))
+            .collect()
     }
 
     #[test]
@@ -1967,15 +1939,30 @@ mod tests {
         // is monotonic chain-inclusion metadata, so a correct-but-misconfigured
         // node clock moving backwards cannot permanently regress recovery.
         let newer_ts_lo_block = vmanifest("2026-06-11T00:00:00Z", "o1", "cidNEWERTS");
-        let older_ts_hi_block = vmanifest("2026-06-10T00:00:00Z", "o1", "cidHIBLOCK");
+        let mut older_ts_hi_block = vmanifest("2026-06-10T00:00:00Z", "o1", "cidHIBLOCK");
+        older_ts_hi_block
+            .blobs
+            .push(twigpine_core::encrypted_manifest::EncryptedBlobRef {
+                oid: "o2".to_string(),
+                cid: "cid2".to_string(),
+            });
         let merged = merge_authenticated(
             vec![
-                (newer_ts_lo_block, Some(1)),
-                (older_ts_hi_block, Some(9999)),
+                (newer_ts_lo_block.clone(), Some(1)),
+                (older_ts_hi_block.clone(), Some(9999)),
             ],
-            &tree(&["o1"]),
+            &tree(&["o1", "o2"]),
         );
         assert_eq!(merged.get("o1").map(String::as_str), Some("cidHIBLOCK"));
+        assert_eq!(merged.get("o2").map(String::as_str), Some("cid2"));
+        let reverse = merge_authenticated(
+            vec![
+                (older_ts_hi_block.clone(), Some(9999)),
+                (newer_ts_lo_block.clone(), Some(1)),
+            ],
+            &tree(&["o1", "o2"]),
+        );
+        assert_eq!(reverse.get("o1").map(String::as_str), Some("cidHIBLOCK"));
     }
 
     #[test]
@@ -1994,10 +1981,10 @@ mod tests {
 
     #[test]
     fn merge_equal_height_breaks_by_timestamp_instant() {
-        let earlier = vmanifest("2026-06-10T00:00:00Z", "o1", "cidEARLY");
-        let later = vmanifest("2026-06-11T00:00:00Z", "o1", "cidLATE");
+        let earlier = vmanifest("2026-06-10T00:00:00Z", "o1", "cidZZZ");
+        let later = vmanifest("2026-06-11T00:00:00Z", "o1", "cidAAA");
         let a = merge_authenticated(vec![(earlier, Some(5)), (later, Some(5))], &tree(&["o1"]));
-        assert_eq!(a.get("o1").map(String::as_str), Some("cidLATE"));
+        assert_eq!(a.get("o1").map(String::as_str), Some("cidAAA"));
     }
 
     #[test]
@@ -2200,8 +2187,12 @@ mod tests {
         let txid = valid_txid("txinstall");
 
         let mut server = mockito::Server::new_async().await;
+        let digest = repo_digest(&canonical_repo_slug(&actors.owner, "myrepo"));
         let _gql = server
             .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::PartialJsonString(format!(
+                r#"{{"variables":{{"digest":"{digest}"}}}}"#
+            )))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(gql_page(&[(txid.as_str(), None)]))
@@ -2443,6 +2434,10 @@ mod tests {
         let reader = Keypair::generate();
         let slug = canonical_repo_slug(&actors.owner, "myrepo");
         let legacy_tag = legacy_repo_tag(&slug);
+        assert_eq!(
+            legacy_tag,
+            "z6MkfDSNRs2i9S6LZ5vd4RbpZ6754H7R3btDqRTeHhamqvuJ/myrepo"
+        );
 
         let mut server = mockito::Server::new_async().await;
         // v2 discovery (carries the digest variable): no candidates.
@@ -2468,6 +2463,11 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
+        let no_raw_fetch = server
+            .mock("GET", mockito::Matcher::Regex(r"^/raw/.*".into()))
+            .expect(0)
+            .create_async()
+            .await;
 
         let paths = recover_from_arweave(
             &server.url(),
@@ -2482,6 +2482,7 @@ mod tests {
         .unwrap();
         assert!(paths.is_empty());
         probe.assert_async().await;
+        no_raw_fetch.assert_async().await;
         assert!(
             warnings().contains("unsigned legacy"),
             "the legacy-presence warning must fire, got: {:?}",
@@ -2713,6 +2714,11 @@ mod tests {
             paths,
             vec!["secret/b.txt".to_string()],
             "page-1 blob must still be recovered when page 2 fails"
+        );
+        assert!(
+            warnings().contains("interrupted"),
+            "mid-pagination failure must surface as partial discovery, got: {:?}",
+            warnings()
         );
     }
 
@@ -3135,8 +3141,7 @@ mod tests {
         let paths = recover_from_arweave_inner(
             &server.url(),
             &server.url(),
-            &actors.owner,
-            "myrepo",
+            &canonical_repo_slug(&actors.owner, "myrepo"),
             &dest,
             &reader,
             &actors.signer.did().to_string(),
@@ -3189,8 +3194,7 @@ mod tests {
         let paths = recover_from_arweave_inner(
             &server.url(),
             &server.url(),
-            &actors.owner,
-            "myrepo",
+            &canonical_repo_slug(&actors.owner, "myrepo"),
             &dest,
             &reader,
             &actors.signer.did().to_string(),
