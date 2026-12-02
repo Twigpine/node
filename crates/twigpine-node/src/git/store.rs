@@ -2493,48 +2493,61 @@ pub(crate) fn local_branch_ref(short_name: &str) -> String {
 }
 
 /// Get the diff between two branches: changes on source_branch not in target_branch.
-pub fn branch_diff(repo_path: &Path, target_branch: &str, source_branch: &str) -> Result<String> {
+pub fn branch_diff(
+    git_bin: &str,
+    repo_path: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    deadline: std::time::Instant,
+) -> Result<String> {
     guard_refs(target_branch, source_branch)?;
     let target = local_branch_ref(target_branch);
     let source = local_branch_ref(source_branch);
-    let output = Command::new("git")
-        .args(["diff", &format!("{target}...{source}")])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git diff")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin,
+        &["diff", &format!("{target}...{source}")],
+        repo_path,
+        b"",
+        deadline,
+    )
+    .context("failed to run git diff")?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         bail!("git diff failed: {stderr}");
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// The repo-relative paths changed by `git diff target...source` (the same range
 /// as `branch_diff`). Used to enforce per-path visibility on a PR diff: if the
 /// caller cannot read one of these paths, the diff is withheld.
 pub fn branch_diff_names(
+    git_bin: &str,
     repo_path: &Path,
     target_branch: &str,
     source_branch: &str,
+    deadline: std::time::Instant,
 ) -> Result<Vec<String>> {
     guard_refs(target_branch, source_branch)?;
     let target = local_branch_ref(target_branch);
     let source = local_branch_ref(source_branch);
-    let output = Command::new("git")
-        .args(["diff", "--name-only", "-z", &format!("{target}...{source}")])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git diff --name-only")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin,
+        &["diff", "--name-only", "-z", &format!("{target}...{source}")],
+        repo_path,
+        b"",
+        deadline,
+    )
+    .context("failed to run git diff --name-only")?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         bail!("git diff --name-only failed: {stderr}");
     }
     // Split on NUL (`-z`) so paths containing newlines keep their exact bytes;
     // `--name-only` without `-z` would quote/escape such paths and they would no
     // longer match the visibility globs in get_pr_diff, leaking the diff.
-    Ok(output
-        .stdout
+    Ok(stdout
         .split(|b| *b == b'\0')
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
@@ -3096,7 +3109,8 @@ mod tests {
         g(&["add", "."]);
         g(&["commit", "-qm", "feat"]);
 
-        let names = branch_diff_names(work, &main, "feature").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let names = branch_diff_names("git", work, &main, "feature", deadline).unwrap();
         assert!(
             names.iter().any(|p| p == "secret/x.txt"),
             "expected secret/x.txt in changed paths, got {names:?}"
@@ -3105,6 +3119,8 @@ mod tests {
             !names.iter().any(|p| p == "base.txt"),
             "unchanged file must not appear: {names:?}"
         );
+        let patch = super::branch_diff("git", work, &main, "feature", deadline).unwrap();
+        assert!(patch.contains("\n+secret\n"));
     }
 
     /// #173 round-10 (KTD2): `object_type_bounded` reaps a wedged `cat-file` child at its
