@@ -453,7 +453,7 @@ mod tests {
     fn owner_must_canonicalize_to_repo_owner() {
         let kp = keypair();
         let owner = kp.did().to_string();
-        let wrong_repo = format!("someone-else/repo");
+        let wrong_repo = "someone-else/repo".to_string();
         assert!(build_signed_manifest(
             &wrong_repo,
             &owner,

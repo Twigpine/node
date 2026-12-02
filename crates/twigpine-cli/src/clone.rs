@@ -823,10 +823,8 @@ fn merge_authenticated(
     tree_oids: &std::collections::HashMap<String, String>,
 ) -> std::collections::HashMap<String, String> {
     // oid -> (cid, height_rank, timestamp instant)
-    let mut best: std::collections::HashMap<
-        String,
-        (String, (u8, u64), chrono::DateTime<chrono::FixedOffset>),
-    > = std::collections::HashMap::new();
+    type BestEntry = (String, (u8, u64), chrono::DateTime<chrono::FixedOffset>);
+    let mut best: std::collections::HashMap<String, BestEntry> = std::collections::HashMap::new();
     for (m, height) in manifests {
         let cand_rank = height_rank(height);
         let cand_ts = chrono::DateTime::parse_from_rfc3339(&m.timestamp).unwrap_or_else(|_| {
@@ -2317,7 +2315,7 @@ mod tests {
         let bogus_fetch = server
             .mock("GET", format!("/ipfs/{bogus_cid}").as_str())
             .with_status(200)
-            .with_body(b"bogus".to_vec())
+            .with_body(b"bogus")
             .expect(0)
             .create_async()
             .await;
