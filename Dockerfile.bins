@@ -11,7 +11,9 @@ ARG TARGET
 
 WORKDIR /build
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && apt-get install -y \
     musl-tools \
     gcc-aarch64-linux-gnu \
     pkg-config \
@@ -29,6 +31,10 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc
 RUN cargo build --release --locked --target "$TARGET" -p twigpine-cli -p git-remote-twigpine
 
 FROM debian:bookworm-slim
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 ARG TARGET
 COPY --from=builder /build/target/$TARGET/release/twigpine /twigpine
 COPY --from=builder /build/target/$TARGET/release/git-remote-twigpine /git-remote-twigpine

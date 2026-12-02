@@ -6,6 +6,10 @@
 # ── Build stage ─────────────────────────────────────────────────────────────
 FROM rust:1.91-bookworm AS builder
 
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build
 
 # Cache dependencies first for faster rebuilds.
@@ -58,7 +62,9 @@ RUN find crates -name "*.rs" -exec touch {} + && \
 # ── Runtime stage ───────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
         git \
         ca-certificates \
         curl \
