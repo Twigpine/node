@@ -179,10 +179,9 @@ const MAX_TASK_SCAN_CANDIDATES: i64 = 1_000;
 /// to — they hold its `payload` (and held `ucan_token`, though reads never
 /// echo it back) from creating or being assigned it. Otherwise, a task naming
 /// a locally-hosted repo follows that repo's normal read gate, the same way
-/// `ref_update_row_visible` (`visibility.rs`) drops a ref-update row for a
-/// repo the caller can't read. A task with no `repo_id`, or naming a repo this
-/// node does not host, is visible only to its delegator/assignee — fail
-/// closed, since an open-to-everyone default is exactly the gap #268 found
+/// the ref-update feed drops a row for a repo the caller can't read. A task with
+/// no `repo_id`, or naming a repo this node does not host, is visible only to
+/// its delegator/assignee, since an open default is the gap #268 found
 /// (`GET /api/v1/tasks` and `/tasks/{id}` had no gate at all).
 pub(crate) fn task_visible(
     task: &AgentTask,

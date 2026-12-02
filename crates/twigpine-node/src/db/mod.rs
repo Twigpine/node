@@ -307,6 +307,34 @@ pub struct VisibilityRule {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Deserialize, sqlx::FromRow)]
+struct StoredVisibilityRule {
+    id: String,
+    repo_id: String,
+    path_glob: String,
+    mode: String,
+    reader_dids: String,
+    created_by: String,
+    created_at: String,
+}
+
+impl From<StoredVisibilityRule> for VisibilityRule {
+    fn from(row: StoredVisibilityRule) -> Self {
+        Self {
+            id: row.id,
+            repo_id: row.repo_id,
+            path_glob: row.path_glob,
+            mode: VisibilityMode::from_db(&row.mode),
+            reader_dids: serde_json::from_str(&row.reader_dids).unwrap_or_default(),
+            created_by: row.created_by,
+            created_at: row
+                .created_at
+                .parse::<DateTime<Utc>>()
+                .unwrap_or_else(|_| Utc::now()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullRequest {
     pub id: String,
@@ -3333,6 +3361,22 @@ pub(crate) fn canonical_did(did: &str) -> std::borrow::Cow<'_, str> {
 /// drift apart. If you change `normalize_owner_key`, update this const too.
 const OWNER_KEY_CASE_SQL: &str = "CASE WHEN owner_did LIKE 'did:key:%' AND position(':' in substr(owner_did, 9)) = 0 THEN substr(owner_did, 9) ELSE owner_did END";
 
+const REPO_RECORD_COLUMNS: &str = "id, name, owner_did, description, is_public, default_branch,
+                                  created_at, updated_at, disk_path, forked_from, machine_id";
+
+fn canonical_repo_sql(columns: &str) -> String {
+    format!(
+        "SELECT {columns}
+         FROM repos
+         WHERE ({OWNER_KEY_CASE_SQL}) = $1
+           AND name = $2
+         -- A public mirror must never win over a canonical row.
+         ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
+                  created_at ASC, id ASC
+         LIMIT 1"
+    )
+}
+
 /// `OWNER_KEY_CASE_SQL` over an arbitrary owner column. The const above hardcodes
 /// `owner_did` (the `repos` column the `idx_repos_owner_key_name` index is built
 /// on); the bounty tombstone needs the same normalizer over `bounties.repo_owner`,
@@ -3786,21 +3830,7 @@ impl Db {
         // `z...` interchangeable while `did:gitlawb:z...` / `did:web:z...` stay
         // distinct — the old LIKE '%:' || $1 || '%' was too broad (issue #124 P2).
         let owner_key = normalize_owner_key(owner_did);
-        let sql = format!(
-            "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id
-             FROM repos
-              WHERE ({key}) = $1
-                AND name = $2
-             -- Prefer canonical rows (UUID id, no slash) over mirror rows (slash id).
-             -- Mirror rows are inserted by upsert_mirror_repo with is_public=true and
-             -- no visibility rules; using them for visibility checks would bypass the
-             -- canonical row's gate (issue #124).
-             ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
-                      created_at ASC, id ASC
-             LIMIT 1",
-            key = OWNER_KEY_CASE_SQL
-        );
+        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS);
         let row = sqlx::query(&sql)
             .bind(owner_key)
             .bind(name)
@@ -3808,6 +3838,37 @@ impl Db {
             .await?;
 
         Ok(row.map(row_to_repo))
+    }
+
+    pub(crate) async fn get_repo_read_policy(
+        &self,
+        owner_did: &str,
+        name: &str,
+    ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>> {
+        let canonical = canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"));
+        // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
+        let sql = format!(
+            "SELECT repo.*, (
+                SELECT COALESCE(json_agg(rule ORDER BY rule.path_glob), '[]')
+                FROM visibility_rules AS rule WHERE rule.repo_id = repo.id
+             ) AS rules
+             FROM ({canonical}) AS repo
+             WHERE NOT repo.quarantined"
+        );
+        let row = sqlx::query(&sql)
+            .bind(normalize_owner_key(owner_did))
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let sqlx::types::Json(rules) =
+            row.try_get::<sqlx::types::Json<Vec<StoredVisibilityRule>>, _>("rules")?;
+        Ok(Some((
+            row_to_repo(row),
+            rules.into_iter().map(VisibilityRule::from).collect(),
+        )))
     }
 
     /// The owner-set homepage of one repo, or `None` when unset or the id is
@@ -11894,31 +11955,14 @@ impl Db {
     }
 
     pub async fn list_visibility_rules(&self, repo_id: &str) -> Result<Vec<VisibilityRule>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query_as::<_, StoredVisibilityRule>(
             "SELECT id, repo_id, path_glob, mode, reader_dids, created_by, created_at
              FROM visibility_rules WHERE repo_id = $1 ORDER BY path_glob",
         )
         .bind(repo_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let readers: String = r.get("reader_dids");
-                let created_at: String = r.get("created_at");
-                VisibilityRule {
-                    id: r.get("id"),
-                    repo_id: r.get("repo_id"),
-                    path_glob: r.get("path_glob"),
-                    mode: VisibilityMode::from_db(&r.get::<String, _>("mode")),
-                    reader_dids: serde_json::from_str(&readers).unwrap_or_default(),
-                    created_by: r.get("created_by"),
-                    created_at: created_at
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                }
-            })
-            .collect())
+        Ok(rows.into_iter().map(VisibilityRule::from).collect())
     }
 
     /// All visibility rules for a set of repos, grouped by `repo_id`, in one
