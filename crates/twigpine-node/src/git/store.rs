@@ -2380,9 +2380,7 @@ impl std::fmt::Display for GitRefValidationError {
     }
 }
 
-/// Reject revision shorthands and pseudoref names that `git check-ref-format
-/// --branch` accepts but that git later interprets as symbolic revisions rather
-/// than literal local branch names.
+/// Reject revision shorthands and pseudoref names that are reserved as short names.
 fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
     if name == "@" {
         return Some("branch ref must not be a revision shorthand");
@@ -2408,17 +2406,14 @@ fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
 }
 
 /// Validate a git *branch name* before it is stored or passed to git subprocesses.
-/// Delegates to `git check-ref-format --branch`, then rejects fully qualified
-/// ref paths, revision-namespace shorthands (`heads/`, `tags/`, `remotes/`), and
-/// symbolic names that git would reinterpret at the sink.
+/// Enforce the short-name rules, then use `git check-ref-format` on the literal
+/// `refs/heads/` name. The fixed prefix makes the argument positional, and full
+/// ref mode validates the name independently of the working repository.
 ///
 /// At diff/merge sinks, validated short names are passed as `refs/heads/{name}` so
 /// grammar-valid revision shorthands cannot retarget another ref namespace. The
 /// merge worktree checks out the local branch name instead, so merge commits
-/// advance refs/heads/{target}. Symbolic revision names (`HEAD`), option-shaped
-/// trailing dots, and other invalid forms are rejected by check-ref-format itself.
-/// Revision shorthands that pass the grammar check (`@`, `@{-1}`, pseudorefs) are
-/// rejected explicitly because git treats them as symbolic revisions when bare.
+/// advance refs/heads/{target}.
 ///
 /// Storage boundaries call this via [`validate_git_ref_with_git`] with the configured
 /// git binary. Sink functions call [`validate_git_ref`] (system `git`) then prefix
@@ -2437,6 +2432,11 @@ pub(crate) fn validate_git_ref_with_git(
             "branch ref must not be empty".into(),
         ));
     }
+    if name == "HEAD" || name.starts_with('-') {
+        return Err(GitRefValidationError::Invalid(
+            "branch ref must not be HEAD or start with '-'".into(),
+        ));
+    }
     if name.starts_with("refs/") {
         return Err(GitRefValidationError::Invalid(
             "branch ref must be a local branch name, not a fully qualified ref".into(),
@@ -2450,12 +2450,13 @@ pub(crate) fn validate_git_ref_with_git(
     if let Some(reason) = reject_revision_shorthand(name) {
         return Err(GitRefValidationError::Invalid(reason.into()));
     }
-    // allow-unbounded-git: stateless check-ref-format on a user-supplied name; no repo acquire or concurrency permit
+    let full_ref = local_branch_ref(name);
+    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
     let output = Command::new(git_bin)
-        .args(["check-ref-format", "--branch", name])
+        .args(["check-ref-format", &full_ref])
         .output()
         .map_err(|e| {
-            // allow-unbounded-git: stateless check-ref-format on user-supplied name; no repo acquire
+            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
             GitRefValidationError::GitUnavailable(format!(
                 "failed to run git check-ref-format: {e}"
             ))
@@ -2464,8 +2465,9 @@ pub(crate) fn validate_git_ref_with_git(
     if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(GitRefValidationError::Invalid(stderr.trim().to_string()))
+        Err(GitRefValidationError::Invalid(
+            "branch ref is not a valid Git branch name".into(),
+        ))
     }
 }
 
