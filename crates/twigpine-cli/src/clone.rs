@@ -702,7 +702,7 @@ pub(crate) const ARWEAVE_PAGE_SIZE: usize = 100;
 /// and `block{height}` for the recency ordering. Tags are discovery hints only;
 /// the signed payload is the authority. The human-readable `Repo` tag is
 /// diagnostic and is never a v2 discovery key.
-const ARWEAVE_DISCOVERY_QUERY: &str = r#"query($digest:String!,$cursor:String){transactions(tags:[{name:"App-Name",values:["twigpine","gitlawb"]},{name:"Schema",values:["gitlawb/encrypted-manifest/v2"]},{name:"Repo-Digest",values:[$digest]}],sort:HEIGHT_DESC,first:100,after:$cursor){pageInfo{hasNextPage endCursor}edges{cursor node{id block{height}}}}}"#;
+const ARWEAVE_DISCOVERY_QUERY: &str = r#"query($digest:String!,$cursor:String){transactions(tags:[{name:"App-Name",values:["twigpine","gitlawb"]},{name:"Schema",values:["gitlawb/encrypted-manifest/v2"]},{name:"Repo-Digest",values:[$digest]}],sort:HEIGHT_DESC,first:100,after:$cursor){pageInfo{hasNextPage}edges{cursor node{id block{height}}}}}"#;
 
 /// One-page legacy probe: unsigned v1 manifests used the old truncated `Repo`
 /// tag rule because v1 writers had no digest. This query exists only to tell
@@ -772,14 +772,21 @@ pub(crate) fn parse_tx_page(v: &serde_json::Value) -> TxPage {
                 .collect()
         })
         .unwrap_or_default();
+    let end_cursor = txns
+        .and_then(|t| t.get("edges"))
+        .and_then(|e| e.as_array())
+        .and_then(|edges| {
+            edges
+                .iter()
+                .take(ARWEAVE_PAGE_SIZE)
+                .filter_map(|edge| edge.get("cursor").and_then(|c| c.as_str()))
+                .last()
+                .map(String::from)
+        });
     let page_info = txns.and_then(|t| t.get("pageInfo"));
     let has_next = page_info
         .and_then(|p| p.get("hasNextPage"))
         .and_then(|h| h.as_bool());
-    let end_cursor = page_info
-        .and_then(|p| p.get("endCursor"))
-        .and_then(|c| c.as_str())
-        .map(String::from);
     TxPage {
         refs,
         has_next,
@@ -797,23 +804,13 @@ pub(crate) fn height_rank(h: Option<u64>) -> (u8, u64) {
 }
 
 /// Merge verified per-push manifests into a single `oid -> cid` map, ranked by
-/// the composite key `(block height rank, timestamp instant, cid)`:
-///   - Arweave block height rank is primary: chain-inclusion metadata is
-///     monotonic, so a correct-but-misconfigured node clock moving backwards
-///     cannot permanently regress recovery, and a pending (not yet mined)
-///     anchor counts as newest. Height is gateway-reported availability
-///     metadata; it never enters the authenticity decision, which already
-///     happened in `verify_signed_manifest` before anything reached this merge.
-///     A hostile gateway can reorder what it shows, but it can already censor
-///     newer anchors, so this grants it no new authority;
-///   - the signed manifest timestamp breaks equal-height ties, compared as
-///     parsed RFC3339 instants rather than strings (offsets and fractional
-///     seconds order wrongly as text). Verification already rejected malformed
-///     timestamps, so a parse failure here is impossible but ranks lowest
-///     rather than panicking;
-///   - the lexicographically larger cid is the final deterministic tiebreak so
-///     two anchors in the *same* block with the same timestamp still resolve
-///     order-independently.
+/// the composite key `(timestamp instant, block height rank, cid)`. The signed
+/// timestamp is primary because inclusion height is replayable: anyone can copy
+/// exact old public bytes into a new Arweave transaction. Timestamp strings
+/// compare as parsed RFC3339 instants rather than text. Height breaks equal-
+/// timestamp ties (pending newest, then larger height) without entering the
+/// authenticity decision, and the lexicographically larger CID is the final
+/// deterministic tie-break.
 ///
 /// Entries for oids absent from the cloned tree are discarded on insertion:
 /// a fabricated oid can never become a valid recovered path, so it must not
@@ -838,10 +835,10 @@ fn merge_authenticated(
                 // Incumbent wins iff its composite key is >= the candidate's. The
                 // `>=` (not `>`) keeps the incumbent only on a full tie, where the
                 // entries are identical anyway. A strictly-greater candidate key
-                // (higher block rank, or equal rank + later timestamp instant, or
-                // equal both + larger cid) replaces it.
+                // (later signed timestamp instant, or equal timestamp + higher
+                // block rank, or equal both + larger cid) replaces it.
                 Some((cur_cid, cur_rank, cur_ts)) => {
-                    (*cur_rank, *cur_ts, cur_cid.as_str()) >= (cand_rank, cand_ts, b.cid.as_str())
+                    (*cur_ts, *cur_rank, cur_cid.as_str()) >= (cand_ts, cand_rank, b.cid.as_str())
                 }
                 None => false,
             };
@@ -1125,8 +1122,8 @@ async fn recover_from_arweave_inner(
             }
         }
     }
-    // 5. Merge authenticated entries only: height rank first (pending newest),
-    //    then the signed timestamp instant, then the larger cid.
+    // 5. Merge authenticated entries only: signed timestamp first, then height
+    //    rank as the equal-timestamp tie-break, then the larger cid.
     let oid_cid = merge_authenticated(manifests, &oid_to_path);
 
     // 6. Recover each missing blob the caller can decrypt.
@@ -1707,9 +1704,15 @@ mod tests {
     }
 
     #[test]
+    fn discovery_query_uses_edge_cursor_not_pageinfo_endcursor() {
+        assert!(!ARWEAVE_DISCOVERY_QUERY.contains("endCursor"));
+        assert!(ARWEAVE_DISCOVERY_QUERY.contains("edges{cursor"));
+    }
+
+    #[test]
     fn parse_tx_page_extracts_node_ids_and_heights() {
         let v: serde_json::Value = serde_json::from_str(
-            r#"{"data":{"transactions":{"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"edges":[{"node":{"id":"TX1","block":{"height":100}}},{"node":{"id":"TX2","block":null}}]}}}"#,
+            r#"{"data":{"transactions":{"pageInfo":{"hasNextPage":true},"edges":[{"cursor":"C0","node":{"id":"TX1","block":{"height":100}}},{"cursor":"C1","node":{"id":"TX2","block":null}}]}}}"#,
         )
         .unwrap();
         let page = parse_tx_page(&v);
@@ -1931,11 +1934,10 @@ mod tests {
     }
 
     #[test]
-    fn merge_height_rank_beats_timestamp() {
-        // Inverted from the unsigned-v1 rule: a higher block height wins even
-        // when the lower-height manifest carries the later timestamp. Height
-        // is monotonic chain-inclusion metadata, so a correct-but-misconfigured
-        // node clock moving backwards cannot permanently regress recovery.
+    fn merge_signed_timestamp_beats_replayed_height() {
+        // A public signed manifest can be copied byte for byte into a new
+        // Arweave transaction. That replay must not displace a newer signed
+        // payload merely because the copy has a greater inclusion height.
         let newer_ts_lo_block = vmanifest("2026-06-11T00:00:00Z", "o1", "cidNEWERTS");
         let mut older_ts_hi_block = vmanifest("2026-06-10T00:00:00Z", "o1", "cidHIBLOCK");
         older_ts_hi_block
@@ -1951,7 +1953,7 @@ mod tests {
             ],
             &tree(&["o1", "o2"]),
         );
-        assert_eq!(merged.get("o1").map(String::as_str), Some("cidHIBLOCK"));
+        assert_eq!(merged.get("o1").map(String::as_str), Some("cidNEWERTS"));
         assert_eq!(merged.get("o2").map(String::as_str), Some("cid2"));
         let reverse = merge_authenticated(
             vec![
@@ -1960,19 +1962,19 @@ mod tests {
             ],
             &tree(&["o1", "o2"]),
         );
-        assert_eq!(reverse.get("o1").map(String::as_str), Some("cidHIBLOCK"));
+        assert_eq!(reverse.get("o1").map(String::as_str), Some("cidNEWERTS"));
     }
 
     #[test]
     fn merge_pending_anchor_beats_any_mined_anchor() {
-        // A pending (not yet mined) anchor ranks newest, order-independently,
-        // even against a far higher mined block.
+        // At the same signed timestamp, a pending (not yet mined) anchor ranks
+        // newest, order-independently, even against a far higher mined block.
         let mined = vmanifest("2026-06-11T00:00:00Z", "o1", "cidMINED");
-        let pending = vmanifest("2026-06-10T00:00:00Z", "o1", "cidPENDING");
+        let pending = vmanifest("2026-06-11T00:00:00Z", "o1", "cidPENDING");
         let a = merge_authenticated(vec![(mined, Some(99)), (pending, None)], &tree(&["o1"]));
         assert_eq!(a.get("o1").map(String::as_str), Some("cidPENDING"));
         let mined2 = vmanifest("2026-06-11T00:00:00Z", "o1", "cidMINED");
-        let pending2 = vmanifest("2026-06-10T00:00:00Z", "o1", "cidPENDING");
+        let pending2 = vmanifest("2026-06-11T00:00:00Z", "o1", "cidPENDING");
         let b = merge_authenticated(vec![(pending2, None), (mined2, Some(99))], &tree(&["o1"]));
         assert_eq!(b.get("o1").map(String::as_str), Some("cidPENDING"));
     }
@@ -2350,6 +2352,106 @@ mod tests {
         );
     }
 
+    /// A replayed stale manifest is still correctly signed, so signature
+    /// verification alone cannot order it away. Its older signed timestamp must
+    /// lose to the newer payload even when the replay carries a far greater
+    /// inclusion height.
+    #[tokio::test]
+    async fn replayed_stale_signed_manifest_cannot_displace_newer_payload() {
+        use twigpine_core::encrypt::seal_blob;
+
+        let (_td, dest) = clone_with_missing_secrets(&[
+            (
+                "public/a.txt",
+                b"pub
+",
+            ),
+            (
+                "secret/b.txt",
+                b"SECRET
+",
+            ),
+        ]);
+        let oid = oid_of(&dest, "secret/b.txt");
+
+        let actors = b3_actors();
+        let envelope = seal_blob(
+            b"SECRET
+",
+            &[actors.reader.verifying_key()],
+        )
+        .unwrap();
+        let new_cid = test_cid(14);
+        let stale_cid = test_cid(15);
+        let tx_new = valid_txid("txnewsign");
+        let tx_stale = valid_txid("txstaletx");
+
+        let mut server = mockito::Server::new_async().await;
+        let _gql = server
+            .mock("POST", "/graphql")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(gql_page(&[
+                (tx_stale.as_str(), Some(9999)),
+                (tx_new.as_str(), Some(10)),
+            ]))
+            .create_async()
+            .await;
+        let stale_body = signed_manifest_json(
+            &actors.signer,
+            &actors.owner,
+            "myrepo",
+            "2026-06-10T00:00:00Z",
+            &[(oid.as_str(), stale_cid.as_str())],
+        );
+        let _tx_stale = server
+            .mock("GET", format!("/raw/{tx_stale}").as_str())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(stale_body)
+            .create_async()
+            .await;
+        let new_body = signed_manifest_json(
+            &actors.signer,
+            &actors.owner,
+            "myrepo",
+            "2026-06-11T00:00:00Z",
+            &[(oid.as_str(), new_cid.as_str())],
+        );
+        let _tx_new = server
+            .mock("GET", format!("/raw/{tx_new}").as_str())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(new_body)
+            .create_async()
+            .await;
+        let stale_fetch = server
+            .mock("GET", format!("/ipfs/{stale_cid}").as_str())
+            .expect(0)
+            .create_async()
+            .await;
+        let _blob = server
+            .mock("GET", format!("/ipfs/{new_cid}").as_str())
+            .with_status(200)
+            .with_body(envelope)
+            .create_async()
+            .await;
+
+        let paths = recover_from_arweave(
+            &server.url(),
+            &server.url(),
+            &actors.owner,
+            "myrepo",
+            &dest,
+            &actors.reader,
+            &actors.signer.did().to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paths, vec!["secret/b.txt".to_string()]);
+        stale_fetch.assert_async().await;
+    }
+
     /// A correctly signed manifest for a DIFFERENT repo must be rejected before
     /// merge even when the gateway's tags were right: tags are hints, the
     /// signed payload is the authority.
@@ -2555,7 +2657,7 @@ mod tests {
         let tx_p2 = valid_txid("txpagetwo");
 
         let mut server = mockito::Server::new_async().await;
-        // Page 1 (cursor null): hasNextPage=true, endCursor C1, an empty-manifest
+        // Page 1 (cursor null): hasNextPage=true, edge cursor C1, an empty-manifest
         // anchor that does NOT carry the withheld blob.
         let _gql_p1 = server
             .mock("POST", "/graphql")
@@ -2565,7 +2667,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true,"endCursor":"C1"}},"edges":[{{"node":{{"id":"{tx_p1}","block":{{"height":10}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true}},"edges":[{{"cursor":"C1","node":{{"id":"{tx_p1}","block":{{"height":10}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;
@@ -2578,7 +2680,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":false,"endCursor":"C2"}},"edges":[{{"node":{{"id":"{tx_p2}","block":{{"height":20}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":false}},"edges":[{{"cursor":"C2","node":{{"id":"{tx_p2}","block":{{"height":20}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;
@@ -2670,7 +2772,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true,"endCursor":"C1"}},"edges":[{{"node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true}},"edges":[{{"cursor":"C1","node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;
@@ -2721,7 +2823,7 @@ mod tests {
     }
 
     /// A gateway that reports `hasNextPage=true` but never advances the cursor
-    /// (returns the same `endCursor` every page) must not loop forever: the
+    /// (returns the same edge cursor every page) must not loop forever: the
     /// degenerate-cursor guard terminates the loop and recovery returns based on
     /// what was seen. The test completing at all proves no hang.
     #[tokio::test]
@@ -2739,7 +2841,7 @@ mod tests {
         let cid = test_cid(9);
         let txid = valid_txid("txstuck");
 
-        // Every GraphQL POST returns hasNextPage=true with the SAME endCursor.
+        // Every GraphQL POST returns hasNextPage=true with the SAME edge cursor.
         // The guard fires on the second page (cursor repeats prev_cursor) and
         // breaks, so discovery makes exactly two POSTs: page 1 (cursor null) records
         // STUCK, page 2 (cursor STUCK) sees the repeat and stops. We assert that
@@ -2760,7 +2862,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true,"endCursor":"STUCK"}},"edges":[{{"node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true}},"edges":[{{"cursor":"STUCK","node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;
@@ -2821,7 +2923,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true,"endCursor":"C1"}},"edges":[{{"node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true}},"edges":[{{"cursor":"C1","node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;
@@ -2833,7 +2935,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":false,"endCursor":"C2"}},"edges":[{{"node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":false}},"edges":[{{"cursor":"C2","node":{{"id":"{txid}","block":{{"height":20}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;
@@ -3179,7 +3281,7 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(format!(
-                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true,"endCursor":"C1"}},"edges":[{{"node":{{"id":"{txid}","block":{{"height":1}}}}}}]}}}}}}"#
+                r#"{{"data":{{"transactions":{{"pageInfo":{{"hasNextPage":true}},"edges":[{{"cursor":"C1","node":{{"id":"{txid}","block":{{"height":1}}}}}}]}}}}}}"#
             ))
             .create_async()
             .await;

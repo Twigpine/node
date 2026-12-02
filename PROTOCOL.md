@@ -216,12 +216,21 @@ Authentication happens before merge. Entries naming object ids absent from the
 cloned tree are discarded before merge retention, local object checks, or
 gateway fetches. Surviving entries for the same object rank by:
 
-1. block-height rank: a pending anchor is newest, otherwise larger height wins;
-2. the signed timestamp compared as an RFC 3339 instant;
+1. the signed timestamp compared as an RFC 3339 instant;
+2. block-height rank as the equal-timestamp tie-break: a pending anchor is
+   newest, otherwise larger height wins;
 3. the lexicographically larger CID as the final deterministic tie-break.
 
-Height is gateway-reported availability metadata only. It is never evidence of
-authenticity.
+The signed timestamp must outrank inclusion height because anyone can republish
+exact old public manifest bytes into a new transaction. Height is gateway-
+reported availability metadata only. It is never evidence of authenticity.
+
+Discovery tags remain permissionless hints. A publisher can spam matching tag
+queries and crowd honest transactions out of the fixed page, transaction, or
+time budgets. The caps bound that abuse and require an incomplete-recovery
+warning; they do not prove discovery completeness. Closing that censorship hole
+requires owner-bound upload ownership or another issuer-bound discovery
+mechanism.
 
 Public-gateway envelope bodies are capped at 32 MiB of object bytes plus 64
 KiB of envelope allowance. A body exactly at the cap is valid; a larger body,
