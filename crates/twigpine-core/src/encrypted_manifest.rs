@@ -99,7 +99,9 @@ pub fn validate_did_key_anchor(did: &str) -> Result<Did> {
     let key = parsed.to_verifying_key()?;
     let canonical = Did::from_verifying_key(&key);
     if canonical.as_str() != did {
-        return Err(Error::InvalidDid("non-canonical did:key spelling".to_string()));
+        return Err(Error::InvalidDid(
+            "non-canonical did:key spelling".to_string(),
+        ));
     }
     Ok(parsed)
 }
@@ -222,13 +224,8 @@ pub fn build_signed_manifest_shards(
         let mut end = start;
         let mut encoded = Vec::new();
         while end < blobs.len() && end - start < WRITER_SHARD_MAX_ENTRIES {
-            let candidate = build_signed_manifest(
-                repo,
-                owner_did,
-                timestamp,
-                &blobs[start..=end],
-                keypair,
-            )?;
+            let candidate =
+                build_signed_manifest(repo, owner_did, timestamp, &blobs[start..=end], keypair)?;
             if candidate.len() > WRITER_MANIFEST_TARGET_BYTES {
                 break;
             }
@@ -236,7 +233,9 @@ pub fn build_signed_manifest_shards(
             encoded = candidate;
         }
         if end == start {
-            return Err(invalid("one blob entry exceeds the writer shard byte target"));
+            return Err(invalid(
+                "one blob entry exceeds the writer shard byte target",
+            ));
         }
         shards.push(encoded);
         start = end;
@@ -274,8 +273,8 @@ pub fn verify_signed_manifest(
     if envelope.schema != SCHEMA_V2 {
         return Err(invalid("unsupported outer schema"));
     }
-    let payload: ManifestPayload = serde_json::from_str(&envelope.payload)
-        .map_err(|_| invalid("inner payload JSON shape"))?;
+    let payload: ManifestPayload =
+        serde_json::from_str(&envelope.payload).map_err(|_| invalid("inner payload JSON shape"))?;
     if payload.schema != SCHEMA_V2 {
         return Err(invalid("unsupported inner schema"));
     }
@@ -341,8 +340,8 @@ mod tests {
     fn fixture(kp: &Keypair) -> (Vec<u8>, String, String) {
         let owner = kp.did().to_string();
         let repo = canonical_repo_slug(&owner, "repo");
-        let body = build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(1), kp)
-            .unwrap();
+        let body =
+            build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(1), kp).unwrap();
         (body, repo, kp.did().to_string())
     }
 
@@ -384,18 +383,38 @@ mod tests {
             &kp,
         )
         .unwrap();
-        assert!(verify_signed_manifest(&body, &kp.did().to_string(), &canonical_repo_slug(&owner, "repo")).is_err());
+        assert!(verify_signed_manifest(
+            &body,
+            &kp.did().to_string(),
+            &canonical_repo_slug(&owner, "repo")
+        )
+        .is_err());
     }
 
     #[test]
     fn canonical_owner_and_repo_slug_matrix() {
         assert_eq!(canonical_owner_key("did:key:z6Mkabc"), "z6Mkabc");
         assert_eq!(canonical_owner_key("z6Mkabc"), "z6Mkabc");
-        assert_eq!(canonical_owner_key("did:web:example.com:alice"), "did:web:example.com:alice");
-        assert_eq!(canonical_owner_key("did:gitlawb:z6Mkfoo"), "did:gitlawb:z6Mkfoo");
-        assert_eq!(canonical_owner_key("did:key:did:gitlawb:z6Mkfoo"), "did:key:did:gitlawb:z6Mkfoo");
-        assert_eq!(canonical_repo_slug("did:key:z6Mkabc", "repo"), "z6Mkabc/repo");
-        assert_eq!(canonical_repo_slug("did:web:example.com:alice", "repo"), "did:web:example.com:alice/repo");
+        assert_eq!(
+            canonical_owner_key("did:web:example.com:alice"),
+            "did:web:example.com:alice"
+        );
+        assert_eq!(
+            canonical_owner_key("did:gitlawb:z6Mkfoo"),
+            "did:gitlawb:z6Mkfoo"
+        );
+        assert_eq!(
+            canonical_owner_key("did:key:did:gitlawb:z6Mkfoo"),
+            "did:key:did:gitlawb:z6Mkfoo"
+        );
+        assert_eq!(
+            canonical_repo_slug("did:key:z6Mkabc", "repo"),
+            "z6Mkabc/repo"
+        );
+        assert_eq!(
+            canonical_repo_slug("did:web:example.com:alice", "repo"),
+            "did:web:example.com:alice/repo"
+        );
     }
 
     #[test]
@@ -403,7 +422,14 @@ mod tests {
         let kp = keypair();
         let owner = kp.did().to_string();
         let wrong_repo = format!("someone-else/repo");
-        assert!(build_signed_manifest(&wrong_repo, &owner, "2026-01-01T00:00:00Z", &entries(1), &kp).is_err());
+        assert!(build_signed_manifest(
+            &wrong_repo,
+            &owner,
+            "2026-01-01T00:00:00Z",
+            &entries(1),
+            &kp
+        )
+        .is_err());
     }
 
     #[test]
@@ -413,16 +439,36 @@ mod tests {
         let repo = canonical_repo_slug(&owner, "repo");
         for (timestamp, blobs) in [
             ("not-a-time", entries(1)),
-            ("2026-01-01T00:00:00Z", vec![EncryptedBlobRef { oid: "abc".into(), cid: cid_for(1) }]),
-            ("2026-01-01T00:00:00Z", vec![EncryptedBlobRef { oid: oid(1), cid: "not-a-cid".into() }]),
+            (
+                "2026-01-01T00:00:00Z",
+                vec![EncryptedBlobRef {
+                    oid: "abc".into(),
+                    cid: cid_for(1),
+                }],
+            ),
+            (
+                "2026-01-01T00:00:00Z",
+                vec![EncryptedBlobRef {
+                    oid: oid(1),
+                    cid: "not-a-cid".into(),
+                }],
+            ),
         ] {
             assert!(build_signed_manifest(&repo, &owner, timestamp, &blobs, &kp).is_err());
         }
         let duplicate = vec![
-            EncryptedBlobRef { oid: oid(1), cid: cid_for(1) },
-            EncryptedBlobRef { oid: oid(1), cid: cid_for(2) },
+            EncryptedBlobRef {
+                oid: oid(1),
+                cid: cid_for(1),
+            },
+            EncryptedBlobRef {
+                oid: oid(1),
+                cid: cid_for(2),
+            },
         ];
-        assert!(build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &duplicate, &kp).is_err());
+        assert!(
+            build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &duplicate, &kp).is_err()
+        );
     }
 
     #[test]
@@ -446,7 +492,12 @@ mod tests {
     fn oid_shape_matrix() {
         assert!(is_hex_oid(&"a".repeat(40)));
         assert!(is_hex_oid(&"a".repeat(64)));
-        for bad in ["", "abc", &"z".repeat(40), "../".repeat(14).trim_end_matches('/')] {
+        for bad in [
+            "",
+            "abc",
+            &"z".repeat(40),
+            "../".repeat(14).trim_end_matches('/'),
+        ] {
             assert!(!is_hex_oid(bad), "{bad:?}");
         }
     }
@@ -467,9 +518,37 @@ mod tests {
         let kp = keypair();
         let owner = kp.did().to_string();
         let repo = canonical_repo_slug(&owner, "repo");
-        assert!(build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &[EncryptedBlobRef { oid: oid(1), cid: cid_for(1) }], &kp).is_ok());
-        for bad in ["", "../x", "QmYwAPJzv5CZsnAzt8auVZRn7YHf7zq8Sa3s7kk6N6E5B1", "not-a-cid"] {
-            assert!(build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &[EncryptedBlobRef { oid: oid(1), cid: bad.into() }], &kp).is_err(), "{bad}");
+        assert!(build_signed_manifest(
+            &repo,
+            &owner,
+            "2026-01-01T00:00:00Z",
+            &[EncryptedBlobRef {
+                oid: oid(1),
+                cid: cid_for(1)
+            }],
+            &kp
+        )
+        .is_ok());
+        for bad in [
+            "",
+            "../x",
+            "QmYwAPJzv5CZsnAzt8auVZRn7YHf7zq8Sa3s7kk6N6E5B1",
+            "not-a-cid",
+        ] {
+            assert!(
+                build_signed_manifest(
+                    &repo,
+                    &owner,
+                    "2026-01-01T00:00:00Z",
+                    &[EncryptedBlobRef {
+                        oid: oid(1),
+                        cid: bad.into()
+                    }],
+                    &kp
+                )
+                .is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -478,10 +557,14 @@ mod tests {
         let kp = keypair();
         let owner = kp.did().to_string();
         let repo = canonical_repo_slug(&owner, "repo");
-        let one = build_signed_manifest_shards(&repo, &owner, "2026-01-01T00:00:00Z", &entries(256), &kp).unwrap();
+        let one =
+            build_signed_manifest_shards(&repo, &owner, "2026-01-01T00:00:00Z", &entries(256), &kp)
+                .unwrap();
         assert_eq!(one.len(), 1);
         assert!(one[0].len() <= WRITER_MANIFEST_TARGET_BYTES);
-        let two = build_signed_manifest_shards(&repo, &owner, "2026-01-01T00:00:00Z", &entries(257), &kp).unwrap();
+        let two =
+            build_signed_manifest_shards(&repo, &owner, "2026-01-01T00:00:00Z", &entries(257), &kp)
+                .unwrap();
         assert_eq!(two.len(), 2);
         let mut seen = HashSet::new();
         for shard in two {
@@ -500,9 +583,29 @@ mod tests {
         let kp = keypair();
         let owner = kp.did().to_string();
         let repo = canonical_repo_slug(&owner, "repo");
-        let ok = build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(VERIFIER_MANIFEST_MAX_ENTRIES), &kp).unwrap();
-        assert_eq!(verify_signed_manifest(&ok, &kp.did().to_string(), &repo).unwrap().blobs.len(), VERIFIER_MANIFEST_MAX_ENTRIES);
-        assert!(build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(VERIFIER_MANIFEST_MAX_ENTRIES + 1), &kp).is_err());
+        let ok = build_signed_manifest(
+            &repo,
+            &owner,
+            "2026-01-01T00:00:00Z",
+            &entries(VERIFIER_MANIFEST_MAX_ENTRIES),
+            &kp,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_signed_manifest(&ok, &kp.did().to_string(), &repo)
+                .unwrap()
+                .blobs
+                .len(),
+            VERIFIER_MANIFEST_MAX_ENTRIES
+        );
+        assert!(build_signed_manifest(
+            &repo,
+            &owner,
+            "2026-01-01T00:00:00Z",
+            &entries(VERIFIER_MANIFEST_MAX_ENTRIES + 1),
+            &kp
+        )
+        .is_err());
     }
 
     #[test]
@@ -510,9 +613,14 @@ mod tests {
         let kp = Keypair::from_seed(&[7u8; 32]).unwrap();
         let owner = kp.did().to_string();
         let repo = canonical_repo_slug(&owner, "repo");
-        let first = build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(1), &kp).unwrap();
-        let second = build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(1), &kp).unwrap();
-        assert_eq!(first, second, "Ed25519 signing and exact payload bytes must be deterministic");
+        let first =
+            build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(1), &kp).unwrap();
+        let second =
+            build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &entries(1), &kp).unwrap();
+        assert_eq!(
+            first, second,
+            "Ed25519 signing and exact payload bytes must be deterministic"
+        );
         verify_signed_manifest(&first, &kp.did().to_string(), &repo).unwrap();
     }
 

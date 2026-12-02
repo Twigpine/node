@@ -710,13 +710,15 @@ async fn run_pass(
     config: &Config,
     http_client: &reqwest::Client,
     node_seed: &[u8; 32],
-    node_did: &twigpine_core::did::Did,
+    _node_did: &twigpine_core::did::Did,
     pin_sem: &Arc<tokio::sync::Semaphore>,
     rederive_budget: Duration,
     cursor: &mut Option<String>,
     shutdown_rx: &mut watch::Receiver<bool>,
     repo_store: Option<RepoStore>,
 ) -> anyhow::Result<(usize, usize, usize)> {
+    let manifest_keypair = twigpine_core::identity::Keypair::from_seed(node_seed)?;
+
     // Keyset pagination over repos ordered by immutable id so the cursor is
     // robust against insertions, deletions, or updated_at shifts.  The LIMIT
     // is pushed into the SQL query so the hourly pass does not allocate,
@@ -1860,12 +1862,9 @@ async fn run_pass(
                     let owner_short = crate::db::normalize_owner_key(&fresh_repo2.owner_did);
                     let slug = format!("{}/{}", owner_short, fresh_repo2.name);
                     let ts = chrono::Utc::now().to_rfc3339();
-                    let node_did_str = node_did.to_string();
-
                     let manifest = crate::arweave::EncryptedManifest {
                         repo: &slug,
                         owner_did: &fresh_repo2.owner_did,
-                        node_did: &node_did_str,
                         timestamp: &ts,
                         blobs: &sealed,
                     };
@@ -1873,6 +1872,7 @@ async fn run_pass(
                         http_client,
                         &config.irys_url,
                         &manifest,
+                        &manifest_keypair,
                     )
                     .await
                     {
