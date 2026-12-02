@@ -143,6 +143,9 @@ fn validate_common(
         if !seen.insert(blob.oid.to_ascii_lowercase()) {
             return Err(invalid("duplicate blob oid"));
         }
+        if blob.cid.len() > 256 {
+            return Err(invalid("blob cid exceeds the 256-character bound"));
+        }
         let parsed = blob
             .cid
             .parse::<cid::CidGeneric<64>>()

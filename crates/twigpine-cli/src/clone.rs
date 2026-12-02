@@ -606,7 +606,7 @@ async fn post_graphql_json(
 ) -> Option<serde_json::Value> {
     let resp = client
         .post(url)
-        .timeout(timeout)
+        .timeout(timeout.min(std::time::Duration::from_secs(30)))
         .json(body)
         .send()
         .await
@@ -1021,6 +1021,18 @@ async fn recover_from_arweave_inner(
                 break;
             }
         };
+        if value
+            .get("data")
+            .and_then(|d| d.get("transactions"))
+            .is_none()
+        {
+            if !refs.is_empty() {
+                emit_warning(
+                    "warning: Arweave manifest discovery was interrupted by a gateway error; some authorized files may not be recovered",
+                );
+            }
+            break;
+        }
         let page = parse_tx_page(&value);
         let full = page.refs.len() >= ARWEAVE_PAGE_SIZE;
         let mut cap_hit = false;
@@ -1054,7 +1066,12 @@ async fn recover_from_arweave_inner(
                 Some(c) if Some(&c) != after.as_ref() => {
                     after = Some(c);
                 }
-                _ => break,
+                _ => {
+                    emit_warning(
+                        "warning: Arweave gateway promised another page but did not advance the cursor; discovery may be incomplete and some authorized files may not be recovered",
+                    );
+                    break;
+                }
             },
             Some(false) => break,
             // No pageInfo: terminal. A *full* page without it may be a silently
@@ -1094,7 +1111,8 @@ async fn recover_from_arweave_inner(
     //    replay copies carry identical signed bytes, so dedupe them before
     //    verification; a re-anchored copy cannot multiply merge retention or
     //    repeated signature-verification work.
-    let mut seen_payloads: HashSet<[u8; 32]> = HashSet::new();
+    let mut verified_payloads: std::collections::HashMap<[u8; 32], Option<VerifiedManifest>> =
+        std::collections::HashMap::new();
     let mut merge = ManifestMerge::new(&oid_to_path);
     let mut verified_any = false;
     for r in refs {
@@ -1109,7 +1127,7 @@ async fn recover_from_arweave_inner(
         let remaining = limits.metadata_budget.saturating_sub(started.elapsed());
         let resp = match client
             .get(format!("{ag}/raw/{}", r.id))
-            .timeout(remaining)
+            .timeout(remaining.min(std::time::Duration::from_secs(30)))
             .send()
             .await
         {
@@ -1131,15 +1149,20 @@ async fn recover_from_arweave_inner(
             }
         };
         let payload_hash: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-        if !seen_payloads.insert(payload_hash) {
+        if let Some(cached) = verified_payloads.get(&payload_hash) {
+            if let Some(verified) = cached {
+                merge.push(verified.clone(), r.height);
+            }
             continue;
         }
         match verify_signed_manifest(&bytes, expected_node_did, slug) {
             Ok(verified) => {
                 verified_any = true;
+                verified_payloads.insert(payload_hash, Some(verified.clone()));
                 merge.push(verified, r.height);
             }
             Err(e) => {
+                verified_payloads.insert(payload_hash, None);
                 warnings.warn_skip_manifest(&r.id, &format!("not a trusted signed manifest: {e}"));
             }
         }
@@ -3213,12 +3236,11 @@ mod tests {
     #[test]
     fn node_env_is_threaded_and_overrides_inherited_values() {
         let node = "https://node.example.test";
-        // An inherited conflicting value must lose to the effective node.
-        std::env::set_var("GITLAWB_NODE", "http://conflicting-legacy");
+        // A conflicting child value must lose to the effective node.
         let mut cmd = Command::new("env");
+        cmd.env("GITLAWB_NODE", "http://conflicting-legacy");
         apply_node_env(&mut cmd, Some(node));
         let out = cmd.output().unwrap();
-        std::env::remove_var("GITLAWB_NODE");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout.contains(&format!("TWIGPINE_NODE={node}")),
@@ -3232,10 +3254,11 @@ mod tests {
 
         // None leaves the environment untouched for direct local git operations.
         let mut bare = Command::new("env");
+        bare.env("TWIGPINE_NODE", "http://caller-selected");
         apply_node_env(&mut bare, None);
         let out = bare.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!stdout.contains("TWIGPINE_NODE="));
+        assert!(stdout.contains("TWIGPINE_NODE=http://caller-selected"));
     }
 
     /// Detailed B3 warnings are capped: at most 20 detail lines reach the
