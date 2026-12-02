@@ -780,7 +780,7 @@ pub(crate) fn parse_tx_page(v: &serde_json::Value) -> TxPage {
                 .iter()
                 .take(ARWEAVE_PAGE_SIZE)
                 .filter_map(|edge| edge.get("cursor").and_then(|c| c.as_str()))
-                .last()
+                .next_back()
                 .map(String::from)
         });
     let page_info = txns.and_then(|t| t.get("pageInfo"));
