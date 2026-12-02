@@ -199,6 +199,33 @@ a cleartext hop to a remote node exposes the pack contents and the `Signature`
 header. A remote `http://` node is refused, and `TWIGPINE_ALLOW_INSECURE_HTTP=1`
 overrides that for a trusted private network.
 
+### Encrypted-blob recovery trust pins
+
+`twigpine clone` can recover authorized withheld blobs from signed Arweave
+manifests when the node cannot supply their encrypted envelopes. The manifest
+signer is pinned as a node DID. By default the clone uses the DID reported by
+the node selected with `--node` or `TWIGPINE_NODE`, and passes that same node
+to the git transport as both `TWIGPINE_NODE` and `GITLAWB_NODE`. This implicit
+anchor is part of the clone trust boundary, not independent proof against a
+malicious selected node.
+
+Use `--expect-node <did>` when the signer must be pinned explicitly, especially
+when cloning through a replica while recovering manifests signed by the origin
+node:
+
+```bash
+twigpine clone gitlawb://<owner-did>/my-repo \
+  --node https://replica.example \
+  --expect-node did:key:z6Mk...
+```
+
+The value must be the origin node's canonical Ed25519 `did:key`. One way to
+read it is the `did` field of that node's root metadata. A pin mismatch does
+not fall back to artifact-supplied identity. Unsigned legacy manifests are
+ignored as unauthenticated. Public-gateway fallback uses path-style IPFS
+gateway URLs; the default is `https://ipfs.io`, and subdomain-only gateways
+such as `dweb.link` are incompatible with the same-origin redirect policy.
+
 ### Full lifecycle against an iCaptcha-enforcing node
 
 Public nodes (e.g. `node.twigpine.com`) require two things on writes:
