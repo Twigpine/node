@@ -145,26 +145,34 @@ pub async fn list_issues(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-
-    let raw_issues =
-        git_issues::list_issues(&disk_path).map_err(|e| AppError::Git(e.to_string()))?;
-
-    let mut issues: Vec<serde_json::Value> = Vec::new();
-    for raw in raw_issues {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            issues.push(v);
-        }
-    }
+    let issues: Vec<serde_json::Value> = super::repos::run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "issues",
+        |git_bin, path, deadline| {
+            let raw_issues = git_issues::list_issues(git_bin, path, deadline).map_err(|err| {
+                if err.is::<crate::git::smart_http::GitServiceTimeout>() {
+                    AppError::Timeout("git service timed out".into())
+                } else {
+                    AppError::Git(err.to_string())
+                }
+            })?;
+            Ok(raw_issues
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str(&raw).ok())
+                .collect())
+        },
+    )
+    .await?;
 
     Ok(Json(serde_json::json!({ "issues": issues })))
 }
@@ -1701,7 +1709,12 @@ mod lock_pool_shed_tests {
             "a failed archive upload must refuse the write"
         );
 
-        let issues = git_issues::list_issues(&disk.path().join("repo.git")).expect("list issues");
+        let issues = git_issues::list_issues(
+            "git",
+            &disk.path().join("repo.git"),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("list issues");
         assert!(
             issues.is_empty(),
             "the local issue ref must be rolled back after a refused publish, got {issues:?}"
@@ -1752,7 +1765,12 @@ mod lock_pool_shed_tests {
             res.is_err(),
             "a stamped-and-expired hold deadline must refuse the create"
         );
-        let issues = git_issues::list_issues(&live).expect("list issues");
+        let issues = git_issues::list_issues(
+            "git",
+            &live,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("list issues");
         assert!(
             issues.is_empty(),
             "no issue ref may be left on disk after the refused create, got {issues:?}"
@@ -1813,7 +1831,12 @@ mod lock_pool_shed_tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "the refusal is the retryable 503 the refresh path uses"
         );
-        let issues = git_issues::list_issues(&live).expect("list issues");
+        let issues = git_issues::list_issues(
+            "git",
+            &live,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("list issues");
         assert!(
             issues.is_empty(),
             "no issue ref may be written once the hold deadline expired, got {issues:?}"
@@ -2434,7 +2457,12 @@ exec git "$@"
             "no stray refs/gitlawb/issues/{{prefix}} may be minted beside the \
              canonical ref: the prefix must still resolve to the full id"
         );
-        let issues = git_issues::list_issues(&live).expect("list issues");
+        let issues = git_issues::list_issues(
+            "git",
+            &live,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("list issues");
         assert_eq!(
             issues.len(),
             1,
@@ -2687,12 +2715,96 @@ mod corrupt_store_tests {
             State(state),
             Path((owner.to_string(), "corrupt-list".to_string())),
             None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect_err("a corrupt store must error, not under-report");
         assert_eq!(
             err.into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_issues_skips_malformed_json_and_preserves_ref_order(pool: PgPool) {
+        let owner = "did:key:zISSUELISTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "list"))
+            .await
+            .unwrap();
+        let (path, id) = bare_repo_with_issue(dir.path(), owner, "list");
+        git_issues::create_issue(&path, "bbbb", "invalid json").unwrap();
+        git_issues::create_issue(&path, "cccc", r#"{"title":"second"}"#).unwrap();
+
+        let Json(body) = list_issues(
+            State(state),
+            Path((owner.to_string(), "list".to_string())),
+            None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"issues": [
+                {"id": id, "title": "t", "status": "open"},
+                {"title": "second"},
+            ]})
+        );
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn list_issues_timed_out_batch_is_504_not_empty(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let owner = "did:key:zISSUELISTBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let dir = TempDir::new().unwrap();
+        let mut state = state_with_repos_dir(&pool, dir.path()).await;
+        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 1;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "slow"))
+            .await
+            .unwrap();
+        let (path, _) = bare_repo_with_issue(dir.path(), owner, "slow");
+        let shim = dir.path().join("git-shim");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = cat-file ]; then echo $$ > batch.pid; exec sleep 30; fi\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        state.git_bin = shim.to_str().unwrap().to_string();
+
+        let err = list_issues(
+            State(state),
+            Path((owner.to_string(), "slow".to_string())),
+            None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect_err("a timed out batch must not return an empty issue list");
+        assert_eq!(err.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
+        let pid: libc::pid_t = std::fs::read_to_string(path.join("batch.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "git child must be reaped"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
         );
     }
 
