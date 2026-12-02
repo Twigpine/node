@@ -1697,19 +1697,18 @@ impl P2pHandle {
             return DidLookup::AtCapacity;
         };
         let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(P2pCommand::GetDid {
-                did: did.clone(),
-                reply: tx,
-                permit,
-            })
-            .await
-            .is_err()
-        {
-            return DidLookup::NotFound;
+        let deadline = tokio::time::Instant::now() + wait;
+        let cmd = P2pCommand::GetDid {
+            did: did.clone(),
+            reply: tx,
+            permit,
+        };
+        match self.tx.send_timeout(cmd, wait).await {
+            Ok(()) => {}
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => return DidLookup::AtCapacity,
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => return DidLookup::NotFound,
         }
-        match tokio::time::timeout(wait, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(DidOutcome::Found(record))) => DidLookup::Found(record),
             Ok(Ok(DidOutcome::NotFound)) => {
                 self.did_negative.insert(&did, Instant::now());
@@ -1727,6 +1726,14 @@ impl P2pHandle {
             did_permits: Arc::new(Semaphore::new(cap)),
             did_negative: Arc::new(DidNegativeCache::default()),
         }
+    }
+}
+
+fn not_found_outcome(num_failures: u32) -> DidOutcome {
+    if num_failures == 0 {
+        DidOutcome::NotFound
+    } else {
+        DidOutcome::Failed
     }
 }
 
@@ -4448,7 +4455,7 @@ pub async fn start(
                         }
                         // ── Kademlia results ──────────────────────────
                         SwarmEvent::Behaviour(TwigpineBehaviourEvent::Kademlia(
-                            kad::Event::OutboundQueryProgressed { id, result, step, .. }
+                            kad::Event::OutboundQueryProgressed { id, result, stats, step, .. }
                         )) => {
                             let terminal = step.last;
                             match result {
@@ -4477,7 +4484,9 @@ pub async fn start(
                                 kad::QueryResult::GetRecord(Err(e)) => {
                                     debug!(err = ?e, "kademlia get_record failed");
                                     let outcome = match e {
-                                        kad::GetRecordError::NotFound { .. } => DidOutcome::NotFound,
+                                        kad::GetRecordError::NotFound { .. } => {
+                                            not_found_outcome(stats.num_failures())
+                                        }
                                         kad::GetRecordError::Timeout { .. } => DidOutcome::Failed,
                                     };
                                     pending_get_did.complete(&id, outcome);
@@ -12037,6 +12046,77 @@ mod tests {
         drop(fifth);
     }
 
+    #[test]
+    fn not_found_outcome_depends_on_failed_requests() {
+        assert!(matches!(not_found_outcome(0), DidOutcome::NotFound));
+        assert!(matches!(not_found_outcome(1), DidOutcome::Failed));
+    }
+
+    #[tokio::test]
+    async fn get_did_send_timeout_returns_capacity_and_frees_the_permit() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (fill_tx, _fill_rx) = oneshot::channel();
+        tx.try_send(P2pCommand::GetStatus { reply: fill_tx })
+            .expect("the single channel slot must accept the filler command");
+        let handle = P2pHandle::for_testing(1, tx);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.get_did_with_timeout("did:key:zSendTimeout".into(), Duration::from_millis(200)),
+        )
+        .await
+        .expect("the command send must be bounded by the lookup deadline");
+        assert!(matches!(result, DidLookup::AtCapacity));
+        assert_eq!(handle.did_permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_did_parked_senders_are_bounded_by_permits() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (fill_tx, _fill_rx) = oneshot::channel();
+        tx.try_send(P2pCommand::GetStatus { reply: fill_tx })
+            .expect("the single channel slot must accept the filler command");
+        let handle = P2pHandle::for_testing(2, tx);
+
+        let first_handle = handle.clone();
+        let first = tokio::spawn(async move {
+            first_handle
+                .get_did_with_timeout("did:key:zParkedFirst".into(), Duration::from_secs(1))
+                .await
+        });
+        let second_handle = handle.clone();
+        let second = tokio::spawn(async move {
+            second_handle
+                .get_did_with_timeout("did:key:zParkedSecond".into(), Duration::from_secs(1))
+                .await
+        });
+        for _ in 0..50 {
+            if handle.did_permits.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            handle.did_permits.available_permits(),
+            0,
+            "both callers must be parked holding permits"
+        );
+
+        let started = Instant::now();
+        assert!(matches!(
+            handle
+                .get_did_with_timeout("did:key:zParkedThird".into(), Duration::from_secs(1))
+                .await,
+            DidLookup::AtCapacity
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "the third caller must be refused without parking behind the channel"
+        );
+        first.abort();
+        second.abort();
+    }
+
     #[tokio::test]
     async fn get_did_serves_a_repeat_miss_from_the_negative_cache() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -12139,9 +12219,12 @@ mod tests {
         }
     }
 
-    async fn did_test_swarm(pool: &PgPool, bootstrap: Vec<Multiaddr>) -> P2pHandle {
-        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        start(
+    async fn did_test_swarm(
+        pool: &PgPool,
+        bootstrap: Vec<Multiaddr>,
+    ) -> (P2pHandle, tokio::sync::watch::Sender<bool>) {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = start(
             identity::Keypair::generate_ed25519(),
             0,
             bootstrap,
@@ -12152,7 +12235,8 @@ mod tests {
             true,
         )
         .await
-        .expect("the test swarm must start")
+        .expect("the test swarm must start");
+        (handle, shutdown_tx)
     }
 
     async fn pending_did_count(handle: &P2pHandle) -> usize {
@@ -12164,8 +12248,48 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn live_swarm_dead_peer_miss_is_not_negative_cached(pool: PgPool) {
+        let (handle, _shutdown) = did_test_swarm(&pool, vec![]).await;
+        let dead_peer = PeerId::random();
+        let port = {
+            let socket =
+                std::net::UdpSocket::bind("127.0.0.1:0").expect("bind dead-peer probe port");
+            socket.local_addr().expect("dead-peer probe port").port()
+        };
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1")
+            .parse()
+            .expect("dead peer addr");
+        handle.add_peer(dead_peer, addr).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let did = "did:key:zDeadPeerMiss".to_string();
+        let result = handle
+            .get_did_with_timeout(did.clone(), Duration::from_secs(15))
+            .await;
+        assert!(matches!(result, DidLookup::NotFound));
+        assert!(
+            !handle.did_negative.is_negative(&did, Instant::now()),
+            "a miss backed by failed requests must not enter the negative cache"
+        );
+    }
+
+    #[sqlx::test]
+    async fn live_swarm_empty_table_miss_is_negative_cached(pool: PgPool) {
+        let (handle, _shutdown) = did_test_swarm(&pool, vec![]).await;
+        let did = "did:key:zEmptyTableMiss".to_string();
+        let result = handle
+            .get_did_with_timeout(did.clone(), Duration::from_secs(3))
+            .await;
+        assert!(matches!(result, DidLookup::NotFound));
+        assert!(
+            handle.did_negative.is_negative(&did, Instant::now()),
+            "a failure-free miss must stay cacheable"
+        );
+    }
+
+    #[sqlx::test]
     async fn live_swarm_releases_the_permit_and_clears_pending_after_a_miss(pool: PgPool) {
-        let handle = did_test_swarm(&pool, vec![]).await;
+        let (handle, _shutdown) = did_test_swarm(&pool, vec![]).await;
         let result = handle
             .get_did_with_timeout("did:key:zLiveMiss".into(), Duration::from_secs(3))
             .await;
@@ -12187,7 +12311,7 @@ mod tests {
 
     #[sqlx::test]
     async fn live_swarm_cancels_an_abandoned_lookup_and_frees_the_permit(pool: PgPool) {
-        let handle = did_test_swarm(&pool, vec![]).await;
+        let (handle, _shutdown) = did_test_swarm(&pool, vec![]).await;
         let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("bind the silent UDP blackhole");
@@ -12231,7 +12355,7 @@ mod tests {
 
     #[sqlx::test]
     async fn live_swarm_found_record_keeps_the_permit_until_the_terminal_event(pool: PgPool) {
-        let storing = did_test_swarm(&pool, vec![]).await;
+        let (storing, _storing_shutdown) = did_test_swarm(&pool, vec![]).await;
         let mut storing_addr = None;
         for _ in 0..100 {
             if let Some(status) = storing.status().await {
@@ -12246,7 +12370,7 @@ mod tests {
             .expect("the storing swarm must listen")
             .parse()
             .unwrap();
-        let resolving = did_test_swarm(&pool, vec![storing_addr]).await;
+        let (resolving, _resolving_shutdown) = did_test_swarm(&pool, vec![storing_addr]).await;
 
         let mut connected = false;
         for _ in 0..100 {
