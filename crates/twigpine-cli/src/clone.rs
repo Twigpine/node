@@ -993,17 +993,24 @@ async fn recover_from_arweave_inner(
         };
         let page = parse_tx_page(&value);
         let full = page.refs.len() >= ARWEAVE_PAGE_SIZE;
+        let mut cap_hit = false;
         for r in page.refs {
             // A malformed tx id is gateway spam and never reaches a request URL.
-            if !is_valid_txid(&r.id) {
+            if !is_valid_txid(&r.id) || seen.contains(&r.id) {
                 continue;
             }
-            if seen.insert(r.id.clone()) {
-                refs.push(r);
+            if refs.len() >= limits.max_tx_ids {
+                cap_hit = true;
+                break;
             }
+            seen.insert(r.id.clone());
+            refs.push(r);
         }
-        // Cap checked at the page boundary so a partial page is never half-merged.
-        if refs.len() >= limits.max_tx_ids {
+        // The transaction ceiling is exact: never carry a partial overflow page
+        // into the fetch stage. Reaching the ceiling exactly is complete when
+        // the gateway says no page follows; an additional unique candidate or a
+        // promised next page means recovery is knowingly incomplete.
+        if cap_hit || (refs.len() >= limits.max_tx_ids && page.has_next == Some(true)) {
             emit_warning(&format!(
                 "warning: Arweave manifest discovery hit the {}-transaction cap; some authorized files may not be recovered",
                 limits.max_tx_ids
@@ -3254,6 +3261,90 @@ mod tests {
         assert!(
             warnings().contains("time budget"),
             "the incomplete recovery must be warned, got: {:?}",
+            warnings()
+        );
+    }
+
+    /// The transaction ceiling is exact even when one page would overflow it:
+    /// only the first `max_tx_ids` unique valid ids may enter the fetch stage.
+    #[tokio::test]
+    async fn discovery_transaction_cap_is_exact_across_a_page_boundary() {
+        use twigpine_core::identity::Keypair;
+
+        reset_warnings();
+        let (_td, dest) = clone_with_missing_secrets(&[
+            (
+                "public/a.txt",
+                b"pub
+",
+            ),
+            (
+                "secret/b.txt",
+                b"SECRET
+",
+            ),
+        ]);
+        let reader = Keypair::generate();
+        let actors = b3_actors();
+        let tx1 = valid_txid("txcapone");
+        let tx2 = valid_txid("txcaptwo");
+        let tx3 = valid_txid("txcapthree");
+
+        let mut server = mockito::Server::new_async().await;
+        let _gql = server
+            .mock("POST", "/graphql")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(gql_page(&[
+                (tx1.as_str(), Some(1)),
+                (tx2.as_str(), Some(2)),
+                (tx3.as_str(), Some(3)),
+            ]))
+            .create_async()
+            .await;
+        let first = server
+            .mock("GET", format!("/raw/{tx1}").as_str())
+            .with_status(200)
+            .with_body("not a manifest")
+            .expect(1)
+            .create_async()
+            .await;
+        let second = server
+            .mock("GET", format!("/raw/{tx2}").as_str())
+            .with_status(200)
+            .with_body("not a manifest")
+            .expect(1)
+            .create_async()
+            .await;
+        let third = server
+            .mock("GET", format!("/raw/{tx3}").as_str())
+            .expect(0)
+            .create_async()
+            .await;
+
+        let limits = DiscoveryLimits {
+            max_pages: 8,
+            max_tx_ids: 2,
+            metadata_budget: std::time::Duration::from_secs(60),
+        };
+        let paths = recover_from_arweave_inner(
+            &server.url(),
+            &server.url(),
+            &canonical_repo_slug(&actors.owner, "myrepo"),
+            &dest,
+            &reader,
+            &actors.signer.did().to_string(),
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(paths.is_empty());
+        first.assert_async().await;
+        second.assert_async().await;
+        third.assert_async().await;
+        assert!(
+            warnings().contains("2-transaction cap"),
+            "the exact transaction cap must warn, got: {:?}",
             warnings()
         );
     }
