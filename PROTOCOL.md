@@ -184,7 +184,9 @@ A client requests Arweave transaction bodies from `/raw/<transaction-id>`, not
 from the manifest-resolving `/<transaction-id>` endpoint. Transaction ids are
 exactly 43 base64url characters before they may appear in a request URL. The
 CLI discovery query asks for `sort: HEIGHT_DESC` and reads at most 8 pages or
-512 transaction ids. Each GraphQL page response is capped at 256 KiB.
+exactly at most 512 transaction ids. Pagination uses the cursor on the final
+edge; Arweave `pageInfo` supplies `hasNextPage`, not `endCursor`. Each GraphQL
+page response is capped at 256 KiB.
 Discovery plus manifest fetch and verification has a 120 second wall-clock
 budget. Hitting a count or time budget means recovery is incomplete and must
 produce a warning.
