@@ -1859,8 +1859,10 @@ async fn run_pass(
                     // the pin boundary (`fresh_repo2`), not the batch snapshot:
                     // a renamed/ownership-changed repo must not anchor encrypted
                     // recovery copies under a stale owner (R1-P2).
-                    let owner_short = crate::db::normalize_owner_key(&fresh_repo2.owner_did);
-                    let slug = format!("{}/{}", owner_short, fresh_repo2.name);
+                    let slug = twigpine_core::encrypted_manifest::canonical_repo_slug(
+                        &fresh_repo2.owner_did,
+                        &fresh_repo2.name,
+                    );
                     let ts = chrono::Utc::now().to_rfc3339();
                     let manifest = crate::arweave::EncryptedManifest {
                         repo: &slug,
@@ -2795,7 +2797,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Exactly one POST may land: the encrypted seal envelope. Any
+        // Exactly one IPFS POST may land: the encrypted seal envelope. Any
         // cleartext public upload would be a second hit and fail the mock.
         let mut server = mockito::Server::new_async().await;
         let m = server
@@ -2806,12 +2808,45 @@ mod tests {
             .create_async()
             .await;
 
+        let kp = twigpine_core::identity::Keypair::generate();
+        let expected_node_did = kp.did().to_string();
+        let expected_repo = format!(
+            "{}/{}",
+            crate::db::normalize_owner_key(&owner_did),
+            rec.name
+        );
+        let expected_oid = blob.clone();
+        let mut irys_server = mockito::Server::new_async().await;
+        let irys_mock = irys_server
+            .mock("POST", "/upload")
+            .expect(1)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |req| {
+                let body: &[u8] = req.body().map(|b| b.as_slice()).unwrap_or(&[]);
+                let verified = twigpine_core::encrypted_manifest::verify_signed_manifest(
+                    body,
+                    &expected_node_did,
+                    &expected_repo,
+                )
+                .expect("reconciliation manifest must verify against the node key");
+                assert!(
+                    verified.blobs.iter().any(|b| b.oid == expected_oid),
+                    "manifest must index the resealed blob"
+                );
+                br#"{"id":"RECONCILEMANIFESTTX","timestamp":1710000000000,"version":"1.0.0"}"#
+                    .to_vec()
+            })
+            .create_async()
+            .await;
+
         let config = <crate::config::Config as clap::Parser>::parse_from([
             "twigpine-node-test",
             "--ipfs-api",
             &server.url(),
+            "--irys-url",
+            &irys_server.url(),
         ]);
-        let kp = twigpine_core::identity::Keypair::generate();
         let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
@@ -2852,6 +2887,7 @@ mod tests {
             "encrypted recovery must run despite the empty public list"
         );
         m.assert_async().await;
+        irys_mock.assert_async().await;
     }
 
     /// #218 review (empty-path recovery without path rules): a blob, tree, or

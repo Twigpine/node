@@ -2188,8 +2188,10 @@ async fn pin_and_encrypt_objects(
             // push to Arweave, so the oid->cid index survives total node loss.
             // Best-effort; never fails the push.
             if !delta.is_empty() && !ctx.irys_url.is_empty() {
-                let owner_short = crate::db::normalize_owner_key(&ctx.owner_did);
-                let repo_slug = format!("{owner_short}/{}", ctx.repo_name);
+                let repo_slug = twigpine_core::encrypted_manifest::canonical_repo_slug(
+                    &ctx.owner_did,
+                    &ctx.repo_name,
+                );
                 let ts = chrono::Utc::now().to_rfc3339();
                 let manifest = crate::arweave::EncryptedManifest {
                     repo: &repo_slug,

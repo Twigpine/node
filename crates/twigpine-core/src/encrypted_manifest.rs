@@ -92,9 +92,18 @@ pub fn repo_digest(canonical_repo: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_repo.as_bytes()))
 }
 
+/// Irys/Arweave tag-value sanitation used by writers and by legacy discovery
+/// probes that must reproduce the writer's exact tag spelling.
+pub fn sanitize_tag_value(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+        .take(128)
+        .collect()
+}
+
 /// Validate a did:key trust anchor strictly enough for signature verification:
 /// it must resolve to a non-weak Ed25519 key and spell canonically.
-pub fn validate_did_key_anchor(did: &str) -> Result<Did> {
+pub fn validate_did_key_anchor(did: &str) -> Result<ed25519_dalek::VerifyingKey> {
     let parsed = Did::from_str(did)?;
     let key = parsed.to_verifying_key()?;
     let canonical = Did::from_verifying_key(&key);
@@ -103,7 +112,7 @@ pub fn validate_did_key_anchor(did: &str) -> Result<Did> {
             "non-canonical did:key spelling".to_string(),
         ));
     }
-    Ok(parsed)
+    Ok(key)
 }
 
 fn validate_common(
@@ -166,7 +175,7 @@ fn validate_and_encode_envelope(payload: ManifestPayload, keypair: &Keypair) -> 
     )?;
     let payload_bytes = serialize_payload(&payload)?;
     let input = signing_input(payload_bytes.as_bytes());
-    let signature = URL_SAFE_NO_PAD.encode(keypair.sign(&input).to_bytes());
+    let signature = keypair.sign_b64(&input);
     let envelope = ManifestEnvelope {
         schema: SCHEMA_V2.to_string(),
         payload: payload_bytes,
@@ -274,20 +283,9 @@ pub fn verify_signed_manifest(
     if bytes.len() > VERIFIER_MANIFEST_CAP_BYTES {
         return Err(invalid("outer body exceeds verifier cap"));
     }
-    validate_did_key_anchor(expected_node_did).map_err(|e| invalid(e.to_string()))?;
-    let expected_key = Did::from_str(expected_node_did)
-        .and_then(|d| d.to_verifying_key())
-        .map_err(|e| invalid(e.to_string()))?;
+    let expected_key =
+        validate_did_key_anchor(expected_node_did).map_err(|e| invalid(e.to_string()))?;
 
-    #[derive(Deserialize)]
-    struct SchemaProbe {
-        schema: String,
-    }
-    if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(bytes) {
-        if probe.schema != SCHEMA_V2 {
-            return Err(invalid("unsupported outer schema"));
-        }
-    }
     let envelope: ManifestEnvelope =
         serde_json::from_slice(bytes).map_err(|_| invalid("outer JSON shape"))?;
     if envelope.schema != SCHEMA_V2 {

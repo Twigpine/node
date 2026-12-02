@@ -381,10 +381,7 @@ fn build_tags_header(anchor: &RefAnchor) -> String {
 
 /// Strip characters that are invalid in Irys/Arweave tag values.
 fn sanitize_tag(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
-        .take(128)
-        .collect()
+    twigpine_core::encrypted_manifest::sanitize_tag_value(s)
 }
 
 #[cfg(test)]
@@ -497,7 +494,9 @@ mod tests {
         Vec<(String, String)>,
     ) {
         let kp = twigpine_core::identity::Keypair::generate();
-        let owner = kp.did().to_string();
+        let owner = twigpine_core::identity::Keypair::generate()
+            .did()
+            .to_string();
         let repo = twigpine_core::encrypted_manifest::canonical_repo_slug(&owner, "r");
         let blobs = (0..count)
             .map(|i| {
@@ -552,16 +551,17 @@ mod tests {
         let expected_repo = repo.clone();
         let expected_oid = blobs[0].0.clone();
         let expected_cid = blobs[0].1.clone();
+        let expected_tags = format!(
+            "App-Name:gitlawb,Schema:gitlawb/encrypted-manifest/v2,Repo-Digest:{},Repo:{},Owner-DID:{},Node-DID:{}",
+            twigpine_core::encrypted_manifest::repo_digest(&repo),
+            repo,
+            owner,
+            kp.did()
+        );
         let mut server = mockito::Server::new_async().await;
         let _mock = server
             .mock("POST", "/upload")
-            .match_header(
-                "x-irys-tags",
-                mockito::Matcher::Regex(
-                    "App-Name:gitlawb,Schema:gitlawb/encrypted-manifest/v2,Repo-Digest:"
-                        .to_string(),
-                ),
-            )
+            .match_header("x-irys-tags", expected_tags.as_str())
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body_from_request(move |req| {
