@@ -217,7 +217,11 @@ mod tests {
         assert!(!admitted, "an abandoned command must not be admitted");
         assert!(!started, "no Kad query may start for an abandoned command");
         assert_eq!(pending.len(), 0);
-        assert_eq!(semaphore.available_permits(), 1, "the permit must come back at dequeue");
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "the permit must come back at dequeue"
+        );
     }
 
     #[test]
@@ -227,7 +231,11 @@ mod tests {
         let admitted = pending.admit_live(tx, permit, || 7);
         assert!(admitted);
         assert_eq!(pending.len(), 1);
-        assert_eq!(semaphore.available_permits(), 0, "a live lookup keeps its permit");
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "a live lookup keeps its permit"
+        );
     }
 
     #[test]
