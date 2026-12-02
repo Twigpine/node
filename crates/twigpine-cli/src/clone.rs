@@ -1156,8 +1156,9 @@ async fn recover_from_arweave_inner(
             continue;
         }
         match verify_signed_manifest(&bytes, expected_node_did, slug) {
-            Ok(verified) => {
+            Ok(mut verified) => {
                 verified_any = true;
+                verified.blobs.retain(|b| oid_to_path.contains_key(&b.oid));
                 verified_payloads.insert(payload_hash, Some(verified.clone()));
                 merge.push(verified, r.height);
             }
