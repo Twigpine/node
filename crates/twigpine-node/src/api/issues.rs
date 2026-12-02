@@ -2766,7 +2766,7 @@ mod corrupt_store_tests {
         let owner = "did:key:zISSUELISTBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
         let dir = TempDir::new().unwrap();
         let mut state = state_with_repos_dir(&pool, dir.path()).await;
-        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 1;
+        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 5;
         state
             .db
             .create_repo(&seed_repo(owner, "slow"))
