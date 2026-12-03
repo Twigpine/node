@@ -47,6 +47,13 @@ pub struct RecordedOrphanMigration {
 /// Maximum visible repositories per page, plus one internal look-ahead row.
 pub(crate) const MAX_VISIBLE_REPO_PAGE_SIZE: usize = 200;
 
+/// Postgres regex matching exactly the visibility-rule globs that cover the
+/// repository root, i.e. the globs for which `visibility::glob_prefix` returns
+/// `"/"`: a run of slashes followed by zero or more `**` pairs (the empty string
+/// included). Every SQL query that applies the root visibility decision uses this
+/// one constant; a differential test pins it to the Rust matcher.
+pub(crate) const ROOT_GLOB_SQL_REGEX: &str = "^/*([*][*])*$";
+
 /// Maximum repository name length in bytes. `repo_cursor` embeds the name in
 /// a base64(JSON) cursor that `parse_repo_cursor` rejects over 4096 bytes, so
 /// every write path must bound the name: a cursor the server emits must
@@ -4190,6 +4197,32 @@ impl Db {
         Ok(rows.into_iter().map(row_to_repo).collect())
     }
 
+    /// Number of logical repos an anonymous caller may list, computed in one
+    /// aggregate so no repo or rule row leaves the database. For a caller with no
+    /// identity the root decision reduces to: the deduped survivor is public and
+    /// none of its rules covers `/` (a root rule denies anonymous readers whatever
+    /// its reader list). Survivor selection and quarantine exclusion come from the
+    /// shared dedup CTE, so this agrees with `listable_at_root` over
+    /// `list_all_repos_deduped`.
+    pub async fn count_anonymously_listable_repos(&self) -> Result<i64> {
+        let sql = format!(
+            "{}
+             SELECT COUNT(*) AS cnt FROM deduped d
+             WHERE d.is_public
+               AND NOT EXISTS (
+                   SELECT 1 FROM visibility_rules v
+                   WHERE v.repo_id = d.id AND v.path_glob ~ $2
+               )",
+            Self::dedup_cte()
+        );
+        let row = sqlx::query(&sql)
+            .bind(None::<&str>)
+            .bind(ROOT_GLOB_SQL_REGEX)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>("cnt"))
+    }
+
     /// Resolve only the requested repository ids through the same canonical
     /// survivor and quarantine rules as `list_all_repos_deduped`.
     pub async fn list_repos_deduped_by_ids(&self, repo_ids: &[String]) -> Result<Vec<RepoRecord>> {
@@ -4269,7 +4302,7 @@ impl Db {
              FROM deduped d
              LEFT JOIN LATERAL (
                  SELECT reader_dids FROM visibility_rules v
-                 WHERE v.repo_id = d.id AND v.path_glob ~ '^/*([*][*])*$'
+                 WHERE v.repo_id = d.id AND v.path_glob ~ '{root}'
                  ORDER BY v.path_glob DESC LIMIT 1
              ) root_rule ON TRUE
              WHERE (
@@ -4289,6 +4322,7 @@ impl Db {
              LIMIT $6",
             Self::dedup_cte(),
             key = OWNER_KEY_CASE_SQL,
+            root = ROOT_GLOB_SQL_REGEX,
         );
         let rows = sqlx::query(&sql)
             .bind(None::<&str>)
@@ -22827,5 +22861,176 @@ mod policy_fence_tests {
         );
         // A different request's rows never leak into this request's instant.
         assert_eq!(db.request_push_landed_at("req-other").await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod anon_listable_count_tests {
+    use super::{Db, RepoRecord, VisibilityMode, VisibilityRule, ROOT_GLOB_SQL_REGEX};
+    use chrono::Utc;
+    use sqlx::PgPool;
+
+    const OWNER: &str = "did:key:z6MkAnonCountOwnerAAAAAAAAAAAAAAAAAAAAAA";
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    fn repo(id: &str, owner_did: &str, name: &str, is_public: bool) -> RepoRecord {
+        RepoRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public,
+            default_branch: "main".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            disk_path: format!("/srv/{id}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    fn rule(glob: &str) -> VisibilityRule {
+        VisibilityRule {
+            id: "r".to_string(),
+            repo_id: "x".to_string(),
+            path_glob: glob.to_string(),
+            mode: VisibilityMode::B,
+            reader_dids: Vec::new(),
+            created_by: OWNER.to_string(),
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Every string of length 0..=5 over the characters the root decision cares
+    /// about. The SQL predicate must agree with the Rust matcher on each one.
+    fn glob_corpus() -> Vec<String> {
+        let alphabet = ['/', '*', 'a', ' '];
+        let mut out = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for prefix in &layer {
+                for c in alphabet {
+                    next.push(format!("{prefix}{c}"));
+                }
+            }
+            out.extend(next.iter().cloned());
+            layer = next;
+        }
+        out
+    }
+
+    #[sqlx::test]
+    async fn root_glob_sql_regex_matches_rust_matcher(pool: PgPool) {
+        let db = db(pool).await;
+        let corpus = glob_corpus();
+        assert_eq!(corpus.len(), 1365);
+        let rows: Vec<(String, bool)> =
+            sqlx::query_as("SELECT g, g ~ $1 FROM unnest($2::text[]) AS g")
+                .bind(ROOT_GLOB_SQL_REGEX)
+                .bind(&corpus)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), corpus.len());
+        for (glob, sql_matches_root) in rows {
+            let rust_hides =
+                !crate::visibility::listable_at_root(&[rule(&glob)], true, OWNER, None);
+            assert_eq!(
+                sql_matches_root, rust_hides,
+                "SQL root predicate and listable_at_root disagree on glob {glob:?}"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn anon_count_root_rule_with_readers_hides(pool: PgPool) {
+        let db = db(pool).await;
+        let r = repo("uuid-root-readers", OWNER, "hidden", true);
+        db.create_repo(&r).await.unwrap();
+        db.set_visibility_rule(
+            &r.id,
+            "/",
+            VisibilityMode::A,
+            &["did:key:z6MkSomeReaderBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string()],
+            OWNER,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_non_root_rule_does_not_hide(pool: PgPool) {
+        let db = db(pool).await;
+        let r = repo("uuid-subpath", OWNER, "open", true);
+        db.create_repo(&r).await.unwrap();
+        let readers: Vec<String> = (0..500)
+            .map(|i| format!("did:key:z6MkReader{i:040}"))
+            .collect();
+        db.set_visibility_rule(&r.id, "/secret", VisibilityMode::A, &readers, OWNER)
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_excludes_quarantined(pool: PgPool) {
+        let db = db(pool).await;
+        let r = repo("uuid-quarantined", OWNER, "quarantined", true);
+        db.create_repo(&r).await.unwrap();
+        db.set_repo_quarantine(&r.id, true).await.unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_mirror_pair_uses_survivor_rules(pool: PgPool) {
+        let db = db(pool).await;
+        let short = "z6MkAnonCountMirrorCCCCCCCCCCCCCCCCCCCCCC";
+        let canonical = repo("uuid-canonical", &format!("did:key:{short}"), "pair", true);
+        db.create_repo(&canonical).await.unwrap();
+        db.upsert_mirror_repo(short, "pair", "/srv/mirror", None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.count_anonymously_listable_repos().await.unwrap(),
+            1,
+            "a mirror and canonical pair is one logical repo"
+        );
+
+        // A root rule on the non-surviving mirror row leaves the survivor listable,
+        // exactly as the per-row filter did.
+        db.set_visibility_rule(&format!("{short}/pair"), "/", VisibilityMode::B, &[], OWNER)
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
+
+        db.set_visibility_rule(&canonical.id, "/**", VisibilityMode::B, &[], OWNER)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.count_anonymously_listable_repos().await.unwrap(),
+            0,
+            "a root rule on the survivor hides the group"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_private_and_empty(pool: PgPool) {
+        let db = db(pool).await;
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+        db.create_repo(&repo("uuid-private", OWNER, "private", false))
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+        db.create_repo(&repo("uuid-public", OWNER, "public", true))
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
     }
 }
