@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -1210,6 +1211,16 @@ pub struct ProfileRecord {
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
+    /// Last anonymously listable repo count, shared by clones. See
+    /// `anonymously_listable_repo_count_cached`.
+    anon_listable_count: Arc<tokio::sync::Mutex<AnonListableCount>>,
+}
+
+#[derive(Default)]
+struct AnonListableCount {
+    cached: Option<(std::time::Instant, i64)>,
+    #[cfg(test)]
+    recounts: u64,
 }
 
 impl Db {
@@ -1226,7 +1237,10 @@ impl Db {
 
     #[cfg(any(test, feature = "test-harness"))]
     pub fn for_testing(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            anon_listable_count: Arc::default(),
+        }
     }
 
     /// Test-only: apply the full schema to a fresh pool. `#[sqlx::test]`
@@ -1259,7 +1273,10 @@ impl Db {
             .connect(database_url)
             .await
             .context("connecting to postgres")?;
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            anon_listable_count: Arc::default(),
+        };
         db.migrate().await?;
         Ok(db)
     }
@@ -4221,6 +4238,26 @@ impl Db {
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get::<i64, _>("cnt"))
+    }
+
+    /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
+    /// count. The lock is held across the query, so concurrent misses share one
+    /// count instead of each running it; an anonymous flood therefore costs at most
+    /// one aggregate per window. A failed count is returned and never cached.
+    pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let mut slot = self.anon_listable_count.lock().await;
+        if let Some((at, count)) = slot.cached {
+            if at.elapsed() < ttl {
+                return Ok(count);
+            }
+        }
+        #[cfg(test)]
+        {
+            slot.recounts += 1;
+        }
+        let count = self.count_anonymously_listable_repos().await?;
+        slot.cached = Some((std::time::Instant::now(), count));
+        Ok(count)
     }
 
     /// Resolve only the requested repository ids through the same canonical
@@ -22869,6 +22906,7 @@ mod anon_listable_count_tests {
     use super::{Db, RepoRecord, VisibilityMode, VisibilityRule, ROOT_GLOB_SQL_REGEX};
     use chrono::Utc;
     use sqlx::PgPool;
+    use std::time::Duration;
 
     const OWNER: &str = "did:key:z6MkAnonCountOwnerAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -23017,6 +23055,93 @@ mod anon_listable_count_tests {
             db.count_anonymously_listable_repos().await.unwrap(),
             0,
             "a root rule on the survivor hides the group"
+        );
+    }
+
+    const LONG: Duration = Duration::from_secs(3600);
+
+    #[sqlx::test]
+    async fn anon_count_cached_within_ttl(pool: PgPool) {
+        let db = db(pool).await;
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(LONG)
+                .await
+                .unwrap(),
+            1
+        );
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(LONG)
+                .await
+                .unwrap(),
+            1,
+            "a second request inside the window must be served without a recount"
+        );
+        assert_eq!(db.anon_listable_count.lock().await.recounts, 1);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_recomputes_after_ttl(pool: PgPool) {
+        let db = db(pool).await;
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(Duration::ZERO)
+                .await
+                .unwrap(),
+            1
+        );
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(Duration::ZERO)
+                .await
+                .unwrap(),
+            2,
+            "an expired value must be recounted"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_concurrent_misses_share_one_query(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        let calls: Vec<_> = (0..16)
+            .map(|_| {
+                let db = db.clone();
+                tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap().unwrap(), 1);
+        }
+        assert_eq!(
+            db.anon_listable_count.lock().await.recounts,
+            1,
+            "concurrent cold requests must share one count query"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_error_not_cached(pool: PgPool) {
+        let db = db(pool).await;
+        db.pool().close().await;
+        assert!(db
+            .anonymously_listable_repo_count_cached(LONG)
+            .await
+            .is_err());
+        assert!(
+            db.anon_listable_count.lock().await.cached.is_none(),
+            "a failed count must not be cached"
         );
     }
 
