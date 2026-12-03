@@ -674,21 +674,21 @@ mod tests {
         let owner = kp.did().to_string();
         let repo = canonical_repo_slug(&owner, "repo");
         let upper = vec![EncryptedBlobRef {
-            oid: oid(1).to_ascii_uppercase(),
+            oid: oid(0xab).to_ascii_uppercase(),
             cid: cid_for(1),
         }];
         let body =
             build_signed_manifest(&repo, &owner, "2026-01-01T00:00:00Z", &upper, &kp).unwrap();
         let verified = verify_signed_manifest(&body, &kp.did().to_string(), &repo).unwrap();
-        assert_eq!(verified.blobs[0].oid, oid(1));
+        assert_eq!(verified.blobs[0].oid, oid(0xab));
 
         let duplicate = vec![
             EncryptedBlobRef {
-                oid: oid(1).to_ascii_uppercase(),
+                oid: oid(0xab).to_ascii_uppercase(),
                 cid: cid_for(1),
             },
             EncryptedBlobRef {
-                oid: oid(1),
+                oid: oid(0xab),
                 cid: cid_for(2),
             },
         ];
