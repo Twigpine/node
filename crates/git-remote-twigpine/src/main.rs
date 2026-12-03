@@ -158,7 +158,12 @@ fn allow_insecure_http_enabled() -> bool {
 /// the pack it carries, to anyone on the path. `TWIGPINE_ALLOW_INSECURE_HTTP`
 /// exists for a private LAN where the operator has decided that is acceptable.
 fn check_transport_security(node_base: &str, allow_insecure: bool) -> Result<()> {
-    if allow_insecure || !is_insecure_remote(node_base) {
+    // Validate the configured URL before appending any repository path segments.
+    let node_url = reqwest::Url::parse(node_base).context("invalid TWIGPINE_NODE URL")?;
+    if !matches!(node_url.scheme(), "http" | "https") {
+        bail!("TWIGPINE_NODE must use http or https");
+    }
+    if allow_insecure || !is_insecure_remote(node_url.as_str()) {
         return Ok(());
     }
     bail!(
@@ -1423,6 +1428,18 @@ mod insecure_transport_tests {
             .expect("the local default must keep working with no opt-in");
         check_transport_security("https://node.gitlawb.com", false)
             .expect("TLS must need no opt-in");
+    }
+
+    #[test]
+    fn gate_requires_a_valid_node_url_even_with_plaintext_opt_in() {
+        for node_base in ["http://", "https://", "missing-scheme", "file:///tmp"] {
+            for allow_insecure in [false, true] {
+                assert!(
+                    check_transport_security(node_base, allow_insecure).is_err(),
+                    "{node_base:?} must be a valid URL before appending the repository path"
+                );
+            }
+        }
     }
 
     /// The opt-in is a value, not presence: only `1` / `true` (any case, trimmed)
