@@ -497,9 +497,11 @@ async fn recover_encrypted_blobs(
     let mut recovered = Vec::new();
     for entry in body.blobs {
         let oid = entry.oid.as_str();
-        // Skip if already present locally.
+        // Skip if already present locally. GIT_NO_LAZY_FETCH keeps the probe from
+        // asking the promisor for the blob we are about to recover.
         let mut catfile = Command::new("git");
         catfile.args(["-C", dest_str, "cat-file", "-e", oid]);
+        catfile.env("GIT_NO_LAZY_FETCH", "1");
         apply_node_env(&mut catfile, node_env);
         let present = catfile.status().map(|s| s.success()).unwrap_or(false);
         if present {
@@ -3540,6 +3542,14 @@ mod tests {
     /// encrypted-blob route can restore it. Returns the tempdir, the clone, and
     /// the withheld blob's oid.
     fn clone_missing_secret_blob() -> (TempDir, std::path::PathBuf, String) {
+        let (td, dest, oid, bare) = clone_with_withheld_secret_blob();
+        std::fs::remove_dir_all(&bare).unwrap();
+        (td, dest, oid)
+    }
+
+    /// The same partial clone with the promisor remote left in place, so a lazy
+    /// fetch of the withheld blob would succeed. Also returns the remote's path.
+    fn clone_with_withheld_secret_blob() -> (TempDir, std::path::PathBuf, String, String) {
         let (td, url) = bare_remote(&[("public/a.txt", b"pub\n"), ("secret/b.txt", b"SECRET\n")]);
         let dest = td.path().join("dest");
         let bare = url.strip_prefix("file://").unwrap().to_string();
@@ -3559,8 +3569,7 @@ mod tests {
             .output()
             .unwrap();
         let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        std::fs::remove_dir_all(&bare).unwrap();
-        (td, dest, oid)
+        (td, dest, oid, bare)
     }
 
     /// Mock the node's inventory listing the one withheld blob. The envelope
@@ -3714,5 +3723,35 @@ mod tests {
             .unwrap();
         assert!(paths.is_empty(), "a 404 envelope is not recoverable");
         missing.assert_async().await;
+    }
+
+    /// The presence probe must not lazy-fetch from the promisor: a probe that
+    /// does would report the withheld blob present and skip the envelope route.
+    #[tokio::test]
+    async fn recover_encrypted_blobs_presence_probe_does_not_lazy_fetch() {
+        use twigpine_core::encrypt::seal_blob;
+        use twigpine_core::identity::Keypair;
+
+        let (_td, dest, oid, _bare) = clone_with_withheld_secret_blob();
+        let reader = Keypair::generate();
+        let envelope = seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _inv = mock_inventory(&mut server, &oid).await;
+        let served = server
+            .mock(
+                "GET",
+                format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
+            )
+            .with_status(200)
+            .with_body(envelope)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+            .await
+            .unwrap();
+        served.assert_async().await;
+        assert_eq!(paths, vec!["secret/b.txt".to_string()]);
     }
 }
