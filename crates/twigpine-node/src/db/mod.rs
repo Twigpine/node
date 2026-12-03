@@ -4243,9 +4243,11 @@ impl Db {
     /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
     /// count. The lock is held across the query, so concurrent misses share one
     /// count instead of each running it; an anonymous flood therefore costs at most
-    /// one aggregate per window. A failed count is returned and never cached.
+    /// one aggregate per window. The refresh runs in its own task that owns the
+    /// lock, so a caller dropped mid-count (client reset) neither releases the lock
+    /// early nor discards the result. A failed count is returned and never cached.
     pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
-        let mut slot = self.anon_listable_count.lock().await;
+        let mut slot = self.anon_listable_count.clone().lock_owned().await;
         if let Some((at, count)) = slot.cached {
             if at.elapsed() < ttl {
                 return Ok(count);
@@ -4255,9 +4257,14 @@ impl Db {
         {
             slot.recounts += 1;
         }
-        let count = self.count_anonymously_listable_repos().await?;
-        slot.cached = Some((std::time::Instant::now(), count));
-        Ok(count)
+        let db = self.clone();
+        tokio::spawn(async move {
+            let count = db.count_anonymously_listable_repos().await?;
+            slot.cached = Some((std::time::Instant::now(), count));
+            Ok(count)
+        })
+        .await
+        .context("anonymous repo count task")?
     }
 
     /// Resolve only the requested repository ids through the same canonical
@@ -23149,6 +23156,44 @@ mod anon_listable_count_tests {
             db.anon_listable_count.lock().await.recounts,
             1,
             "concurrent cold requests must share one count query"
+        );
+    }
+
+    /// A caller dropped mid-count (client reset) must not release the
+    /// single-flight lock with nothing cached, or a request-then-reset loop runs
+    /// one count per request.
+    #[sqlx::test]
+    async fn anon_count_cancelled_caller_still_fills_cache(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        // Block the count query on a table lock so the cold call is mid-query.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cold = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
+        };
+        while db.anon_listable_count.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        cold.abort();
+        let _ = cold.await;
+        blocker.commit().await.unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(LONG)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.anon_listable_count.lock().await.recounts,
+            1,
+            "a cancelled caller must not cause a second count"
         );
     }
 
