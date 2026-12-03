@@ -391,6 +391,10 @@ pub struct AppState {
     /// client IP via `push_limiter_trust`; layered on the HF route group
     /// via `rate_limit_by_ip`.
     pub hf_read_rate_limiter: RateLimiter,
+    /// Per-client-IP rate limiter for the anonymous DID resolution route.
+    /// Keyed on the resolved client IP via `push_limiter_trust` and swept with
+    /// every other limiter.
+    pub resolve_rate_limiter: RateLimiter,
     /// Bounds concurrent encrypted-blob serves node-wide. Each serve buffers an
     /// envelope of up to `MAX_SERVED_ENVELOPE_BYTES`, and the permit lives in the
     /// response body, so resident envelope memory from this route stays under
@@ -488,6 +492,7 @@ impl AppState {
         self.task_read_rate_limiter.cleanup().await;
         self.federated_rate_limiter.cleanup().await;
         self.hf_read_rate_limiter.cleanup().await;
+        self.resolve_rate_limiter.cleanup().await;
         self.encrypted_blob_rate_limiter.cleanup().await;
     }
 

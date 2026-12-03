@@ -1,7 +1,7 @@
 //! Pull request API handlers.
 
 use axum::extract::{Extension, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -150,6 +150,8 @@ pub async fn get_pr_diff(
     State(state): State<AppState>,
     Path((owner, name, number)): Path<(String, String, i64)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, rules) =
@@ -161,37 +163,64 @@ pub async fn get_pr_diff(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("PR #{number} not found")))?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
+    let owner_did = record.owner_did.clone();
+    let is_public = record.is_public;
+    let caller = auth.map(|e| e.0 .0);
+    let (diff, source_branch, target_branch) = super::repos::run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "pr_diff",
+        move |git_bin, path, deadline| {
+            let map_git_error = |e: anyhow::Error| {
+                if e.is::<crate::git::smart_http::GitServiceTimeout>() {
+                    AppError::Timeout("git service timed out".into())
+                } else {
+                    AppError::Git(e.to_string())
+                }
+            };
 
-    // Withhold the entire diff if it touches a path the caller cannot read, so a
-    // PR diff cannot leak private-subtree content of an otherwise-public repo.
-    let touched = store::branch_diff_names(&disk_path, &pr.target_branch, &pr.source_branch)
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    for p in &touched {
-        let gate = format!("/{}", p.trim_start_matches('/'));
-        if crate::visibility::visibility_check(
-            &rules,
-            record.is_public,
-            &record.owner_did,
-            caller,
-            &gate,
-        ) == crate::visibility::Decision::Deny
-        {
-            return Err(AppError::NotFound(format!("PR #{number} not found")));
-        }
-    }
+            // Withhold the entire diff if it touches a path the caller cannot read.
+            let touched = store::branch_diff_names(
+                git_bin,
+                path,
+                &pr.target_branch,
+                &pr.source_branch,
+                deadline,
+            )
+            .map_err(map_git_error)?;
+            for p in &touched {
+                let gate = format!("/{}", p.trim_start_matches('/'));
+                if crate::visibility::visibility_check(
+                    &rules,
+                    is_public,
+                    &owner_did,
+                    caller.as_deref(),
+                    &gate,
+                ) == crate::visibility::Decision::Deny
+                {
+                    return Err(AppError::NotFound(format!("PR #{number} not found")));
+                }
+            }
 
-    let diff = store::branch_diff(&disk_path, &pr.target_branch, &pr.source_branch)
-        .map_err(|e| AppError::Git(e.to_string()))?;
+            let diff = store::branch_diff(
+                git_bin,
+                path,
+                &pr.target_branch,
+                &pr.source_branch,
+                deadline,
+            )
+            .map_err(map_git_error)?;
+            Ok((diff, pr.source_branch, pr.target_branch))
+        },
+    )
+    .await?;
 
     Ok(Json(serde_json::json!({
         "diff": diff,
-        "source_branch": pr.source_branch,
-        "target_branch": pr.target_branch,
+        "source_branch": source_branch,
+        "target_branch": target_branch,
     })))
 }
 

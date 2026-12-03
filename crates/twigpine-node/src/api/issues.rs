@@ -2766,7 +2766,7 @@ mod corrupt_store_tests {
         let owner = "did:key:zISSUELISTBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
         let dir = TempDir::new().unwrap();
         let mut state = state_with_repos_dir(&pool, dir.path()).await;
-        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 1;
+        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 5;
         state
             .db
             .create_repo(&seed_repo(owner, "slow"))
@@ -2797,6 +2797,13 @@ mod corrupt_store_tests {
             .trim()
             .parse()
             .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("git child must be reaped after the response");
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
             -1,

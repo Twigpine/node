@@ -675,6 +675,11 @@ pub async fn run() -> Result<()> {
             std::time::Duration::from_secs(3600),
             200_000,
         ),
+        resolve_rate_limiter: rate_limit::RateLimiter::new_bounded(
+            crate::p2p::did_lookups::RESOLVE_RATE_LIMIT_PER_HOUR,
+            std::time::Duration::from_secs(3600),
+            200_000,
+        ),
         git_bin: "git".to_string(),
         block_store,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -1832,6 +1837,7 @@ mod rate_limiter_sweep_tests {
         state.ipfs_work_rate_limiter = RateLimiter::new(10, window);
         state.task_read_rate_limiter = RateLimiter::new(10, window);
         state.hf_read_rate_limiter = RateLimiter::new(10, window);
+        state.resolve_rate_limiter = RateLimiter::new(10, window);
 
         let limiters = |s: &crate::state::AppState| {
             [
@@ -1847,6 +1853,7 @@ mod rate_limiter_sweep_tests {
                 s.ipfs_work_rate_limiter.clone(),
                 s.task_read_rate_limiter.clone(),
                 s.hf_read_rate_limiter.clone(),
+                s.resolve_rate_limiter.clone(),
             ]
         };
         for l in limiters(&state) {
