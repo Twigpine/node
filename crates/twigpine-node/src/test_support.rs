@@ -7212,6 +7212,131 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn list_repos_pages_tied_timestamps_in_id_order(pool: PgPool) {
+        let state = test_state(pool).await;
+        let tied_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for (id, name) in [
+            ("a", "zulu"),
+            ("b", "yankee"),
+            ("c", "xray"),
+            ("d", "whiskey"),
+        ] {
+            let mut repo = seed_repo("did:key:zListingTieOwner", name);
+            repo.id = id.to_string();
+            repo.updated_at = tied_at;
+            state.db.create_repo(&repo).await.unwrap();
+        }
+
+        let app = list_repos_router(state);
+        let mut ids = Vec::new();
+        for offset in [0, 2, 4] {
+            let response = app
+                .clone()
+                .oneshot(anon_get(&format!("/api/v1/repos?limit=2&offset={offset}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["X-Total-Count"], "4");
+            ids.extend(
+                json_body(response)
+                    .await
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|repo| repo["id"].as_str().unwrap().to_string()),
+            );
+        }
+        assert_eq!(ids, ["a", "b", "c", "d"], "tied repos across all pages");
+    }
+
+    #[sqlx::test]
+    async fn list_repos_pages_distinct_timestamps_by_visibility(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = "did:key:zListingOrderOwner";
+        let reader = "did:key:zListingOrderReader";
+        for (i, name) in ["public-old", "private", "shared", "public-new"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut repo = seed_repo(owner, name);
+            repo.is_public = name.starts_with("public");
+            repo.updated_at =
+                chrono::DateTime::from_timestamp(1_700_000_000 + i as i64, 0).unwrap();
+            state.db.create_repo(&repo).await.unwrap();
+            for star in 0..i {
+                state
+                    .db
+                    .star_repo(&repo.id, &format!("did:key:zListingStar{star}"))
+                    .await
+                    .unwrap();
+            }
+            if name == "shared" {
+                state
+                    .db
+                    .set_visibility_rule(
+                        &repo.id,
+                        "/",
+                        crate::db::VisibilityMode::A,
+                        &[reader.to_string()],
+                        owner,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let app = list_repos_router(state);
+        for (caller, expected) in [
+            (None, vec![("public-new", 3), ("public-old", 0)]),
+            (
+                Some(owner),
+                vec![
+                    ("public-new", 3),
+                    ("shared", 2),
+                    ("private", 1),
+                    ("public-old", 0),
+                ],
+            ),
+            (
+                Some(reader),
+                vec![("public-new", 3), ("shared", 2), ("public-old", 0)],
+            ),
+        ] {
+            let mut rows = Vec::new();
+            for offset in (0..expected.len()).step_by(2) {
+                let uri = format!("/api/v1/repos?owner={owner}&limit=2&offset={offset}");
+                let request = match caller {
+                    Some(did) => signed_request_as(did, Method::GET, &uri, Body::empty()),
+                    None => anon_get(&uri),
+                };
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()["X-Total-Count"],
+                    expected.len().to_string()
+                );
+                rows.extend(
+                    json_body(response)
+                        .await
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .cloned(),
+                );
+            }
+            let actual: Vec<_> = rows
+                .iter()
+                .map(|repo| {
+                    (
+                        repo["name"].as_str().unwrap(),
+                        repo["star_count"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "caller: {caller:?}");
+        }
+    }
+
+    #[sqlx::test]
     async fn list_repos_hides_private_repo_and_count_from_anonymous(pool: PgPool) {
         let owner = "did:key:zLISTOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let state = test_state(pool).await;
