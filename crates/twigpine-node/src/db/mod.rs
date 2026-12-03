@@ -8892,6 +8892,23 @@ impl Db {
             .collect())
     }
 
+    pub async fn get_peer_by_did(&self, did: &str) -> Result<Option<PeerRecord>> {
+        let row = sqlx::query(
+            "SELECT did, http_url, last_seen, last_ping_ok, announced_at
+             FROM peers WHERE did = $1",
+        )
+        .bind(did)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| PeerRecord {
+            did: r.get("did"),
+            http_url: r.get("http_url"),
+            last_seen: r.get("last_seen"),
+            last_ping_ok: r.get::<bool, _>("last_ping_ok"),
+            announced_at: r.get("announced_at"),
+        }))
+    }
+
     pub async fn prune_self_peers(&self, public_url: &str) -> Result<u64> {
         let trimmed = public_url.trim_end_matches('/');
         let with_slash = format!("{trimmed}/");
@@ -21649,6 +21666,8 @@ mod peer_authority_tests {
 /// | `gossip_ping_round_never_dials_a_refused_ip_literal` (lib.rs) | test-only fixture seed for a legacy row holding an IP literal `upsert_peer` would refuse; the round must count it unready without dialing it |
 /// | `gossip_ping_round_requires_two_failures_before_persisting_unreachable` (lib.rs) | test-only fixture seed for the gossip hysteresis round; the row must pre-exist so the assertion is about when `mark_peer_ping` fires |
 /// | `seed_peer` (p2p/mod.rs) | test-only fixture seed. Raw SQL so the gossip ingest tests can drive the known-peer gate directly, including the did:web case `upsert_peer` would refuse |
+/// | `seed_point_read_peer` (db/mod.rs) | test-only fixture seed. Raw SQL so the point-read tests assert row mapping without exercising peer admission |
+/// | `seed_resolve_peer` (test_support.rs) | test-only fixture seed. Raw SQL so the resolve handler tests assert the local-read short circuit without exercising peer admission |
 /// | `federated_peer_query_is_bounded` (api/repos.rs) | test-only fixture seed for the bounded federation query; inserts reachable rows without exercising peer admission |
 /// | `federated_route_annotates_peer_repos_on_real_200_body` (api/repos.rs) | test-only fixture seed; inserts the mock peer row the bounded federation query reads, so the response-envelope assertions run against a real HTTP 200 body |
 /// | `federated_route_reports_truncated_when_peer_fetch_fails` (api/repos.rs) | test-only fixture seed; seeds one unreachable peer so the fetch-failure path is the witness under test |
@@ -21756,6 +21775,8 @@ mod peers_table_writer_guard {
         ("prune_self_peers", 1),
         ("seed_local_peer", 1),
         ("seed_peer", 1),
+        ("seed_point_read_peer", 1),
+        ("seed_resolve_peer", 1),
         ("upsert_peer", 2),
     ];
 
@@ -23157,5 +23178,64 @@ mod anon_listable_count_tests {
             .await
             .unwrap();
         assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod did_point_read_tests {
+    use super::Db;
+    use chrono::Utc;
+    use sqlx::PgPool;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    async fn seed_point_read_peer(pool: &PgPool, did: &str, url: &str) {
+        sqlx::query(
+            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
+             VALUES ($1, $2, $3, TRUE, $3)",
+        )
+        .bind(did)
+        .bind(url)
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .expect("seed peer");
+    }
+
+    #[sqlx::test]
+    async fn get_peer_by_did_returns_the_row(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        seed_point_read_peer(&pool, "did:key:zExactPeer", "https://exact.example.com").await;
+        seed_point_read_peer(&pool, "did:key:zOtherPeer", "https://other.example.com").await;
+
+        let row = db
+            .get_peer_by_did("did:key:zExactPeer")
+            .await
+            .expect("point read succeeds")
+            .expect("the exact row is found");
+        assert_eq!(row.did, "did:key:zExactPeer");
+        assert_eq!(row.http_url, "https://exact.example.com");
+        assert!(row.last_ping_ok);
+    }
+
+    #[sqlx::test]
+    async fn get_peer_by_did_misses_cleanly(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        seed_point_read_peer(&pool, "did:key:zLowerCasePeer", "https://peer.example.com").await;
+
+        assert!(db
+            .get_peer_by_did("did:key:zAbsentPeer")
+            .await
+            .expect("absent point read succeeds")
+            .is_none());
+        assert!(db
+            .get_peer_by_did("did:key:zlowercasepeer")
+            .await
+            .expect("case-varied point read succeeds")
+            .is_none());
     }
 }

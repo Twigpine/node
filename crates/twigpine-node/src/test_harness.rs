@@ -259,6 +259,7 @@ fn build_state(
             200_000,
         ),
         hf_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+        resolve_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         git_bin: "git".to_string(),
         block_store,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),

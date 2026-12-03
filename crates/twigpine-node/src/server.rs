@@ -525,6 +525,20 @@ pub fn build_router(state: AppState) -> Router {
         ));
     let ipfs_routes = ipfs_cid_routes.merge(ipfs_pins_routes);
 
+    let resolve_limiter = rate_limit::IpRateLimiter {
+        limiter: state.resolve_rate_limiter.clone(),
+        trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
+    };
+    let resolve_routes = Router::new()
+        .route("/api/v1/resolve/{did}", get(resolve::resolve_did))
+        .layer(middleware::from_fn_with_state(
+            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::optional_signature,
+        ))
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(resolve_limiter));
+
     // ── Arweave permanent anchors ──────────────────────────────────────────
     // `list_anchors` rejects callers without a verified `AuthenticatedDid`, so
     // unsigned enumeration is denied. The same `optional_signature` layer used
@@ -740,7 +754,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/agents/{did}/trust", get(agents::get_trust))
         .route("/api/v1/agents/{did}/profile", get(profiles::get_profile))
         .route("/api/v1/events/ref-updates", get(events::list_ref_updates))
-        .route("/api/v1/resolve/{did}", get(resolve::resolve_did))
         .route("/api/v1/repos/{owner}/{repo}/pulls", get(pulls::list_prs))
         .route(
             "/api/v1/repos/{owner}/{repo}/pulls/{number}",
@@ -968,6 +981,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(peer_write_routes)
         .merge(sync_trigger_routes)
         .merge(ipfs_routes)
+        .merge(resolve_routes)
         .merge(arweave_routes)
         .merge(model_routes)
         .merge(meta_routes)
@@ -1118,6 +1132,7 @@ async fn p2p_info(State(state): State<AppState>) -> Json<serde_json::Value> {
                 "gossipsub_mesh_peers": status.as_ref().map(|s| s.gossipsub_mesh_peers),
                 "gossipsub_all_peers": status.as_ref().map(|s| s.gossipsub_all_peers),
                 "listen_addrs": status.as_ref().map(|s| s.listen_addrs.clone()),
+                "pending_did_lookups": status.as_ref().map(|s| s.pending_did_lookups),
             }))
         }
         None => Json(json!({ "enabled": false })),

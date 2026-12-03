@@ -9,7 +9,8 @@
 use axum::extract::{Path, State};
 use axum::Json;
 
-use crate::error::Result;
+use crate::error::{AppError, Result};
+use crate::p2p::did_lookups::DidLookup;
 use crate::state::AppState;
 
 /// GET /api/v1/resolve/{did}
@@ -21,29 +22,33 @@ pub async fn resolve_did(
     Path(did): Path<String>,
 ) -> Result<Json<serde_json::Value>> {
     // 1. Check local peers table
-    if let Ok(peers) = state.db.list_peers().await {
-        if let Some(peer) = peers.into_iter().find(|p| p.did == did) {
-            return Ok(Json(serde_json::json!({
-                "did": did,
-                "http_url": peer.http_url,
-                "source": "local_peers",
-                "last_seen": peer.last_seen,
-                "reachable": peer.last_ping_ok,
-            })));
-        }
+    if let Ok(Some(peer)) = state.db.get_peer_by_did(&did).await {
+        return Ok(Json(serde_json::json!({
+            "did": did,
+            "http_url": peer.http_url,
+            "source": "local_peers",
+            "last_seen": peer.last_seen,
+            "reachable": peer.last_ping_ok,
+        })));
     }
 
     // 2. Fall back to Kademlia DHT lookup
     if let Some(p2p) = &state.p2p {
-        if let Some(record) = p2p.get_did(did.clone()).await {
-            return Ok(Json(serde_json::json!({
-                "did": record.did,
-                "http_url": record.http_url,
-                "peer_id": record.peer_id,
-                "p2p_port": record.p2p_port,
-                "source": "kademlia_dht",
-                "timestamp": record.timestamp,
-            })));
+        match p2p.get_did(did.clone()).await {
+            DidLookup::Found(record) => {
+                return Ok(Json(serde_json::json!({
+                    "did": record.did,
+                    "http_url": record.http_url,
+                    "peer_id": record.peer_id,
+                    "p2p_port": record.p2p_port,
+                    "source": "kademlia_dht",
+                    "timestamp": record.timestamp,
+                })));
+            }
+            DidLookup::AtCapacity => {
+                return Err(AppError::Overloaded("did resolution is busy".into()));
+            }
+            DidLookup::NotFound => {}
         }
     }
 
