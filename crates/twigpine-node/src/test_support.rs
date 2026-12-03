@@ -168,6 +168,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
             200_000,
         ),
         hf_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+        resolve_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         git_bin: "git".to_string(),
         block_store: None,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -4383,7 +4384,12 @@ mod tests {
             shim.parent().unwrap().join("committed").exists(),
             "the ref write must have committed before the failure, or this proves nothing"
         );
-        let issues = crate::git::issues::list_issues(&live).expect("list issues");
+        let issues = crate::git::issues::list_issues(
+            "git",
+            &live,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
+        .expect("list issues");
         assert!(
             issues.is_empty(),
             "no issue ref may survive a refused create, got {issues:?}"
@@ -7203,6 +7209,131 @@ mod tests {
                 axum::routing::get(crate::api::repos::list_repos),
             )
             .with_state(state)
+    }
+
+    #[sqlx::test]
+    async fn list_repos_pages_tied_timestamps_in_id_order(pool: PgPool) {
+        let state = test_state(pool).await;
+        let tied_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for (id, name) in [
+            ("a", "zulu"),
+            ("b", "yankee"),
+            ("c", "xray"),
+            ("d", "whiskey"),
+        ] {
+            let mut repo = seed_repo("did:key:zListingTieOwner", name);
+            repo.id = id.to_string();
+            repo.updated_at = tied_at;
+            state.db.create_repo(&repo).await.unwrap();
+        }
+
+        let app = list_repos_router(state);
+        let mut ids = Vec::new();
+        for offset in [0, 2, 4] {
+            let response = app
+                .clone()
+                .oneshot(anon_get(&format!("/api/v1/repos?limit=2&offset={offset}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["X-Total-Count"], "4");
+            ids.extend(
+                json_body(response)
+                    .await
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|repo| repo["id"].as_str().unwrap().to_string()),
+            );
+        }
+        assert_eq!(ids, ["a", "b", "c", "d"], "tied repos across all pages");
+    }
+
+    #[sqlx::test]
+    async fn list_repos_pages_distinct_timestamps_by_visibility(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = "did:key:zListingOrderOwner";
+        let reader = "did:key:zListingOrderReader";
+        for (i, name) in ["public-old", "private", "shared", "public-new"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut repo = seed_repo(owner, name);
+            repo.is_public = name.starts_with("public");
+            repo.updated_at =
+                chrono::DateTime::from_timestamp(1_700_000_000 + i as i64, 0).unwrap();
+            state.db.create_repo(&repo).await.unwrap();
+            for star in 0..i {
+                state
+                    .db
+                    .star_repo(&repo.id, &format!("did:key:zListingStar{star}"))
+                    .await
+                    .unwrap();
+            }
+            if name == "shared" {
+                state
+                    .db
+                    .set_visibility_rule(
+                        &repo.id,
+                        "/",
+                        crate::db::VisibilityMode::A,
+                        &[reader.to_string()],
+                        owner,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let app = list_repos_router(state);
+        for (caller, expected) in [
+            (None, vec![("public-new", 3), ("public-old", 0)]),
+            (
+                Some(owner),
+                vec![
+                    ("public-new", 3),
+                    ("shared", 2),
+                    ("private", 1),
+                    ("public-old", 0),
+                ],
+            ),
+            (
+                Some(reader),
+                vec![("public-new", 3), ("shared", 2), ("public-old", 0)],
+            ),
+        ] {
+            let mut rows = Vec::new();
+            for offset in (0..expected.len()).step_by(2) {
+                let uri = format!("/api/v1/repos?owner={owner}&limit=2&offset={offset}");
+                let request = match caller {
+                    Some(did) => signed_request_as(did, Method::GET, &uri, Body::empty()),
+                    None => anon_get(&uri),
+                };
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()["X-Total-Count"],
+                    expected.len().to_string()
+                );
+                rows.extend(
+                    json_body(response)
+                        .await
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .cloned(),
+                );
+            }
+            let actual: Vec<_> = rows
+                .iter()
+                .map(|repo| {
+                    (
+                        repo["name"].as_str().unwrap(),
+                        repo["star_count"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "caller: {caller:?}");
+        }
     }
 
     #[sqlx::test]
@@ -25720,6 +25851,273 @@ mod tests {
             bare_ref(&fixture.bare, &format!("{}^{{commit}}", fixture.new_sha)),
             None,
             "a rejected push must leave no objects behind"
+        );
+    }
+
+    fn controlled_p2p(
+        state: &mut AppState,
+        cap: usize,
+    ) -> tokio::sync::mpsc::Receiver<crate::p2p::P2pCommand> {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        state.p2p = Some(std::sync::Arc::new(crate::p2p::P2pHandle::for_testing(
+            cap, tx,
+        )));
+        rx
+    }
+
+    fn resolve_get_xff(did: &str, xff_ip: &str) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/resolve/{did}"))
+            .header("x-forwarded-for", xff_ip)
+            .body(Body::empty())
+            .unwrap();
+        insert_test_proxy_peer(&mut req);
+        req
+    }
+
+    async fn seed_resolve_peer(pool: &PgPool, did: &str, url: &str) {
+        sqlx::query(
+            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
+             VALUES ($1, $2, $3, TRUE, $3)",
+        )
+        .bind(did)
+        .bind(url)
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .expect("seed resolve peer");
+    }
+
+    #[sqlx::test]
+    async fn resolve_returns_503_with_retry_after_when_lookup_capacity_is_exhausted(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let _rx = controlled_p2p(&mut state, 0);
+        let did = "did:key:zCapacityShed";
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("retry-after"));
+        let body = body_json(resp).await;
+        assert!(
+            !body.to_string().contains(did),
+            "a capacity shed must not be rendered as a not-found answer for the DID"
+        );
+    }
+
+    #[sqlx::test]
+    async fn resolve_local_peer_hit_does_not_touch_the_dht(pool: PgPool) {
+        let mut state = test_state(pool.clone()).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zLocalResolvePeer";
+        seed_resolve_peer(&pool, did, "https://local-peer.example.com").await;
+        let _rx = controlled_p2p(&mut state, 0);
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["did"], did);
+        assert_eq!(body["http_url"], "https://local-peer.example.com");
+        assert_eq!(body["source"], "local_peers");
+    }
+
+    #[sqlx::test]
+    async fn resolve_miss_with_p2p_disabled_keeps_the_not_found_body(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zMissingWithoutP2p";
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "did": did,
+                "http_url": null,
+                "source": null,
+                "error": "DID not found in local peers or Kademlia DHT",
+            })
+        );
+    }
+
+    #[sqlx::test]
+    async fn resolve_dht_hit_returns_the_kademlia_dht_body(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zDhtHit";
+        let mut rx = controlled_p2p(&mut state, 1);
+        let record = crate::p2p::DidRecord {
+            did: did.to_string(),
+            http_url: "https://dht-peer.example.com".into(),
+            peer_id: "12D3KooWResolvePeer".into(),
+            p2p_port: 9443,
+            timestamp: "2026-01-02T03:04:05Z".into(),
+        };
+        let answer_record = record.clone();
+        let answerer = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(crate::p2p::P2pCommand::GetDid { reply, permit, .. }) => {
+                    reply
+                        .send(crate::p2p::did_lookups::DidOutcome::Found(answer_record))
+                        .unwrap();
+                    drop(permit);
+                }
+                other => panic!("expected GetDid, got {other:?}"),
+            }
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "did": record.did,
+                "http_url": record.http_url,
+                "peer_id": record.peer_id,
+                "p2p_port": record.p2p_port,
+                "source": "kademlia_dht",
+                "timestamp": record.timestamp,
+            })
+        );
+        answerer.await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn resolve_dht_miss_with_p2p_enabled_returns_the_existing_not_found_body(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zDhtMiss";
+        let mut rx = controlled_p2p(&mut state, 1);
+        let answerer = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(crate::p2p::P2pCommand::GetDid { reply, permit, .. }) => {
+                    reply
+                        .send(crate::p2p::did_lookups::DidOutcome::NotFound)
+                        .unwrap();
+                    drop(permit);
+                }
+                other => panic!("expected GetDid, got {other:?}"),
+            }
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "did": did,
+                "http_url": null,
+                "source": null,
+                "error": "DID not found in local peers or Kademlia DHT",
+            })
+        );
+        answerer.await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn p2p_info_exposes_pending_did_lookups(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        let mut rx = controlled_p2p(&mut state, 1);
+        let answerer = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(crate::p2p::P2pCommand::GetStatus { reply }) => {
+                    reply
+                        .send(crate::p2p::SwarmStatus {
+                            connected_peers: 1,
+                            gossipsub_mesh_peers: 1,
+                            gossipsub_all_peers: 2,
+                            listen_addrs: vec!["/ip4/127.0.0.1/udp/9000/quic-v1".into()],
+                            pending_did_lookups: 7,
+                        })
+                        .unwrap();
+                }
+                other => panic!("expected GetStatus, got {other:?}"),
+            }
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(anon_get("/api/v1/p2p/info"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["pending_did_lookups"], 7);
+        answerer.await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn resolve_route_is_throttled_per_ip_and_429s(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        state.resolve_rate_limiter =
+            crate::rate_limit::RateLimiter::new(1, Duration::from_secs(3600));
+        let router = crate::server::build_router(state);
+
+        let first = router
+            .clone()
+            .oneshot(resolve_get_xff("did:key:zThrottleOne", "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = router
+            .oneshot(resolve_get_xff("did:key:zThrottleTwo", "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[sqlx::test]
+    async fn resolve_bucket_does_not_throttle_other_reads(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        state.resolve_rate_limiter =
+            crate::rate_limit::RateLimiter::new(1, Duration::from_secs(3600));
+        let router = crate::server::build_router(state);
+
+        let first = router
+            .clone()
+            .oneshot(resolve_get_xff("did:key:zThrottleBucket", "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let mut agents_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/agents")
+            .header("x-forwarded-for", "1.2.3.4")
+            .body(Body::empty())
+            .unwrap();
+        insert_test_proxy_peer(&mut agents_req);
+        let agents = router.oneshot(agents_req).await.unwrap();
+        assert_eq!(agents.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn no_second_resolve_route_on_the_read_router() {
+        let src = include_str!("server.rs");
+        assert_eq!(
+            src.matches(".route(\"/api/v1/resolve/{did}\"").count(),
+            1,
+            "the resolve route must be registered exactly once"
+        );
+        assert!(
+            src.contains("let resolve_routes = Router::new()"),
+            "the resolve route must live on its own braked sub-router"
         );
     }
 }

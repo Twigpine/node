@@ -46,24 +46,166 @@ pub(crate) async fn authorize_repo_read(
     caller: Option<&str>,
     path: &str,
 ) -> Result<(RepoRecord, Vec<VisibilityRule>)> {
-    let record = state
+    let (record, rules) = state
         .db
-        .get_repo(owner, name)
+        .get_repo_read_policy(owner, name)
         .await?
         .ok_or_else(|| AppError::RepoNotFound(format!("{owner}/{name}")))?;
-    // A quarantined mirror (admitted by the iCaptcha propagation gate but not
-    // validated) is hidden from every reader — serve/clone and fork alike — as if
-    // it did not exist, until an operator releases it. Checked before the
-    // visibility gate so its existence is never disclosed.
-    if state.db.is_repo_quarantined(&record.id).await? {
-        return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
-    }
-    let rules = state.db.list_visibility_rules(&record.id).await?;
     if visibility_check(&rules, record.is_public, &record.owner_did, caller, path) == Decision::Deny
     {
         return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
     }
     Ok((record, rules))
+}
+
+#[cfg(test)]
+mod repo_read_tests {
+    use super::*;
+    use crate::db::VisibilityMode;
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    async fn authorize_repo_read_sequential(
+        state: &AppState,
+        owner: &str,
+        name: &str,
+        caller: Option<&str>,
+        path: &str,
+    ) -> Result<(RepoRecord, Vec<VisibilityRule>)> {
+        let record = state
+            .db
+            .get_repo(owner, name)
+            .await?
+            .ok_or_else(|| AppError::RepoNotFound(format!("{owner}/{name}")))?;
+        if state.db.is_repo_quarantined(&record.id).await? {
+            return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
+        }
+        let rules = state.db.list_visibility_rules(&record.id).await?;
+        if visibility_check(&rules, record.is_public, &record.owner_did, caller, path)
+            == Decision::Deny
+        {
+            return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
+        }
+        Ok((record, rules))
+    }
+
+    async fn not_found(err: AppError) -> axum::body::Bytes {
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        to_bytes(response.into_body(), 1024).await.unwrap()
+    }
+
+    #[sqlx::test]
+    async fn repo_read_gate_matches_sequential_lookup(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let owner = "did:key:zGateOwner";
+        let short = "zGateOwner";
+        let reader = "did:key:zGateReader";
+        let name = "read-gate";
+
+        let missing = not_found(
+            authorize_repo_read(&state, short, name, None, "/")
+                .await
+                .unwrap_err(),
+        )
+        .await;
+        assert_eq!(
+            not_found(
+                authorize_repo_read_sequential(&state, short, name, None, "/")
+                    .await
+                    .unwrap_err()
+            )
+            .await,
+            missing,
+        );
+
+        state
+            .db
+            .upsert_mirror_repo(short, name, "/srv/mirror", None, false)
+            .await
+            .unwrap();
+        let mirror = authorize_repo_read(&state, short, name, None, "/")
+            .await
+            .unwrap();
+        assert_eq!(mirror.0.id, format!("{short}/{name}"));
+        assert!(mirror.1.is_empty());
+        let legacy = authorize_repo_read_sequential(&state, short, name, None, "/")
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(mirror).unwrap(),
+            serde_json::to_value(legacy).unwrap()
+        );
+
+        let now = chrono::Utc::now();
+        let record = RepoRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.into(),
+            owner_did: owner.into(),
+            description: Some("canonical repo".into()),
+            is_public: true,
+            default_branch: "main".into(),
+            created_at: now,
+            updated_at: now,
+            disk_path: "/srv/canonical".into(),
+            forked_from: None,
+            machine_id: None,
+        };
+        state.db.create_repo(&record).await.unwrap();
+        state
+            .db
+            .set_visibility_rule(
+                &record.id,
+                "/secret/**",
+                VisibilityMode::B,
+                &[reader.into()],
+                owner,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set_visibility_rule(&record.id, "/secret", VisibilityMode::B, &[], owner)
+            .await
+            .unwrap();
+
+        for (caller, path, allowed) in [
+            (None, "/", true),
+            (None, "/secret/file", false),
+            (Some(reader), "/secret/file", true),
+            (Some(short), "/secret/file", true),
+            (Some("did:web:zGateOwner"), "/secret/file", false),
+        ] {
+            let before = authorize_repo_read_sequential(&state, short, name, caller, path).await;
+            let after = authorize_repo_read(&state, short, name, caller, path).await;
+            assert_eq!(after.is_ok(), allowed, "{caller:?} at {path}");
+            if allowed {
+                let after = after.unwrap();
+                assert_eq!(after.0.id, record.id);
+                assert_eq!(after.1.len(), 2);
+                assert_eq!(
+                    serde_json::to_value(after).unwrap(),
+                    serde_json::to_value(before.unwrap()).unwrap()
+                );
+            } else {
+                assert_eq!(not_found(after.unwrap_err()).await, missing);
+                assert_eq!(not_found(before.unwrap_err()).await, missing);
+            }
+        }
+
+        state
+            .db
+            .set_repo_quarantine(&record.id, true)
+            .await
+            .unwrap();
+        for caller in [None, Some(owner)] {
+            let before = authorize_repo_read_sequential(&state, short, name, caller, "/").await;
+            let after = authorize_repo_read(&state, short, name, caller, "/").await;
+            assert_eq!(not_found(after.unwrap_err()).await, missing);
+            assert_eq!(not_found(before.unwrap_err()).await, missing);
+        }
+    }
 }
 
 /// Match a presented DID against a stored DID that may be the full `did:key:<id>`
