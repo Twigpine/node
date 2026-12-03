@@ -1026,6 +1026,8 @@ async fn recover_from_arweave_inner(
         if value
             .get("data")
             .and_then(|d| d.get("transactions"))
+            .and_then(|t| t.get("edges"))
+            .and_then(|e| e.as_array())
             .is_none()
         {
             if !refs.is_empty() {
@@ -1159,8 +1161,9 @@ async fn recover_from_arweave_inner(
         }
         match verify_signed_manifest(&bytes, expected_node_did, slug) {
             Ok(mut verified) => {
-                verified_any = true;
                 verified.blobs.retain(|b| oid_to_path.contains_key(&b.oid));
+                // A manifest with nothing in HEAD explains no missing file.
+                verified_any |= !verified.blobs.is_empty();
                 verified_payloads.insert(payload_hash, Some(verified.clone()));
                 merge.push(verified, r.height);
             }
@@ -1171,7 +1174,7 @@ async fn recover_from_arweave_inner(
         }
     }
 
-    // 4. When no usable signed v2 manifest was found, run one cheap
+    // 4. When no signed v2 manifest applied to HEAD, run one cheap
     //    metadata-only legacy probe so "unsigned legacy anchors exist but are
     //    not trusted" is said out loud instead of looking like silent absence.
     //    The probe reads one GraphQL page of v1 tags; v1 bodies are never
@@ -2140,9 +2143,10 @@ mod tests {
     /// The IPFS fetch used to leave through a bare `_ => continue` on every
     /// non-success, so a 503 (the truncation status a tuned node makes more likely),
     /// a 404, and a dead connection all reached the caller as the same silent "blob
-    /// not recoverable". Two withheld blobs here: the gateway answers 503 for the
-    /// first and serves the second. The recovered path proves the loop continued; the
-    /// warning proves the skip was reported and names both the object and the status.
+    /// not recoverable". Three withheld blobs here: the gateway answers 503 for two
+    /// and serves one. Candidates are visited in no fixed order, so with two refusals a
+    /// loop that stops at the first one always misses a request. The warning proves each
+    /// skip was reported and names both the object and the status.
     #[tokio::test]
     async fn recover_from_arweave_reports_a_refusing_gateway_and_continues() {
         use twigpine_core::encrypt::seal_blob;
@@ -2152,15 +2156,18 @@ mod tests {
             ("public/a.txt", b"pub\n"),
             ("secret/b.txt", b"SECRET B\n"),
             ("secret/c.txt", b"SECRET C\n"),
+            ("secret/d.txt", b"SECRET D\n"),
         ]);
         let refused_oid = oid_of(&dest, "secret/b.txt");
         let served_oid = oid_of(&dest, "secret/c.txt");
+        let also_refused_oid = oid_of(&dest, "secret/d.txt");
 
         let actors = b3_actors();
         let envelope = seal_blob(b"SECRET C\n", &[actors.reader.verifying_key()]).unwrap();
 
         let refused_cid = test_cid(1);
         let served_cid = test_cid(2);
+        let also_refused_cid = test_cid(4);
         let txid = valid_txid("txmain");
         let mut server = mockito::Server::new_async().await;
         let _gql = server
@@ -2178,6 +2185,7 @@ mod tests {
             &[
                 (refused_oid.as_str(), refused_cid.as_str()),
                 (served_oid.as_str(), served_cid.as_str()),
+                (also_refused_oid.as_str(), also_refused_cid.as_str()),
             ],
         );
         let _tx = server
@@ -2192,6 +2200,12 @@ mod tests {
             .with_status(503)
             .with_header("content-type", "application/json")
             .with_body(r#"{"error":"search_incomplete","message":"scan truncated"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let also_refusal = server
+            .mock("GET", format!("/ipfs/{also_refused_cid}").as_str())
+            .with_status(503)
             .expect(1)
             .create_async()
             .await;
@@ -2216,6 +2230,7 @@ mod tests {
         .unwrap();
 
         refusal.assert_async().await;
+        also_refusal.assert_async().await;
         ok.assert_async().await;
         assert_eq!(
             paths,
@@ -2225,7 +2240,7 @@ mod tests {
 
         let warnings = warnings();
         assert!(
-            warnings.contains(&refused_oid),
+            warnings.contains(&refused_oid) && warnings.contains(&also_refused_oid),
             "the skip must name the object it could not fetch, got: {warnings}"
         );
         assert!(
@@ -2665,6 +2680,93 @@ mod tests {
         );
     }
 
+    /// Runs recovery against one signed v2 manifest naming `secret/b.txt` or an
+    /// oid absent from HEAD, with a legacy anchor also present.
+    async fn legacy_probe_with_signed_manifest(applies_to_head: bool, probes: usize) {
+        use twigpine_core::identity::Keypair;
+
+        reset_warnings();
+        let (_td, dest) = clone_with_missing_secrets(&[
+            ("public/a.txt", b"pub\n"),
+            ("secret/b.txt", b"SECRET\n"),
+        ]);
+        let oid = if applies_to_head {
+            oid_of(&dest, "secret/b.txt")
+        } else {
+            "0123456789abcdef0123456789abcdef01234567".to_string()
+        };
+        let actors = b3_actors();
+        let reader = Keypair::generate();
+        let legacy_tag = legacy_repo_tag(&canonical_repo_slug(&actors.owner, "myrepo"));
+        let cid = test_cid(3);
+        let txid = valid_txid("txsigned");
+
+        let mut server = mockito::Server::new_async().await;
+        let _gql_v2 = server
+            .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"variables":{"cursor":null}}"#.into(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(gql_page(&[(txid.as_str(), None)]))
+            .create_async()
+            .await;
+        let probe = server
+            .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::PartialJsonString(format!(
+                r#"{{"variables":{{"repo":"{legacy_tag}"}}}}"#
+            )))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data":{"transactions":{"edges":[{"node":{"id":"legacytx"}}]}}}"#)
+            .expect(probes)
+            .create_async()
+            .await;
+        let _tx = server
+            .mock("GET", format!("/raw/{txid}").as_str())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(signed_manifest_json(
+                &actors.signer,
+                &actors.owner,
+                "myrepo",
+                "2026-06-11T00:00:00Z",
+                &[(oid.as_str(), cid.as_str())],
+            ))
+            .create_async()
+            .await;
+
+        recover_from_arweave(
+            &server.url(),
+            &server.url(),
+            &actors.owner,
+            "myrepo",
+            &dest,
+            &reader,
+            &actors.signer.did().to_string(),
+        )
+        .await
+        .unwrap();
+        probe.assert_async().await;
+        assert_eq!(
+            warnings().contains("unsigned legacy"),
+            probes > 0,
+            "got: {:?}",
+            warnings()
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_probes_legacy_when_no_signed_entry_is_in_head() {
+        legacy_probe_with_signed_manifest(false, 1).await;
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_skips_legacy_probe_when_a_signed_entry_is_in_head() {
+        legacy_probe_with_signed_manifest(true, 0).await;
+    }
+
     /// A gateway-invented malformed transaction id must never appear in a
     /// request URL: exactly-43-base64url validation drops it before the fetch.
     #[tokio::test]
@@ -2815,8 +2917,7 @@ mod tests {
     /// Best-effort on mid-pagination failure: page 1 already yielded a usable
     /// anchor; page 2 fails. Recovery still installs page 1's blob (partial Ok),
     /// never aborts the clone.
-    #[tokio::test]
-    async fn recover_from_arweave_partial_on_midpagination_failure() {
+    async fn second_page_response_keeps_page_one(status: usize, page2: &str) -> String {
         use twigpine_core::encrypt::seal_blob;
 
         let (_td, dest) = clone_with_missing_secrets(&[
@@ -2830,6 +2931,7 @@ mod tests {
         let cid = test_cid(8);
         let txid = valid_txid("txpartial");
 
+        reset_warnings();
         let mut server = mockito::Server::new_async().await;
         // Page 1 (cursor null): the blob anchor, hasNextPage=true.
         let manifest_body = signed_manifest_json(
@@ -2851,13 +2953,15 @@ mod tests {
             ))
             .create_async()
             .await;
-        // Page 2 (cursor "C1"): gateway error.
+        // Page 2 (cursor "C1"): the response under test.
         let _gql_p2 = server
             .mock("POST", "/graphql")
             .match_body(mockito::Matcher::PartialJsonString(
                 r#"{"variables":{"cursor":"C1"}}"#.into(),
             ))
-            .with_status(500)
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(page2)
             .create_async()
             .await;
         let _tx1 = server
@@ -2890,10 +2994,43 @@ mod tests {
             vec!["secret/b.txt".to_string()],
             "page-1 blob must still be recovered when page 2 fails"
         );
+        warnings()
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_partial_on_midpagination_failure() {
+        let warnings = second_page_response_keeps_page_one(500, "").await;
         assert!(
-            warnings().contains("interrupted"),
-            "mid-pagination failure must surface as partial discovery, got: {:?}",
-            warnings()
+            warnings.contains("interrupted"),
+            "mid-pagination failure must surface as partial discovery, got: {warnings:?}"
+        );
+    }
+
+    /// A 200 whose `transactions` carries no `edges` array is a failed page, not
+    /// an empty last one.
+    #[tokio::test]
+    async fn recover_from_arweave_partial_on_page_without_edges_array() {
+        for page2 in [
+            r#"{"data":{"transactions":{"edges":null}},"errors":[{"message":"x"}]}"#,
+            r#"{"data":{"transactions":{}}}"#,
+            r#"{"data":{"transactions":null}}"#,
+        ] {
+            let warnings = second_page_response_keeps_page_one(200, page2).await;
+            assert!(
+                warnings.contains("interrupted"),
+                "{page2} must surface as partial discovery, got: {warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_accepts_an_empty_last_page() {
+        let warnings =
+            second_page_response_keeps_page_one(200, r#"{"data":{"transactions":{"edges":[]}}}"#)
+                .await;
+        assert!(
+            !warnings.contains("interrupted"),
+            "an empty edges array is a complete last page, got: {warnings:?}"
         );
     }
 
