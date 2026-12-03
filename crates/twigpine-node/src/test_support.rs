@@ -7996,10 +7996,10 @@ mod tests {
         );
     }
 
-    /// A DB failure must render as 0, never as an over-count, so the endpoint
-    /// cannot leak withheld repos while degraded.
+    /// A cold-cache DB failure must render as 0, never as an over-count, so the
+    /// endpoint cannot leak withheld repos while degraded.
     #[sqlx::test]
-    async fn stats_repos_count_fails_closed_on_db_error(pool: PgPool) {
+    async fn stats_repos_count_fails_closed_on_db_error_with_cold_cache(pool: PgPool) {
         let state = test_state(pool).await;
         state
             .db
@@ -8014,6 +8014,32 @@ mod tests {
             stats_repos_count(state).await,
             0,
             "a failed count must fail closed to 0"
+        );
+    }
+
+    /// A warm hit inside the TTL does not touch Postgres, so it survives an
+    /// outage with the last successful count.
+    #[sqlx::test]
+    async fn stats_repos_count_serves_warm_cache_during_db_outage(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&seed_repo(
+                "did:key:zSTATSWARMAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "pub-repo",
+            ))
+            .await
+            .expect("seed public");
+        assert_eq!(
+            stats_repos_count(state.clone()).await,
+            1,
+            "the first count primes the cache"
+        );
+        state.db.pool().close().await;
+        assert_eq!(
+            stats_repos_count(state).await,
+            1,
+            "inside the TTL the cached count is served without a database refresh"
         );
     }
 

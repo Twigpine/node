@@ -1079,8 +1079,10 @@ pub(crate) async fn stats(State(state): State<AppState>) -> Json<serde_json::Val
     // always anonymous, and the count is computed in one SQL aggregate rather than
     // by loading the inventory and every visibility rule per request (#485). The
     // value is reused for STATS_REPO_COUNT_TTL and concurrent misses share one
-    // query, so an anonymous flood costs at most one count per window. Fail
-    // closed: any DB error renders 0 (an under-count never leaks existence).
+    // query, so an anonymous flood costs at most one count per window. A warm
+    // hit is served without touching Postgres, including during an outage; the
+    // TTL bounds that reuse. After expiry a failed refresh renders 0, since an
+    // under-count never leaks existence.
     let repos = state
         .db
         .anonymously_listable_repo_count_cached(STATS_REPO_COUNT_TTL)

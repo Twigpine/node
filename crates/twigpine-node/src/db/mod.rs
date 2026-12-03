@@ -4259,8 +4259,9 @@ impl Db {
         }
         let db = self.clone();
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let count = db.count_anonymously_listable_repos().await?;
-            slot.cached = Some((std::time::Instant::now(), count));
+            slot.cached = Some((started, count));
             Ok(count)
         })
         .await
@@ -23194,6 +23195,52 @@ mod anon_listable_count_tests {
             db.anon_listable_count.lock().await.recounts,
             1,
             "a cancelled caller must not cause a second count"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_ttl_anchors_at_refresh_start(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        let ttl = Duration::from_millis(100);
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cold = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
+        };
+        while db.anon_listable_count.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        blocker.commit().await.unwrap();
+        assert_eq!(cold.await.unwrap().unwrap(), 1);
+        let elapsed = db
+            .anon_listable_count
+            .lock()
+            .await
+            .cached
+            .expect("a successful count is cached")
+            .0
+            .elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "the cached timestamp must include the blocked refresh duration, elapsed was {elapsed:?}"
+        );
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(ttl)
+                .await
+                .unwrap(),
+            2,
+            "a value cached for longer than the TTL must be recounted immediately"
         );
     }
 
