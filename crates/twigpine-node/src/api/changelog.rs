@@ -1,7 +1,10 @@
 //! Changelog endpoint — unified timeline of commits, merged PRs, and closed issues.
 
+use std::cmp::Reverse;
+
 use axum::extract::{Extension, Path, Query, State};
 use axum::Json;
+use chrono::DateTime;
 use serde::Deserialize;
 
 use crate::auth::AuthenticatedDid;
@@ -48,17 +51,18 @@ pub async fn get_changelog(
     let commits =
         store::log(&disk_path, &head_ref, limit).map_err(|e| AppError::Git(e.to_string()))?;
 
-    let mut events: Vec<serde_json::Value> = commits
+    let mut events: Vec<_> = commits
         .into_iter()
         .map(|c| {
-            serde_json::json!({
+            let event = serde_json::json!({
                 "type": "commit",
                 "sha": c.hash,
                 "message": c.subject,
                 "author": c.author_name,
                 "timestamp": c.timestamp,
                 "branch": record.default_branch,
-            })
+            });
+            (Some((c.timestamp, 0)), event)
         })
         .collect();
 
@@ -67,25 +71,27 @@ pub async fn get_changelog(
     // pool is unreachable), not an empty timeline (#400).
     let prs = state.db.list_prs(&record.id).await?;
     for pr in prs.iter().filter(|p| p.status == "merged") {
-        events.push(serde_json::json!({
+        let timestamp = pr.merged_at.as_deref().unwrap_or(&pr.updated_at);
+        let sort_key = DateTime::parse_from_rfc3339(timestamp)
+            .ok()
+            .map(|ts| (ts.timestamp(), ts.timestamp_subsec_nanos()));
+        let event = serde_json::json!({
             "type": "pr_merged",
             "number": pr.number,
             "title": pr.title,
             "author": pr.author_did,
             "merged_by": pr.merged_by_did,
-            "timestamp": pr.merged_at.as_deref().unwrap_or(&pr.updated_at),
+            "timestamp": timestamp,
             "source_branch": pr.source_branch,
             "target_branch": pr.target_branch,
-        }));
+        });
+        events.push((sort_key, event));
     }
 
     // ── Sort by timestamp descending, take limit ─────────────────────────
-    events.sort_by(|a, b| {
-        let ta = a["timestamp"].as_str().unwrap_or("");
-        let tb = b["timestamp"].as_str().unwrap_or("");
-        tb.cmp(ta)
-    });
+    events.sort_by_key(|(timestamp, _)| Reverse(*timestamp));
     events.truncate(limit);
+    let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
 
     Ok(Json(serde_json::json!({
         "repo": format!("{owner}/{repo}"),
@@ -105,6 +111,8 @@ mod tests {
     use sqlx::PgPool;
     use tempfile::TempDir;
     use tower::ServiceExt;
+
+    const COMMIT_TIMESTAMP: i64 = 1_735_689_600;
 
     fn seed_repo(owner_did: &str, name: &str) -> crate::db::RepoRecord {
         let now = chrono::Utc::now();
@@ -172,6 +180,8 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let out = std::process::Command::new("git")
+            .env("GIT_AUTHOR_DATE", format!("@{COMMIT_TIMESTAMP} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("@{COMMIT_TIMESTAMP} +0000"))
             .args([
                 "-c",
                 "user.email=t@t",
@@ -217,6 +227,10 @@ mod tests {
         owner: &str,
         name: &str,
     ) -> axum::response::Response {
+        request_changelog(state, &format!("/api/v1/repos/{owner}/{name}/changelog")).await
+    }
+
+    async fn request_changelog(state: AppState, uri: &str) -> axum::response::Response {
         Router::new()
             .route(
                 "/api/v1/repos/{owner}/{repo}/changelog",
@@ -225,12 +239,60 @@ mod tests {
             .with_state(state)
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/v1/repos/{owner}/{name}/changelog"))
+                    .uri(uri)
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn changelog_limit_keeps_newer_commit_over_older_merged_pr(pool: PgPool) {
+        let owner = "did:key:zCHANGELOGORDERAAAAAAAAAAAAAAAAAAAAAA";
+        let name = "with-merged-pr";
+        let merged_at = "2024-12-31T23:59:59.999999+00:00";
+        let dir = TempDir::new().unwrap();
+        let state = seeded_state(&pool, dir.path(), owner, name).await;
+        bare_repo_with_commit(dir.path(), owner, name);
+        let repo = state.db.get_repo(owner, name).await.unwrap().unwrap();
+        sqlx::query(
+            "INSERT INTO pull_requests
+             (id, repo_id, number, title, author_did, source_branch, status,
+              merged_by_did, merged_at, created_at, updated_at)
+             VALUES ($1, $2, 1, 'Older PR', $3, 'feature', 'merged', $3, $4, $4, $4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&repo.id)
+        .bind(owner)
+        .bind(merged_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resp = oneshot_changelog(state.clone(), owner, name).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["count"], 2);
+        let events = v["events"].as_array().unwrap();
+        let commit = events.iter().find(|e| e["type"] == "commit").unwrap();
+        let pr = events.iter().find(|e| e["type"] == "pr_merged").unwrap();
+        assert_eq!(commit["timestamp"], COMMIT_TIMESTAMP);
+        assert_eq!(pr["timestamp"], merged_at);
+
+        let uri = format!("/api/v1/repos/{owner}/{name}/changelog?limit=1");
+        let resp = request_changelog(state, &uri).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["events"][0]["type"], "commit");
+        assert_eq!(&v["events"][0], commit);
     }
 
     /// The git half of the fold: a repo whose HEAD resolves but whose object
