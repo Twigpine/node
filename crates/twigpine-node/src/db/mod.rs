@@ -307,6 +307,34 @@ pub struct VisibilityRule {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Deserialize, sqlx::FromRow)]
+struct StoredVisibilityRule {
+    id: String,
+    repo_id: String,
+    path_glob: String,
+    mode: String,
+    reader_dids: String,
+    created_by: String,
+    created_at: String,
+}
+
+impl From<StoredVisibilityRule> for VisibilityRule {
+    fn from(row: StoredVisibilityRule) -> Self {
+        Self {
+            id: row.id,
+            repo_id: row.repo_id,
+            path_glob: row.path_glob,
+            mode: VisibilityMode::from_db(&row.mode),
+            reader_dids: serde_json::from_str(&row.reader_dids).unwrap_or_default(),
+            created_by: row.created_by,
+            created_at: row
+                .created_at
+                .parse::<DateTime<Utc>>()
+                .unwrap_or_else(|_| Utc::now()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullRequest {
     pub id: String,
@@ -3333,6 +3361,22 @@ pub(crate) fn canonical_did(did: &str) -> std::borrow::Cow<'_, str> {
 /// drift apart. If you change `normalize_owner_key`, update this const too.
 const OWNER_KEY_CASE_SQL: &str = "CASE WHEN owner_did LIKE 'did:key:%' AND position(':' in substr(owner_did, 9)) = 0 THEN substr(owner_did, 9) ELSE owner_did END";
 
+const REPO_RECORD_COLUMNS: &str = "id, name, owner_did, description, is_public, default_branch,
+                                  created_at, updated_at, disk_path, forked_from, machine_id";
+
+fn canonical_repo_sql(columns: &str) -> String {
+    format!(
+        "SELECT {columns}
+         FROM repos
+         WHERE ({OWNER_KEY_CASE_SQL}) = $1
+           AND name = $2
+         -- A public mirror must never win over a canonical row.
+         ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
+                  created_at ASC, id ASC
+         LIMIT 1"
+    )
+}
+
 /// `OWNER_KEY_CASE_SQL` over an arbitrary owner column. The const above hardcodes
 /// `owner_did` (the `repos` column the `idx_repos_owner_key_name` index is built
 /// on); the bounty tombstone needs the same normalizer over `bounties.repo_owner`,
@@ -3786,21 +3830,7 @@ impl Db {
         // `z...` interchangeable while `did:gitlawb:z...` / `did:web:z...` stay
         // distinct — the old LIKE '%:' || $1 || '%' was too broad (issue #124 P2).
         let owner_key = normalize_owner_key(owner_did);
-        let sql = format!(
-            "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id
-             FROM repos
-              WHERE ({key}) = $1
-                AND name = $2
-             -- Prefer canonical rows (UUID id, no slash) over mirror rows (slash id).
-             -- Mirror rows are inserted by upsert_mirror_repo with is_public=true and
-             -- no visibility rules; using them for visibility checks would bypass the
-             -- canonical row's gate (issue #124).
-             ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
-                      created_at ASC, id ASC
-             LIMIT 1",
-            key = OWNER_KEY_CASE_SQL
-        );
+        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS);
         let row = sqlx::query(&sql)
             .bind(owner_key)
             .bind(name)
@@ -3808,6 +3838,37 @@ impl Db {
             .await?;
 
         Ok(row.map(row_to_repo))
+    }
+
+    pub(crate) async fn get_repo_read_policy(
+        &self,
+        owner_did: &str,
+        name: &str,
+    ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>> {
+        let canonical = canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"));
+        // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
+        let sql = format!(
+            "SELECT repo.*, (
+                SELECT COALESCE(json_agg(rule ORDER BY rule.path_glob), '[]')
+                FROM visibility_rules AS rule WHERE rule.repo_id = repo.id
+             ) AS rules
+             FROM ({canonical}) AS repo
+             WHERE NOT repo.quarantined"
+        );
+        let row = sqlx::query(&sql)
+            .bind(normalize_owner_key(owner_did))
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let sqlx::types::Json(rules) =
+            row.try_get::<sqlx::types::Json<Vec<StoredVisibilityRule>>, _>("rules")?;
+        Ok(Some((
+            row_to_repo(row),
+            rules.into_iter().map(VisibilityRule::from).collect(),
+        )))
     }
 
     /// The owner-set homepage of one repo, or `None` when unset or the id is
@@ -8760,6 +8821,23 @@ impl Db {
             .collect())
     }
 
+    pub async fn get_peer_by_did(&self, did: &str) -> Result<Option<PeerRecord>> {
+        let row = sqlx::query(
+            "SELECT did, http_url, last_seen, last_ping_ok, announced_at
+             FROM peers WHERE did = $1",
+        )
+        .bind(did)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| PeerRecord {
+            did: r.get("did"),
+            http_url: r.get("http_url"),
+            last_seen: r.get("last_seen"),
+            last_ping_ok: r.get::<bool, _>("last_ping_ok"),
+            announced_at: r.get("announced_at"),
+        }))
+    }
+
     pub async fn prune_self_peers(&self, public_url: &str) -> Result<u64> {
         let trimmed = public_url.trim_end_matches('/');
         let with_slash = format!("{trimmed}/");
@@ -11894,31 +11972,14 @@ impl Db {
     }
 
     pub async fn list_visibility_rules(&self, repo_id: &str) -> Result<Vec<VisibilityRule>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query_as::<_, StoredVisibilityRule>(
             "SELECT id, repo_id, path_glob, mode, reader_dids, created_by, created_at
              FROM visibility_rules WHERE repo_id = $1 ORDER BY path_glob",
         )
         .bind(repo_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let readers: String = r.get("reader_dids");
-                let created_at: String = r.get("created_at");
-                VisibilityRule {
-                    id: r.get("id"),
-                    repo_id: r.get("repo_id"),
-                    path_glob: r.get("path_glob"),
-                    mode: VisibilityMode::from_db(&r.get::<String, _>("mode")),
-                    reader_dids: serde_json::from_str(&readers).unwrap_or_default(),
-                    created_by: r.get("created_by"),
-                    created_at: created_at
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                }
-            })
-            .collect())
+        Ok(rows.into_iter().map(VisibilityRule::from).collect())
     }
 
     /// All visibility rules for a set of repos, grouped by `repo_id`, in one
@@ -21534,6 +21595,8 @@ mod peer_authority_tests {
 /// | `gossip_ping_round_never_dials_a_refused_ip_literal` (lib.rs) | test-only fixture seed for a legacy row holding an IP literal `upsert_peer` would refuse; the round must count it unready without dialing it |
 /// | `gossip_ping_round_requires_two_failures_before_persisting_unreachable` (lib.rs) | test-only fixture seed for the gossip hysteresis round; the row must pre-exist so the assertion is about when `mark_peer_ping` fires |
 /// | `seed_peer` (p2p/mod.rs) | test-only fixture seed. Raw SQL so the gossip ingest tests can drive the known-peer gate directly, including the did:web case `upsert_peer` would refuse |
+/// | `seed_point_read_peer` (db/mod.rs) | test-only fixture seed. Raw SQL so the point-read tests assert row mapping without exercising peer admission |
+/// | `seed_resolve_peer` (test_support.rs) | test-only fixture seed. Raw SQL so the resolve handler tests assert the local-read short circuit without exercising peer admission |
 /// | `federated_peer_query_is_bounded` (api/repos.rs) | test-only fixture seed for the bounded federation query; inserts reachable rows without exercising peer admission |
 /// | `federated_route_annotates_peer_repos_on_real_200_body` (api/repos.rs) | test-only fixture seed; inserts the mock peer row the bounded federation query reads, so the response-envelope assertions run against a real HTTP 200 body |
 /// | `federated_route_reports_truncated_when_peer_fetch_fails` (api/repos.rs) | test-only fixture seed; seeds one unreachable peer so the fetch-failure path is the witness under test |
@@ -21641,6 +21704,8 @@ mod peers_table_writer_guard {
         ("prune_self_peers", 1),
         ("seed_local_peer", 1),
         ("seed_peer", 1),
+        ("seed_point_read_peer", 1),
+        ("seed_resolve_peer", 1),
         ("upsert_peer", 2),
     ];
 
@@ -22783,5 +22848,64 @@ mod policy_fence_tests {
         );
         // A different request's rows never leak into this request's instant.
         assert_eq!(db.request_push_landed_at("req-other").await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod did_point_read_tests {
+    use super::Db;
+    use chrono::Utc;
+    use sqlx::PgPool;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    async fn seed_point_read_peer(pool: &PgPool, did: &str, url: &str) {
+        sqlx::query(
+            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
+             VALUES ($1, $2, $3, TRUE, $3)",
+        )
+        .bind(did)
+        .bind(url)
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .expect("seed peer");
+    }
+
+    #[sqlx::test]
+    async fn get_peer_by_did_returns_the_row(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        seed_point_read_peer(&pool, "did:key:zExactPeer", "https://exact.example.com").await;
+        seed_point_read_peer(&pool, "did:key:zOtherPeer", "https://other.example.com").await;
+
+        let row = db
+            .get_peer_by_did("did:key:zExactPeer")
+            .await
+            .expect("point read succeeds")
+            .expect("the exact row is found");
+        assert_eq!(row.did, "did:key:zExactPeer");
+        assert_eq!(row.http_url, "https://exact.example.com");
+        assert!(row.last_ping_ok);
+    }
+
+    #[sqlx::test]
+    async fn get_peer_by_did_misses_cleanly(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        seed_point_read_peer(&pool, "did:key:zLowerCasePeer", "https://peer.example.com").await;
+
+        assert!(db
+            .get_peer_by_did("did:key:zAbsentPeer")
+            .await
+            .expect("absent point read succeeds")
+            .is_none());
+        assert!(db
+            .get_peer_by_did("did:key:zlowercasepeer")
+            .await
+            .expect("case-varied point read succeeds")
+            .is_none());
     }
 }
