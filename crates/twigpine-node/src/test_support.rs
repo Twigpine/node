@@ -7870,6 +7870,51 @@ mod tests {
         );
     }
 
+    /// A DB failure must render as 0, never as an over-count, so the endpoint
+    /// cannot leak withheld repos while degraded.
+    #[sqlx::test]
+    async fn stats_repos_count_fails_closed_on_db_error(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&seed_repo(
+                "did:key:zSTATSFAILAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "pub-repo",
+            ))
+            .await
+            .expect("seed public");
+        state.db.pool().close().await;
+        assert_eq!(
+            stats_repos_count(state).await,
+            0,
+            "a failed count must fail closed to 0"
+        );
+    }
+
+    /// The anonymous stats handler must take its repo count from the cached
+    /// aggregate. Loading the inventory and every rule per request produces the
+    /// same number, so only a source check can see that regression.
+    #[test]
+    fn stats_handler_uses_cached_count_only() {
+        let src = include_str!("server.rs");
+        let start = src
+            .find("pub(crate) async fn stats(")
+            .expect("stats handler present");
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("end of stats handler");
+        let body = &body[..end];
+        assert!(
+            body.contains("anonymously_listable_repo_count_cached"),
+            "stats must use the cached anonymous count"
+        );
+        for forbidden in ["list_all_repos_deduped", "list_visibility_rules_for_repos"] {
+            assert!(
+                !body.contains(forbidden),
+                "stats must not call {forbidden}: it loads the whole inventory per request"
+            );
+        }
+    }
+
     // ---- #110: GET /ipfs/{cid} per-caller visibility gate ----
 
     /// Seed a SHA-256 source repo (public/a.txt + secret/b.txt), bare-clone it
