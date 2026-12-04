@@ -431,6 +431,44 @@ pub(crate) fn pending_child(
     }
 }
 
+/// Write an executable fake `git` script at `path`, and return only once it execs.
+///
+/// A script written in this process cannot be exec'd while any process still holds
+/// a write descriptor to it. A concurrent test thread that forks while the
+/// descriptor is open hands the child a copy until the child execs, so the first
+/// exec fails with "Text file busy" and the code under test reports a spawn
+/// failure. Run the script until that stops, which also proves later execs
+/// succeed: nothing reopens the file for writing. The line inserted after the
+/// shebang makes that settle exec exit at once without running the body.
+#[cfg(unix)]
+pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    // std has no stable `ErrorKind` for ETXTBSY. EAGAIN is a transient spawn
+    // failure under process pressure; neither means the script ran.
+    const ETXTBSY: i32 = 26;
+    const EAGAIN: i32 = 11;
+    let (shebang, rest) = body
+        .split_once('\n')
+        .expect("a fake git body starts with a shebang line");
+    let body = format!("{shebang}\nif [ -n \"$FAKE_GIT_SETTLE\" ]; then exit 0; fi\n{rest}");
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..100 {
+        match Command::new(path).env("FAKE_GIT_SETTLE", "1").status() {
+            Ok(_) => return,
+            Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("settle exec of fake git failed: {}: {e}", path.display()),
+        }
+    }
+    panic!(
+        "fake git still ETXTBSY after 100 attempts: {}",
+        path.display()
+    );
+}
+
 /// Body of the `for-each-ref` arm of a fake-git fixture in the
 /// COLUMN SHAPE `blob_paths` phase 2 parses. The caller is
 /// responsible for wrapping this in a full `case "$1" in ... esac`

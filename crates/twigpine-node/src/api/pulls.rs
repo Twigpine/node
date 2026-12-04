@@ -780,11 +780,23 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &std::path::Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).unwrap();
+        crate::test_support::write_fake_git(path, body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_executable_settles_before_body_can_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fakegit");
+        write_executable(&fake, "#!/bin/sh\nexit 42\n");
+        let status = Command::new(&fake)
+            .env("FAKE_GIT_SETTLE", "1")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the settle exec must exit before the script body: {status}"
+        );
     }
 
     #[cfg(unix)]
