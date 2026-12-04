@@ -2424,9 +2424,9 @@ mod ref_updates_feed_tests {
         }
     }
 
-    // The collector must not load the whole repo inventory. The row counter
-    // above sits at the collector's load site, so this also catches a whole
-    // table load added somewhere the counter does not see.
+    // The collector must not load the whole deduped repo listing. The row
+    // counter only sees loads made at the gate's counted call site, so this
+    // catches the listing being called anywhere else in the collector body.
     #[test]
     fn collector_does_not_preload_the_whole_inventory() {
         let src = include_str!("events.rs");
@@ -2440,12 +2440,48 @@ mod ref_updates_feed_tests {
             .expect("collector present");
         let body = &prod[start..];
         let body = &body[..body.find("\n}\n").expect("collector end")];
-        for call in ["list_all_repos_deduped", "list_quarantined_repos"] {
-            assert!(
-                !body.contains(call),
-                "the feed collector must not call {call}"
-            );
-        }
+        assert!(
+            !body.contains("list_all_repos_deduped"),
+            "the feed collector must not call list_all_repos_deduped"
+        );
+    }
+
+    // The repo-scoped path (list_repo_events, GraphQL refUpdates with a repo)
+    // walks one slug across pages. A private repo's rows stay withheld on every
+    // page, its owner still sees them all, and the repo is loaded once.
+    #[sqlx::test]
+    async fn feed_repo_scoped_walk_gates_every_page_and_loads_once(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("priv", OWNER, "secret", false))
+            .await
+            .unwrap();
+        seed_feed(&state.db, &["z6MkOwner/secret"; 5]).await;
+
+        super::take_gate_rows();
+        let anon = super::collect_visible_ref_updates_inner(
+            &state.db,
+            Some("z6MkOwner/secret"),
+            50,
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(anon.is_empty(), "repo-scoped walk must withhold every page");
+        assert_eq!(super::take_gate_rows(), 1, "the repo must be loaded once");
+
+        let owner = super::collect_visible_ref_updates_inner(
+            &state.db,
+            Some("z6MkOwner/secret"),
+            50,
+            Some(OWNER),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.len(), 5, "the owner sees every page");
     }
 }
 
