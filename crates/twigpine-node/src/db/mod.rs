@@ -4345,19 +4345,6 @@ impl Db {
         Ok(rows.into_iter().map(row_to_repo).collect())
     }
 
-    /// Repos currently quarantined (admitted as mirrors but withheld from every
-    /// listing surface).
-    pub async fn list_quarantined_repos(&self) -> Result<Vec<RepoRecord>> {
-        let rows = sqlx::query(
-            "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id
-             FROM repos WHERE quarantined = TRUE",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(row_to_repo).collect())
-    }
-
     /// The ref-update feed gate's repo inputs for the given repo names, in one
     /// statement: the deduped active survivors with those names (the same rule as
     /// `list_all_repos_deduped`) and the quarantined rows with those names.
