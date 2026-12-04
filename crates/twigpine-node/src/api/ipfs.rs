@@ -156,7 +156,7 @@ pub(crate) const MAX_LEGACY_SCAN_RULE_BYTES_PER_REQUEST: usize = 4 * 1024 * 1024
 /// (raise the cap if a class of legitimate objects legitimately exceeds it; never
 /// stream unverified). 32 MiB is generous for git blobs/trees/commits. Tunable via
 /// `AppState` for the test seam, like the sibling caps.
-pub(crate) const MAX_SERVED_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_SERVED_OBJECT_BYTES: u64 = twigpine_core::encrypt::MAX_ENCRYPTED_OBJECT_BYTES;
 
 /// Keyset pager for the legacy (NULL-provenance) scan fallback in `get_by_cid`.
 ///

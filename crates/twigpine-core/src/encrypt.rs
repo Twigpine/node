@@ -92,6 +92,19 @@ const VERSION: u8 = 2;
 /// readers, so 256 is far above real use.
 pub const MAX_RECIPIENTS: usize = 256;
 
+/// Maximum plaintext git object bytes the node serving path is willing to
+/// buffer and verify. Shared with client-side public-gateway recovery so the
+/// recovery reader cannot accept an envelope the node would never serve.
+pub const MAX_ENCRYPTED_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Allowance above object bytes for the sealed envelope header at the maximum
+/// recipient count plus AEAD overhead.
+pub const ENCRYPTED_ENVELOPE_HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes in one encrypted envelope.
+pub const MAX_ENCRYPTED_ENVELOPE_BYTES: usize =
+    MAX_ENCRYPTED_OBJECT_BYTES as usize + ENCRYPTED_ENVELOPE_HEADER_ALLOWANCE_BYTES;
+
 #[derive(Serialize, Deserialize)]
 struct Recipient {
     eph: String,   // base64 ephemeral x25519 pubkey (32B)
