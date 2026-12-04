@@ -90,6 +90,11 @@ pub struct TigrisClient {
     /// test-sized repo finishes in microseconds.
     #[cfg(test)]
     compress_gate: Option<Arc<BlockingGate>>,
+    /// Test-only seam: when set, the blocking extraction inside `download_to`
+    /// parks here before unpacking, so a test can cancel a caller while its
+    /// extraction is still running.
+    #[cfg(test)]
+    extract_gate: Option<Arc<BlockingGate>>,
 }
 
 /// A gate a BLOCKING thread parks on until a test opens it.
@@ -143,6 +148,8 @@ impl TigrisClient {
             get_stall_timeout: GET_STALL_TIMEOUT,
             #[cfg(test)]
             compress_gate: None,
+            #[cfg(test)]
+            extract_gate: None,
         })
     }
 
@@ -172,7 +179,16 @@ impl TigrisClient {
             bucket: bucket.to_string(),
             get_stall_timeout: GET_STALL_TIMEOUT,
             compress_gate: None,
+            extract_gate: None,
         }
+    }
+
+    /// Test-only: park this client's blocking extraction on `gate` until the
+    /// holder opens it.
+    #[cfg(test)]
+    pub fn with_extract_gate(mut self, gate: Arc<BlockingGate>) -> Self {
+        self.extract_gate = Some(gate);
+        self
     }
 
     /// Test-only: abandon an archive GET after `limit` without progress, so a
@@ -697,10 +713,16 @@ impl TigrisClient {
         };
 
         // Extract tar.zst to a directory.
+        #[cfg(test)]
+        let extract_gate = self.extract_gate.clone();
         let extracted = tokio::task::spawn_blocking({
             let target = target.clone();
             let snapshot_tmp = snapshot_tmp.clone();
             move || -> Result<DownloadExtract> {
+                #[cfg(test)]
+                if let Some(gate) = extract_gate {
+                    gate.wait();
+                }
                 let result = (|| -> Result<DownloadExtract> {
                     let data = std::io::BufReader::new(
                         std::fs::File::open(&spool.path).context("opening download spool file")?,
