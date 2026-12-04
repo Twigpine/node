@@ -442,7 +442,7 @@ impl RepoStore {
                     // in the ASYNC layer, armed for the whole download await and
                     // disarmed only when `RepoSnapshot` takes ownership.
                     let snapshot = tigris
-                        .download_to(&owner_slug, repo_name, &local_path, false, None)
+                        .download_to(&owner_slug, repo_name, &local_path, false, None, None)
                         .await
                         .map_err(|e| {
                             anyhow::Error::new(RepoUnavailable).context(format!(
