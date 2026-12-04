@@ -90,9 +90,8 @@ use sha2::{Digest, Sha256, Sha384};
 /// The signature type byte for Ed25519. ANS-104 defines several
 /// signature algorithms. Binary parsing accepts the spec signature
 /// types (1 to 4), but `sign_data_item` and `verify_data_item` on this
-/// slice support Ed25519 (sigtype 2) only. The Ethereum golden output
-/// is illustrative and non-normative (see
-/// `scripts/ans104_golden_output.txt`).
+/// slice support Ed25519 (sigtype 2) only. The golden vector is
+/// Ed25519 (see `scripts/ans104_golden_output.txt`).
 pub const SIGNATURE_TYPE_ED25519: u8 = 2;
 #[allow(dead_code)] // used by the binary golden-vector test; clippy sees no caller at the bin-build level
 pub const SIGNATURE_TYPE_ETHEREUM: u8 = 3;
@@ -991,8 +990,7 @@ mod tests {
     //! module (low-level primitives) AND the golden vector in
     //! `dataitem_matches_arbundles_golden_vector` — a real signed
     //! DataItem captured from arbundles 0.10.x via
-    //! `scripts/ans104_golden_ed25519.mjs` (Ed25519 interop pin; the legacy
-    //! Ethereum script `scripts/ans104_golden.mjs` is illustrative only). The team memory
+    //! `scripts/ans104_golden_ed25519.mjs` (the Ed25519 interop pin). The team memory
     //! `self-roundtrip-tests-do-not-prove-interop.md` is the policy.
     use super::*;
     use twigpine_core::identity::Keypair;
