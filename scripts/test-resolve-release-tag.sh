@@ -310,7 +310,7 @@ awk '
     is_manifest = ($0 ~ /^      - name:[[:space:]]*Create and push multi-arch manifest[[:space:]]*$/)
     is_moving = ($0 ~ /^      - name:[[:space:]]*Move floating tags[[:space:]]*$/)
     is_npm_publish = ($0 ~ /^      - name:[[:space:]]*Publish @twigpine\/cli[[:space:]]*$/)
-    is_layin = ($0 ~ /^      - name:[[:space:]]*Lay in release binaries[[:space:]]*$/)
+    is_layin = ($0 ~ /^      - name:[[:space:]]*Fetch release archives[[:space:]]*$/)
     is_tag_checkout = ($0 ~ /^      - name:[[:space:]]*Checkout release tag[[:space:]]*$/ || $0 ~ /^      - name:[[:space:]]*Checkout node \(release tag\)[[:space:]]*$/)
     is_regen = ($0 ~ /^      - name:[[:space:]]*Regenerate formula[[:space:]]*$/)
     step = $0 ORS
@@ -506,6 +506,44 @@ job=npm-publish-cli
           scripts/resolve-release-tag.sh "${DISPATCH_TAG:-$RELEASE_TAG}"
 
 job=npm-publish-cli
+      - name: Fetch release archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.rel.outputs.version }}
+          TAG: ${{ steps.rel.outputs.tag }}
+          ASSETS: ${{ steps.rel.outputs.assets }}
+        run: |
+          set -euo pipefail
+          mkdir -p _art
+          windows="twigpine-node-${VERSION}-x86_64-pc-windows-msvc.zip"
+          for archive in \
+            "twigpine-node-${VERSION}-aarch64-apple-darwin.tar.gz" \
+            "twigpine-node-${VERSION}-x86_64-apple-darwin.tar.gz" \
+            "twigpine-node-${VERSION}-aarch64-unknown-linux-musl.tar.gz" \
+            "twigpine-node-${VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            "$windows"; do
+            for file in "$archive" "$archive.sha256"; do
+              # By the asset id the resolver captured and uploader-checked, not
+              # by name: release assets are mutable, an id is not.
+              want="$(printf '%s' "$file" | base64 -w0)"
+              asset_id="$(printf '%s\n' "$ASSETS" | awk -v n="$want" '$1 == n {print $2; exit}')"
+              if [ -z "$asset_id" ]; then
+                # Windows is built best-effort (release-binaries); without it
+                # the package is published for the other platforms.
+                if [ "$archive" = "$windows" ]; then
+                  echo "::warning::release $TAG has no $file; publishing without Windows"
+                  rm -f "_art/$windows" "_art/$windows.sha256"
+                  continue 2
+                fi
+                echo "::error::release $TAG has no asset $file captured at resolve time"
+                exit 1
+              fi
+              gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
+                -H 'Accept: application/octet-stream' > "_art/$file"
+            done
+          done
+
+job=npm-publish-cli
       - name: Publish @twigpine/cli
         env:
           # No token: npm exchanges this job's GitHub OIDC identity with the
@@ -648,7 +686,7 @@ EOF
 
 if ! cmp "$expected_resolver_steps" "$actual_resolver_steps"; then
   printf '%s\n' \
-    "release workflow resolver steps differ from the three reviewed blocks" >&2
+    "release workflow resolver steps differ from the reviewed blocks" >&2
   diff -u "$expected_resolver_steps" "$actual_resolver_steps" >&2 || true
   exit 1
 fi

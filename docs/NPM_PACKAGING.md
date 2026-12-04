@@ -1,7 +1,7 @@
 # npm packaging
 
 How `@twigpine/cli` is put together on npm and the rules the release pipeline
-follows. Read this before touching `npm/cli/`, `scripts/npm/`, or the npm jobs
+follows. Read this before touching `npm/cli/`, `scripts/npm/`, or the npm job
 in `.github/workflows/release.yml`. The design is the one Zero uses
 (`Twigpine/zero`, `docs/NPM_PACKAGING.md`), without Zero's vendored helpers
 and without a fallback downloader.

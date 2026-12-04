@@ -128,7 +128,7 @@ docker compose down
 The command is `twigpine`. Every install method also provides `twig` as a short form and `gl`, the name used before the rename.
 
 ```bash
-# npm (macOS / Linux)
+# npm (macOS / Linux / Windows)
 npm install -g @twigpine/cli
 
 # Homebrew (macOS / Linux)
