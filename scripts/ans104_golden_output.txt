@@ -34,6 +34,7 @@ The Rust side will:
 4. Assert sha256(signature_bytes) base64url-encodes to the captured id.
 5. Assert to_binary round-trips byte-exact (signature slot preserved).
 
-Legacy Ethereum script (scripts/ans104_golden.mjs) now signs before
-capture as well; its output is illustrative only — the node verifies
-Ed25519 (sigtype 2) on the verify path.
+The node verifies Ed25519 (sigtype 2) on the verify path. An older script
+that signed an illustrative Ethereum (sigtype 3) item was removed: nothing
+pinned its output, and it was the only caller of elliptic's ECDSA
+(GHSA-848j-6mx2-7j84, no patched version).
