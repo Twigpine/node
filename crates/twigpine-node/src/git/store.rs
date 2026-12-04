@@ -3700,7 +3700,7 @@ mod tests {
         let td = tempfile::TempDir::new().unwrap();
         let child_pid = td.path().join("scan-child.pid");
         let body = format!(
-            "#!/bin/sh\nwhile :; do printf 'M\\0path\\0'; done &\necho $! > \"{}\"\nwait\n",
+            "#!/bin/sh\nsh -c 'echo $$ > \"$1\"; while :; do printf \"M\\0path\\0\"; done' _ \"{}\" &\nwait\n",
             child_pid.display()
         );
         let git = fake_git_script(td.path(), &body);
