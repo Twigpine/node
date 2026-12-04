@@ -81,6 +81,9 @@ pub enum AppError {
         continuation: Option<String>,
     },
 
+    #[error("pull request diff exceeds the {0}-byte limit")]
+    DiffTooLarge(usize),
+
     #[error("git error: {0}")]
     Git(String),
 
@@ -250,6 +253,11 @@ impl IntoResponse for AppError {
                 "search_incomplete",
                 message.clone(),
             ),
+            AppError::DiffTooLarge(limit) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "diff_too_large",
+                format!("pull request diff exceeds the {limit}-byte limit"),
+            ),
             AppError::Git(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error", msg.clone()),
             // 504, distinct from the 500 git_error and from the read-gate's 404 /
             // the auth 401, so the client can tell a deadline from a failure.
@@ -403,6 +411,20 @@ mod tests {
         assert_eq!(
             AppError::Git("x".into()).into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_too_large_maps_to_413_with_fixed_body() {
+        let resp = AppError::DiffTooLarge(1_048_576).into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "diff_too_large",
+                "message": "pull request diff exceeds the 1048576-byte limit"
+            })
         );
     }
 

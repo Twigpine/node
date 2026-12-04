@@ -418,6 +418,32 @@ impl std::fmt::Display for OutputTooLarge {
 
 impl std::error::Error for OutputTooLarge {}
 
+/// One unterminated `--name-status -z` field passed the bounded scan field cap.
+#[derive(Debug)]
+pub(crate) struct DiffNameFieldTooLarge {
+    pub limit: usize,
+}
+
+impl std::fmt::Display for DiffNameFieldTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git diff name field exceeded {} bytes", self.limit)
+    }
+}
+
+impl std::error::Error for DiffNameFieldTooLarge {}
+
+/// Git's NUL-terminated name-status stream ended through a partial record.
+#[derive(Debug)]
+pub(crate) struct DiffNameScanMalformed(pub &'static str);
+
+impl std::fmt::Display for DiffNameScanMalformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "malformed git diff name output: {}", self.0)
+    }
+}
+
+impl std::error::Error for DiffNameScanMalformed {}
+
 /// [`run_git_bounded`] plus a hard cap on captured stdout: reads the pipe
 /// incrementally and kills the child the moment output exceeds
 /// `max_stdout`, so a huge blob never lands fully in memory. Other callers
@@ -2494,66 +2520,319 @@ pub(crate) fn local_branch_ref(short_name: &str) -> String {
     format!("refs/heads/{short_name}")
 }
 
-/// Get the diff between two branches: changes on source_branch not in target_branch.
-pub fn branch_diff(
+fn append_capped(bytes: &mut Vec<u8>, max_bytes: usize, chunk: &[u8]) -> bool {
+    if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+        return false;
+    }
+    let needed = bytes.len() + chunk.len();
+    if needed > bytes.capacity() {
+        let doubled = bytes.capacity().saturating_mul(2);
+        let target = needed.max(doubled).min(max_bytes);
+        bytes.reserve_exact(target - bytes.capacity());
+    }
+    bytes.extend_from_slice(chunk);
+    debug_assert!(bytes.capacity() <= max_bytes);
+    true
+}
+
+/// Streaming stdout accumulator with both length and allocation growth capped.
+struct CappedPatchOutput {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl CappedPatchOutput {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes,
+            exceeded: false,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        if !append_capped(&mut self.bytes, self.max_bytes, chunk) {
+            self.exceeded = true;
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+fn valid_commit_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn guard_commit_ids(target: &str, source: &str) -> Result<()> {
+    if !valid_commit_id(target) || !valid_commit_id(source) || target.len() != source.len() {
+        bail!("resolved branch tips are not commit object IDs");
+    }
+    Ok(())
+}
+
+/// Resolve both branch tips once so the visibility scan and patch generation
+/// describe the same immutable commit pair.
+pub(crate) fn resolve_branch_tips(
     git_bin: &str,
     repo_path: &Path,
     target_branch: &str,
     source_branch: &str,
     deadline: std::time::Instant,
-) -> Result<String> {
+) -> Result<(String, String)> {
     guard_refs(target_branch, source_branch)?;
-    let target = local_branch_ref(target_branch);
-    let source = local_branch_ref(source_branch);
+    let target = format!("{}^{{commit}}", local_branch_ref(target_branch));
+    let source = format!("{}^{{commit}}", local_branch_ref(source_branch));
     let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
         git_bin,
-        &["diff", &format!("{target}...{source}")],
+        &["rev-parse", &target, &source],
         repo_path,
         b"",
         deadline,
     )
+    .context("failed to resolve branch tips")?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        bail!("git rev-parse failed: {stderr}");
+    }
+    let lines: Vec<&str> = stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(std::str::from_utf8)
+        .collect::<std::result::Result<_, _>>()
+        .context("git rev-parse returned non-UTF-8 object IDs")?;
+    if lines.len() != 2 {
+        bail!("git rev-parse did not return exactly two branch tips");
+    }
+    let target = lines[0].trim().to_string();
+    let source = lines[1].trim().to_string();
+    guard_commit_ids(&target, &source)?;
+    Ok((target, source))
+}
+
+/// Get the diff between two immutable commits, changes on source not in target,
+/// streaming stdout and failing once raw patch bytes pass `max_bytes`.
+pub(crate) fn branch_diff_commits(
+    git_bin: &str,
+    repo_path: &Path,
+    target_commit: &str,
+    source_commit: &str,
+    deadline: std::time::Instant,
+    max_bytes: usize,
+) -> Result<String> {
+    guard_commit_ids(target_commit, source_commit)?;
+    let range = format!("{target_commit}...{source_commit}");
+    let mut output = CappedPatchOutput::new(max_bytes);
+    let (status, stderr, _stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
+        git_bin,
+        &["diff", &range],
+        repo_path,
+        b"",
+        deadline,
+        &mut |chunk| output.push_chunk(chunk),
+    )
     .context("failed to run git diff")?;
+    if output.exceeded {
+        return Err(OutputTooLarge { limit: max_bytes }.into());
+    }
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         bail!("git diff failed: {stderr}");
     }
 
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(String::from_utf8_lossy(&output.into_bytes()).into_owned())
 }
 
-/// The repo-relative paths changed by `git diff target...source` (the same range
-/// as `branch_diff`). Used to enforce per-path visibility on a PR diff: if the
-/// caller cannot read one of these paths, the diff is withheld.
-pub fn branch_diff_names(
+const DIFF_NAME_FIELD_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+enum DiffNameScanFailure {
+    FieldTooLarge,
+    Malformed(&'static str),
+}
+
+impl DiffNameScanFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::FieldTooLarge => DiffNameFieldTooLarge {
+                limit: DIFF_NAME_FIELD_MAX_BYTES,
+            }
+            .into(),
+            Self::Malformed(reason) => DiffNameScanMalformed(reason).into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DiffNameScanState {
+    Status,
+    SinglePath,
+    RenameOld,
+    RenameNew { old: Vec<u8> },
+}
+
+/// Incremental parser for `git diff --name-status -z`. Rename and copy records
+/// emit the old path before the new path because both sides are authorization-
+/// relevant.
+struct DiffNameScanParser {
+    partial: Vec<u8>,
+    state: DiffNameScanState,
+    failure: Option<DiffNameScanFailure>,
+}
+
+impl DiffNameScanParser {
+    fn new() -> Self {
+        Self {
+            partial: Vec::new(),
+            state: DiffNameScanState::Status,
+            failure: None,
+        }
+    }
+
+    fn fail(&mut self, failure: DiffNameScanFailure) -> bool {
+        self.failure = Some(failure);
+        false
+    }
+
+    fn push(&mut self, chunk: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        let mut start = 0;
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte != b'\0' {
+                continue;
+            }
+            if !append_capped(
+                &mut self.partial,
+                DIFF_NAME_FIELD_MAX_BYTES,
+                &chunk[start..index],
+            ) {
+                return self.fail(DiffNameScanFailure::FieldTooLarge);
+            }
+            start = index + 1;
+            let field = std::mem::take(&mut self.partial);
+            if !self.complete_field(field, emit) {
+                return false;
+            }
+        }
+        if start < chunk.len()
+            && !append_capped(
+                &mut self.partial,
+                DIFF_NAME_FIELD_MAX_BYTES,
+                &chunk[start..],
+            )
+        {
+            return self.fail(DiffNameScanFailure::FieldTooLarge);
+        }
+        true
+    }
+
+    fn complete_field(&mut self, field: Vec<u8>, emit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        match std::mem::replace(&mut self.state, DiffNameScanState::Status) {
+            DiffNameScanState::Status => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty status field"));
+                }
+                self.state = if matches!(field[0], b'R' | b'C') {
+                    DiffNameScanState::RenameOld
+                } else {
+                    DiffNameScanState::SinglePath
+                };
+                true
+            }
+            DiffNameScanState::SinglePath => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty path field"));
+                }
+                emit(&field)
+            }
+            DiffNameScanState::RenameOld => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty rename source"));
+                }
+                self.state = DiffNameScanState::RenameNew { old: field };
+                true
+            }
+            DiffNameScanState::RenameNew { old } => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty rename destination"));
+                }
+                if !emit(&old) {
+                    return false;
+                }
+                emit(&field)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        if let Some(failure) = self.failure {
+            return Err(failure.into_error());
+        }
+        if !self.partial.is_empty() {
+            return Err(DiffNameScanMalformed("trailing unterminated field").into());
+        }
+        match self.state {
+            DiffNameScanState::Status => Ok(()),
+            DiffNameScanState::SinglePath => {
+                Err(DiffNameScanMalformed("status without a path").into())
+            }
+            DiffNameScanState::RenameOld => {
+                Err(DiffNameScanMalformed("rename without a source path").into())
+            }
+            DiffNameScanState::RenameNew { .. } => {
+                Err(DiffNameScanMalformed("rename without a destination path").into())
+            }
+        }
+    }
+}
+
+/// Stream the repo-relative paths changed by `git diff target...source` and
+/// invoke `on_path` for each complete path. Returning false stops the scan.
+pub(crate) fn scan_branch_diff_names(
     git_bin: &str,
     repo_path: &Path,
-    target_branch: &str,
-    source_branch: &str,
+    target_commit: &str,
+    source_commit: &str,
     deadline: std::time::Instant,
-) -> Result<Vec<String>> {
-    guard_refs(target_branch, source_branch)?;
-    let target = local_branch_ref(target_branch);
-    let source = local_branch_ref(source_branch);
-    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+    on_path: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<()> {
+    guard_commit_ids(target_commit, source_commit)?;
+    let range = format!("{target_commit}...{source_commit}");
+    let mut parser = DiffNameScanParser::new();
+    let (status, stderr, stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
         git_bin,
-        &["diff", "--name-only", "-z", &format!("{target}...{source}")],
+        &["diff", "--name-status", "-z", &range],
         repo_path,
         b"",
         deadline,
+        &mut |chunk| parser.push(chunk, on_path),
     )
-    .context("failed to run git diff --name-only")?;
-    if !status.success() {
+    .context("failed to run git diff --name-status")?;
+    parser.finish()?;
+    if !status.success() && !stopped {
         let stderr = String::from_utf8_lossy(&stderr);
-        bail!("git diff --name-only failed: {stderr}");
+        bail!("git diff --name-status failed: {stderr}");
     }
-    // Split on NUL (`-z`) so paths containing newlines keep their exact bytes;
-    // `--name-only` without `-z` would quote/escape such paths and they would no
-    // longer match the visibility globs in get_pr_diff, leaking the diff.
-    Ok(stdout
-        .split(|b| *b == b'\0')
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect())
+    Ok(())
 }
 
 /// Merge source_branch into target_branch in a bare repo using a temporary worktree.
@@ -2743,7 +3022,7 @@ pub fn repo_disk_path(repos_dir: &Path, owner_did: &str, repo_name: &str) -> std
 
 #[cfg(test)]
 mod tests {
-    use super::{branch_diff_names, merge_branch};
+    use super::merge_branch;
     use std::path::Path;
     use std::process::Command;
 
@@ -3079,24 +3358,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn branch_diff_names_lists_changed_paths() {
+    fn run_git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write_and_commit(dir: &Path, rel: &str, bytes: &[u8], message: &str) {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+        run_git_ok(dir, &["add", rel]);
+        run_git_ok(dir, &["commit", "-qm", message]);
+    }
+
+    fn seeded_diff_repo() -> (tempfile::TempDir, String) {
         let td = tempfile::TempDir::new().unwrap();
-        let work: &Path = td.path();
-        let g = |args: &[&str]| {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(work)
-                .status()
-                .unwrap()
-                .success());
-        };
-        g(&["init", "-q"]);
-        g(&["config", "user.email", "t@t"]);
-        g(&["config", "user.name", "t"]);
-        std::fs::write(work.join("base.txt"), b"base\n").unwrap();
-        g(&["add", "."]);
-        g(&["commit", "-qm", "base"]);
+        let work = td.path();
+        run_git_ok(work, &["init", "-q"]);
+        run_git_ok(work, &["config", "user.email", "t@t"]);
+        run_git_ok(work, &["config", "user.name", "t"]);
+        write_and_commit(work, "base.txt", b"base\n", "base");
         let main = {
             let o = Command::new("git")
                 .args(["symbolic-ref", "--short", "HEAD"])
@@ -3105,14 +3400,37 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
-        g(&["checkout", "-q", "-b", "feature"]);
-        std::fs::create_dir_all(work.join("secret")).unwrap();
-        std::fs::write(work.join("secret/x.txt"), b"secret\n").unwrap();
-        g(&["add", "."]);
-        g(&["commit", "-qm", "feat"]);
+        run_git_ok(work, &["checkout", "-q", "-b", "feature"]);
+        write_and_commit(work, "secret/x.txt", b"secret\n", "feat");
+        (td, main)
+    }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let names = branch_diff_names("git", work, &main, "feature", deadline).unwrap();
+    fn diff_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(5)
+    }
+
+    fn test_oid(byte: char) -> String {
+        byte.to_string().repeat(40)
+    }
+
+    fn scan_names(repo: &Path, target: &str, source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        super::scan_branch_diff_names("git", repo, target, source, diff_deadline(), &mut |path| {
+            names.push(String::from_utf8_lossy(path).into_owned());
+            true
+        })
+        .unwrap();
+        names
+    }
+
+    #[test]
+    fn branch_diff_scan_lists_changed_paths_and_small_patch() {
+        let (td, main) = seeded_diff_repo();
+        let work = td.path();
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+
+        let names = scan_names(work, &target, &source);
         assert!(
             names.iter().any(|p| p == "secret/x.txt"),
             "expected secret/x.txt in changed paths, got {names:?}"
@@ -3121,8 +3439,394 @@ mod tests {
             !names.iter().any(|p| p == "base.txt"),
             "unchanged file must not appear: {names:?}"
         );
-        let patch = super::branch_diff("git", work, &main, "feature", deadline).unwrap();
+        let patch =
+            super::branch_diff_commits("git", work, &target, &source, diff_deadline(), 1024 * 1024)
+                .unwrap();
         assert!(patch.contains("\n+secret\n"));
+    }
+
+    #[test]
+    fn pinned_branch_tips_keep_scan_and_patch_on_one_pair() {
+        let (td, main) = seeded_diff_repo();
+        let work = td.path();
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        for oid in [&target, &source] {
+            assert_eq!(oid.len(), 40);
+            assert!(oid.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+
+        write_and_commit(work, "later.txt", b"later\n", "later feature movement");
+
+        let names = scan_names(work, &target, &source);
+        assert!(
+            !names.iter().any(|p| p == "later.txt"),
+            "the scan must stay on the pinned pair: {names:?}"
+        );
+        let patch =
+            super::branch_diff_commits("git", work, &target, &source, diff_deadline(), 1024 * 1024)
+                .unwrap();
+        assert!(
+            !patch.contains("later.txt"),
+            "the patch must stay on the pinned pair"
+        );
+    }
+
+    #[test]
+    fn diff_name_parser_accepts_fields_split_at_every_boundary() {
+        let record = b"M\0alpha\0R100\0old\0new\0C100\0copy-old\0copy-new\0";
+        let expected = ["alpha", "old", "new", "copy-old", "copy-new"];
+        for split in 0..=record.len() {
+            let mut parser = super::DiffNameScanParser::new();
+            let mut seen = Vec::new();
+            assert!(parser.push(&record[..split], &mut |path| {
+                seen.push(String::from_utf8_lossy(path).into_owned());
+                true
+            }));
+            assert!(parser.push(&record[split..], &mut |path| {
+                seen.push(String::from_utf8_lossy(path).into_owned());
+                true
+            }));
+            parser.finish().unwrap();
+            assert_eq!(seen, expected, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn diff_name_parser_rejects_trailing_partial_field() {
+        let mut parser = super::DiffNameScanParser::new();
+        let mut seen = Vec::new();
+        assert!(parser.push(b"M\0abc", &mut |path| {
+            seen.push(String::from_utf8_lossy(path).into_owned());
+            true
+        }));
+        let err = parser.finish().unwrap_err();
+        assert!(err.is::<super::DiffNameScanMalformed>());
+        assert_eq!(seen, Vec::<String>::new());
+    }
+
+    #[test]
+    fn diff_name_parser_rejects_incomplete_rename_pair() {
+        let mut parser = super::DiffNameScanParser::new();
+        let mut seen = Vec::new();
+        assert!(parser.push(b"R100\0old\0", &mut |path| {
+            seen.push(String::from_utf8_lossy(path).into_owned());
+            true
+        }));
+        let err = parser.finish().unwrap_err();
+        assert!(err.is::<super::DiffNameScanMalformed>());
+        assert_eq!(seen, Vec::<String>::new());
+    }
+
+    #[test]
+    fn scan_empty_diff_invokes_no_callback() {
+        let (td, main) = seeded_diff_repo();
+        let work = td.path();
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        let mut calls = 0;
+        super::scan_branch_diff_names("git", work, &target, &target, diff_deadline(), &mut |_| {
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        let _ = source;
+    }
+
+    #[test]
+    fn scan_real_rename_delivers_old_and_new_paths() {
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path();
+        run_git_ok(work, &["init", "-q"]);
+        run_git_ok(work, &["config", "user.email", "t@t"]);
+        run_git_ok(work, &["config", "user.name", "t"]);
+        write_and_commit(work, "old.txt", b"rename\n", "base");
+        let main = {
+            let o = Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(work)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        run_git_ok(work, &["checkout", "-q", "-b", "feature"]);
+        run_git_ok(work, &["mv", "old.txt", "new.txt"]);
+        run_git_ok(work, &["commit", "-qm", "rename"]);
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        let names = scan_names(work, &target, &source);
+        assert!(
+            names.iter().any(|p| p == "old.txt"),
+            "rename source must be checked: {names:?}"
+        );
+        assert!(
+            names.iter().any(|p| p == "new.txt"),
+            "rename destination must be checked: {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_git_script(dir: &Path, body: &str) -> String {
+        let path = dir.join("fakegit");
+        write_fake_git(&path, body);
+        path.to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_exact_cap_succeeds() {
+        let td = tempfile::TempDir::new().unwrap();
+        let payload = "x".repeat(16);
+        let git = fake_git_script(td.path(), &format!("#!/bin/sh\nprintf '%s' '{payload}'\n"));
+        let patch = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(patch, payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_one_byte_over_cap_is_typed_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let payload = "x".repeat(17);
+        let git = fake_git_script(td.path(), &format!("#!/bin/sh\nprintf '%s' '{payload}'\n"));
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::OutputTooLarge>());
+    }
+
+    #[test]
+    fn capped_patch_output_capacity_never_exceeds_cap() {
+        let mut out = super::CappedPatchOutput::new(16);
+        for chunk in [
+            b"12345".as_slice(),
+            b"67890".as_slice(),
+            b"abcde".as_slice(),
+            b"f".as_slice(),
+        ] {
+            assert!(out.push_chunk(chunk));
+            assert!(out.len() <= 16);
+            assert!(out.capacity() <= 16, "capacity {}", out.capacity());
+        }
+        assert_eq!(out.len(), 16);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_invalid_utf8_below_cap_stays_lossy() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf '\\377x'\n");
+        let patch = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(patch, "\u{fffd}x");
+    }
+
+    #[test]
+    fn branch_diff_binary_output_below_cap_keeps_git_format() {
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path();
+        run_git_ok(work, &["init", "-q"]);
+        run_git_ok(work, &["config", "user.email", "t@t"]);
+        run_git_ok(work, &["config", "user.name", "t"]);
+        write_and_commit(work, "bin", b"a\0b", "base");
+        let main = {
+            let o = Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(work)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        run_git_ok(work, &["checkout", "-q", "-b", "feature"]);
+        write_and_commit(work, "bin", b"c\0d", "binary");
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        let patch =
+            super::branch_diff_commits("git", work, &target, &source, diff_deadline(), 1024)
+                .unwrap();
+        assert!(patch.contains("Binary files a/bin and b/bin differ"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_stops_child_process_group_when_cap_trips() {
+        use std::time::Duration;
+        let td = tempfile::TempDir::new().unwrap();
+        let shell_pid = td.path().join("shell.pid");
+        let child_pid = td.path().join("child.pid");
+        let body = format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nyes x &\necho $! > \"{}\"\nwait\n",
+            shell_pid.display(),
+            child_pid.display()
+        );
+        let git = fake_git_script(td.path(), &body);
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::OutputTooLarge>());
+        let pid: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        assert!(gone, "the output producer survived the cap trip");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_nonzero_status_below_cap_is_git_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(
+            td.path(),
+            "#!/bin/sh\nprintf small\necho bad >&2\nexit 128\n",
+        );
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            1024,
+        )
+        .unwrap_err();
+        assert!(!err.is::<super::OutputTooLarge>());
+        assert!(err.to_string().contains("git diff failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_callback_false_stops_child_process_group() {
+        use std::time::Duration;
+        let td = tempfile::TempDir::new().unwrap();
+        let child_pid = td.path().join("scan-child.pid");
+        let body = format!(
+            "#!/bin/sh\nwhile :; do printf 'M\\0path\\0'; done &\necho $! > \"{}\"\nwait\n",
+            child_pid.display()
+        );
+        let git = fake_git_script(td.path(), &body);
+        let mut calls = 0;
+        super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| {
+                calls += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        let pid: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        assert!(gone, "the scan producer survived early denial");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_overlong_partial_field_is_typed_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(
+            td.path(),
+            "#!/bin/sh\nyes x | tr -d '\\n' | head -c 65537\n",
+        );
+        let err = super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::DiffNameFieldTooLarge>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_trailing_partial_field_is_malformed() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf 'M\\0abc'\n");
+        let err = super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::DiffNameScanMalformed>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_incomplete_rename_pair_is_malformed() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf 'R100\\0old\\0'\n");
+        let err = super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::DiffNameScanMalformed>());
     }
 
     /// #173 round-10 (KTD2): `object_type_bounded` reaps a wedged `cat-file` child at its

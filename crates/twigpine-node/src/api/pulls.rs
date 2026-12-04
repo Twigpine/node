@@ -14,6 +14,8 @@ use crate::git::store;
 use crate::state::AppState;
 use crate::webhooks;
 
+const MAX_PR_DIFF_BYTES: usize = 1024 * 1024;
+
 #[derive(Deserialize)]
 pub struct CreatePrRequest {
     pub title: String,
@@ -181,8 +183,7 @@ pub async fn get_pr_diff(
                 }
             };
 
-            // Withhold the entire diff if it touches a path the caller cannot read.
-            let touched = store::branch_diff_names(
+            let (target_tip, source_tip) = store::resolve_branch_tips(
                 git_bin,
                 path,
                 &pr.target_branch,
@@ -190,28 +191,58 @@ pub async fn get_pr_diff(
                 deadline,
             )
             .map_err(map_git_error)?;
-            for p in &touched {
-                let gate = format!("/{}", p.trim_start_matches('/'));
-                if crate::visibility::visibility_check(
-                    &rules,
-                    is_public,
-                    &owner_did,
-                    caller.as_deref(),
-                    &gate,
-                ) == crate::visibility::Decision::Deny
-                {
-                    return Err(AppError::NotFound(format!("PR #{number} not found")));
-                }
-            }
 
-            let diff = store::branch_diff(
+            // Withhold the entire diff if it touches a path the caller cannot read.
+            // The scan is streaming because authorization must be settled before
+            // any attacker-sized patch is materialized.
+            let mut denied = false;
+            let scan = store::scan_branch_diff_names(
                 git_bin,
                 path,
-                &pr.target_branch,
-                &pr.source_branch,
+                &target_tip,
+                &source_tip,
                 deadline,
-            )
-            .map_err(map_git_error)?;
+                &mut |path| {
+                    let p = String::from_utf8_lossy(path);
+                    let gate = format!("/{}", p.trim_start_matches('/'));
+                    if crate::visibility::visibility_check(
+                        &rules,
+                        is_public,
+                        &owner_did,
+                        caller.as_deref(),
+                        &gate,
+                    ) == crate::visibility::Decision::Deny
+                    {
+                        denied = true;
+                        return false;
+                    }
+                    true
+                },
+            );
+            if denied
+                || scan
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.is::<store::DiffNameFieldTooLarge>())
+            {
+                return Err(AppError::NotFound(format!("PR #{number} not found")));
+            }
+            scan.map_err(map_git_error)?;
+
+            let diff = match store::branch_diff_commits(
+                git_bin,
+                path,
+                &target_tip,
+                &source_tip,
+                deadline,
+                MAX_PR_DIFF_BYTES,
+            ) {
+                Ok(diff) => diff,
+                Err(e) if e.is::<store::OutputTooLarge>() => {
+                    return Err(AppError::DiffTooLarge(MAX_PR_DIFF_BYTES));
+                }
+                Err(e) => return Err(map_git_error(e)),
+            };
             Ok((diff, pr.source_branch, pr.target_branch))
         },
     )
@@ -546,7 +577,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, StatusCode};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::Router;
     use std::process::Command;
     use tower::ServiceExt;
@@ -577,6 +608,14 @@ mod tests {
         root: &std::path::Path,
         owner_slug: &str,
     ) -> (std::path::PathBuf, String) {
+        bare_repo_with_feature_contents(root, owner_slug, b"two")
+    }
+
+    fn bare_repo_with_feature_contents(
+        root: &std::path::Path,
+        owner_slug: &str,
+        feature_contents: &[u8],
+    ) -> (std::path::PathBuf, String) {
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
         git(&work, &["init", "-q", "-b", "main", "."]);
@@ -584,7 +623,7 @@ mod tests {
         git(&work, &["add", "."]);
         git(&work, &["commit", "-qm", "one"]);
         git(&work, &["checkout", "-qb", "feature"]);
-        std::fs::write(work.join("b.txt"), "two").unwrap();
+        std::fs::write(work.join("b.txt"), feature_contents).unwrap();
         git(&work, &["add", "."]);
         git(&work, &["commit", "-qm", "two"]);
         git(&work, &["checkout", "-q", "main"]);
@@ -611,6 +650,183 @@ mod tests {
         let tip = String::from_utf8_lossy(&tip.stdout).trim().to_string();
         assert_eq!(tip.len(), 40, "feature tip must resolve");
         (bare, tip)
+    }
+
+    async fn seed_pr_diff_state(
+        pool: sqlx::PgPool,
+        root: &std::path::Path,
+        feature_contents: &[u8],
+    ) -> (AppState, String) {
+        let owner_slug = OWNER_DID.replace([':', '/'], "_");
+        let (bare, _feature_tip) =
+            bare_repo_with_feature_contents(root, &owner_slug, feature_contents);
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing(root.to_path_buf(), pool);
+
+        let now = Utc::now();
+        let repo = crate::db::RepoRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "demo".into(),
+            owner_did: OWNER_DID.into(),
+            description: None,
+            is_public: true,
+            default_branch: "main".into(),
+            created_at: now,
+            updated_at: now,
+            disk_path: bare.to_string_lossy().into_owned(),
+            forked_from: None,
+            machine_id: None,
+        };
+        state.db.create_repo(&repo).await.unwrap();
+        let pr = PullRequest {
+            id: Uuid::new_v4().to_string(),
+            repo_id: repo.id.clone(),
+            number: 1,
+            title: "add b".into(),
+            body: None,
+            author_did: OWNER_DID.into(),
+            source_branch: "feature".into(),
+            target_branch: "main".into(),
+            status: "open".into(),
+            merged_by_did: None,
+            merged_at: None,
+            head_commit: None,
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        };
+        state.db.create_pr(&pr).await.unwrap();
+        (state, repo.id)
+    }
+
+    fn pr_diff_app(state: AppState) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/repos/{owner}/{repo}/pulls/{number}/diff",
+                get(get_pr_diff),
+            )
+            .with_state(state)
+    }
+
+    fn anonymous_diff_request() -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .uri("/api/v1/repos/z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH/demo/pulls/1/diff")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn get_pr_diff_small_visible_diff_success(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _repo_id) = seed_pr_diff_state(pool, tmp.path(), b"two").await;
+        let response = pr_diff_app(state)
+            .oneshot(anonymous_diff_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(body["source_branch"], "feature");
+        assert_eq!(body["target_branch"], "main");
+        assert!(
+            body["diff"].as_str().unwrap().contains("\n+two"),
+            "small diff must keep the existing patch body: {body}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn get_pr_diff_over_cap_returns_413_without_patch(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let large = vec![b'x'; MAX_PR_DIFF_BYTES + 4096];
+        let (state, _repo_id) = seed_pr_diff_state(pool, tmp.path(), &large).await;
+        let response = pr_diff_app(state)
+            .oneshot(anonymous_diff_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "diff_too_large",
+                "message": "pull request diff exceeds the 1048576-byte limit"
+            })
+        );
+    }
+
+    #[sqlx::test]
+    async fn get_pr_diff_large_visibility_denied_diff_stays_404(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let large = vec![b'x'; MAX_PR_DIFF_BYTES + 4096];
+        let (state, repo_id) = seed_pr_diff_state(pool, tmp.path(), &large).await;
+        state
+            .db
+            .set_visibility_rule(
+                &repo_id,
+                "/b.txt",
+                crate::db::VisibilityMode::B,
+                &[],
+                OWNER_DID,
+            )
+            .await
+            .unwrap();
+        let response = pr_diff_app(state)
+            .oneshot(anonymous_diff_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(body["error"], "not_found");
+        assert!(
+            !body.to_string().contains("b.txt"),
+            "the read denial must not leak the withheld path: {body}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn get_pr_diff_scan_and_patch_use_same_pinned_pair(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut state, _repo_id) = seed_pr_diff_state(pool.clone(), tmp.path(), b"two").await;
+        let target = "a".repeat(40);
+        let source = "b".repeat(40);
+        let log = tmp.path().join("git-args.log");
+        let fake = tmp.path().join("fakegit");
+        write_executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = rev-parse ]; then printf '%s\\n%s\\n' '{}' '{}'; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
+                log.display(),
+                target,
+                source
+            ),
+        );
+        state.git_bin = fake.to_str().unwrap().to_string();
+
+        let response = pr_diff_app(state)
+            .oneshot(anonymous_diff_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(body["diff"], "pinned patch");
+        let args = std::fs::read_to_string(&log).unwrap();
+        let range = format!("{target}...{source}");
+        assert!(
+            args.contains(&format!("diff --name-status -z {range}")),
+            "scan did not use the pinned pair: {args}"
+        );
+        assert!(
+            args.lines().any(|line| line == format!("diff {range}")),
+            "patch did not use the pinned pair: {args}"
+        );
     }
 
     /// Merging freezes the stored head at the source commit the merge actually
