@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/Twigpine/node/compare/v0.9.0...v0.9.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* authenticate Arweave encrypted recovery manifests ([#671](https://github.com/Twigpine/node/issues/671)) ([8473b29](https://github.com/Twigpine/node/commit/8473b2939ec6c91e47c35f9ff106f87ae1d755c7))
+
 ## [0.9.0](https://github.com/Twigpine/node/compare/v0.8.1...v0.9.0) (2026-12-03)
 
 
