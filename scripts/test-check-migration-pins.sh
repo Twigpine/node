@@ -64,6 +64,35 @@ write_table "$head" "1:$digest_a" "2:$digest_b" "4:$digest_c"
 expect pass 'unchanged table'
 
 write_base
+cat > "$head" <<EOF
+mod tests {
+    // const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+    //     (1, "$digest_a"),
+    // ];
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (1, "$digest_a"),
+        (2, "$digest_b"),
+        (4, "$digest_c"),
+    ];
+}
+EOF
+expect pass 'line-commented table copy ignored'
+
+write_base
+cat > "$head" <<EOF
+mod tests {
+    const SQL: &str = r#"SELECT '/* not a comment */'; // not a comment"#;
+    const TEXT: &str = "// and /* are not comments here */";
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (1, "$digest_a"),
+        (2, "$digest_b"),
+        (4, "$digest_c"),
+    ];
+}
+EOF
+expect pass 'comment markers inside strings ignored'
+
+write_base
 write_one_line_table "$head" "1:$digest_a" "2:$digest_b" "4:$digest_c" "5:$digest_d"
 expect pass 'one valid append in one-line layout'
 
@@ -86,6 +115,42 @@ expect fail 'reordered rows'
 write_base
 write_table "$head" "1:$digest_a" "2:$digest_b" "2:$digest_d" "4:$digest_c"
 expect fail 'duplicate version'
+
+write_base
+cat > "$head" <<EOF
+mod tests {
+    /*
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (1, "$digest_a"),
+        (2, "$digest_b"),
+        (4, "$digest_c"),
+    ];
+    */
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (1, "$digest_a"),
+        (2, "$digest_d"),
+        (4, "$digest_c"),
+    ];
+}
+EOF
+expect fail 'block-comment shadow table'
+
+write_base
+cat > "$head" <<EOF
+mod tests {
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (1, "$digest_a"),
+        (2, "$digest_b"),
+        (4, "$digest_c"),
+    ];
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (1, "$digest_a"),
+        (2, "$digest_b"),
+        (4, "$digest_c"),
+    ];
+}
+EOF
+expect fail 'duplicate active declaration'
 
 write_base
 write_table "$head" "1:$digest_a" "2:$digest_b" "4:$digest_c" "3:$digest_d"

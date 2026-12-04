@@ -14,17 +14,90 @@ base_file="$1"
 head_file="$2"
 
 rows_from_file() {
-  local file="$1" section compact prefix rest inside residual
+  local file="$1" stripped declarations section compact prefix rest inside residual
   if [ ! -r "$file" ]; then
     echo "cannot read $file" >&2
     return 1
   fi
 
-  section=$(awk '
-    !in_table && index($0, "const MERGED_MIGRATION_DIGESTS") { in_table=1 }
+  stripped=$(awk '
+    BEGIN { depth=0; in_str=0; raw_hashes=-1 }
+    {
+      out=""
+      for (i=1; i<=length($0); i++) {
+        c=substr($0,i,1); n=substr($0,i+1,1)
+        if (raw_hashes >= 0) {
+          out=out c
+          if (c=="\"") {
+            hashes=0
+            while (substr($0,i+1+hashes,1)=="#") hashes++
+            if (hashes==raw_hashes) {
+              for (j=0; j<hashes; j++) out=out "#"
+              i += hashes
+              raw_hashes=-1
+            }
+          }
+          continue
+        }
+        if (in_str) {
+          out=out c
+          if (c=="\\") {
+            if (i < length($0)) { out=out n; i++ }
+            continue
+          }
+          if (c=="\"") in_str=0
+          continue
+        }
+        if (depth > 0) {
+          if (c=="/" && n=="*") { depth++; i++; continue }
+          if (c=="*" && n=="/") { depth--; i++; continue }
+          continue
+        }
+        if (c=="r") {
+          hashes=0
+          while (substr($0,i+1+hashes,1)=="#") hashes++
+          if (substr($0,i+1+hashes,1)=="\"") {
+            raw_hashes=hashes
+            out=out c
+            for (j=0; j<hashes; j++) out=out "#"
+            out=out "\""
+            i += hashes + 1
+            continue
+          }
+        }
+        if (c=="\"") { in_str=1; out=out c; continue }
+        if (c=="/" && n=="/") break
+        if (c=="/" && n=="*") { depth++; i++; continue }
+        out=out c
+      }
+      print out
+    }
+  ' "$file")
+
+  declarations=$(printf '%s\n' "$stripped" | awk '
+    {
+      line=$0
+      while (match(line, /(^|[^A-Za-z0-9_])const[[:space:]]+MERGED_MIGRATION_DIGESTS([^A-Za-z0-9_]|$)/)) {
+        count++
+        line=substr(line, RSTART+RLENGTH)
+      }
+    }
+    END { print count+0 }
+  ')
+  if [ "$declarations" -eq 0 ]; then
+    echo "$file: missing MERGED_MIGRATION_DIGESTS table" >&2
+    return 3
+  fi
+  if [ "$declarations" -gt 1 ]; then
+    echo "$file: more than one active MERGED_MIGRATION_DIGESTS declaration" >&2
+    return 1
+  fi
+
+  section=$(printf '%s\n' "$stripped" | awk '
+    !in_table && $0 ~ /(^|[^A-Za-z0-9_])const[[:space:]]+MERGED_MIGRATION_DIGESTS([^A-Za-z0-9_]|$)/ { in_table=1 }
     in_table { print }
     in_table && index($0, "];") { exit }
-  ' "$file")
+  ')
   if [ -z "$section" ]; then
     echo "$file: missing MERGED_MIGRATION_DIGESTS table" >&2
     return 3
