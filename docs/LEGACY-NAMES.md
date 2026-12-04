@@ -52,9 +52,9 @@ Readers accept both spellings today, through `twigpine_core::url_scheme`.
 | `X-Gitlawb-*` headers | `twigpine-core/src/legacy_headers.rs` |
 | `gl`, `git-remote-gitlawb`, `gitlawb-node` command names | Installers, Homebrew formula, Docker image, npm package. `git-remote-gitlawb` stays as long as `gitlawb://` remotes exist. |
 
-## Being retired
+## Retired
 
-- The npm package `@gitlawb/gl`, replaced by `@twigpine/cli`: published once more as a bridge, then deprecated (`docs/NPM_PACKAGING.md`). The CLI points users of the old package at the new one.
+- The npm package `@gitlawb/gl`, replaced by `@twigpine/cli`: last published as the 0.9.0 bridge, every version deprecated, sources and release job removed (`docs/NPM_PACKAGING.md`). Until 1.0 the CLI still points users of an old npm install at the new package (`twigpine-cli/src/main.rs`).
 
 ## Not decided yet
 

@@ -130,8 +130,7 @@ Done once, by a maintainer, in this order:
    deleted and created again (which starts a new two days).
 
 Until then the `npm-publish-cli` job fails on its own; the rest of the release
-is unaffected. The `npm-publish` job publishing `@gitlawb/gl` needs that
-package's trusted publishers to name `Twigpine/node` the same way.
+is unaffected.
 
 ## The move from `@gitlawb/gl`
 
@@ -144,19 +143,18 @@ npm uninstall -g @gitlawb/gl
 npm install -g @twigpine/cli
 ```
 
-To reach existing users:
+How existing users were reached (done):
 
-- The first release that publishes `@twigpine/cli` also publishes
-  `@gitlawb/gl` once more (the `npm-publish` job), so `npm update -g
+- 0.9.0, the first release that published `@twigpine/cli`, also published
+  `@gitlawb/gl` once more (the old `npm-publish` job), so `npm update -g
   @gitlawb/gl` installs something and shows its deprecation message.
 - A CLI installed from `@gitlawb/gl` prints the two commands above on a
   terminal.
-- After that release, in one change: the `npm-publish` job and
-  `npm/packages/` are removed, a maintainer deprecates every `@gitlawb/gl*`
-  version with a pointer to `@twigpine/cli`, and the install line in the
-  README and the website moves to `@twigpine/cli`. Keep removing the job and
-  deprecating together: `npm deprecate` marks only versions that exist, and
-  while the job is in `release.yml`, every release and every
-  `npm_backfill_tag` dispatch (which both jobs read) would publish a new
-  `@gitlawb/gl` version without the deprecation. The old versions stay on the
-  registry: existing installs resolve their platform packages through them.
+- After that release, together: every `@gitlawb/gl*` version was deprecated
+  with a pointer to `@twigpine/cli` (2026-12-04), the old `npm-publish` job and
+  `npm/packages/` were removed, and the install line in the README and the
+  website moved to `@twigpine/cli`. They belong together: `npm deprecate`
+  marks only versions that exist, and while that job was in `release.yml`,
+  every release and every `npm_backfill_tag` dispatch would have published a
+  new `@gitlawb/gl` version without the deprecation. The old versions stay on
+  the registry: existing installs resolve their platform packages through them.

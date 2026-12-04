@@ -38,7 +38,7 @@ permissions: {}
 jobs:
   release-please:
     # Skipped on manual dispatch: a backfill must never create or advance a
-    # release PR as a side effect (npm-publish tolerates the skipped need via
+    # release PR as a side effect (npm-publish-cli tolerates the skipped need via
     # !cancelled(), and every other job gates on release_created == 'true').
     if: ${{ github.repository == 'Twigpine/node' && github.event_name != 'workflow_dispatch' }}
     name: Release Please
@@ -627,186 +627,11 @@ jobs:
             dist/*.zip
             dist/*.sha256
 
-  npm-publish:
-    name: Publish to npm
-    needs: [release-please, release-binaries]
-    # Runs on a fresh release, or on manual dispatch for an existing tag
-    # (release-binaries is skipped on dispatch, hence !cancelled()). Publishing
-    # auth is npm Trusted Publishing (GitHub OIDC) — no NPM_TOKEN. Each
-    # @gitlawb package must have this repo + workflow (release.yml) configured
-    # as its trusted publisher on npmjs.com, scoped to the release environment
-    # so a dispatched copy of this file on another ref cannot mint a token, or
-    # publish fails loudly here —
-    # deliberately loud: the silent secret-guard skip is how 0.4.x–0.6.0
-    # never reached npm.
-    if: >-
-      ${{ !cancelled() && (
-        (needs.release-please.outputs.release_created == 'true' && needs.release-binaries.result == 'success') ||
-        (github.event_name == 'workflow_dispatch' && inputs.npm_backfill_tag != '')
-      ) }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # npm trusted publishing (OIDC) + provenance
-    environment: release
-    steps:
-      - name: Check out workflow scripts
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-
-      - name: Resolve release tag
-        id: rel
-        env:
-          DISPATCH_TAG: ${{ inputs.npm_backfill_tag }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          scripts/resolve-release-tag.sh "${DISPATCH_TAG:-$RELEASE_TAG}"
-
-      - name: Checkout release tag
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          # Pin the commit the resolver verified; a tag ref re-resolved here
-          # could have been moved between resolve and checkout.
-          ref: ${{ steps.rel.outputs.tag_commit || format('refs/tags/{0}', steps.rel.outputs.tag) }}
-          persist-credentials: false
-
-      # npm >= 11.5.1 performs the OIDC token exchange automatically when the
-      # package has a trusted publisher configured; older npm silently falls
-      # back to (absent) token auth and fails confusingly.
-      - name: Set up Node 24 + OIDC-capable npm
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: "24"
-      - name: Ensure npm supports trusted publishing
-        run: |
-          set -euo pipefail
-          npm install -g npm@11.19.1
-          # Assert the pin took, so an accidental unpin or a drift off 11.19.1
-          # fails loudly here instead of silently running a different npm on
-          # the OIDC path.
-          installed="$(npm --version)"
-          echo "npm installed: $installed"
-          if [ "$installed" != "11.19.1" ]; then
-            echo "::error::npm is not the pinned 11.19.1 (got: $installed)"
-            exit 1
-          fi
-
-      - name: Lay in release binaries
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.rel.outputs.version }}
-          TAG: ${{ steps.rel.outputs.tag }}
-          ASSETS: ${{ steps.rel.outputs.assets }}
-        run: |
-          set -euo pipefail
-          # npm platform package -> Rust target triple (unix only; Windows is not
-          # published to npm).
-          MAP="
-          gl-darwin-arm64:aarch64-apple-darwin
-          gl-darwin-x64:x86_64-apple-darwin
-          gl-linux-arm64:aarch64-unknown-linux-musl
-          gl-linux-x64:x86_64-unknown-linux-musl
-          "
-          mkdir -p _dl
-          for entry in $MAP; do
-            pkg="${entry%%:*}"
-            target="${entry#*:}"
-            archive="twigpine-node-${VERSION}-${target}.tar.gz"
-            echo "==> $pkg <- $archive"
-            # Download by the asset id the resolver captured and uploader-
-            # checked, not by name: release assets are mutable, and an id can
-            # only ever point at the exact blob captured at resolve time.
-            # The map keys are base64-encoded asset names.
-            want="$(printf '%s' "$archive" | base64 -w0)"
-            asset_id="$(printf '%s\n' "$ASSETS" | awk -v n="$want" '$1 == n {print $2; exit}')"
-            if [ -z "$asset_id" ]; then
-              echo "::error::release $TAG has no asset $archive captured at resolve time"
-              exit 1
-            fi
-            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
-              -H 'Accept: application/octet-stream' > "_dl/$archive"
-            tar -xzf "_dl/$archive" -C _dl
-            src="_dl/twigpine-node-${VERSION}-${target}"
-            cp "$src/twigpine" "npm/packages/$pkg/gl"
-            cp "$src/git-remote-twigpine" "npm/packages/$pkg/git-remote-gitlawb"
-            chmod +x "npm/packages/$pkg/gl" "npm/packages/$pkg/git-remote-gitlawb"
-          done
-
-      - name: Set versions
-        env:
-          VERSION: ${{ steps.rel.outputs.version }}
-        run: |
-          set -euo pipefail
-          node -e '
-            const fs = require("fs");
-            const v = process.env.VERSION;
-            for (const p of fs.readdirSync("npm/packages")) {
-              const f = `npm/packages/${p}/package.json`;
-              const pkg = JSON.parse(fs.readFileSync(f, "utf8"));
-              pkg.version = v;
-              if (pkg.optionalDependencies) {
-                for (const k of Object.keys(pkg.optionalDependencies)) {
-                  pkg.optionalDependencies[k] = v;
-                }
-              }
-              fs.writeFileSync(f, JSON.stringify(pkg, null, 2) + "\n");
-            }
-          '
-
-      - name: Publish
-        env:
-          VERSION: ${{ steps.rel.outputs.version }}
-        run: |
-          set -euo pipefail
-          # No token: npm exchanges this job's GitHub OIDC identity with the
-          # registry (trusted publishing); provenance is attested automatically.
-          # Platform packages first, then the wrapper (so its optionalDependencies resolve).
-          # Skip versions already on the registry so a rerun after a partial publish
-          # is idempotent instead of erroring on the first existing package.
-          # npm publish moves the latest dist-tag to whatever it publishes, so a
-          # backfilled older version would hand :latest to stale code. Decide
-          # the dist-tag per package from that package's own registry latest:
-          # a partial publish can leave the platform packages ahead of the
-          # wrapper. E404 means the package has never been published, so this
-          # release gets latest; any other lookup failure must fail closed
-          # rather than guess at the dist-tag and risk moving latest backward.
-          # stderr goes to a file so a warning on a successful lookup cannot
-          # leak into registry_latest; it is read only when the lookup fails.
-          npm_err="$(mktemp)"
-          trap 'rm -f -- "$npm_err"' EXIT
-          for pkg in gl-darwin-arm64 gl-darwin-x64 gl-linux-arm64 gl-linux-x64 gl; do
-            name="@gitlawb/$pkg"
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "==> $name@$VERSION already published, skipping"
-              continue
-            fi
-            registry_latest="$(npm view "$name" dist-tags.latest 2>"$npm_err")" || {
-              if ! grep -q E404 "$npm_err"; then
-                cat "$npm_err" >&2
-                echo "::error::npm dist-tags lookup failed for $name; not guessing the dist-tag"
-                exit 1
-              fi
-              registry_latest=""
-            }
-            dist_tag="latest"
-            if [ -n "$registry_latest" ] && \
-               [ "$VERSION" != "$(printf '%s\n%s\n' "$registry_latest" "$VERSION" | sort -V | tail -1)" ]; then
-              dist_tag="backfill"
-              echo "::notice::$VERSION is older than $name@$registry_latest; publishing under dist-tag backfill"
-            fi
-            echo "==> npm publish $name@$VERSION (dist-tag $dist_tag)"
-            npm publish "npm/packages/$pkg" --provenance --access public --tag "$dist_tag"
-          done
-
   npm-publish-cli:
     # @twigpine/cli: one package, a wrapper plus a platform version per target,
     # no install script (docs/NPM_PACKAGING.md). Its own environment so its
     # trusted publisher and approval are separate from the rest of the release.
-    # The @gitlawb/gl job above stays for one more release, as the bridge that
-    # points existing installs at this package, and is then removed.
+    # (It replaced the @gitlawb/gl job, removed after the 0.9.0 bridge release.)
     name: Publish @twigpine/cli to npm
     needs: [release-please, release-binaries]
     if: >-

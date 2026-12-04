@@ -129,7 +129,7 @@ The command is `twigpine`. Every install method also provides `twig` as a short 
 
 ```bash
 # npm (macOS / Linux)
-npm install -g @gitlawb/gl
+npm install -g @twigpine/cli
 
 # Homebrew (macOS / Linux)
 brew install twigpine/tap/gl

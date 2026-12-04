@@ -309,7 +309,7 @@ awk '
     is_workflow_scripts_checkout = ($0 ~ /^      - name:[[:space:]]*Check out workflow scripts[[:space:]]*$/)
     is_manifest = ($0 ~ /^      - name:[[:space:]]*Create and push multi-arch manifest[[:space:]]*$/)
     is_moving = ($0 ~ /^      - name:[[:space:]]*Move floating tags[[:space:]]*$/)
-    is_npm_publish = ($0 ~ /^      - name:[[:space:]]*Publish[[:space:]]*$/)
+    is_npm_publish = ($0 ~ /^      - name:[[:space:]]*Publish @twigpine\/cli[[:space:]]*$/)
     is_layin = ($0 ~ /^      - name:[[:space:]]*Lay in release binaries[[:space:]]*$/)
     is_tag_checkout = ($0 ~ /^      - name:[[:space:]]*Checkout release tag[[:space:]]*$/ || $0 ~ /^      - name:[[:space:]]*Checkout node \(release tag\)[[:space:]]*$/)
     is_regen = ($0 ~ /^      - name:[[:space:]]*Regenerate formula[[:space:]]*$/)
@@ -488,13 +488,13 @@ job=release-binaries
           ref: ${{ steps.rel.outputs.tag_commit || format('refs/tags/{0}', steps.rel.outputs.tag) }}
           persist-credentials: false
 
-job=npm-publish
+job=npm-publish-cli
       - name: Check out workflow scripts
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
-job=npm-publish
+job=npm-publish-cli
       - name: Resolve release tag
         id: rel
         env:
@@ -505,122 +505,15 @@ job=npm-publish
           set -euo pipefail
           scripts/resolve-release-tag.sh "${DISPATCH_TAG:-$RELEASE_TAG}"
 
-job=npm-publish
-      - name: Checkout release tag
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          # Pin the commit the resolver verified; a tag ref re-resolved here
-          # could have been moved between resolve and checkout.
-          ref: ${{ steps.rel.outputs.tag_commit || format('refs/tags/{0}', steps.rel.outputs.tag) }}
-          persist-credentials: false
-
-      # npm >= 11.5.1 performs the OIDC token exchange automatically when the
-      # package has a trusted publisher configured; older npm silently falls
-      # back to (absent) token auth and fails confusingly.
-job=npm-publish
-      - name: Lay in release binaries
+job=npm-publish-cli
+      - name: Publish @twigpine/cli
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.rel.outputs.version }}
-          TAG: ${{ steps.rel.outputs.tag }}
-          ASSETS: ${{ steps.rel.outputs.assets }}
-        run: |
-          set -euo pipefail
-          # npm platform package -> Rust target triple (unix only; Windows is not
-          # published to npm).
-          MAP="
-          gl-darwin-arm64:aarch64-apple-darwin
-          gl-darwin-x64:x86_64-apple-darwin
-          gl-linux-arm64:aarch64-unknown-linux-musl
-          gl-linux-x64:x86_64-unknown-linux-musl
-          "
-          mkdir -p _dl
-          for entry in $MAP; do
-            pkg="${entry%%:*}"
-            target="${entry#*:}"
-            archive="twigpine-node-${VERSION}-${target}.tar.gz"
-            echo "==> $pkg <- $archive"
-            # Download by the asset id the resolver captured and uploader-
-            # checked, not by name: release assets are mutable, and an id can
-            # only ever point at the exact blob captured at resolve time.
-            # The map keys are base64-encoded asset names.
-            want="$(printf '%s' "$archive" | base64 -w0)"
-            asset_id="$(printf '%s\n' "$ASSETS" | awk -v n="$want" '$1 == n {print $2; exit}')"
-            if [ -z "$asset_id" ]; then
-              echo "::error::release $TAG has no asset $archive captured at resolve time"
-              exit 1
-            fi
-            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
-              -H 'Accept: application/octet-stream' > "_dl/$archive"
-            tar -xzf "_dl/$archive" -C _dl
-            src="_dl/twigpine-node-${VERSION}-${target}"
-            cp "$src/twigpine" "npm/packages/$pkg/gl"
-            cp "$src/git-remote-twigpine" "npm/packages/$pkg/git-remote-gitlawb"
-            chmod +x "npm/packages/$pkg/gl" "npm/packages/$pkg/git-remote-gitlawb"
-          done
-
-job=npm-publish
-      - name: Publish
-        env:
-          VERSION: ${{ steps.rel.outputs.version }}
-        run: |
-          set -euo pipefail
           # No token: npm exchanges this job's GitHub OIDC identity with the
-          # registry (trusted publishing); provenance is attested automatically.
-          # Platform packages first, then the wrapper (so its optionalDependencies resolve).
-          # Skip versions already on the registry so a rerun after a partial publish
-          # is idempotent instead of erroring on the first existing package.
-          # npm publish moves the latest dist-tag to whatever it publishes, so a
-          # backfilled older version would hand :latest to stale code. Decide
-          # the dist-tag per package from that package's own registry latest:
-          # a partial publish can leave the platform packages ahead of the
-          # wrapper. E404 means the package has never been published, so this
-          # release gets latest; any other lookup failure must fail closed
-          # rather than guess at the dist-tag and risk moving latest backward.
-          # stderr goes to a file so a warning on a successful lookup cannot
-          # leak into registry_latest; it is read only when the lookup fails.
-          npm_err="$(mktemp)"
-          trap 'rm -f -- "$npm_err"' EXIT
-          for pkg in gl-darwin-arm64 gl-darwin-x64 gl-linux-arm64 gl-linux-x64 gl; do
-            name="@gitlawb/$pkg"
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "==> $name@$VERSION already published, skipping"
-              continue
-            fi
-            registry_latest="$(npm view "$name" dist-tags.latest 2>"$npm_err")" || {
-              if ! grep -q E404 "$npm_err"; then
-                cat "$npm_err" >&2
-                echo "::error::npm dist-tags lookup failed for $name; not guessing the dist-tag"
-                exit 1
-              fi
-              registry_latest=""
-            }
-            dist_tag="latest"
-            if [ -n "$registry_latest" ] && \
-               [ "$VERSION" != "$(printf '%s\n%s\n' "$registry_latest" "$VERSION" | sort -V | tail -1)" ]; then
-              dist_tag="backfill"
-              echo "::notice::$VERSION is older than $name@$registry_latest; publishing under dist-tag backfill"
-            fi
-            echo "==> npm publish $name@$VERSION (dist-tag $dist_tag)"
-            npm publish "npm/packages/$pkg" --provenance --access public --tag "$dist_tag"
-          done
-
-job=npm-publish-cli
-      - name: Check out workflow scripts
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-
-job=npm-publish-cli
-      - name: Resolve release tag
-        id: rel
-        env:
-          DISPATCH_TAG: ${{ inputs.npm_backfill_tag }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # registry (trusted publishing).
+          TWIGPINE_NPM_PUBLISH_FLAGS: --provenance
         run: |
           set -euo pipefail
-          scripts/resolve-release-tag.sh "${DISPATCH_TAG:-$RELEASE_TAG}"
+          scripts/npm/publish-packages.sh _npm
 
 job=homebrew-bump
       - name: Check out workflow scripts
@@ -908,7 +801,6 @@ sync-release-lock=release
 docker=release
 docker-manifest=release
 release-binaries=release
-npm-publish=release
 npm-publish-cli=npm-publish
 homebrew-bump=release
 web-sync=release
@@ -1058,88 +950,6 @@ if [ -s "$stale_reads" ]; then
     "post-resolve steps read release-please outputs instead of the resolver's:" \
     >&2
   cat "$stale_reads" >&2
-  exit 1
-fi
-
-# Behavioral check of the Publish step's dist-tag decision. The run block is
-# extracted from the workflow and run against a stub npm, so nothing is
-# published. The lookup's stderr must not leak into the registry latest on a
-# successful call (a warning there once made a new release look older and
-# published it under backfill).
-publish_script="$test_tmp/publish-step.sh"
-awk '
-  /^job=npm-publish$/ { want = 1; next }
-  /^job=/ { want = 0 }
-  /^      - name:/ { in_publish = ($0 ~ /^      - name:[[:space:]]*Publish[[:space:]]*$/) }
-  want && in_publish && /^        run: \|$/ { in_run = 1; next }
-  want && in_run && /^$/ { exit }
-  want && in_run { sub(/^          /, ""); print }
-' "$actual_resolver_steps" > "$publish_script"
-if ! grep -q 'npm publish' "$publish_script"; then
-  printf '%s\n' "could not extract the npm-publish run block" >&2
-  exit 1
-fi
-
-publish_bin="$test_tmp/publish-bin"
-mkdir -p "$publish_bin"
-cat > "$publish_bin/npm" <<'STUB'
-#!/usr/bin/env bash
-case "$1" in
-  view)
-    case "$2" in
-      *@*/*@*) exit 1 ;; # "<name>@<version>": not yet published
-    esac
-    case "${NPM_MODE:?NPM_MODE unset}" in
-      warn_ok)
-        echo "npm warn config something is deprecated" >&2
-        echo "${NPM_LATEST:?}"
-        ;;
-      clean_ok) echo "${NPM_LATEST:?}" ;;
-      e404)
-        echo "npm error code E404" >&2
-        exit 1
-        ;;
-      other)
-        echo "npm error code ECONNRESET" >&2
-        exit 1
-        ;;
-    esac
-    ;;
-  publish) echo "PUBLISH $*" ;;
-esac
-STUB
-chmod +x "$publish_bin/npm"
-
-run_publish() { # mode version latest
-  PATH="$publish_bin:$PATH" NPM_MODE="$1" VERSION="$2" NPM_LATEST="${3:-}" \
-    bash "$publish_script" > "$test_tmp/publish-out" 2> "$test_tmp/publish-err"
-}
-expect_tag() { # label mode version latest tag
-  if ! run_publish "$2" "$3" "$4"; then
-    printf '%s\n' "publish dist-tag ($1): step failed" >&2
-    cat "$test_tmp/publish-err" >&2
-    exit 1
-  fi
-  if [ "$(grep -c -- "--tag $5\$" "$test_tmp/publish-out")" != 5 ] \
-    || [ "$(grep -c -- '--tag ' "$test_tmp/publish-out")" != 5 ]; then
-    printf '%s\n' "publish dist-tag ($1): expected five publishes under $5" >&2
-    cat "$test_tmp/publish-out" >&2
-    exit 1
-  fi
-}
-expect_tag "new release, stderr warning on a successful lookup" warn_ok 0.10.0 0.9.0 latest
-expect_tag "new release, clean lookup" clean_ok 0.10.0 0.9.0 latest
-expect_tag "genuine backfill" warn_ok 0.8.0 0.9.0 backfill
-expect_tag "E404 means never published" e404 0.10.0 "" latest
-if run_publish other 0.10.0 ""; then
-  printf '%s\n' "publish dist-tag (non-E404 failure): step unexpectedly passed" >&2
-  exit 1
-fi
-if ! grep -q '^::error::npm dist-tags lookup failed for @gitlawb/gl-darwin-arm64; not guessing the dist-tag$' "$test_tmp/publish-out" \
-  || grep -q PUBLISH "$test_tmp/publish-out" \
-  || ! grep -q ECONNRESET "$test_tmp/publish-err"; then
-  printf '%s\n' "publish dist-tag (non-E404 failure): wrong error output or a publish ran" >&2
-  cat "$test_tmp/publish-out" "$test_tmp/publish-err" >&2
   exit 1
 fi
 
