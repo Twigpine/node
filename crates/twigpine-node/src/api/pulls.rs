@@ -795,14 +795,22 @@ mod tests {
         let target = "a".repeat(40);
         let source = "b".repeat(40);
         let log = tmp.path().join("git-args.log");
+        let count_log = tmp.path().join("rev-parse-count");
         let fake = tmp.path().join("fakegit");
+        let second_target = "c".repeat(40);
+        let second_source = "d".repeat(40);
         write_executable(
             &fake,
             &format!(
-                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = rev-parse ]; then printf '%s\\n%s\\n' '{}' '{}'; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
                 log.display(),
+                count_log.display(),
+                count_log.display(),
+                count_log.display(),
                 target,
-                source
+                source,
+                second_target,
+                second_source
             ),
         );
         state.git_bin = fake.to_str().unwrap().to_string();
@@ -815,6 +823,11 @@ mod tests {
         let body = crate::test_support::body_json(response).await;
         assert_eq!(body["diff"], "pinned patch");
         let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&count_log).unwrap().trim(),
+            "1",
+            "branch tips must be resolved exactly once: {args}"
+        );
         let range = format!("{target}...{source}");
         assert!(
             args.contains(&format!("diff --name-status -z {range}")),

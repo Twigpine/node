@@ -2525,7 +2525,7 @@ fn append_capped(bytes: &mut Vec<u8>, max_bytes: usize, chunk: &[u8]) -> bool {
     if needed > bytes.capacity() {
         let doubled = bytes.capacity().saturating_mul(2);
         let target = needed.max(doubled).min(max_bytes);
-        bytes.reserve_exact(target - bytes.capacity());
+        bytes.reserve_exact(target.saturating_sub(bytes.len()));
     }
     bytes.extend_from_slice(chunk);
     debug_assert!(bytes.capacity() <= max_bytes);
@@ -3542,6 +3542,33 @@ mod tests {
         )
         .expect_err("over-cap diff must fail with OutputTooLarge");
         assert!(err.is::<super::OutputTooLarge>());
+    }
+
+    #[test]
+    fn capped_patch_output_growth_with_spare_capacity_stays_within_cap() {
+        let mut bytes = Vec::with_capacity(10);
+        bytes.extend_from_slice(b"123456");
+        assert_eq!(bytes.capacity(), 10);
+
+        assert!(super::append_capped(&mut bytes, 14, b"12345678"));
+        assert_eq!(bytes.len(), 14);
+        assert!(
+            bytes.capacity() <= 14,
+            "capacity {} must remain capped",
+            bytes.capacity()
+        );
+    }
+
+    #[test]
+    fn capped_patch_output_failed_append_leaves_len_and_capacity_unchanged() {
+        let mut out = super::CappedPatchOutput::new(16);
+        assert!(out.push_chunk(b"12345"));
+        let len = out.len();
+        let capacity = out.capacity();
+
+        assert!(!out.push_chunk(&[b'x'; 17]));
+        assert_eq!(out.len(), len);
+        assert_eq!(out.capacity(), capacity);
     }
 
     #[test]
