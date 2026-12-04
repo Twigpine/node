@@ -101,8 +101,10 @@ pub struct RepoStore {
 /// accumulates per repo ever seen.
 #[derive(Clone, Default)]
 struct ColdDownloadLocks {
-    repos: Arc<std::sync::Mutex<std::collections::HashMap<String, ColdDownloadSlot>>>,
+    repos: ColdDownloadMap,
 }
+
+type ColdDownloadMap = Arc<std::sync::Mutex<std::collections::HashMap<String, ColdDownloadSlot>>>;
 
 struct ColdDownloadSlot {
     lock: Arc<Mutex<()>>,
@@ -112,7 +114,7 @@ struct ColdDownloadSlot {
 /// One reference to a repo's entry. Live from the moment the reference is
 /// taken, so a waiter cancelled while parked gives its reference back.
 struct ColdDownloadRef {
-    repos: Arc<std::sync::Mutex<std::collections::HashMap<String, ColdDownloadSlot>>>,
+    repos: ColdDownloadMap,
     key: String,
 }
 
