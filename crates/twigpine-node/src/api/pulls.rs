@@ -192,9 +192,6 @@ pub async fn get_pr_diff(
             )
             .map_err(map_git_error)?;
 
-            // Withhold the entire diff if it touches a path the caller cannot read.
-            // The scan is streaming because authorization must be settled before
-            // any attacker-sized patch is materialized.
             let mut denied = false;
             let scan = store::scan_branch_diff_names(
                 git_bin,

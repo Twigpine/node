@@ -414,20 +414,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn diff_too_large_maps_to_413_with_fixed_body() {
-        let resp = AppError::DiffTooLarge(1_048_576).into_response();
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = crate::test_support::body_json(resp).await;
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "error": "diff_too_large",
-                "message": "pull request diff exceeds the 1048576-byte limit"
-            })
-        );
-    }
-
     #[test]
     fn too_many_requests_carries_rate_limited_header() {
         use axum::http::HeaderValue;

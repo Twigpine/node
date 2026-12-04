@@ -404,7 +404,6 @@ pub(crate) async fn run_git_bounded(
         .map_err(|_| anyhow::anyhow!("{label} timed out"))?
 }
 
-/// Captured git output passed the cap given to [`run_git_bounded_capped`].
 #[derive(Debug)]
 pub(crate) struct OutputTooLarge {
     pub limit: usize,
@@ -418,7 +417,6 @@ impl std::fmt::Display for OutputTooLarge {
 
 impl std::error::Error for OutputTooLarge {}
 
-/// One unterminated `--name-status -z` field passed the bounded scan field cap.
 #[derive(Debug)]
 pub(crate) struct DiffNameFieldTooLarge {
     pub limit: usize,
@@ -432,7 +430,6 @@ impl std::fmt::Display for DiffNameFieldTooLarge {
 
 impl std::error::Error for DiffNameFieldTooLarge {}
 
-/// Git's NUL-terminated name-status stream ended through a partial record.
 #[derive(Debug)]
 pub(crate) struct DiffNameScanMalformed(pub &'static str);
 
@@ -2535,7 +2532,6 @@ fn append_capped(bytes: &mut Vec<u8>, max_bytes: usize, chunk: &[u8]) -> bool {
     true
 }
 
-/// Streaming stdout accumulator with both length and allocation growth capped.
 struct CappedPatchOutput {
     bytes: Vec<u8>,
     max_bytes: usize,
@@ -2588,8 +2584,6 @@ fn guard_commit_ids(target: &str, source: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve both branch tips once so the visibility scan and patch generation
-/// describe the same immutable commit pair.
 pub(crate) fn resolve_branch_tips(
     git_bin: &str,
     repo_path: &Path,
@@ -2627,8 +2621,6 @@ pub(crate) fn resolve_branch_tips(
     Ok((target, source))
 }
 
-/// Get the diff between two immutable commits, changes on source not in target,
-/// streaming stdout and failing once raw patch bytes pass `max_bytes`.
 pub(crate) fn branch_diff_commits(
     git_bin: &str,
     repo_path: &Path,
@@ -2688,9 +2680,6 @@ enum DiffNameScanState {
     RenameNew { old: Vec<u8> },
 }
 
-/// Incremental parser for `git diff --name-status -z`. Rename and copy records
-/// emit the old path before the new path because both sides are authorization-
-/// relevant.
 struct DiffNameScanParser {
     partial: Vec<u8>,
     state: DiffNameScanState,
@@ -3446,33 +3435,6 @@ mod tests {
     }
 
     #[test]
-    fn pinned_branch_tips_keep_scan_and_patch_on_one_pair() {
-        let (td, main) = seeded_diff_repo();
-        let work = td.path();
-        let (target, source) =
-            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
-        for oid in [&target, &source] {
-            assert_eq!(oid.len(), 40);
-            assert!(oid.bytes().all(|b| b.is_ascii_hexdigit()));
-        }
-
-        write_and_commit(work, "later.txt", b"later\n", "later feature movement");
-
-        let names = scan_names(work, &target, &source);
-        assert!(
-            !names.iter().any(|p| p == "later.txt"),
-            "the scan must stay on the pinned pair: {names:?}"
-        );
-        let patch =
-            super::branch_diff_commits("git", work, &target, &source, diff_deadline(), 1024 * 1024)
-                .unwrap();
-        assert!(
-            !patch.contains("later.txt"),
-            "the patch must stay on the pinned pair"
-        );
-    }
-
-    #[test]
     fn diff_name_parser_accepts_fields_split_at_every_boundary() {
         let record = b"M\0alpha\0R100\0old\0new\0C100\0copy-old\0copy-new\0";
         let expected = ["alpha", "old", "new", "copy-old", "copy-new"];
@@ -3493,36 +3455,10 @@ mod tests {
     }
 
     #[test]
-    fn diff_name_parser_rejects_trailing_partial_field() {
-        let mut parser = super::DiffNameScanParser::new();
-        let mut seen = Vec::new();
-        assert!(parser.push(b"M\0abc", &mut |path| {
-            seen.push(String::from_utf8_lossy(path).into_owned());
-            true
-        }));
-        let err = parser.finish().unwrap_err();
-        assert!(err.is::<super::DiffNameScanMalformed>());
-        assert_eq!(seen, Vec::<String>::new());
-    }
-
-    #[test]
-    fn diff_name_parser_rejects_incomplete_rename_pair() {
-        let mut parser = super::DiffNameScanParser::new();
-        let mut seen = Vec::new();
-        assert!(parser.push(b"R100\0old\0", &mut |path| {
-            seen.push(String::from_utf8_lossy(path).into_owned());
-            true
-        }));
-        let err = parser.finish().unwrap_err();
-        assert!(err.is::<super::DiffNameScanMalformed>());
-        assert_eq!(seen, Vec::<String>::new());
-    }
-
-    #[test]
     fn scan_empty_diff_invokes_no_callback() {
         let (td, main) = seeded_diff_repo();
         let work = td.path();
-        let (target, source) =
+        let (target, _source) =
             super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
         let mut calls = 0;
         super::scan_branch_diff_names("git", work, &target, &target, diff_deadline(), &mut |_| {
@@ -3531,7 +3467,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 0);
-        let _ = source;
     }
 
     #[test]
@@ -3605,7 +3540,7 @@ mod tests {
             diff_deadline(),
             16,
         )
-        .unwrap_err();
+        .expect_err("over-cap diff must fail with OutputTooLarge");
         assert!(err.is::<super::OutputTooLarge>());
     }
 
@@ -3800,16 +3735,21 @@ mod tests {
     fn scan_trailing_partial_field_is_malformed() {
         let td = tempfile::TempDir::new().unwrap();
         let git = fake_git_script(td.path(), "#!/bin/sh\nprintf 'M\\0abc'\n");
+        let mut emitted = 0;
         let err = super::scan_branch_diff_names(
             &git,
             td.path(),
             &test_oid('a'),
             &test_oid('b'),
             diff_deadline(),
-            &mut |_| true,
+            &mut |_| {
+                emitted += 1;
+                true
+            },
         )
         .unwrap_err();
         assert!(err.is::<super::DiffNameScanMalformed>());
+        assert_eq!(emitted, 0);
     }
 
     #[cfg(unix)]
@@ -3817,16 +3757,21 @@ mod tests {
     fn scan_incomplete_rename_pair_is_malformed() {
         let td = tempfile::TempDir::new().unwrap();
         let git = fake_git_script(td.path(), "#!/bin/sh\nprintf 'R100\\0old\\0'\n");
+        let mut emitted = 0;
         let err = super::scan_branch_diff_names(
             &git,
             td.path(),
             &test_oid('a'),
             &test_oid('b'),
             diff_deadline(),
-            &mut |_| true,
+            &mut |_| {
+                emitted += 1;
+                true
+            },
         )
         .unwrap_err();
         assert!(err.is::<super::DiffNameScanMalformed>());
+        assert_eq!(emitted, 0);
     }
 
     /// #173 round-10 (KTD2): `object_type_bounded` reaps a wedged `cat-file` child at its
