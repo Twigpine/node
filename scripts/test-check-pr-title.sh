@@ -32,5 +32,7 @@ expect fail 'Fix: capitalised type'
 expect fail 'feature: not a type'
 expect fail ''
 expect fail $'fix: ok\nsecond line'
+expect fail $'fix: ok\r'
+expect fail $'fix: ok\rmore'
 
 exit "$fail"

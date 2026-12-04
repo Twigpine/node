@@ -1,6 +1,6 @@
 # Contributor guide for coding agents
 
-Rules the tests cannot check. Build, test, and PR basics are in `CONTRIBUTING.md`. The `authz_guard` tests, the deny harness, the migration digest pins, clippy's MSRV lint, and the PR-title check enforce the rest and say how to fix what they catch.
+This file carries rules that require judgment rather than mechanical checks. Build, test, and PR basics are in `CONTRIBUTING.md`. The `authz_guard` tests, the deny harness, the migration digest and append-only pin checks, the MSRV CI job, the PR-title check, cargo fmt, and clippy enforce their own rules and say how to fix what they catch.
 
 ## Authorization
 

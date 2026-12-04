@@ -9,7 +9,7 @@ title="${PR_TITLE-}"
 types='feat|fix|docs|refactor|test|chore|perf|ci|build|style|revert'
 pattern="^(${types})(\([a-z0-9._/,-]+\))?!?: [^[:space:]].*$"
 
-if [[ "$title" == *$'\n'* ]] || ! [[ "$title" =~ $pattern ]]; then
+if [[ "$title" == *$'\n'* ]] || [[ "$title" == *$'\r'* ]] || ! [[ "$title" =~ $pattern ]]; then
   printf 'PR title is not a Conventional Commit: %q\n' "$title" >&2
   printf 'Expected "<type>(<scope>): <summary>" with type one of: %s\n' "${types//|/, }" >&2
   exit 1

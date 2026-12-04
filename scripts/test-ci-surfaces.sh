@@ -43,10 +43,10 @@ has_packages() {
 
 nothing=(rust=false rust_packages= windows=false windows_packages= docker=false
   audit=false core_deps=false release_versioning=false release_tag=false
-  codeql=false 'codeql_matrix={"include":[]}')
+  migration_pins=false codeql=false 'codeql_matrix={"include":[]}')
 everything=(rust=true rust_packages=--workspace windows=true
   'windows_packages=-p twigpine-cli -p git-remote-twigpine' docker=true audit=true
-  core_deps=true release_versioning=true release_tag=true codeql=true)
+  core_deps=true release_versioning=true release_tag=true migration_pins=true codeql=true)
 all_languages='codeql_matrix={"include":[{"language":"actions","build-mode":"none","runner":"ubuntu-latest"},{"language":"javascript-typescript","build-mode":"none","runner":"ubuntu-latest"},{"language":"rust","build-mode":"none","runner":"ubuntu-latest"},{"language":"swift","build-mode":"autobuild","runner":"macos-latest"}]}'
 rust_only='codeql_matrix={"include":[{"language":"rust","build-mode":"none","runner":"ubuntu-latest"}]}'
 
@@ -87,6 +87,9 @@ check "core allowlist" "$(map ci/twigpine-core-allowed-deps.txt)" core_deps=true
 check "release-please config" "$(map release-please-config.json)" \
   release_versioning=true rust=false
 check "release tag resolver" "$(map scripts/resolve-release-tag.sh)" release_tag=true rust=false
+check "migration definitions" "$(map crates/twigpine-node/src/db/mod.rs)" migration_pins=true rust=true
+check "migration pin checker" "$(map scripts/check-migration-pins.sh)" migration_pins=true rust=false
+check "migration pin checker test" "$(map scripts/test-check-migration-pins.sh)" migration_pins=true rust=false
 check "other workflow" "$(map .github/workflows/release.yml)" "${nothing[@]:0:9}" \
   codeql=true 'codeql_matrix={"include":[{"language":"actions","build-mode":"none","runner":"ubuntu-latest"}]}'
 check "npm" "$(map npm/package.json)" codeql=true \

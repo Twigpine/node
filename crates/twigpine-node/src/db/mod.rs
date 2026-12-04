@@ -12688,10 +12688,10 @@ mod migration_tests {
 
     /// Digest of every merged migration. Operators deploy from main and the runner
     /// skips a version it has already recorded, so an edit to a merged entry never
-    /// reaches an existing node while a fresh test database applies it: CI stays
-    /// green and deployments diverge. Change a schema by appending a new version.
-    /// Add a row here only for a NEW migration; changing an existing row's digest
-    /// is the edit this test exists to stop.
+    /// reaches an existing node while a fresh test database applies it. Change a
+    /// schema by appending a new version. Add a row here only for a NEW migration.
+    /// This test pins the current contents; the migration pin CI check rejects
+    /// edits to rows that already exist on the base branch.
     const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
         (
             1,

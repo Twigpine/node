@@ -86,6 +86,7 @@ audit=false
 core_deps=false
 release_versioning=false
 release_tag=false
+migration_pins=false
 cq_actions=false
 cq_js=false
 cq_rust=false
@@ -132,6 +133,11 @@ for path in "${changed[@]}"; do
     scripts/resolve-release-tag.sh | scripts/test-resolve-release-tag.sh)
       release_tag=true ;;
   esac
+  case "$path" in
+    crates/twigpine-node/src/db/mod.rs | scripts/check-migration-pins.sh \
+      | scripts/test-check-migration-pins.sh)
+      migration_pins=true ;;
+  esac
 
   case "$path" in
     .github/workflows/* | .github/actions/*) cq_actions=true ;;
@@ -151,6 +157,7 @@ if [ "$all" = true ]; then
   core_deps=true
   release_versioning=true
   release_tag=true
+  migration_pins=true
   cq_actions=true
   cq_js=true
   cq_swift=true
@@ -216,6 +223,7 @@ audit=$audit
 core_deps=$core_deps
 release_versioning=$release_versioning
 release_tag=$release_tag
+migration_pins=$migration_pins
 codeql=$codeql
 codeql_matrix=$codeql_matrix
 EOF

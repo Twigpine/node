@@ -6,12 +6,15 @@ name: PR Title
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: pr-title-${{ github.event.pull_request.number }}
+  group: pr-title-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -30,5 +33,22 @@ jobs:
 
       - name: Check the PR title
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_QUEUE_REF: ${{ github.ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: scripts/check-pr-title.sh
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            if [[ "$MERGE_QUEUE_REF" =~ ^(refs/heads/)?gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+              pr_number="${BASH_REMATCH[2]}"
+            else
+              echo "merge queue ref does not contain a PR number: $MERGE_QUEUE_REF" >&2
+              exit 1
+            fi
+            PR_TITLE="$(gh pr view "$pr_number" --json title -q .title)"
+            export PR_TITLE
+          elif [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "unsupported event for PR title check: $EVENT_NAME" >&2
+            exit 1
+          fi
+          scripts/check-pr-title.sh
