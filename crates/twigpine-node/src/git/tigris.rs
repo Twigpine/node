@@ -700,12 +700,6 @@ impl TigrisClient {
         let snapshot_tmp = if publish {
             None
         } else {
-            let parent = target.parent().context("snapshot path has no parent")?;
-            std::fs::create_dir_all(parent).context("creating parent dir")?;
-            let file_name = target
-                .file_name()
-                .context("snapshot path has no file name")?
-                .to_string_lossy();
             Some(parent.join(format!(
                 ".{file_name}.tmp-snapshot.{}",
                 uuid::Uuid::new_v4()
@@ -1438,6 +1432,38 @@ mod tests {
             entries_named(&parent, ".tmp-download.").is_empty(),
             "an abandoned download left its spool file"
         );
+    }
+
+    /// A GET that never answers at all is abandoned after the stall bound too:
+    /// the wait for the response is bounded, not only the wait for each chunk.
+    #[tokio::test]
+    async fn a_get_that_never_answers_is_abandoned_after_the_stall_bound() {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(|| async {
+                std::future::pending::<()>().await;
+                axum::http::StatusCode::OK.into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let repos = tempfile::TempDir::new().unwrap();
+        let target = snapshot_target(repos.path());
+        let client = TigrisClient::for_testing_with_endpoint("b", &endpoint)
+            .with_get_stall_timeout(Duration::from_millis(300));
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.download("owner", "spool", &target, None),
+        )
+        .await;
+        server.abort();
+        let out = out.expect("a GET that never answered must be given up on well inside 5s");
+        assert!(out.is_err(), "an unanswered GET must fail the download");
     }
 
     /// The stall bound limits time WITHOUT PROGRESS, not total time: a body that

@@ -358,9 +358,11 @@ impl RepoStore {
                     .lock(&format!("{owner_slug}/{repo_name}"))
                     .await;
                 // Whoever held the lock before us may have installed the tree.
-                // Confirm it only when one is there: with no tree the confirm
-                // could only reconcile against the store with no timeout, which
-                // must not happen while this lock is held.
+                // Confirm it only when one is there. With no tree, confirm can
+                // only reach the store to resolve a marker left by a write,
+                // which has no timeout; skipping it keeps that call off this
+                // lock in the common case. A tree that does carry such a marker
+                // is still confirmed here, store call included, as on main.
                 if local_path.exists() {
                     let confirmed = self
                         .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
