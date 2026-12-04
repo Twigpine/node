@@ -24480,11 +24480,38 @@ mod tests {
                 .create_async()
                 .await;
 
+            let expected_node_did = state.node_keypair.did().to_string();
+            let expected_repo = format!("{}/{}", crate::db::normalize_owner_key(&owner), repo.name);
+            let expected_oid = secret_oid.clone();
+            let mut irys_server = mockito::Server::new_async().await;
+            let irys_mock = irys_server
+                .mock("POST", "/upload")
+                .expect(1)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body_from_request(move |req| {
+                    let body: &[u8] = req.body().map(|b| b.as_slice()).unwrap_or(&[]);
+                    let verified = twigpine_core::encrypted_manifest::verify_signed_manifest(
+                        body,
+                        &expected_node_did,
+                        &expected_repo,
+                    )
+                    .expect("post-push manifest must verify against the node key");
+                    assert!(
+                        verified.blobs.iter().any(|b| b.oid == expected_oid),
+                        "manifest must index the newly withheld blob"
+                    );
+                    br#"{"id":"POSTPUSHMANIFESTTX","timestamp":1710000000000,"version":"1.0.0"}"#
+                        .to_vec()
+                })
+                .create_async()
+                .await;
+
             let guard = admit(&state, &key);
             coalesce(&state, &key, vec![(tip_a, tip_b)]);
 
             // Push A captures are STALE: no rule, public repo.
-            crate::api::repos::run_encrypt_pin_task_for_test(
+            crate::api::repos::run_encrypt_pin_task_for_test_with_irys(
                 &state,
                 guard,
                 git_repo.path.clone(),
@@ -24495,8 +24522,10 @@ mod tests {
                 vec![],
                 Some(vec![]),
                 true,
+                irys_server.url(),
             )
             .await;
+            irys_mock.assert_async().await;
 
             assert!(
                 state
