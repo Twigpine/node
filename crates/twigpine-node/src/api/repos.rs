@@ -1438,7 +1438,6 @@ struct EncryptTaskCtx {
     repo_name: String,
     irys_url: String,
     http_client: Arc<reqwest::Client>,
-    node_did: String,
     node_keypair: Arc<twigpine_core::identity::Keypair>,
     git_bin: String,
     git_timeout: std::time::Duration,
@@ -1513,6 +1512,37 @@ pub(crate) async fn run_encrypt_pin_task_for_test(
     snapshot_rules: Option<Vec<crate::db::VisibilityRule>>,
     snapshot_is_public: bool,
 ) {
+    run_encrypt_pin_task_for_test_with_irys(
+        state,
+        guard,
+        disk_path,
+        repo_id,
+        owner_did,
+        repo_name,
+        ipfs_api,
+        snapshot_objects,
+        snapshot_rules,
+        snapshot_is_public,
+        String::new(),
+    )
+    .await;
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_encrypt_pin_task_for_test_with_irys(
+    state: &AppState,
+    guard: crate::state::EncryptInflightGuard,
+    disk_path: std::path::PathBuf,
+    repo_id: String,
+    owner_did: String,
+    repo_name: String,
+    ipfs_api: String,
+    snapshot_objects: Vec<String>,
+    snapshot_rules: Option<Vec<crate::db::VisibilityRule>>,
+    snapshot_is_public: bool,
+    irys_url: String,
+) {
     let ctx = EncryptTaskCtx {
         ipfs_api,
         repo_path: disk_path,
@@ -1520,10 +1550,9 @@ pub(crate) async fn run_encrypt_pin_task_for_test(
         repo_id,
         owner_did,
         repo_name,
-        irys_url: String::new(),
+        irys_url,
         // Only used for the operator-configured Irys endpoint.
         http_client: Arc::new(crate::operator_http_client().clone()),
-        node_did: state.node_did.to_string(),
         node_keypair: std::sync::Arc::clone(&state.node_keypair),
         git_bin: state.git_bin.clone(),
         git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
@@ -2168,13 +2197,14 @@ async fn pin_and_encrypt_objects(
             // push to Arweave, so the oid->cid index survives total node loss.
             // Best-effort; never fails the push.
             if !delta.is_empty() && !ctx.irys_url.is_empty() {
-                let owner_short = crate::db::normalize_owner_key(&ctx.owner_did);
-                let repo_slug = format!("{owner_short}/{}", ctx.repo_name);
+                let repo_slug = twigpine_core::encrypted_manifest::canonical_repo_slug(
+                    &ctx.owner_did,
+                    &ctx.repo_name,
+                );
                 let ts = chrono::Utc::now().to_rfc3339();
                 let manifest = crate::arweave::EncryptedManifest {
                     repo: &repo_slug,
                     owner_did: &ctx.owner_did,
-                    node_did: &ctx.node_did,
                     timestamp: &ts,
                     blobs: &delta,
                 };
@@ -2182,12 +2212,13 @@ async fn pin_and_encrypt_objects(
                     &ctx.http_client,
                     &ctx.irys_url,
                     &manifest,
+                    &ctx.node_keypair,
                 )
                 .await
                 {
-                    Ok(tx) if !tx.is_empty() => tracing::info!(
+                    Ok(tx_ids) if !tx_ids.is_empty() => tracing::info!(
                         repo = %repo_slug,
-                        tx_id = %tx,
+                        tx_ids = ?tx_ids,
                         "anchored encrypted manifest to Arweave"
                     ),
                     Ok(_) => {}
@@ -4926,7 +4957,6 @@ pub(crate) async fn post_receive_replication_tail(
             irys_url: state.config.irys_url.clone(),
             // Only used for the operator-configured Irys endpoint.
             http_client: Arc::new(crate::operator_http_client().clone()),
-            node_did: state.node_did.to_string(),
             node_keypair: std::sync::Arc::clone(&state.node_keypair),
             git_bin: state.git_bin.clone(),
             git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
@@ -14997,7 +15027,6 @@ mod tests {
             repo_name: rec.name.clone(),
             irys_url: String::new(),
             http_client: std::sync::Arc::clone(&state.http_client),
-            node_did: state.node_did.to_string(),
             node_keypair: std::sync::Arc::clone(&state.node_keypair),
             git_bin: git_bin.to_string(),
             git_timeout: std::time::Duration::from_secs(600),

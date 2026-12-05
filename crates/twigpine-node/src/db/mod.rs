@@ -3354,10 +3354,7 @@ pub const MAX_PIN_SOURCES: i64 = 16;
 // ── Repos ─────────────────────────────────────────────────────────────────────
 
 pub(crate) fn normalize_owner_key(did: &str) -> &str {
-    match did.strip_prefix("did:key:") {
-        Some(rest) if !rest.contains(':') => rest,
-        _ => did,
-    }
+    twigpine_core::encrypted_manifest::canonical_owner_key(did)
 }
 
 /// The canonical spelling of an identity for a column that stores one identity

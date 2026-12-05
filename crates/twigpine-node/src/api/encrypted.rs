@@ -27,7 +27,8 @@ pub(crate) const ENCRYPTED_BLOB_RATE_PER_MINUTE: usize = 120;
 
 /// Room for the envelope prefix, the JSON header at the maximum recipient
 /// count, and the body's AEAD tag.
-const ENVELOPE_HEADER_ALLOWANCE: usize = 64 * 1024;
+const ENVELOPE_HEADER_ALLOWANCE: usize =
+    twigpine_core::encrypt::ENCRYPTED_ENVELOPE_HEADER_ALLOWANCE_BYTES;
 
 /// Envelope bytes per body frame.
 const SERVE_CHUNK_BYTES: usize = 64 * 1024;

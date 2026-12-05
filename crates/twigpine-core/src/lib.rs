@@ -2,6 +2,7 @@ pub mod cert;
 pub mod cid;
 pub mod did;
 pub mod encrypt;
+pub mod encrypted_manifest;
 pub mod error;
 pub mod http_sig;
 pub mod identity;

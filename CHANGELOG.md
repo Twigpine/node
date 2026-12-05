@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.9.1](https://github.com/Twigpine/node/compare/v0.9.0...v0.9.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* authenticate Arweave encrypted recovery manifests ([#671](https://github.com/Twigpine/node/issues/671)) ([8473b29](https://github.com/Twigpine/node/commit/8473b2939ec6c91e47c35f9ff106f87ae1d755c7))
+
+## [0.9.0](https://github.com/Twigpine/node/compare/v0.8.1...v0.9.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **node:** remove inert public_read flag ([#651](https://github.com/Twigpine/node/issues/651))
+
+### Features
+
+* **cli:** npm twigpine cli ([#615](https://github.com/Twigpine/node/issues/615)) ([17395b4](https://github.com/Twigpine/node/commit/17395b4f83ac280a2e7a6ec17f4d3b86947bb2a3))
+* **node:** add model hosting storage and format foundation ([#620](https://github.com/Twigpine/node/issues/620)) ([55b2c9e](https://github.com/Twigpine/node/commit/55b2c9e2f1b5eda4db44478615d53f41d92a8236))
+* **node:** add the HF read surface, release durability, and model fetch ([#623](https://github.com/Twigpine/node/issues/623)) ([c6211b1](https://github.com/Twigpine/node/commit/c6211b1002a1d527db0168877b95030e9fa6f18a))
+* **node:** model release publishing and ingest ([#631](https://github.com/Twigpine/node/issues/631)) ([ec99a17](https://github.com/Twigpine/node/commit/ec99a1712ba6a23ff68d1d82d83b996b4b8e1c11))
+* **node:** repo tags, homepage field and commit paging ([#626](https://github.com/Twigpine/node/issues/626)) ([#628](https://github.com/Twigpine/node/issues/628)) ([3f765e3](https://github.com/Twigpine/node/commit/3f765e3d169a4e64b2cff57bd4c1449a00d36253))
+
+
+### Bug Fixes
+
+* **deps:** apply Debian package updates in Docker images ([#658](https://github.com/Twigpine/node/issues/658)) ([ed1b0b2](https://github.com/Twigpine/node/commit/ed1b0b20119392a5c2041f0db1f1a81f92139b07))
+* **deps:** bump url to 2.5.9 for RUSTSEC-2026-0592 ([#630](https://github.com/Twigpine/node/issues/630)) ([6872d77](https://github.com/Twigpine/node/commit/6872d77b93b085780e9f73be7a8ce062e0adda17))
+* **deps:** remove the yanked core2 dependency ([#655](https://github.com/Twigpine/node/issues/655)) ([ec8a0c6](https://github.com/Twigpine/node/commit/ec8a0c6dee2ae051fbc06efb9dfd0615971e7aa9))
+* **deps:** replace the yanked spin 0.9.8 release ([#656](https://github.com/Twigpine/node/issues/656)) ([ef86c5e](https://github.com/Twigpine/node/commit/ef86c5edc060d339b4f083ae6cf836658276f5b4))
+* **deps:** update anyhow for RUSTSEC-2026-0190 ([#652](https://github.com/Twigpine/node/issues/652)) ([b416719](https://github.com/Twigpine/node/commit/b4167199233a83c0059cffb5fa2cd8c987e1b286))
+* **deps:** update event-listener for RUSTSEC-2026-0221 ([#653](https://github.com/Twigpine/node/issues/653)) ([03fe9c6](https://github.com/Twigpine/node/commit/03fe9c67578e1851725bff1d2f74a6af2f2fed50))
+* **deps:** update rustix for RUSTSEC-2026-0486 ([#654](https://github.com/Twigpine/node/issues/654)) ([e4e5f36](https://github.com/Twigpine/node/commit/e4e5f36edee5a37c134e50b8506da5a4e0a0e0d1))
+* **deps:** update ws in ANS-104 tooling ([#672](https://github.com/Twigpine/node/issues/672)) ([c20cc20](https://github.com/Twigpine/node/commit/c20cc20340ef47447573da1a3607351b85ee66ae))
+* **git:** validate literal branch refs and node URLs ([#673](https://github.com/Twigpine/node/issues/673)) ([cc9ad3f](https://github.com/Twigpine/node/commit/cc9ad3f86f2bd41728ecd8f1515db47c1088b2ca))
+* **node:** bound anonymous DID resolution lookups ([#665](https://github.com/Twigpine/node/issues/665)) ([84e112f](https://github.com/Twigpine/node/commit/84e112fb6e2ea189467727d620358b82b4ac2f53))
+* **node:** bound peer-supplied ref-update ingest ([#635](https://github.com/Twigpine/node/issues/635)) ([63162ad](https://github.com/Twigpine/node/commit/63162add21684db2963306c8738c0f2fa3aa0fae))
+* **node:** bound the git read queue wait ([#664](https://github.com/Twigpine/node/issues/664)) ([475c5f6](https://github.com/Twigpine/node/commit/475c5f65771346ac67c46337fcb909e987ffdd0d))
+* **node:** bound the issue close git children by the lock-hold deadline ([#632](https://github.com/Twigpine/node/issues/632)) ([de19846](https://github.com/Twigpine/node/commit/de1984671064b85272396d0c6d65b43833eafa10))
+* **node:** bound the write guard's lock-pool hold with a lock-hold deadline ([#613](https://github.com/Twigpine/node/issues/613)) ([721429a](https://github.com/Twigpine/node/commit/721429a8b09fd997cc20d74df806613bd1e9e135))
+* **node:** cap the encrypted-blob serve and its envelope reads ([#640](https://github.com/Twigpine/node/issues/640)) ([91c24ae](https://github.com/Twigpine/node/commit/91c24aeb055b04ef811d7062d335df5a2a151295))
+* **node:** do not replicate from mirror rows whose visibility rules were never synced ([#633](https://github.com/Twigpine/node/issues/633)) ([14c0946](https://github.com/Twigpine/node/commit/14c0946c2020d9761289d421679a2dc195eab90a))
+* **node:** make a signed GraphQL mutation single-use through the signature ledger ([#649](https://github.com/Twigpine/node/issues/649)) ([d4cbdb3](https://github.com/Twigpine/node/commit/d4cbdb3e13e9320458c9a1e1c8bc9326b380b4af))
+* **node:** pin mirror syncs to their recorded origin ([#637](https://github.com/Twigpine/node/issues/637)) ([c7271f9](https://github.com/Twigpine/node/commit/c7271f9fa0eb493a2d9b70137ae263bde42f9f08))
+* **node:** refuse non-public resolved addresses on outbound clients ([#612](https://github.com/Twigpine/node/issues/612)) ([7544cbd](https://github.com/Twigpine/node/commit/7544cbd6972cb7af2a5977e41361883076ec7e14))
+* **node:** serve stored readiness from the peer ping route ([#641](https://github.com/Twigpine/node/issues/641)) ([1ba71bc](https://github.com/Twigpine/node/commit/1ba71bcd66a86128919ff1d6d07f70617a385897))
+* **node:** sort changelog events by time ([#670](https://github.com/Twigpine/node/issues/670)) ([7ee22a8](https://github.com/Twigpine/node/commit/7ee22a831ba6207220cc59b4a9d5a0deb286361d))
+* **node:** use libcurl-compatible DNS pins for upstream mirror ([#619](https://github.com/Twigpine/node/issues/619)) ([#638](https://github.com/Twigpine/node/issues/638)) ([44e370b](https://github.com/Twigpine/node/commit/44e370b72f9fa3d543c130286e4c4c6385a94aa7))
+* **node:** verify proxy socket peers before trusting forwarded client IPs ([#634](https://github.com/Twigpine/node/issues/634)) ([6168c55](https://github.com/Twigpine/node/commit/6168c5593bcc89d869a28ef5ded2e356e2a73019))
+* restore the main build and clear the RUSTSEC-2026-0620 audit failure ([#643](https://github.com/Twigpine/node/issues/643)) ([fe6f63d](https://github.com/Twigpine/node/commit/fe6f63dc507e8dbb927fd82fee96c11c87a7ceb5))
+* stabilize repo listing order for tied timestamps ([#668](https://github.com/Twigpine/node/issues/668)) ([83f934d](https://github.com/Twigpine/node/commit/83f934d56f6229ea7eee2380cc2a9056ca6821ef))
+
+
+### Performance Improvements
+
+* batch git issue listing reads ([#647](https://github.com/Twigpine/node/issues/647)) ([732459f](https://github.com/Twigpine/node/commit/732459f4d56311acb5107cdc7fce1d38291e9f1a))
+* batch repo-read gate lookups ([#661](https://github.com/Twigpine/node/issues/661)) ([23635a9](https://github.com/Twigpine/node/commit/23635a9764aa9cf1319870ee92a5cd660238e389))
+* move issue-list git reads off async workers ([#663](https://github.com/Twigpine/node/issues/663)) ([617e876](https://github.com/Twigpine/node/commit/617e87630ea9cbb6056afea369693aae80436dac))
+* move PR diff reads off async workers ([#669](https://github.com/Twigpine/node/issues/669)) ([c9eb5b0](https://github.com/Twigpine/node/commit/c9eb5b0f3af6e94d195eee8e8babbe976fa953c6))
+
+
+### Code Refactoring
+
+* **node:** remove inert public_read flag ([#651](https://github.com/Twigpine/node/issues/651)) ([b1f0a96](https://github.com/Twigpine/node/commit/b1f0a961e9ce037ebe428f54ffe18a50bd527066))
+
 ## [0.8.1](https://github.com/Twigpine/node/compare/v0.8.0...v0.8.1) (2026-11-18)
 
 

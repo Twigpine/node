@@ -1,13 +1,11 @@
 # npm distribution for the Twigpine CLI
 
-Two packages are built from this directory. The full description, publishing
+The package is built from this directory. The full description, publishing
 rules and one-time setup are in [`docs/NPM_PACKAGING.md`](../docs/NPM_PACKAGING.md).
 
 ```text
 cli/                   @twigpine/cli   the package: launchers + manifest; the
                                        release job adds one payload per platform
-packages/              @gitlawb/gl     the old package, published once more as a
-                                       bridge to @twigpine/cli, then removed
 ```
 
 ## `@twigpine/cli`
@@ -25,10 +23,9 @@ the release archives, `scripts/npm/publish-packages.sh` publishes them, and
 release. The `version` in `cli/package.json` is a placeholder; the release
 version comes from the tag.
 
-## `@gitlawb/gl` (being retired)
+## `@gitlawb/gl` (retired)
 
-A wrapper whose `postinstall` (`packages/gl/install.js`) copied the programs
-out of four `@gitlawb/gl-<platform>` packages. npm links commands before
-`postinstall` runs, so `packages/gl/bin/` holds placeholders for npm to link,
-which `install.js` overwrites. The `npm-publish` job publishes it for one more
-release, after which it is deprecated and this directory and that job go.
+The package before the rename. Its last version is 0.9.0, published as a
+bridge alongside the first `@twigpine/cli`; every version is deprecated with a
+pointer to `@twigpine/cli`, and its sources and release job are gone. The old
+versions stay on the registry so existing installs keep working.

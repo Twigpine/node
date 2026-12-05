@@ -261,13 +261,15 @@ FAKEBIN="$W/fakebin"
 mkdir -p "$FAKEBIN"
 # A registry in $REG: versions/<version> per published version, tags/<tag>.
 # `npm view` of anything unknown answers E404; FAKE_VIEW_BROKEN makes every
-# lookup fail some other way. Every call is logged.
+# lookup fail some other way; FAKE_VIEW_WARN adds an npm warning on stderr to
+# every lookup, as real npm does for config warnings. Every call is logged.
 cat > "$FAKEBIN/npm" <<'EOF'
 #!/usr/bin/env bash
 echo "npm $*" >> "$REG/log"
 case "$1" in
   view)
     [ -z "${FAKE_VIEW_BROKEN:-}" ] || { echo "npm error code ECONNRESET" >&2; exit 1; }
+    [ -z "${FAKE_VIEW_WARN:-}" ] || echo "npm warn config production Use \`--omit=dev\` instead." >&2
     spec="$2"; what="$3"
     if [ "$what" = version ]; then
       v="${spec##*@}"
@@ -334,6 +336,18 @@ start=$SECONDS
 if run_publish "$OUT" && [ -z "$(published_order)" ] && [ $((SECONDS - start)) -lt 4 ]; then
   ok "re-running a backfill that already went out finishes at once"
 else bad "re-running a backfill that already went out finishes at once"; fi
+
+# A warning on stderr during a successful lookup must not be read as the
+# registry's latest: it once made a new release look older than latest, so it
+# went out under backfill.
+REG="$W/reg3c"; mkdir -p "$REG/versions" "$REG/tags"
+echo "9.8.0" > "$REG/tags/latest"; touch "$REG/versions/9.8.0"
+rm -f "$REG/log"
+if PATH="$FAKEBIN:$PATH" REG="$REG" FAKE_VIEW_WARN=1 TWIGPINE_NPM_PUBLISH_RETRY_DELAY=0 TWIGPINE_NPM_PUBLISH_WAIT_TIMEOUT=5 \
+  bash "$PUBLISH" "$OUT" > "$W/out" 2>&1 \
+  && grep -q '^published 9.9.0 latest$' "$REG/log" && [ "$(cat "$REG/tags/latest")" = 9.9.0 ]; then
+  ok "an npm warning during a lookup does not turn a new release into a backfill"
+else bad "an npm warning during a lookup does not turn a new release into a backfill"; fi
 
 REG="$W/reg4"; mkdir -p "$REG"
 cp -R "$OUT" "$W/npm-short"; rm -rf "$W/npm-short/platforms/cli-win32-x64"
