@@ -6,8 +6,10 @@
 
 use keygraft::adapter::{resolve_identity, AdapterError, IdentityLogStore};
 use keygraft::crypto::CryptoBackend;
+use keygraft::registry::Algorithm;
 use keygraft::state::VerifierState;
 use keygraft::verify::{VerifierConfig, VerifyOutput};
+use keygraft::{Error, ErrorCode};
 
 use crate::did::Did;
 
@@ -30,6 +32,58 @@ pub fn resolve_did(
         config,
         backend,
     )
+}
+
+/// Verify an algorithm-tagged artifact signature (e.g. RFC 9421 `alg="ml-dsa-65"`
+/// HTTP signature base or ref-update certificate) against a `did:key`'s current
+/// `keygraft`-resolved key set.
+///
+/// Fails closed if the identity is revoked, if `alg_tag` is unknown/unsupported,
+/// if `require_qr` is true and the algorithm is classical, or if no key of that
+/// algorithm in the current key set verifies `sig_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_artifact_signature(
+    did: &Did,
+    store: &mut dyn IdentityLogStore,
+    receipt_bytes: &[&[u8]],
+    state: Option<&mut dyn VerifierState>,
+    now: u64,
+    config: &VerifierConfig,
+    backend: &dyn CryptoBackend,
+    alg_tag: &str,
+    message: &[u8],
+    sig_bytes: &[u8],
+    require_qr: bool,
+) -> Result<VerifyOutput, AdapterError> {
+    let alg = Algorithm::from_tag(alg_tag).map_err(AdapterError::Verification)?;
+    if require_qr && !alg.is_quantum_resistant() {
+        return Err(AdapterError::Verification(Error::new(
+            ErrorCode::PolicyUnmet,
+            format!("artifact algorithm {alg_tag} is not quantum-resistant"),
+        )));
+    }
+    if sig_bytes.len() != alg.signature_len() {
+        return Err(AdapterError::Verification(Error::new(
+            ErrorCode::BadLength,
+            format!("wrong signature length for {alg_tag}"),
+        )));
+    }
+    let output = resolve_did(did, store, receipt_bytes, state, now, config, backend)?;
+    if output.revoked() {
+        return Err(AdapterError::Verification(Error::new(
+            ErrorCode::AfterRevocation,
+            "identity has been revoked",
+        )));
+    }
+    for key in output.current_keys() {
+        if key.algorithm() == alg && backend.verify(key, message, sig_bytes).is_ok() {
+            return Ok(output);
+        }
+    }
+    Err(AdapterError::Verification(Error::new(
+        ErrorCode::BadSignature,
+        "artifact signature did not verify against any current key for this algorithm",
+    )))
 }
 
 #[cfg(test)]
