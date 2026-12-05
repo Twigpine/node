@@ -289,7 +289,7 @@ pub async fn merge_pr(
         };
     // Snapshot the target ref's pre-merge OID so a refused durable upload or a
     // merge child killed after it committed can rewind the local merge. An
-    // absent ref (a first-commit merge onto an unborn branch) yields no
+    // absent ref means no pre-merge tip could be proven, so there is no
     // rollback closure: the merge still applies and a refused publish still
     // surfaces as 5xx.
     let target_ref = format!("refs/heads/{}", pr.target_branch);

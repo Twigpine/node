@@ -2416,9 +2416,10 @@ fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
 /// advance refs/heads/{target}.
 ///
 /// Storage boundaries call this via [`validate_git_ref_with_git`] with the configured
-/// git binary. Sink functions call [`validate_git_ref`] (system `git`) then prefix
-/// before building argv, so the property holds for every caller and every row,
-/// including legacy rows and any writer that skipped the boundary check.
+/// git binary. Sink functions validate the local shape, then run the full git check
+/// through the same bounded child budget as the sink, so the property holds for
+/// every caller and every row, including legacy rows and any writer that skipped
+/// the boundary check.
 pub fn validate_git_ref(name: &str) -> std::result::Result<(), GitRefValidationError> {
     validate_git_ref_with_git("git", name)
 }
@@ -2679,8 +2680,8 @@ pub fn update_ref_at_deadline(
     Ok(())
 }
 
-/// Merge source_branch into target_branch in a bare repo using a temporary worktree.
-/// Returns the new merge commit hash.
+/// Merge source_branch into target_branch in a bare repo using a temporary worktree,
+/// with every child on the supplied deadline. Returns the new merge commit hash.
 pub fn merge_branch(
     git_bin: &str,
     repo_path: &Path,

@@ -343,7 +343,7 @@ pub(crate) fn run_bounded_git_raw(
 
 /// Bounded git with caller-supplied environment entries, otherwise exactly
 /// [`run_bounded_git_raw`]. The entries overlay the inherited environment, so
-/// callers can pin commit identity without losing it to ambient Git variables.
+/// caller-supplied keys win over ambient values.
 pub(crate) fn run_bounded_git_raw_with_env(
     git_bin: &str,
     args: &[&str],
