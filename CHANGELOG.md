@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.2](https://github.com/Twigpine/node/compare/v0.9.1...v0.9.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* **node:** bound the ref-update feed gate load to scanned rows ([#682](https://github.com/Twigpine/node/issues/682)) ([854f160](https://github.com/Twigpine/node/commit/854f160fc8eb988fe40fad5143707001967152a5))
+* **node:** cap pull request diff reads ([#680](https://github.com/Twigpine/node/issues/680)) ([7dd4eac](https://github.com/Twigpine/node/commit/7dd4eac31d8d862bd247331fb652dbd3476e10f2))
+
 ## [0.9.1](https://github.com/Twigpine/node/compare/v0.9.0...v0.9.1) (2026-12-04)
 
 
