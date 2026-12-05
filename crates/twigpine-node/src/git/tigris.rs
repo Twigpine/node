@@ -75,11 +75,26 @@ fn classify_put_failure<E, R>(
 /// within the time a bounded reader would wait for it anyway.
 const GET_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Default compressed-archive byte ceiling, used when the operator does not set
+/// one. Kept independent of the per-push pack ceiling: a repo accumulated over
+/// many pushes can be larger than any one push.
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 2_147_483_648;
+
+/// The compressed archive exceeded the configured byte ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("compressed tigris archive exceeds the configured byte ceiling of {limit} bytes")]
+pub struct ArchiveTooLarge {
+    /// The configured compressed-archive byte ceiling.
+    pub limit: u64,
+}
+
 /// Wrapper around the S3 client with the configured bucket.
 #[derive(Clone)]
 pub struct TigrisClient {
     s3: S3Client,
     bucket: String,
+    /// Compressed-archive byte ceiling enforced while a download is spooled.
+    max_archive_bytes: u64,
     /// How long an archive GET may go without progress (no response yet, or no
     /// new body chunk) before it is abandoned as stalled.
     get_stall_timeout: std::time::Duration,
@@ -137,14 +152,15 @@ impl BlockingGate {
 
 impl TigrisClient {
     /// Create a new client. Uses AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and
-    /// AWS_ENDPOINT_URL_S3 env vars — all set automatically by Fly for Tigris buckets.
-    pub async fn new(bucket: &str) -> Result<Self> {
+    /// AWS_ENDPOINT_URL_S3 env vars, all set automatically by Fly for Tigris buckets.
+    pub async fn new(bucket: &str, max_archive_bytes: u64) -> Result<Self> {
         let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         let s3 = S3Client::new(&config);
         info!(bucket = %bucket, "tigris storage client initialized");
         Ok(Self {
             s3,
             bucket: bucket.to_string(),
+            max_archive_bytes,
             get_stall_timeout: GET_STALL_TIMEOUT,
             #[cfg(test)]
             compress_gate: None,
@@ -177,10 +193,18 @@ impl TigrisClient {
         Self {
             s3: S3Client::from_conf(config),
             bucket: bucket.to_string(),
+            max_archive_bytes: DEFAULT_MAX_ARCHIVE_BYTES,
             get_stall_timeout: GET_STALL_TIMEOUT,
             compress_gate: None,
             extract_gate: None,
         }
+    }
+
+    /// Test-only: enforce `limit` as the compressed-archive byte ceiling.
+    #[cfg(test)]
+    pub fn with_max_archive_bytes(mut self, limit: u64) -> Self {
+        self.max_archive_bytes = limit;
+        self
     }
 
     /// Test-only: park this client's blocking extraction on `gate` until the
@@ -654,6 +678,20 @@ impl TigrisClient {
         .map_err(|_| anyhow::anyhow!("tigris GET {key}: no response within {stall:?}"))?
         .context(format!("tigris GET {key}"))?;
 
+        // A declared length over the ceiling fails before the spool exists. It
+        // is only an early-out, never proof of size: a chunked or misdeclared
+        // body is still bounded by the running count below.
+        if resp
+            .content_length()
+            .and_then(|len| u64::try_from(len).ok())
+            .is_some_and(|len| len > self.max_archive_bytes)
+        {
+            return Err(ArchiveTooLarge {
+                limit: self.max_archive_bytes,
+            }
+            .into());
+        }
+
         // The body goes to a spool file beside the repo as it arrives, so memory
         // does not grow with the archive. The guard owns the file from before it
         // exists: a cancelled or failed download removes it here, and once it
@@ -674,6 +712,7 @@ impl TigrisClient {
             .await
             .context("creating download spool file")?;
         let mut body = resp.body;
+        let mut received = 0u64;
         loop {
             // Bounded per wait, not in total: a slow archive that keeps arriving
             // completes, a stalled one is abandoned.
@@ -682,10 +721,19 @@ impl TigrisClient {
                 .map_err(|_| anyhow::anyhow!("tigris GET {key}: body stalled for {stall:?}"))?
                 .context("reading tigris response body")?;
             match chunk {
-                Some(bytes) => file
-                    .write_all(&bytes)
-                    .await
-                    .context("writing download spool file")?,
+                Some(bytes) => {
+                    let len = bytes.len() as u64;
+                    if len > self.max_archive_bytes.saturating_sub(received) {
+                        return Err(ArchiveTooLarge {
+                            limit: self.max_archive_bytes,
+                        }
+                        .into());
+                    }
+                    file.write_all(&bytes)
+                        .await
+                        .context("writing download spool file")?;
+                    received += len;
+                }
                 None => break,
             }
         }
@@ -1309,6 +1357,65 @@ mod tests {
             entries_named(&parent, ".tmp-download.").is_empty(),
             "a download cancelled mid-body left its spool file on disk"
         );
+    }
+
+    /// A chunked stream carries no dependable declared length, so the byte
+    /// ceiling is enforced by the running count as the body is spooled. The
+    /// exactly-at-cap control proves the boundary itself is inclusive.
+    #[tokio::test]
+    async fn an_oversized_archive_is_rejected_while_streaming_without_extraction() {
+        let payload = incompressible(256 * 1024);
+        let archive = archive_with_payload(&payload);
+        let archive_len = archive.len() as u64;
+        let (endpoint, server) = serve_archive(
+            archive,
+            BodyPlan::Drip {
+                chunks: 9,
+                every: Duration::from_millis(1),
+            },
+        )
+        .await;
+        let repos = tempfile::TempDir::new().unwrap();
+        let target = snapshot_target(repos.path());
+        let parent = target.parent().unwrap().to_path_buf();
+
+        let over_cap = archive_len - 1;
+        let client = TigrisClient::for_testing_with_endpoint("b", &endpoint)
+            .with_max_archive_bytes(over_cap);
+        let err = client
+            .download_to("owner", "spool", &target, true, None, None)
+            .await
+            .err()
+            .expect("an archive over the byte ceiling must be rejected before extraction");
+        let typed = err
+            .downcast_ref::<ArchiveTooLarge>()
+            .expect("the rejection must be the typed archive-size error");
+        assert_eq!(typed.limit, over_cap);
+        assert!(
+            err.to_string().contains(&over_cap.to_string()),
+            "the error must name the byte ceiling: {err}"
+        );
+        assert!(
+            !target.exists(),
+            "an over-cap archive must not install a target tree"
+        );
+        assert!(
+            entries_named(&parent, ".tmp-download.").is_empty(),
+            "an over-cap download left its partial spool file"
+        );
+        assert!(
+            entries_named(&parent, ".tmp-extract.").is_empty(),
+            "an over-cap download reached extraction"
+        );
+
+        let exact = TigrisClient::for_testing_with_endpoint("b", &endpoint)
+            .with_max_archive_bytes(archive_len);
+        exact
+            .download_to("owner", "spool", &target, true, None, None)
+            .await
+            .expect("an archive exactly at the byte ceiling downloads and extracts");
+        server.abort();
+        assert_eq!(std::fs::read(target.join("PAYLOAD")).unwrap(), payload);
     }
 
     /// A body that is not a valid archive fails the download and leaves neither
