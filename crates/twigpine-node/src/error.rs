@@ -81,6 +81,9 @@ pub enum AppError {
         continuation: Option<String>,
     },
 
+    #[error("pull request diff exceeds the {0}-byte limit")]
+    DiffTooLarge(usize),
+
     #[error("git error: {0}")]
     Git(String),
 
@@ -249,6 +252,11 @@ impl IntoResponse for AppError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "search_incomplete",
                 message.clone(),
+            ),
+            AppError::DiffTooLarge(limit) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "diff_too_large",
+                format!("pull request diff exceeds the {limit}-byte limit"),
             ),
             AppError::Git(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error", msg.clone()),
             // 504, distinct from the 500 git_error and from the read-gate's 404 /

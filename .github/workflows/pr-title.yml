@@ -1,0 +1,54 @@
+name: PR Title
+
+# PRs are squash-merged and release-please parses the resulting commit, so the
+# title has to be a Conventional Commit. `edited` re-runs the check when only
+# the title changes, without re-running the heavy PR Checks workflow.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-title-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conventional-title:
+    name: conventional PR title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the title checker
+        run: scripts/test-check-pr-title.sh
+
+      - name: Check the PR title
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_QUEUE_REF: ${{ github.ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            if [[ "$MERGE_QUEUE_REF" =~ ^(refs/heads/)?gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+              pr_number="${BASH_REMATCH[2]}"
+            else
+              echo "merge queue ref does not contain a PR number: $MERGE_QUEUE_REF" >&2
+              exit 1
+            fi
+            PR_TITLE="$(gh pr view "$pr_number" --json title -q .title)"
+            export PR_TITLE
+          elif [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "unsupported event for PR title check: $EVENT_NAME" >&2
+            exit 1
+          fi
+          scripts/check-pr-title.sh
