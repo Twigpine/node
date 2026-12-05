@@ -53,6 +53,7 @@ fn git_child_command(
     repo_path: &Path,
     isolated_https: bool,
     isolated_config: &[(&str, &str)],
+    env: &[(&str, &str)],
 ) -> std::process::Command {
     let mut command = std::process::Command::new(git_bin);
     command
@@ -86,6 +87,9 @@ fn git_child_command(
                     .env(format!("GIT_CONFIG_VALUE_{index}"), value);
             }
         }
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     command
 }
@@ -128,6 +132,7 @@ fn child_terminated_without_reaping(pid: i32) -> bool {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_raw_impl(
     git_bin: &str,
     args: &[&str],
@@ -136,6 +141,7 @@ fn run_bounded_git_raw_impl(
     deadline: Instant,
     isolated_https: bool,
     isolated_config: &[(&str, &str)],
+    env: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     let (status, err, _stopped) = run_bounded_git_sink_impl(
@@ -146,6 +152,7 @@ fn run_bounded_git_raw_impl(
         deadline,
         isolated_https,
         isolated_config,
+        env,
         &mut |chunk| {
             out.extend_from_slice(chunk);
             true
@@ -168,6 +175,7 @@ fn run_bounded_git_sink_impl(
     deadline: Instant,
     isolated_https: bool,
     isolated_config: &[(&str, &str)],
+    env: &[(&str, &str)],
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     use std::io::{Read, Write};
@@ -175,7 +183,14 @@ fn run_bounded_git_sink_impl(
     use std::sync::mpsc::RecvTimeoutError;
 
     let label = args.first().copied().unwrap_or("git");
-    let mut command = git_child_command(git_bin, args, repo_path, isolated_https, isolated_config);
+    let mut command = git_child_command(
+        git_bin,
+        args,
+        repo_path,
+        isolated_https,
+        isolated_config,
+        env,
+    );
     let mut child = command
         .process_group(0)
         .spawn()
@@ -314,7 +329,39 @@ pub(crate) fn run_bounded_git_raw(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(git_bin, args, repo_path, stdin_bytes, deadline, false, &[])
+    run_bounded_git_raw_impl(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        false,
+        &[],
+        &[],
+    )
+}
+
+/// Bounded git with caller-supplied environment entries, otherwise exactly
+/// [`run_bounded_git_raw`]. The entries overlay the inherited environment, so
+/// caller-supplied keys win over ambient values.
+pub(crate) fn run_bounded_git_raw_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_bounded_git_raw_impl(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        false,
+        &[],
+        env,
+    )
 }
 
 /// Bounded git whose stdout is handed to `on_chunk` as it arrives instead of
@@ -339,6 +386,7 @@ pub(crate) fn run_bounded_git_streaming(
         stdin_bytes,
         deadline,
         false,
+        &[],
         &[],
         on_chunk,
     )
@@ -370,7 +418,16 @@ pub(crate) fn run_bounded_git_raw_isolated_https(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(git_bin, args, repo_path, stdin_bytes, deadline, true, &[])
+    run_bounded_git_raw_impl(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        true,
+        &[],
+        &[],
+    )
 }
 
 /// Isolated HTTPS runner with command-scope Git configuration supplied as
@@ -392,6 +449,7 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
         deadline,
         true,
         config,
+        &[],
     )
 }
 
@@ -428,6 +486,7 @@ pub(crate) fn run_bounded_git(
 /// the Unix version's signature and result semantics so every caller compiles on all
 /// targets (#174).
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_raw_impl(
     git_bin: &str,
     args: &[&str],
@@ -436,14 +495,22 @@ fn run_bounded_git_raw_impl(
     deadline: Instant,
     isolated_https: bool,
     isolated_config: &[(&str, &str)],
+    env: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     use std::io::{Read, Write};
     use std::sync::mpsc::RecvTimeoutError;
 
     let label = args.first().copied().unwrap_or("git");
-    let mut child = git_child_command(git_bin, args, repo_path, isolated_https, isolated_config)
-        .spawn()
-        .with_context(|| format!("failed to spawn git {label}"))?;
+    let mut child = git_child_command(
+        git_bin,
+        args,
+        repo_path,
+        isolated_https,
+        isolated_config,
+        env,
+    )
+    .spawn()
+    .with_context(|| format!("failed to spawn git {label}"))?;
 
     let mut stdin = child.stdin.take();
     let input = stdin_bytes.to_vec();
@@ -3191,6 +3258,64 @@ mod tests {
         assert!(
             gone,
             "the hung git child (pid {pid}) must be reaped, not orphaned, after the walk aborts"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_git_raw_with_env_overlays_only_the_supplied_environment() {
+        let tmp = TempDir::new().unwrap();
+        let body = "#!/bin/sh\nprintf '%s' \"${TWIGPINE_ENV_PROBE:-}\"\n";
+        let git_bin = write_fake_git(tmp.path(), body);
+        let deadline = std::time::Instant::now() + SH_STARTUP_HEADROOM;
+
+        let (status, out, _) =
+            run_bounded_git_raw(&git_bin, &["rev-parse"], tmp.path(), b"", deadline)
+                .expect("plain bounded child");
+        assert!(status.success());
+        assert!(
+            out.is_empty(),
+            "the plain runner must not inject the probe variable"
+        );
+
+        let (status, out, _) = run_bounded_git_raw_with_env(
+            &git_bin,
+            &["rev-parse"],
+            tmp.path(),
+            b"",
+            deadline,
+            &[("TWIGPINE_ENV_PROBE", "present")],
+        )
+        .expect("env-carrying bounded child");
+        assert!(status.success());
+        assert_eq!(out, b"present");
+    }
+
+    #[test]
+    fn run_bounded_git_raw_with_env_supplies_git_commit_identity() {
+        let tmp = TempDir::new().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (status, out, err) = run_bounded_git_raw_with_env(
+            "git",
+            &["var", "GIT_AUTHOR_IDENT"],
+            tmp.path(),
+            b"",
+            deadline,
+            &[
+                ("GIT_AUTHOR_NAME", "Merge Author"),
+                ("GIT_AUTHOR_EMAIL", "merge@example.com"),
+            ],
+        )
+        .expect("git var runs");
+        assert!(
+            status.success(),
+            "git var failed: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let ident = String::from_utf8_lossy(&out);
+        assert!(
+            ident.starts_with("Merge Author <merge@example.com> "),
+            "the child must see the supplied identity, got {ident:?}"
         );
     }
 

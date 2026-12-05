@@ -512,12 +512,12 @@ impl RepoStore {
             .await
     }
 
-    /// For writers whose under-lock work never consults the hold deadline
-    /// (merge). Stamping one would only turn a slow but completed merge into a
-    /// refused publish and a rollback at release, while its unbounded git
-    /// already holds the lock past it. Issue writes keep the deadline: their
-    /// git is one ref write, so the deadline is what bounds their refresh and
-    /// publish.
+    /// For writers whose under-lock work must be allowed to finish once it has
+    /// started (merge). Merge bounds its own git children; stamping a lock-hold
+    /// deadline here would only make release refuse the publish and quarantine
+    /// a merge that had already completed. Issue writes keep the deadline:
+    /// their git is one ref write, so the deadline is what bounds their
+    /// refresh and publish.
     pub async fn acquire_write_without_hold_deadline(
         &self,
         owner_did: &str,

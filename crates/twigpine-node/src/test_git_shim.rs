@@ -12,7 +12,11 @@ pub(crate) enum Behavior<'a> {
     Hang,
     HangOid(&'a str),
     HangRepo(&'a str),
+    HangSubcommand(&'a str),
+    CommitThenHang(&'a str),
+    CommitThenHangThenStall(&'a str, &'a str),
     LogTypes(&'a Path),
+    LogSubcommands(&'a Path),
     FailAfterUpdateRef,
     /// Like `FailAfterUpdateRef`, and a ref delete never returns.
     StallRefDelete,
@@ -71,7 +75,13 @@ pub(crate) fn create(name: &str, behavior: Behavior<'_>) -> GitShim {
         Behavior::Hang => "hang\n".to_owned(),
         Behavior::HangOid(oid) => format!("hang-oid\n{oid}"),
         Behavior::HangRepo(repo) => format!("hang-repo\n{repo}"),
+        Behavior::HangSubcommand(subcommand) => format!("hang-subcommand\n{subcommand}"),
+        Behavior::CommitThenHang(subcommand) => format!("commit-then-hang\n{subcommand}"),
+        Behavior::CommitThenHangThenStall(commit, stall) => {
+            format!("commit-then-hang-then-stall\n{commit}\n{stall}")
+        }
         Behavior::LogTypes(path) => format!("log-types\n{}", path.display()),
+        Behavior::LogSubcommands(path) => format!("log-subcommands\n{}", path.display()),
         Behavior::FailAfterUpdateRef => "fail-after-update-ref\n".to_owned(),
         Behavior::StallRefDelete => "stall-ref-delete\n".to_owned(),
     };

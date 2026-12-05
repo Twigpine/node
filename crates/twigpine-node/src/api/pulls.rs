@@ -224,6 +224,16 @@ pub async fn get_pr_diff(
     })))
 }
 
+fn merge_git_app_error(e: anyhow::Error) -> AppError {
+    if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
+        .is_some()
+    {
+        AppError::RepoUnavailable
+    } else {
+        AppError::Git(e.to_string())
+    }
+}
+
 /// POST /api/v1/repos/:owner/:repo/pulls/:number/merge
 pub async fn merge_pr(
     State(state): State<AppState>,
@@ -255,42 +265,145 @@ pub async fn merge_pr(
         .map_err(|e| crate::api::repos::acquire_write_app_error(&e, &name))?;
     let disk_path = guard.path().to_path_buf();
     let merger_did = auth.0;
+    let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+    let Some(merge_deadline) = guard.hold_deadline(git_timeout) else {
+        let _ = guard.release(false).await;
+        return Err(AppError::RepoUnavailable);
+    };
+    let git_bin = state.git_bin.clone();
 
     // The source head this merge is about to consume, read under the write lock.
     // The PR row above was loaded before the lock, so a push landing in between
     // already moved the branch and the row's own `head_commit` is stale; the
     // value frozen on the merged PR has to be what was merged. `None` when the
     // ref cannot be resolved, which leaves whatever the push path last stored.
+    let source_ref = store::local_branch_ref(&pr.source_branch);
     let merged_source_head =
-        store::read_ref(&disk_path, &store::local_branch_ref(&pr.source_branch))
-            .ok()
-            .flatten();
-    // Snapshot the target ref's pre-merge OID so a refused durable upload can
-    // rewind the local merge, mirroring the close_issue / create_issue
-    // compensating pattern. A read failure or an absent ref (a first-commit
-    // merge onto an unborn branch) yields no rollback closure: the merge still
-    // applies and a refused publish still surfaces as 5xx.
+        match store::read_ref_at_deadline(&git_bin, &disk_path, &source_ref, merge_deadline) {
+            Ok(head) => head,
+            Err(e) => {
+                let app_error = merge_git_app_error(e);
+                let _ = guard.release(false).await;
+                return Err(app_error);
+            }
+        };
+    // Snapshot the target ref's pre-merge OID so a refused durable upload or a
+    // merge child killed after it committed can rewind the local merge. An
+    // absent ref means no pre-merge tip could be proven, so there is no
+    // rollback closure: the merge still applies and a refused publish still
+    // surfaces as 5xx.
     let target_ref = format!("refs/heads/{}", pr.target_branch);
-    let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-    let prior_tip = store::read_ref_bounded(&state.git_bin, &disk_path, &target_ref, git_timeout)
-        .await
-        .ok()
-        .flatten();
+    let prior_tip =
+        match store::read_ref_at_deadline(&git_bin, &disk_path, &target_ref, merge_deadline) {
+            Ok(tip) => tip,
+            Err(e) => {
+                let app_error = merge_git_app_error(e);
+                let _ = guard.release(false).await;
+                return Err(app_error);
+            }
+        };
 
     let merge_result = store::merge_branch(
+        &git_bin,
         &disk_path,
         &pr.target_branch,
         &pr.source_branch,
         &merger_did,
         &pr.title,
+        merge_deadline,
     );
 
-    // Always release the advisory lock — even on error; upload to Tigris only on success.
-    // Short-circuit on a refused publish before the PR is marked merged and
+    let merge_sha = match merge_result {
+        Ok(sha) => sha,
+        Err(store::MergeError::BeforeMerge(e)) => {
+            let app_error = merge_git_app_error(e);
+            let _ = guard.release(false).await;
+            return Err(app_error);
+        }
+        Err(store::MergeError::Merge(e)) => {
+            let recovery_deadline = std::time::Instant::now() + git_timeout;
+            let observed =
+                store::read_ref_at_deadline(&git_bin, &disk_path, &target_ref, recovery_deadline);
+            let restored = match observed {
+                Ok(observed) if observed == prior_tip => true,
+                Ok(Some(observed_tip)) => match prior_tip.as_deref() {
+                    Some(prior_tip) => {
+                        match store::update_ref_at_deadline(
+                            &git_bin,
+                            &disk_path,
+                            &target_ref,
+                            prior_tip,
+                            &observed_tip,
+                            recovery_deadline,
+                        ) {
+                            Ok(()) => true,
+                            Err(rewind_error) => {
+                                tracing::warn!(
+                                    repo = %name,
+                                    err = %rewind_error,
+                                    "could not rewind the target after a failed merge"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                },
+                Ok(None) => false,
+                Err(read_error) => {
+                    tracing::warn!(
+                        repo = %name,
+                        err = %read_error,
+                        "could not read the target after a failed merge"
+                    );
+                    false
+                }
+            };
+            if restored {
+                let app_error = merge_git_app_error(e);
+                let _ = guard.release(false).await;
+                return Err(app_error);
+            }
+            tracing::error!(
+                repo = %name,
+                "a failed merge could not be restored to its pre-merge tip; quarantining the tree"
+            );
+            drop(guard);
+            return Err(AppError::RepoUnavailable);
+        }
+        Err(store::MergeError::AfterMerge(e)) => {
+            let recovery_deadline = std::time::Instant::now() + git_timeout;
+            match store::read_ref_at_deadline(&git_bin, &disk_path, &target_ref, recovery_deadline)
+            {
+                Ok(Some(sha)) => sha,
+                Ok(None) => {
+                    tracing::error!(
+                        repo = %name,
+                        err = %e,
+                        "a completed merge left no readable target ref; quarantining the tree"
+                    );
+                    drop(guard);
+                    return Err(AppError::RepoUnavailable);
+                }
+                Err(read_error) => {
+                    tracing::error!(
+                        repo = %name,
+                        err = %read_error,
+                        "a completed merge's target ref could not be read; quarantining the tree"
+                    );
+                    drop(guard);
+                    return Err(AppError::RepoUnavailable);
+                }
+            }
+        }
+    };
+
+    // Publish the successful merge and release the advisory lock. Short-circuit
+    // on a refused publish before the PR is marked merged and
     // before the webhook fires. Both are irreversible announcements of a merge
     // commit that only exists on this node's disk.
-    let release_result = match (merge_result.is_ok(), prior_tip) {
-        (true, Some(tip)) => {
+    let release_result = match prior_tip {
+        Some(tip) => {
             let git_bin = state.git_bin.clone();
             let deadline = std::time::Instant::now() + git_timeout;
             guard
@@ -307,11 +420,9 @@ pub async fn merge_pr(
                 .await
                 .into_result()
         }
-        _ => guard.release(merge_result.is_ok()).await.into_result(),
+        None => guard.release(true).await.into_result(),
     };
     release_result?;
-
-    let merge_sha = merge_result.map_err(|e| AppError::Git(e.to_string()))?;
 
     state
         .db
@@ -553,6 +664,18 @@ mod tests {
 
     const OWNER_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
     const STALE_SHA: &str = "9999999999999999999999999999999999999999";
+    #[test]
+    fn merge_git_timeout_maps_to_repo_unavailable() {
+        let timeout: anyhow::Error = crate::git::smart_http::GitServiceTimeout.into();
+        assert!(matches!(
+            merge_git_app_error(timeout),
+            AppError::RepoUnavailable
+        ));
+        assert!(matches!(
+            merge_git_app_error(anyhow::anyhow!("plain git failure")),
+            AppError::Git(_)
+        ));
+    }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let out = Command::new("git")
@@ -818,6 +941,403 @@ mod merge_rollback_tests {
         );
         git(dir, &["update-ref", "refs/heads/feature", &tip2]);
         (root, tip2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_handler_fixture(
+        pool: &PgPool,
+        owner: &str,
+        repo_name: &str,
+        git_timeout_secs: u64,
+        tigris: Option<crate::git::tigris::TigrisClient>,
+    ) -> (
+        AppState,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        String,
+        String,
+    ) {
+        let mut state = crate::test_support::test_state_with(pool.clone(), |c| {
+            c.git_service_timeout_secs = git_timeout_secs
+        })
+        .await;
+        let disk = tempfile::TempDir::new().unwrap();
+        let live = crate::git::repo_store::validated_repo_disk_path(disk.path(), owner, repo_name)
+            .expect("repo path");
+        let (main_tip, _feature_tip) = seeded_merge_repo(&live);
+
+        let mut seeded = crate::db::RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            name: repo_name.to_string(),
+            owner_did: owner.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            disk_path: String::new(),
+            forked_from: None,
+            machine_id: None,
+        };
+        seeded.disk_path = live.to_string_lossy().to_string();
+        let repo_id = seeded.id.clone();
+        state.db.create_repo(&seeded).await.expect("seed repo");
+        let now = Utc::now().to_rfc3339();
+        state
+            .db
+            .create_pr(&PullRequest {
+                id: Uuid::new_v4().to_string(),
+                repo_id: repo_id.clone(),
+                number: 1,
+                title: "bounded".to_string(),
+                body: None,
+                author_did: owner.to_string(),
+                source_branch: "feature".to_string(),
+                target_branch: "main".to_string(),
+                status: "open".to_string(),
+                merged_by_did: None,
+                merged_at: None,
+                head_commit: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .expect("seed PR");
+        let lock_pool =
+            crate::git::repo_store::build_lock_pool(pool, 1, std::time::Duration::from_secs(1));
+        state.repo_store = match tigris {
+            Some(tigris) => crate::git::repo_store::RepoStore::for_testing_with_tigris(
+                disk.path().to_path_buf(),
+                lock_pool,
+                tigris,
+            ),
+            None => {
+                crate::git::repo_store::RepoStore::for_testing(disk.path().to_path_buf(), lock_pool)
+            }
+        };
+        (state, disk, live.to_path_buf(), repo_id, main_tip)
+    }
+
+    async fn assert_pr_open(pool: &PgPool, repo_id: &str) {
+        let pr: (String,) =
+            sqlx::query_as("SELECT status FROM pull_requests WHERE repo_id = $1 AND number = 1")
+                .bind(repo_id)
+                .fetch_one(pool)
+                .await
+                .expect("read PR status");
+        assert_eq!(pr.0, "open", "a failed merge must leave the PR open");
+    }
+
+    async fn assert_no_merged_webhook(pool: &PgPool) {
+        tokio::task::yield_now().await;
+        let count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE event = 'pull_request.merged'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count webhook deliveries");
+        assert_eq!(
+            count.0, 0,
+            "a failed merge must not fire pull_request.merged"
+        );
+    }
+
+    async fn assert_lock_is_free(state: &AppState, owner: &str, repo_name: &str) {
+        let guard = state
+            .repo_store
+            .acquire_write(owner, repo_name)
+            .await
+            .expect("the merge must return the write lock promptly");
+        guard
+            .release(false)
+            .await
+            .into_result()
+            .expect("probe release");
+    }
+
+    #[cfg(unix)]
+    fn write_shell_git(dir: &std::path::Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("git-wrapper");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_hung_merge_is_503_leaves_pr_open_and_frees_the_lock(pool: PgPool) {
+        use crate::test_support::git_shim;
+
+        let owner = "did:key:zMERGEHANGAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let repo_name = "hung-merge";
+        let (mut state, _disk, live, repo_id, main_tip) =
+            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
+        state
+            .db
+            .create_webhook(&crate::db::Webhook {
+                id: Uuid::new_v4().to_string(),
+                repo_id: repo_id.clone(),
+                url: "http://127.0.0.1:1/hook".to_string(),
+                secret: None,
+                events: vec!["pull_request.merged".to_string()],
+                created_by_did: owner.to_string(),
+                created_at: Utc::now().to_rfc3339(),
+                active: true,
+            })
+            .await
+            .expect("seed webhook");
+        let shim = git_shim::create(
+            "gl-merge-pr-hang-git",
+            git_shim::Behavior::HangSubcommand("merge"),
+        );
+        state.git_bin = shim.to_str().unwrap().to_string();
+
+        let started = std::time::Instant::now();
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let err = res.expect_err("a hung merge must be refused");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a merge child killed at the deadline is a retryable 503"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(7),
+            "the merge must stop at its deadline plus teardown, not run the shim's 30s hang: {elapsed:?}"
+        );
+        assert_pr_open(&pool, &repo_id).await;
+        assert_no_merged_webhook(&pool).await;
+        assert_eq!(
+            git(&live, &["rev-parse", "refs/heads/main"]),
+            main_tip,
+            "a merge killed before committing must leave main unmoved"
+        );
+        assert_lock_is_free(&state, owner, repo_name).await;
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_rewinds_a_merge_that_committed_before_its_child_hung(pool: PgPool) {
+        use crate::git::repo_store::tests as rs_tests;
+        use crate::test_support::git_shim;
+
+        let owner = "did:key:zMERGEREWINDHANGAAAAAAAAAAAAAAAAAAA";
+        let repo_name = "rewind-hung-merge";
+        let mock = rs_tests::S3Mock::start().await;
+        let (mut state, _disk, live, repo_id, main_tip) = merge_handler_fixture(
+            &pool,
+            owner,
+            repo_name,
+            1,
+            Some(rs_tests::mock_tigris(&mock)),
+        )
+        .await;
+        let shim = git_shim::create(
+            "gl-merge-pr-commit-hang-git",
+            git_shim::Behavior::CommitThenHang("merge"),
+        );
+        state.git_bin = shim.to_str().unwrap().to_string();
+
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+
+        let err = res.expect_err("a merge killed after committing must be refused");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            shim.parent().unwrap().join("committed").exists(),
+            "the merge must have committed before the kill, or the rewind assertion is vacuous"
+        );
+        assert_eq!(
+            git(&live, &["rev-parse", "refs/heads/main"]),
+            main_tip,
+            "the handler must rewind the possibly-published local merge"
+        );
+        assert!(
+            !crate::git::repo_store::live_tree_publish_unresolved(&live),
+            "a successful rewind is released clean rather than quarantined"
+        );
+        assert_pr_open(&pool, &repo_id).await;
+        mock.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_quarantines_when_the_rewind_cannot_complete(pool: PgPool) {
+        use crate::git::repo_store::tests as rs_tests;
+        use crate::test_support::git_shim;
+
+        let owner = "did:key:zMERGEQUARANTINEAAAAAAAAAAAAAAAAAA";
+        let repo_name = "quarantine-merge";
+        let mock = rs_tests::S3Mock::start().await;
+        let (mut state, _disk, live, _repo_id, _main_tip) = merge_handler_fixture(
+            &pool,
+            owner,
+            repo_name,
+            1,
+            Some(rs_tests::mock_tigris(&mock)),
+        )
+        .await;
+        let shim = git_shim::create(
+            "gl-merge-pr-rewind-stall-git",
+            git_shim::Behavior::CommitThenHangThenStall("merge", "update-ref"),
+        );
+        state.git_bin = shim.to_str().unwrap().to_string();
+
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+
+        let err = res.expect_err("an unrewound merge must be refused");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            crate::git::repo_store::live_tree_publish_unresolved(&live),
+            "when the rewind cannot prove the pre-merge tip, the tree must be quarantined"
+        );
+        mock.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_rewind_failure_on_a_local_only_node_is_503_without_a_marker(pool: PgPool) {
+        use crate::test_support::git_shim;
+
+        let owner = "did:key:zMERGELOCALONLYAAAAAAAAAAAAAAAAAAAA";
+        let repo_name = "local-only-merge";
+        let (mut state, _disk, live, _repo_id, _main_tip) =
+            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
+        let shim = git_shim::create(
+            "gl-merge-pr-local-rewind-stall-git",
+            git_shim::Behavior::CommitThenHangThenStall("merge", "update-ref"),
+        );
+        state.git_bin = shim.to_str().unwrap().to_string();
+
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+
+        let err = res.expect_err("an unrewound merge must be refused");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            !crate::git::repo_store::live_tree_publish_unresolved(&live),
+            "a local-only node writes no quarantine marker"
+        );
+        assert_lock_is_free(&state, owner, repo_name).await;
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_hung_source_head_read_is_503_before_the_merge(pool: PgPool) {
+        use crate::test_support::git_shim;
+
+        let owner = "did:key:zMERGESOURCEHANGAAAAAAAAAAAAAAAAAAA";
+        let repo_name = "source-hang-merge";
+        let (mut state, _disk, live, repo_id, main_tip) =
+            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
+        let shim = git_shim::create(
+            "gl-merge-pr-source-hang-git",
+            git_shim::Behavior::HangSubcommand("rev-parse"),
+        );
+        state.git_bin = shim.to_str().unwrap().to_string();
+
+        let started = std::time::Instant::now();
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        let err = res.expect_err("a hung bounded read must refuse the merge");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the source-head read must stop at the merge deadline: {elapsed:?}"
+        );
+        assert_eq!(
+            git(&live, &["rev-parse", "refs/heads/main"]),
+            main_tip,
+            "the merge must not run when its source head cannot be read"
+        );
+        assert_pr_open(&pool, &repo_id).await;
+        assert_lock_is_free(&state, owner, repo_name).await;
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_after_merge_read_recovery_never_rewinds_a_completed_merge(pool: PgPool) {
+        let owner = "did:key:zMERGEAFTERMERGEAAAAAAAAAAAAAAAAAA";
+        let repo_name = "after-merge-recovery";
+        let (mut state, _disk, live, repo_id, _main_tip) =
+            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
+        let bin_dir = tempfile::TempDir::new().unwrap();
+        let wrapper = write_shell_git(
+            bin_dir.path(),
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "merge" ]; then
+  git "$@"
+  code=$?
+  if [ "$code" -eq 0 ]; then
+    : > "$dir/hang-rev-parse"
+  fi
+  exit "$code"
+fi
+if [ "$1" = "rev-parse" ] && [ -e "$dir/hang-rev-parse" ]; then
+  rm -f "$dir/hang-rev-parse"
+  sleep 30
+  exit 1
+fi
+exec git "$@"
+"#,
+        );
+        state.git_bin = wrapper;
+
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+
+        let ok = res.expect("a readable post-merge target must continue as a successful merge");
+        let sha = ok["merge_sha"].as_str().expect("merge sha").to_string();
+        assert_eq!(
+            sha,
+            git(&live, &["rev-parse", "refs/heads/main"]),
+            "the observed target SHA is the merge result"
+        );
+        let merged = state.db.get_pr(&repo_id, 1).await.unwrap().unwrap();
+        assert_eq!(merged.status, "merged");
     }
 
     /// On a definite publish refusal, the local merge commit must be rewound:

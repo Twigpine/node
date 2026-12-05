@@ -2416,17 +2416,15 @@ fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
 /// advance refs/heads/{target}.
 ///
 /// Storage boundaries call this via [`validate_git_ref_with_git`] with the configured
-/// git binary. Sink functions call [`validate_git_ref`] (system `git`) then prefix
-/// before building argv, so the property holds for every caller and every row,
-/// including legacy rows and any writer that skipped the boundary check.
+/// git binary. Sink functions validate the local shape, then run the full git check
+/// through the same bounded child budget as the sink, so the property holds for
+/// every caller and every row, including legacy rows and any writer that skipped
+/// the boundary check.
 pub fn validate_git_ref(name: &str) -> std::result::Result<(), GitRefValidationError> {
     validate_git_ref_with_git("git", name)
 }
 
-pub(crate) fn validate_git_ref_with_git(
-    git_bin: &str,
-    name: &str,
-) -> std::result::Result<(), GitRefValidationError> {
+fn validate_git_ref_shape(name: &str) -> std::result::Result<(), GitRefValidationError> {
     if name.is_empty() {
         return Err(GitRefValidationError::Invalid(
             "branch ref must not be empty".into(),
@@ -2450,6 +2448,14 @@ pub(crate) fn validate_git_ref_with_git(
     if let Some(reason) = reject_revision_shorthand(name) {
         return Err(GitRefValidationError::Invalid(reason.into()));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_git_ref_with_git(
+    git_bin: &str,
+    name: &str,
+) -> std::result::Result<(), GitRefValidationError> {
+    validate_git_ref_shape(name)?;
     let full_ref = local_branch_ref(name);
     // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
     let output = Command::new(git_bin)
@@ -2471,8 +2477,6 @@ pub(crate) fn validate_git_ref_with_git(
     }
 }
 
-/// Reject both refs at the sink, so an option-shaped ref can never reach a git
-/// argv element regardless of how it was stored.
 fn map_ref_validation_to_anyhow(which: &str, err: GitRefValidationError) -> anyhow::Error {
     match err {
         GitRefValidationError::Invalid(msg) => {
@@ -2482,9 +2486,30 @@ fn map_ref_validation_to_anyhow(which: &str, err: GitRefValidationError) -> anyh
     }
 }
 
-fn guard_refs(target_branch: &str, source_branch: &str) -> Result<()> {
-    validate_git_ref(target_branch).map_err(|e| map_ref_validation_to_anyhow("target", e))?;
-    validate_git_ref(source_branch).map_err(|e| map_ref_validation_to_anyhow("source", e))?;
+fn guard_refs(
+    git_bin: &str,
+    repo_path: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    for (which, name) in [("target", target_branch), ("source", source_branch)] {
+        validate_git_ref_shape(name).map_err(|e| map_ref_validation_to_anyhow(which, e))?;
+        let full_ref = local_branch_ref(name);
+        let (status, _, _) = run_merge_child(
+            git_bin,
+            &["check-ref-format", &full_ref],
+            repo_path,
+            deadline,
+            &[],
+        )?;
+        if !status.success() {
+            return Err(map_ref_validation_to_anyhow(
+                which,
+                GitRefValidationError::Invalid("branch ref is not a valid Git branch name".into()),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2502,7 +2527,7 @@ pub fn branch_diff(
     source_branch: &str,
     deadline: std::time::Instant,
 ) -> Result<String> {
-    guard_refs(target_branch, source_branch)?;
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)?;
     let target = local_branch_ref(target_branch);
     let source = local_branch_ref(source_branch);
     let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
@@ -2531,7 +2556,7 @@ pub fn branch_diff_names(
     source_branch: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<String>> {
-    guard_refs(target_branch, source_branch)?;
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)?;
     let target = local_branch_ref(target_branch);
     let source = local_branch_ref(source_branch);
     let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
@@ -2556,16 +2581,118 @@ pub fn branch_diff_names(
         .collect())
 }
 
-/// Merge source_branch into target_branch in a bare repo using a temporary worktree.
-/// Returns the new merge commit hash.
+/// How far merge_branch got before failing. The handler reconciles only the
+/// phases in which the target ref may have moved.
+#[derive(Debug)]
+pub enum MergeError {
+    BeforeMerge(anyhow::Error),
+    Merge(anyhow::Error),
+    AfterMerge(anyhow::Error),
+}
+
+impl MergeError {
+    pub(crate) fn inner(&self) -> &anyhow::Error {
+        match self {
+            Self::BeforeMerge(e) | Self::Merge(e) | Self::AfterMerge(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for MergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner().fmt(f)
+    }
+}
+
+impl std::error::Error for MergeError {}
+
+fn run_merge_child(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    deadline: std::time::Instant,
+    env: &[(&str, &str)],
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    if deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .is_zero()
+    {
+        return Err(crate::git::smart_http::GitServiceTimeout.into());
+    }
+    crate::git::visibility_pack::run_bounded_git_raw_with_env(
+        git_bin, args, repo_path, b"", deadline, env,
+    )
+}
+
+/// Deadline-bounded single-ref read using rev-parse's present/absent split.
+pub fn read_ref_at_deadline(
+    git_bin: &str,
+    repo_path: &Path,
+    ref_name: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<String>> {
+    let (status, stdout, stderr) = run_merge_child(
+        git_bin,
+        &["rev-parse", "--verify", "--quiet", ref_name],
+        repo_path,
+        deadline,
+        &[],
+    )?;
+    match status.code() {
+        Some(0) => {
+            let sha = String::from_utf8(stdout)
+                .context("git rev-parse output is not utf-8")?
+                .trim()
+                .to_string();
+            Ok((!sha.is_empty()).then_some(sha))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git rev-parse --verify {ref_name} failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ),
+    }
+}
+
+/// Deadline-bounded compare-and-swap ref write. A nonzero exit is an error:
+/// after a merge failure the caller must know whether the rewind landed.
+pub fn update_ref_at_deadline(
+    git_bin: &str,
+    repo_path: &Path,
+    ref_name: &str,
+    new_value: &str,
+    old_value: &str,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let (status, _, stderr) = run_merge_child(
+        git_bin,
+        &["update-ref", ref_name, new_value, old_value],
+        repo_path,
+        deadline,
+        &[],
+    )?;
+    if !status.success() {
+        bail!(
+            "git update-ref {ref_name} failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Merge source_branch into target_branch in a bare repo using a temporary worktree,
+/// with every child on the supplied deadline. Returns the new merge commit hash.
 pub fn merge_branch(
+    git_bin: &str,
     repo_path: &Path,
     target_branch: &str,
     source_branch: &str,
     author_did: &str,
     pr_title: &str,
-) -> Result<String> {
-    guard_refs(target_branch, source_branch)?;
+    deadline: std::time::Instant,
+) -> std::result::Result<String, MergeError> {
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)
+        .map_err(MergeError::BeforeMerge)?;
     let source_ref = local_branch_ref(source_branch);
     let target_ref = local_branch_ref(target_branch);
     let worktree_path = repo_path.join("_merge_worktree");
@@ -2578,16 +2705,30 @@ pub fn merge_branch(
         // separate prune adds nothing: over every leftover state that can reach
         // here (registered/unregistered x directory present/gone/locked/corrupt)
         // `remove -f -f` plus the removal below already clears the registration.
-        let _ = Command::new("git")
-            .args([
+        match run_merge_child(
+            git_bin,
+            &[
                 "worktree",
                 "remove",
                 "--force",
                 "--force",
                 "_merge_worktree",
-            ])
-            .current_dir(repo_path)
-            .output();
+            ],
+            repo_path,
+            deadline,
+            &[],
+        ) {
+            Ok((status, _, stderr)) if !status.success() => {
+                tracing::warn!(
+                    stderr = %String::from_utf8_lossy(&stderr),
+                    "merge worktree cleanup failed"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(err = %e, "merge worktree cleanup failed");
+            }
+            _ => {}
+        }
         let _ = std::fs::remove_dir_all(&worktree_path);
     };
 
@@ -2611,20 +2752,18 @@ pub fn merge_branch(
     // --verify matches the full refname literally — no DWIM, no abbreviation —
     // so a same-named tag with no local branch fails here instead of being
     // silently resolved.
-    //
-    // allow-unbounded-git: read-only `show-ref --verify` on one literal refname,
-    // no network and no object walk. It also sits alongside the pre-existing bare
-    // `git diff`, `git merge` and `git rev-parse` spawns in this same function,
-    // all under the same acquire_write lock, so bounding only this one would not
-    // change the function's exposure. Bounding merge_branch as a whole is a
-    // separate change against already-reviewed code, tracked as follow-up.
-    let target_exists = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", &target_ref])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git show-ref")?;
-    if !target_exists.status.success() {
-        bail!("target branch {target_ref} does not exist as a local branch");
+    let target_exists = run_merge_child(
+        git_bin,
+        &["show-ref", "--verify", "--quiet", &target_ref],
+        repo_path,
+        deadline,
+        &[],
+    )
+    .map_err(MergeError::BeforeMerge)?;
+    if !target_exists.0.success() {
+        return Err(MergeError::BeforeMerge(anyhow::anyhow!(
+            "target branch {target_ref} does not exist as a local branch"
+        )));
     }
 
     // (2) Check out the local target branch in the worktree. The bare short
@@ -2632,21 +2771,19 @@ pub fn merge_branch(
     // refs/heads/{name} would detach, so a successful merge would not advance
     // refs/heads/{target}); step (1) guarantees the branch exists, so an
     // attached checkout is the only acceptable outcome — verified right below.
-    //
-    // allow-unbounded-git: local `worktree add`, no network. Same reasoning as the
-    // show-ref spawn above: the surrounding function's other git children are
-    // already bare under this lock, so this one is not the thing that would need
-    // bounding first.
-    let wt = Command::new("git")
-        .args(["worktree", "add", "_merge_worktree", target_branch])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to create worktree")?;
-    if !wt.status.success() {
-        bail!(
+    let wt = run_merge_child(
+        git_bin,
+        &["worktree", "add", "_merge_worktree", target_branch],
+        repo_path,
+        deadline,
+        &[],
+    )
+    .map_err(MergeError::BeforeMerge)?;
+    if !wt.0.success() {
+        return Err(MergeError::BeforeMerge(anyhow::anyhow!(
             "git worktree add failed: {}",
-            String::from_utf8_lossy(&wt.stderr)
-        );
+            String::from_utf8_lossy(&wt.2)
+        )));
     }
 
     // The worktree's HEAD must be a symbolic ref to exactly refs/heads/{target}.
@@ -2654,50 +2791,53 @@ pub fn merge_branch(
     // something other than the local target branch; a merge committed on it
     // would be thrown away by cleanup, so refuse before merging rather than
     // relying on any denylist of symbolic shapes.
-    //
-    // allow-unbounded-git: read-only `symbolic-ref` resolving one local HEAD, no
-    // network. Same reasoning as the two spawns above.
-    let head_ref = Command::new("git")
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .current_dir(&worktree_path)
-        .output()
-        .context("failed to run git symbolic-ref")?;
-    let head_ref_name = String::from_utf8_lossy(&head_ref.stdout).trim().to_string();
-    if !head_ref.status.success() || head_ref_name != target_ref {
+    let head_ref = run_merge_child(
+        git_bin,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        &worktree_path,
+        deadline,
+        &[],
+    )
+    .map_err(MergeError::BeforeMerge)?;
+    let head_ref_name = String::from_utf8_lossy(&head_ref.1).trim().to_string();
+    if !head_ref.0.success() || head_ref_name != target_ref {
         remove_worktree();
-        bail!("merge worktree is not attached to {target_ref} (HEAD is {head_ref_name:?})");
+        return Err(MergeError::BeforeMerge(anyhow::anyhow!(
+            "merge worktree is not attached to {target_ref} (HEAD is {head_ref_name:?})"
+        )));
     }
 
-    // Run merge in worktree
-    let merge = Command::new("git")
-        .args([
-            "merge",
-            "--no-ff",
-            &source_ref,
-            "-m",
-            &format!(
-                "Merge branch '{}' into {} ({})",
-                source_branch, target_branch, pr_title
-            ),
-        ])
-        .current_dir(&worktree_path)
-        .env("GIT_AUTHOR_NAME", author_did)
-        .env("GIT_AUTHOR_EMAIL", format!("{}@gitlawb", author_did))
-        .env("GIT_COMMITTER_NAME", author_did)
-        .env("GIT_COMMITTER_EMAIL", format!("{}@gitlawb", author_did))
-        .output()
-        .context("failed to run git merge")?;
+    let author_email = format!("{}@gitlawb", author_did);
+    let merge_message = format!(
+        "Merge branch '{}' into {} ({})",
+        source_branch, target_branch, pr_title
+    );
+    let merge = run_merge_child(
+        git_bin,
+        &["merge", "--no-ff", &source_ref, "-m", &merge_message],
+        &worktree_path,
+        deadline,
+        &[
+            ("GIT_AUTHOR_NAME", author_did),
+            ("GIT_AUTHOR_EMAIL", &author_email),
+            ("GIT_COMMITTER_NAME", author_did),
+            ("GIT_COMMITTER_EMAIL", &author_email),
+        ],
+    );
 
-    let success = merge.status.success();
-
-    // Always remove worktree
+    // Always remove worktree while deadline budget remains, including when the
+    // merge child itself was killed or never spawned. A skipped or failed
+    // cleanup is healed by the leading cleanup on the next merge.
     remove_worktree();
+    let merge = merge.map_err(MergeError::Merge)?;
+
+    let success = merge.0.success();
+    let merge_stderr = String::from_utf8_lossy(&merge.2).into_owned();
 
     if !success {
-        bail!(
-            "git merge failed: {}",
-            String::from_utf8_lossy(&merge.stderr)
-        );
+        return Err(MergeError::Merge(anyhow::anyhow!(
+            "git merge failed: {merge_stderr}"
+        )));
     }
 
     // (3) The merge only counts if the exact target ref now points at a commit.
@@ -2707,19 +2847,23 @@ pub fn merge_branch(
     // the caller would mark the PR merged and fire the webhook. --verify plus
     // ^{commit} plus an explicit status check turn "target ref missing or not a
     // commit" into a hard failure before any of that happens.
-    let head = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to get merge commit")?;
-    if !head.status.success() {
-        bail!(
+    let verify_spec = format!("{target_ref}^{{commit}}");
+    let head = run_merge_child(
+        git_bin,
+        &["rev-parse", "--verify", &verify_spec],
+        repo_path,
+        deadline,
+        &[],
+    )
+    .map_err(MergeError::AfterMerge)?;
+    if !head.0.success() {
+        return Err(MergeError::AfterMerge(anyhow::anyhow!(
             "merge completed but {target_ref} does not resolve to a commit: {}",
-            String::from_utf8_lossy(&head.stderr)
-        );
+            String::from_utf8_lossy(&head.2)
+        )));
     }
 
-    Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&head.1).trim().to_string())
 }
 
 /// Resolve a repo disk path: {repos_dir}/{owner_slug}/{repo_name}.git
@@ -2784,6 +2928,424 @@ mod tests {
             "fake git still ETXTBSY after 100 attempts: {}",
             path.display()
         );
+    }
+
+    #[cfg(unix)]
+    fn bare_merge_fixture(conflict: bool) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let g = |args: &[&str], dir: &Path| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        g(&["init", "-q"], &work);
+        g(&["config", "user.email", "t@t"], &work);
+        g(&["config", "user.name", "t"], &work);
+        std::fs::write(work.join("base.txt"), b"base\n").unwrap();
+        g(&["add", "."], &work);
+        g(&["commit", "-qm", "base"], &work);
+        let main = {
+            let out = Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        g(&["checkout", "-q", "-b", "feature"], &work);
+        if conflict {
+            std::fs::write(work.join("base.txt"), b"feature\n").unwrap();
+        } else {
+            std::fs::write(work.join("feat.txt"), b"feat\n").unwrap();
+        }
+        g(&["add", "."], &work);
+        g(&["commit", "-qm", "feat"], &work);
+        g(&["checkout", "-q", &main], &work);
+        if conflict {
+            std::fs::write(work.join("base.txt"), b"main\n").unwrap();
+            g(&["add", "."], &work);
+            g(&["commit", "-qm", "main"], &work);
+        }
+
+        let bare = td.path().join("bare.git");
+        g(
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            td.path(),
+        );
+        (td, bare, main)
+    }
+
+    #[cfg(unix)]
+    fn rev_parse(repo_path: &Path, spec: &str) -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", spec])
+            .current_dir(repo_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git rev-parse {spec}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[cfg(unix)]
+    fn merge_call_deadline(secs: u64) -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(secs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_hung_merge_times_out_without_moving_the_target() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let before = rev_parse(&bare, &format!("refs/heads/{main}"));
+        let shim = git_shim::create(
+            "gl-merge-hang-git",
+            git_shim::Behavior::HangSubcommand("merge"),
+        );
+        let started = std::time::Instant::now();
+        let result = merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(1),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(&result, Err(super::MergeError::Merge(e)) if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>().is_some()),
+            "a hung merge child must be a merge-phase timeout, got {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(6),
+            "the bounded child must stop long before the shim's 30s hang: {elapsed:?}"
+        );
+        assert_eq!(
+            rev_parse(&bare, &format!("refs/heads/{main}")),
+            before,
+            "a merge killed before it committed must leave the target unmoved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_commit_then_hang_reports_that_the_merge_may_have_moved() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let before = rev_parse(&bare, &format!("refs/heads/{main}"));
+        let shim = git_shim::create(
+            "gl-merge-commit-hang-git",
+            git_shim::Behavior::CommitThenHang("merge"),
+        );
+        let result = merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(1),
+        );
+
+        assert!(
+            matches!(&result, Err(super::MergeError::Merge(e)) if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>().is_some()),
+            "a merge killed after committing must be a merge-phase timeout, got {result:?}"
+        );
+        assert!(
+            shim.parent().unwrap().join("committed").exists(),
+            "the shim must prove the merge committed before it hung"
+        );
+        assert_ne!(
+            rev_parse(&bare, &format!("refs/heads/{main}")),
+            before,
+            "the target must have moved, or the reconcile case this feeds would be vacuous"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_hung_premerge_child_is_before_merge_and_never_merges() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let before = rev_parse(&bare, &format!("refs/heads/{main}"));
+        let shim = git_shim::create(
+            "gl-merge-worktree-hang-git",
+            git_shim::Behavior::HangSubcommand("worktree"),
+        );
+        let started = std::time::Instant::now();
+        let result = merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(1),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(&result, Err(super::MergeError::BeforeMerge(e)) if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>().is_some()),
+            "a hung pre-merge child must be a before-merge timeout, got {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(9),
+            "the pre-merge children must be bounded, got {elapsed:?}"
+        );
+        assert_eq!(
+            rev_parse(&bare, &format!("refs/heads/{main}")),
+            before,
+            "the merge must not run after a pre-merge timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_expired_deadline_spawns_no_git_child() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let log = _td.path().join("subcommands.log");
+        let shim = git_shim::create(
+            "gl-merge-expired-git",
+            git_shim::Behavior::LogSubcommands(&log),
+        );
+        let result = merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            std::time::Instant::now(),
+        );
+
+        assert!(
+            matches!(&result, Err(super::MergeError::BeforeMerge(e)) if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>().is_some()),
+            "an expired deadline must refuse before the first spawn, got {result:?}"
+        );
+        let spawned = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            spawned.is_empty(),
+            "an expired deadline must spawn no child, spawned: {spawned:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_slow_but_completing_merge_keeps_identity_and_parents() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let shim = git_shim::create("gl-merge-delay-git", git_shim::Behavior::Delay(1500));
+        let author = "did:key:zMergeIdentity";
+        let merged = merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            author,
+            "identity title",
+            merge_call_deadline(15),
+        )
+        .expect("a merge whose children complete inside the deadline must succeed");
+
+        let parents = Command::new("git")
+            .args([
+                "rev-list",
+                "--parents",
+                "-n",
+                "1",
+                &format!("refs/heads/{main}"),
+            ])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(parents.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout)
+                .split_whitespace()
+                .count(),
+            3,
+            "the new tip must be a merge commit with two parents"
+        );
+        assert_eq!(rev_parse(&bare, &format!("refs/heads/{main}")), merged);
+        let identity = Command::new("git")
+            .args(["log", "-1", "--format=%an%n%ae%n%cn%n%ce", &merged])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(identity.status.success());
+        let identity_text = String::from_utf8_lossy(&identity.stdout);
+        let lines: Vec<_> = identity_text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                author,
+                &format!("{author}@gitlawb"),
+                author,
+                &format!("{author}@gitlawb")
+            ],
+            "the merge commit must use the requested author and committer identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_conflict_stays_a_plain_merge_failure_and_does_not_move_target() {
+        let (_td, bare, main) = bare_merge_fixture(true);
+        let before = rev_parse(&bare, &format!("refs/heads/{main}"));
+        let result = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(10),
+        );
+
+        assert!(
+            matches!(&result, Err(super::MergeError::Merge(e)) if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>().is_none()),
+            "a conflict must stay a non-timeout merge failure, got {result:?}"
+        );
+        assert_eq!(
+            rev_parse(&bare, &format!("refs/heads/{main}")),
+            before,
+            "a conflicting merge must leave the target unmoved"
+        );
+        assert!(
+            !bare.join("_merge_worktree").exists(),
+            "the worktree must be removed after a merge conflict"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_ref_at_deadline_passes_the_old_value_as_a_cas_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let script = tmp.path().join("git");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        super::update_ref_at_deadline(
+            script.to_str().unwrap(),
+            tmp.path(),
+            "refs/heads/main",
+            "newtip",
+            "oldtip",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .expect("the fake update-ref succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().trim(),
+            "update-ref refs/heads/main newtip oldtip",
+            "the rewind must compare the observed tip before replacing it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_uses_the_configured_git_binary_for_every_child() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let log = _td.path().join("subcommands.log");
+        let shim = git_shim::create("gl-merge-log-git", git_shim::Behavior::LogSubcommands(&log));
+        merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(15),
+        )
+        .expect("the forwarding shim must complete the merge");
+
+        let logged_text = std::fs::read_to_string(&log).expect("the shim must log every child");
+        let logged: Vec<_> = logged_text.lines().collect();
+        assert_eq!(
+            logged,
+            vec![
+                "check-ref-format",
+                "check-ref-format",
+                "worktree",
+                "show-ref",
+                "worktree",
+                "symbolic-ref",
+                "merge",
+                "worktree",
+                "rev-parse"
+            ],
+            "every merge child, including validation and both cleanups, must use the configured git binary"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_branch_after_a_killed_merge_heals_the_worktree_on_the_next_call() {
+        use crate::test_support::git_shim;
+
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let shim = git_shim::create(
+            "gl-merge-heal-hang-git",
+            git_shim::Behavior::HangSubcommand("merge"),
+        );
+        let first = merge_branch(
+            shim.to_str().unwrap(),
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(1),
+        );
+        assert!(first.is_err(), "the first merge must time out");
+        drop(shim);
+
+        merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zMergeTest",
+            "t",
+            merge_call_deadline(10),
+        )
+        .expect("the next merge must heal a leftover worktree registration");
     }
 
     #[test]
@@ -4348,8 +4910,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("a stale worktree registration must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("a stale worktree registration must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -4425,8 +4995,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("a locked leftover worktree must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("a locked leftover worktree must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -4508,8 +5086,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("an unregistered leftover directory must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("an unregistered leftover directory must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
