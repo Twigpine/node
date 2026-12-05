@@ -153,9 +153,9 @@ impl QueryRoot {
     }
 
     // Complexity is additive with a base reflecting the collector's fixed scan:
-    // every request loads the full deduped repo set, the quarantined set, and
-    // the visibility rules, then walks up to max(limit, 2048) event rows past
-    // withheld ones, regardless of `limit`. A multiplicative price both
+    // every request walks up to max(limit, 2048) event rows past withheld ones,
+    // regardless of `limit`, loading the repos and visibility rules those rows
+    // name as it goes. A multiplicative price both
     // undercharged limit:1 (51 for that fixed work) and made a request at the
     // documented maximum unreachable (two fields at max limit cost 450 > 400).
     //

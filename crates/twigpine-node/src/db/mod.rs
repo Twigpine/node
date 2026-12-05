@@ -88,6 +88,15 @@ pub struct RepoRecord {
     pub machine_id: Option<String>,
 }
 
+/// Repo records the ref-update feed gate needs for a set of names: deduped
+/// active survivors and quarantined rows, kept apart because quarantine vetoes a
+/// row before visibility is checked.
+#[derive(Debug, Default)]
+pub struct RefUpdateGateRepos {
+    pub active: Vec<RepoRecord>,
+    pub quarantined: Vec<RepoRecord>,
+}
+
 impl RepoRecord {
     /// Whether this row is a peer-mirror row: `upsert_mirror_repo` writes ids in
     /// the `{owner_short}/{name}` slash form (canonical ids are UUIDs), with
@@ -4041,7 +4050,8 @@ impl Db {
     /// The canonical row wins (mirror rows carry a slash-form `id` written only by
     /// `upsert_mirror_repo`), ties broken by earliest `created_at` then `id` so a
     /// full tie still picks a deterministic survivor. `list_all_repos_deduped_with_stars`,
-    /// `list_all_repos_deduped`, and the marker logic in
+    /// `list_all_repos_deduped`, `scoped_dedup_sql`, `ref_update_gate_by_names_sql`,
+    /// and the marker logic in
     /// `crate::api::repos::dedupe_canonical_repos` must stay in sync.
     fn dedup_cte() -> String {
         format!(
@@ -4114,6 +4124,68 @@ impl Db {
              FROM deduped d
              WHERE d.id = ANY($1)
              ORDER BY d.updated_at DESC",
+            key = OWNER_KEY_CASE_SQL
+        )
+    }
+
+    /// SQL for `list_ref_update_gate_repos_by_names`: the `dedup_cte` survivor
+    /// rule with the name filter inside the CTE (`name` is part of every group
+    /// key, so the filter keeps or drops whole groups and never changes a
+    /// survivor), plus the quarantined rows with those names, tagged by
+    /// `gate_quarantined`. `$1` is a `text[]` of names, matched by the
+    /// `idx_repos_name` index.
+    pub fn ref_update_gate_by_names_sql() -> String {
+        format!(
+            "WITH gate_names AS (
+                 SELECT DISTINCT unnest($1) AS name
+             ),
+             candidates AS (
+                 SELECT matched.*
+                 FROM gate_names
+                 CROSS JOIN LATERAL (
+                     SELECT repos.*
+                     FROM repos
+                     WHERE repos.name = gate_names.name AND repos.quarantined = FALSE
+                     -- Optimization fence, not a row offset: without it Postgres
+                     -- flattens a full-page name set into one hash join over a
+                     -- sequential repos scan. The per-name LATERAL probes are
+                     -- what keep the gate cost proportional to the feed page.
+                     OFFSET 0
+                 ) matched
+             ),
+             deduped AS (
+                 SELECT DISTINCT ON ({key}, name)
+                     id, name, owner_did, description, is_public, default_branch,
+                     created_at,
+                     MAX(updated_at) OVER (
+                         PARTITION BY {key}, name
+                     ) AS updated_at,
+                     disk_path, forked_from, machine_id
+                 FROM candidates
+                 ORDER BY {key}, name,
+                     CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
+                     created_at ASC, id ASC
+             )
+             SELECT id, name, owner_did, description, is_public, default_branch,
+                 created_at, updated_at, disk_path, forked_from, machine_id,
+                 FALSE AS gate_quarantined
+             FROM deduped
+             UNION ALL
+             SELECT quarantined_matches.id, quarantined_matches.name,
+                 quarantined_matches.owner_did, quarantined_matches.description,
+                 quarantined_matches.is_public, quarantined_matches.default_branch,
+                 quarantined_matches.created_at, quarantined_matches.updated_at,
+                 quarantined_matches.disk_path, quarantined_matches.forked_from,
+                 quarantined_matches.machine_id,
+                 TRUE AS gate_quarantined
+             FROM gate_names
+             CROSS JOIN LATERAL (
+                 SELECT repos.*
+                 FROM repos
+                 WHERE repos.name = gate_names.name AND repos.quarantined = TRUE
+                 -- Same optimization fence as the active half.
+                 OFFSET 0
+             ) quarantined_matches",
             key = OWNER_KEY_CASE_SQL
         )
     }
@@ -4299,20 +4371,36 @@ impl Db {
         Ok(rows.into_iter().map(row_to_repo).collect())
     }
 
-    /// Repos currently quarantined (admitted as mirrors but withheld from every
-    /// listing surface). `list_all_repos_deduped` excludes these (its `DEDUP_CTE`
-    /// filters `quarantined = FALSE`), so a gate that resolves a slug against the
-    /// deduped set must also match against these and fail closed, or a quarantined
-    /// repo's row is misclassified as remote/gossip-only and served.
-    pub async fn list_quarantined_repos(&self) -> Result<Vec<RepoRecord>> {
-        let rows = sqlx::query(
-            "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id
-             FROM repos WHERE quarantined = TRUE",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(row_to_repo).collect())
+    /// The ref-update feed gate's repo inputs for the given repo names, in one
+    /// statement: the deduped active survivors with those names (the same rule as
+    /// `list_all_repos_deduped`) and the quarantined rows with those names.
+    /// Quarantined rows are excluded from the deduped set, so the gate must also
+    /// match a slug against them and fail closed, or a quarantined repo's row is
+    /// misclassified as remote/gossip-only and served. A record this leaves out is
+    /// served as remote rather than denied, so the result must equal the full sets
+    /// restricted to `names`. Empty input returns empty without a query.
+    pub async fn list_ref_update_gate_repos_by_names(
+        &self,
+        names: &[String],
+    ) -> Result<RefUpdateGateRepos> {
+        let mut out = RefUpdateGateRepos::default();
+        if names.is_empty() {
+            return Ok(out);
+        }
+        let rows = sqlx::query(&Self::ref_update_gate_by_names_sql())
+            .bind(names)
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            let quarantined: bool = row.get("gate_quarantined");
+            let record = row_to_repo(row);
+            if quarantined {
+                out.quarantined.push(record);
+            } else {
+                out.active.push(record);
+            }
+        }
+        Ok(out)
     }
 
     /// Count of distinct logical repos (mirror + canonical collapsed). Uses the
@@ -12673,6 +12761,267 @@ impl Db {
 mod migration_tests {
     use super::{MIGRATIONS, MIGRATION_V1_NAME};
 
+    /// SHA-256 over a migration's version, name and statements, NUL-separated.
+    fn migration_digest(m: &super::Migration) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(m.version.to_le_bytes());
+        h.update(m.name.as_bytes());
+        for stmt in m.stmts {
+            h.update([0u8]);
+            h.update(stmt.as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// Digest of every merged migration. Operators deploy from main and the runner
+    /// skips a version it has already recorded, so an edit to a merged entry never
+    /// reaches an existing node while a fresh test database applies it. Change a
+    /// schema by appending a new version. Add a row here only for a NEW migration.
+    /// This test pins the current contents; the migration pin CI check rejects
+    /// edits to rows that already exist on the base branch.
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (
+            1,
+            "c4e8536e1d00f04568c9fa32ac8b92385e997f8af7ce4384b1fbdf323bea8bab",
+        ),
+        (
+            2,
+            "8b81c534a91c170dff24956eeb5740a60ac3cc0e17917f883381712085c9eb91",
+        ),
+        (
+            3,
+            "67612684736b25840535bed3b9f63a4aba007e9b7ed0128356c9ecd6ed4df72c",
+        ),
+        (
+            4,
+            "9c1fed237f918b90520937c8e117c3298604e391f0d776f8b7b14d7c814e8473",
+        ),
+        (
+            5,
+            "44037047c6f55d625c506716d322339242b8ba3d305a5754b49e489a5acddac0",
+        ),
+        (
+            6,
+            "588779247289421096efd27f30cd77222590ae048cbd0557c3ce4b68f6d5260f",
+        ),
+        (
+            7,
+            "3a3aeefe2c8b78655c67eca27c94ca5ee8e3847ab412d02f006a4ce50f149d46",
+        ),
+        (
+            8,
+            "46cbf40d546fd119cc69300d092232eb6c193fa1e1fba4ebbc0ceed21bd16084",
+        ),
+        (
+            9,
+            "4d4f4fe78f71da77582e70776debdb5910404c040eb64bd9e24e2e7bde15f3aa",
+        ),
+        (
+            10,
+            "e091d7b3f3d6628914ee1d6a479b098d1c1d56392fadee7f612bf4060a77493a",
+        ),
+        (
+            11,
+            "bd54dd6a8db326dd4808ba3d788af479a2f812aeed6855ab819193e1fc440725",
+        ),
+        (
+            16,
+            "edd64a7f16030955806c9e1e1ea81a158c3c74268cda4daac84e861e195c35f5",
+        ),
+        (
+            17,
+            "1092ee4fed3fa435851684332a0f6a43a70462bcb2ea2eae574aac57182e6a47",
+        ),
+        (
+            18,
+            "e641c11ebbc564d87f9713e82d90c19199c297de6c961d99c6aa6b35d3e713e2",
+        ),
+        (
+            19,
+            "285be59c43dc1225ae7476b8c26e399b191fc54291df567cafcca4495fc1ad1e",
+        ),
+        (
+            20,
+            "e10ba674ae5ff23ec0777a4f27cc713c382b57b911dabe825d8f5684dbec5412",
+        ),
+        (
+            21,
+            "cce72a34aa56c4820d365fd12b546882f875c9bd4e8cb2df22bd7c78ee90d6f5",
+        ),
+        (
+            22,
+            "6a9561aa9d5e22c4519a0e5bcf1f4d89505508df7eed9502d00ab2094438dad3",
+        ),
+        (
+            23,
+            "1d5eb714e41f63474abd139b32d40ceb81fdaa28f9e6f45cff4a67e882344684",
+        ),
+        (
+            24,
+            "8ab6132a35a616f5791eb6480e4553dd29fd3d9f46124f832e214e129cd4e485",
+        ),
+        (
+            25,
+            "068686142daa7a9e0b008c3961c82a44aad8e976afb5bce58a0849568672ab13",
+        ),
+        (
+            26,
+            "ac4c7ae387d580be1f7740e1f3cd7c804bc4a2f18907b99f910d8db0633542ff",
+        ),
+        (
+            27,
+            "5c33888712d5dd1ebb8cdc383bb3e53b8a19d5c4b8ea11d5b80a727ad326a25a",
+        ),
+        (
+            28,
+            "9e7f22e7d469ded905e4da81dc04b568bff834b0d0f2313c6f1fd37698dffe78",
+        ),
+        (
+            29,
+            "b270bc1b03da34c4959a68bc67389dc3c138967cc2b513943e9e984e08773a14",
+        ),
+        (
+            30,
+            "28eac367a1fbbfb03f23dfe3f4ad42a5d3aec2dbf6e8f9eb003a38c0043c0b34",
+        ),
+        (
+            31,
+            "f338852189ace3d09690ddee0cff59002b422cd2000f95464d87c7fb38fe0441",
+        ),
+        (
+            32,
+            "adbfe1aca8f06bd9fd65981b9103f25210e62d7ce94a20aa2973b2054f820b75",
+        ),
+        (
+            33,
+            "9b3dcd00f0608f592ed62b3e425f7bf8e745a1bc42e8b629c6a1c7b8375df9da",
+        ),
+        (
+            34,
+            "35fbed0085bc25bc2eb0dee442098af66faa4b6083071368d216b20ce354eab3",
+        ),
+        (
+            35,
+            "e029663cd5d181cae33629f5b4cb4a7a06d796f3c173427c0790e16248fda2a9",
+        ),
+        (
+            36,
+            "3d243d47975c8ad39fad3acd00131e68081cf515fd22cc898dd725200c31defd",
+        ),
+        (
+            37,
+            "b78ab1c70b44d8f8eae67c6a91bb0a5fa32f8a1cb898323980301547598edd66",
+        ),
+        (
+            38,
+            "4fb10bcdf704664ecd60ba38ac54ab2bc9c601bb86504201aac9826ba8d2fc05",
+        ),
+        (
+            39,
+            "8ff9c1ea04f1da96575c0b39f87a3a5661b679378b57a491cfea2740b52393a8",
+        ),
+        (
+            40,
+            "e15428e13ec8facf18dd9a460a22f9f958a3f3f4a739b540f424dda6110561d8",
+        ),
+        (
+            41,
+            "57a27dcf40a5f77ffde51bb460dcab1630f4ad1bff400e8833d58df3d8685e76",
+        ),
+        (
+            42,
+            "de96405cecb986b738628ce563a1454e0ec1403ef4bf587ee81685f383d777f1",
+        ),
+        (
+            43,
+            "8c8e425fda0a04e561a3044953e3a1ca8f60cd8b34f546392356a9b2cdb0249a",
+        ),
+        (
+            44,
+            "86eb084358d3df0c529f54d1c5da2d49a372e7295090a965c220ee766671fc73",
+        ),
+        (
+            45,
+            "4ff5eb870d21fc7ba25cd1422e58542d6cbc7490f7c790135270e74eb1e1aa07",
+        ),
+        (
+            46,
+            "dbd9d3f11f851bec54bb71a7aa7c5edb7b425f3dcdff1a0f6305b5cb7a395e20",
+        ),
+        (
+            47,
+            "2fa674c448311fbbc33ccf924d98ab330f11145f5fdfdb563f9471e49e170178",
+        ),
+        (
+            48,
+            "2dc0381e5d23a199bc4afafa68c1b6aba689230ed84a13595fa5c740bdb9a884",
+        ),
+        (
+            49,
+            "6e19dccf092a99ac4c5d1304cabe972624c725b5d49d20f975be362e7f57567b",
+        ),
+        (
+            50,
+            "27c7e30b9a636842e244a977d2cd82c165bf2ef60d9665f2e7e994b446b7f411",
+        ),
+        (
+            51,
+            "e6e2fdc78e73a57b2ff3592ba36506db2e8cb09af793f927be370567029bb619",
+        ),
+        (
+            52,
+            "c871d7b31f999ec44dc5df39174f4c0422c3331df443195fc3e94adc92bf1ce9",
+        ),
+        (
+            53,
+            "d6dda4570e3d434b834c8db230354384ca30025bc57df944ca0aa145268f046a",
+        ),
+        (
+            54,
+            "0a36cc41717c97a815d997d2a489a472cd2314d2171ba5dc079f8bf771282d84",
+        ),
+        (
+            55,
+            "ee11c3a365725daed0158e3ae270774c3b98f9484a7287b52b82a0966e3c3445",
+        ),
+        (
+            56,
+            "9d8cd60ec26a939c028e5794255e269ec9244f649316469972ead28aceaab4ce",
+        ),
+    ];
+
+    #[test]
+    fn merged_migrations_are_append_only() {
+        let mut unpinned = Vec::new();
+        for m in MIGRATIONS {
+            let got = migration_digest(m);
+            match MERGED_MIGRATION_DIGESTS
+                .iter()
+                .find(|(v, _)| *v == m.version)
+            {
+                Some((_, want)) => assert_eq!(
+                    got, *want,
+                    "migration v{} ({}) changed after merge. Existing nodes will never \
+                     re-run it. Revert the edit and append a new migration instead.",
+                    m.version, m.name
+                ),
+                None => unpinned.push(format!("        ({}, \"{}\"),", m.version, got)),
+            }
+        }
+        for (v, _) in MERGED_MIGRATION_DIGESTS {
+            assert!(
+                MIGRATIONS.iter().any(|m| m.version == *v),
+                "merged migration v{v} was removed from MIGRATIONS; never delete a merged entry"
+            );
+        }
+        assert!(
+            unpinned.is_empty(),
+            "new migration(s) not pinned in MERGED_MIGRATION_DIGESTS; append:\n{}",
+            unpinned.join("\n")
+        );
+    }
+
     #[test]
     fn migrations_are_non_empty() {
         assert!(
@@ -18315,6 +18664,281 @@ mod scoped_repo_lookup_plan_tests {
 
         let generic_plan = explain_scoped_repo_lookup(&pool, true).await;
         assert_scoped_repo_plan(&generic_plan, "generic-plan");
+    }
+
+    /// The ref-update feed gate loads repos by the names a page of feed rows
+    /// names, on an anonymous route. Its cost claim holds only if the database
+    /// reaches those rows through the name index rather than reading the whole
+    /// table, which a count of returned rows cannot see.
+    #[sqlx::test]
+    async fn ref_update_gate_lookup_uses_the_name_index(pool: PgPool) {
+        let db = Db::for_testing(pool.clone());
+        db.migrate().await.unwrap();
+        seed_populated_repos(&pool).await;
+
+        for force_generic in [false, true] {
+            let mut conn = pool.acquire().await.unwrap();
+            let mode = if force_generic {
+                "force_generic_plan"
+            } else {
+                "force_custom_plan"
+            };
+            sqlx::query(&format!("SET plan_cache_mode = {mode}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let sql = format!(
+                "PREPARE gate_plan(text[]) AS {}",
+                Db::ref_update_gate_by_names_sql()
+            );
+            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            for name_count in [1usize, 128] {
+                let names = (1..=name_count)
+                    .map(|i| format!("'repo-name-{i}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let execute = format!(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE gate_plan(ARRAY[{names}]::text[])"
+                );
+                let explained = sqlx::query_scalar::<_, Value>(&execute)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = explained
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.get("Plan"))
+                    .cloned()
+                    .expect("EXPLAIN (FORMAT JSON) returns [{\"Plan\": ...}]");
+                // Both halves of the query (survivors and quarantined rows) must reach
+                // `repos` through the name index, as a plain or bitmap index scan, and
+                // must not filter away a meaningful number of unrelated rows.
+                let mut seqscan = false;
+                let mut name_index_scans = 0;
+                let mut discarded = 0.0_f64;
+                plan_walk(&plan, &mut |node| {
+                    let node_type = node.get("Node Type").and_then(Value::as_str).unwrap_or("");
+                    let relation = node
+                        .get("Relation Name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if node_type == "Seq Scan" && relation == "repos" {
+                        seqscan = true;
+                    }
+                    if node.get("Index Name").and_then(Value::as_str) == Some("idx_repos_name") {
+                        name_index_scans += 1;
+                    }
+                    discarded += node
+                        .get("Rows Removed by Filter")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                });
+                let shape = format!("{mode}/{name_count}-names");
+                assert!(
+                    !seqscan,
+                    "{shape}: gate lookup scanned all of repos: {plan}"
+                );
+                assert_eq!(
+                    name_index_scans, 2,
+                    "{shape}: both halves must use idx_repos_name: {plan}"
+                );
+                assert!(
+                    discarded < 100.0,
+                    "{shape}: gate lookup discarded unrelated rows: {discarded}: {plan}"
+                );
+            }
+            sqlx::query("DEALLOCATE gate_plan")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("RESET plan_cache_mode")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ref_update_gate_repo_tests {
+    use super::{Db, RepoRecord};
+    use chrono::{DateTime, Utc};
+    use sqlx::PgPool;
+    use std::collections::BTreeSet;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn repo(id: &str, owner_did: &str, name: &str, is_public: bool, created: &str) -> RepoRecord {
+        RepoRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public,
+            default_branch: "main".to_string(),
+            created_at: at(created),
+            updated_at: at(created),
+            disk_path: format!("/srv/{id}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    fn key(r: &RepoRecord) -> (String, bool, DateTime<Utc>) {
+        (r.id.clone(), r.is_public, r.updated_at)
+    }
+
+    /// A corpus covering every survivor rule the dedup applies: canonical and
+    /// mirror pairs, a private canonical with a public mirror twin, bare and full
+    /// did:key owners, two owners sharing one name, a mirror with no twin, and
+    /// quarantined mirrors (one sharing a name with an active repo).
+    async fn seed(db: &Db) {
+        for r in [
+            repo(
+                "c-widget-a",
+                "did:key:z6MkA",
+                "widget",
+                true,
+                "2026-01-01T00:00:00Z",
+            ),
+            repo(
+                "c-widget-b",
+                "did:web:host:team",
+                "widget",
+                false,
+                "2026-01-02T00:00:00Z",
+            ),
+            repo(
+                "c-secret",
+                "did:key:z6MkPriv",
+                "secret",
+                false,
+                "2026-01-03T00:00:00Z",
+            ),
+            repo(
+                "c-other",
+                "did:key:z6MkA",
+                "other",
+                true,
+                "2026-01-04T00:00:00Z",
+            ),
+        ] {
+            db.create_repo(&r).await.unwrap();
+        }
+        // Public mirror twins: the private canonical must still win its group.
+        db.upsert_mirror_repo("z6MkPriv", "secret", "/srv/m1", None, false)
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkA", "widget", "/srv/m2", None, false)
+            .await
+            .unwrap();
+        // Mirror with no canonical twin.
+        db.upsert_mirror_repo("z6MkLone", "lonely", "/srv/m3", None, false)
+            .await
+            .unwrap();
+        // Quarantined mirrors, one sharing the name "widget".
+        db.upsert_mirror_repo("z6MkQuar", "widget", "/srv/q1", None, true)
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkQuar", "jail", "/srv/q2", None, true)
+            .await
+            .unwrap();
+    }
+
+    async fn all_quarantined(db: &Db) -> Vec<RepoRecord> {
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM repos WHERE quarantined = TRUE")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(db.get_repo_by_id(&id).await.unwrap().unwrap());
+        }
+        out
+    }
+
+    /// The name-scoped load must return exactly the full deduped and quarantined
+    /// sets restricted to the requested names. A record it leaves out is not
+    /// denied by the feed gate but treated as remote and served, so any drift
+    /// from the full dedup (survivor order, a leftover owner filter, a missing
+    /// quarantined half) fails open.
+    #[sqlx::test]
+    async fn gate_lookup_matches_full_sets_filtered_by_name(pool: PgPool) {
+        let db = db(pool).await;
+        seed(&db).await;
+        let full_active = db.list_all_repos_deduped().await.unwrap();
+        let full_quarantined = all_quarantined(&db).await;
+
+        let name_sets: [&[&str]; 6] = [
+            &["widget"],
+            &["secret"],
+            &["lonely", "jail"],
+            &["widget", "secret", "other", "lonely", "jail"],
+            &["absent"],
+            &["WIDGET"],
+        ];
+        for names in name_sets {
+            let wanted: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let got = db
+                .list_ref_update_gate_repos_by_names(&wanted)
+                .await
+                .unwrap();
+            let expect_active: BTreeSet<_> = full_active
+                .iter()
+                .filter(|r| names.contains(&r.name.as_str()))
+                .map(key)
+                .collect();
+            let expect_quarantined: BTreeSet<_> = full_quarantined
+                .iter()
+                .filter(|r| names.contains(&r.name.as_str()))
+                .map(|r| r.id.clone())
+                .collect();
+            let got_active: BTreeSet<_> = got.active.iter().map(key).collect();
+            let got_quarantined: BTreeSet<_> =
+                got.quarantined.iter().map(|r| r.id.clone()).collect();
+            assert_eq!(got_active, expect_active, "active set for {names:?}");
+            assert_eq!(
+                got_quarantined, expect_quarantined,
+                "quarantined set for {names:?}"
+            );
+        }
+
+        // Spot-check the corpus actually exercises the rules the differential
+        // relies on, so a corpus edit cannot make it vacuous.
+        let secret = db
+            .list_ref_update_gate_repos_by_names(&["secret".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(secret.active.len(), 1);
+        assert_eq!(
+            secret.active[0].id, "c-secret",
+            "private canonical beats public mirror"
+        );
+        assert!(!secret.active[0].is_public);
+        let widget = db
+            .list_ref_update_gate_repos_by_names(&["widget".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(widget.active.len(), 2, "two owners share the name");
+        assert_eq!(widget.quarantined.len(), 1);
+        assert!(widget.active.iter().all(|r| r.id != "z6MkQuar/widget"));
+    }
+
+    #[sqlx::test]
+    async fn gate_lookup_with_no_names_returns_empty(pool: PgPool) {
+        let db = db(pool).await;
+        seed(&db).await;
+        let got = db.list_ref_update_gate_repos_by_names(&[]).await.unwrap();
+        assert!(got.active.is_empty());
+        assert!(got.quarantined.is_empty());
     }
 }
 
