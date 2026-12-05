@@ -2184,8 +2184,11 @@ mod ref_updates_feed_tests {
             .create_repo(&repo("priv", OWNER, "widget", false))
             .await
             .unwrap();
-        seed_feed(&state.db, &["x/WIDGET", "z6MkOwner/widget"]).await;
-        assert_eq!(collect_slugs(&state.db, None, 2).await, vec!["x/WIDGET"]);
+        seed_feed(&state.db, &["z6MkOwner/WIDGET", "z6MkOwner/widget"]).await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkOwner/WIDGET"]
+        );
     }
 
     // Must-not-over-drop: loading one page's names never suppresses unrelated

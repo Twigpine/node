@@ -4136,7 +4136,24 @@ impl Db {
     /// `idx_repos_name` index.
     pub fn ref_update_gate_by_names_sql() -> String {
         format!(
-            "WITH deduped AS (
+            "WITH gate_names AS (
+                 SELECT DISTINCT unnest($1) AS name
+             ),
+             candidates AS (
+                 SELECT matched.*
+                 FROM gate_names
+                 CROSS JOIN LATERAL (
+                     SELECT repos.*
+                     FROM repos
+                     WHERE repos.name = gate_names.name AND repos.quarantined = FALSE
+                     -- Optimization fence, not a row offset: without it Postgres
+                     -- flattens a full-page name set into one hash join over a
+                     -- sequential repos scan. The per-name LATERAL probes are
+                     -- what keep the gate cost proportional to the feed page.
+                     OFFSET 0
+                 ) matched
+             ),
+             deduped AS (
                  SELECT DISTINCT ON ({key}, name)
                      id, name, owner_did, description, is_public, default_branch,
                      created_at,
@@ -4144,8 +4161,7 @@ impl Db {
                          PARTITION BY {key}, name
                      ) AS updated_at,
                      disk_path, forked_from, machine_id
-                 FROM repos
-                 WHERE quarantined = FALSE AND name = ANY($1)
+                 FROM candidates
                  ORDER BY {key}, name,
                      CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
                      created_at ASC, id ASC
@@ -4155,11 +4171,21 @@ impl Db {
                  FALSE AS gate_quarantined
              FROM deduped
              UNION ALL
-             SELECT id, name, owner_did, description, is_public, default_branch,
-                 created_at, updated_at, disk_path, forked_from, machine_id,
+             SELECT quarantined_matches.id, quarantined_matches.name,
+                 quarantined_matches.owner_did, quarantined_matches.description,
+                 quarantined_matches.is_public, quarantined_matches.default_branch,
+                 quarantined_matches.created_at, quarantined_matches.updated_at,
+                 quarantined_matches.disk_path, quarantined_matches.forked_from,
+                 quarantined_matches.machine_id,
                  TRUE AS gate_quarantined
-             FROM repos
-             WHERE quarantined = TRUE AND name = ANY($1)",
+             FROM gate_names
+             CROSS JOIN LATERAL (
+                 SELECT repos.*
+                 FROM repos
+                 WHERE repos.name = gate_names.name AND repos.quarantined = TRUE
+                 -- Same optimization fence as the active half.
+                 OFFSET 0
+             ) quarantined_matches",
             key = OWNER_KEY_CASE_SQL
         )
     }
@@ -18405,12 +18431,61 @@ mod scoped_repo_lookup_plan_tests {
                 Db::ref_update_gate_by_names_sql()
             );
             sqlx::query(&sql).execute(&mut *conn).await.unwrap();
-            let explained = sqlx::query_scalar::<_, Value>(
-                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE gate_plan(ARRAY['repo-name-1']::text[])",
-            )
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
+            for name_count in [1usize, 128] {
+                let names = (1..=name_count)
+                    .map(|i| format!("'repo-name-{i}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let execute = format!(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE gate_plan(ARRAY[{names}]::text[])"
+                );
+                let explained = sqlx::query_scalar::<_, Value>(&execute)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = explained
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.get("Plan"))
+                    .cloned()
+                    .expect("EXPLAIN (FORMAT JSON) returns [{\"Plan\": ...}]");
+                // Both halves of the query (survivors and quarantined rows) must reach
+                // `repos` through the name index, as a plain or bitmap index scan, and
+                // must not filter away a meaningful number of unrelated rows.
+                let mut seqscan = false;
+                let mut name_index_scans = 0;
+                let mut discarded = 0.0_f64;
+                plan_walk(&plan, &mut |node| {
+                    let node_type = node.get("Node Type").and_then(Value::as_str).unwrap_or("");
+                    let relation = node
+                        .get("Relation Name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if node_type == "Seq Scan" && relation == "repos" {
+                        seqscan = true;
+                    }
+                    if node.get("Index Name").and_then(Value::as_str) == Some("idx_repos_name") {
+                        name_index_scans += 1;
+                    }
+                    discarded += node
+                        .get("Rows Removed by Filter")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                });
+                let shape = format!("{mode}/{name_count}-names");
+                assert!(
+                    !seqscan,
+                    "{shape}: gate lookup scanned all of repos: {plan}"
+                );
+                assert_eq!(
+                    name_index_scans, 2,
+                    "{shape}: both halves must use idx_repos_name: {plan}"
+                );
+                assert!(
+                    discarded < 100.0,
+                    "{shape}: gate lookup discarded unrelated rows: {discarded}: {plan}"
+                );
+            }
             sqlx::query("DEALLOCATE gate_plan")
                 .execute(&mut *conn)
                 .await
@@ -18419,44 +18494,6 @@ mod scoped_repo_lookup_plan_tests {
                 .execute(&mut *conn)
                 .await
                 .unwrap();
-            let plan = explained
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|o| o.get("Plan"))
-                .cloned()
-                .expect("EXPLAIN (FORMAT JSON) returns [{\"Plan\": ...}]");
-            // Both halves of the query (survivors and quarantined rows) must reach
-            // `repos` through the name index, as a plain or bitmap index scan, and
-            // must not filter away a meaningful number of unrelated rows.
-            let mut seqscan = false;
-            let mut name_index_scans = 0;
-            let mut discarded = 0.0_f64;
-            plan_walk(&plan, &mut |node| {
-                let node_type = node.get("Node Type").and_then(Value::as_str).unwrap_or("");
-                let relation = node
-                    .get("Relation Name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if node_type == "Seq Scan" && relation == "repos" {
-                    seqscan = true;
-                }
-                if node.get("Index Name").and_then(Value::as_str) == Some("idx_repos_name") {
-                    name_index_scans += 1;
-                }
-                discarded += node
-                    .get("Rows Removed by Filter")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-            });
-            assert!(!seqscan, "{mode}: gate lookup scanned all of repos: {plan}");
-            assert_eq!(
-                name_index_scans, 2,
-                "{mode}: both halves must use idx_repos_name: {plan}"
-            );
-            assert!(
-                discarded < 100.0,
-                "{mode}: gate lookup discarded unrelated rows: {discarded}: {plan}"
-            );
         }
     }
 }
