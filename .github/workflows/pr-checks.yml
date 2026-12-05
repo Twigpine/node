@@ -51,6 +51,7 @@ jobs:
       core_deps: ${{ steps.surfaces.outputs.core_deps }}
       release_versioning: ${{ steps.surfaces.outputs.release_versioning }}
       release_tag: ${{ steps.surfaces.outputs.release_tag }}
+      migration_pins: ${{ steps.surfaces.outputs.migration_pins }}
     steps:
       - name: Check out repository
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -81,6 +82,46 @@ jobs:
           fi
           cat surfaces.out
           cat surfaces.out >> "$GITHUB_OUTPUT"
+
+  migration-pins:
+    name: migration pin append-only
+    needs: changes
+    if: needs.changes.outputs.migration_pins == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the migration pin checker
+        run: scripts/test-check-migration-pins.sh
+
+      - name: Check merged migration pins are append-only
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          base_sha=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_sha="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            base_sha="$GROUP_BASE_SHA"
+          else
+            echo "migration pin comparison only applies to pull_request and merge_group"
+            exit 0
+          fi
+          if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "base sha is missing or malformed for $EVENT_NAME" >&2
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$base_sha"
+          base_file="$(mktemp)"
+          git show FETCH_HEAD:crates/twigpine-node/src/db/mod.rs > "$base_file"
+          scripts/check-migration-pins.sh "$base_file" crates/twigpine-node/src/db/mod.rs
 
   fmt-clippy:
     name: fmt + clippy

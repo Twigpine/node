@@ -12673,6 +12673,267 @@ impl Db {
 mod migration_tests {
     use super::{MIGRATIONS, MIGRATION_V1_NAME};
 
+    /// SHA-256 over a migration's version, name and statements, NUL-separated.
+    fn migration_digest(m: &super::Migration) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(m.version.to_le_bytes());
+        h.update(m.name.as_bytes());
+        for stmt in m.stmts {
+            h.update([0u8]);
+            h.update(stmt.as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// Digest of every merged migration. Operators deploy from main and the runner
+    /// skips a version it has already recorded, so an edit to a merged entry never
+    /// reaches an existing node while a fresh test database applies it. Change a
+    /// schema by appending a new version. Add a row here only for a NEW migration.
+    /// This test pins the current contents; the migration pin CI check rejects
+    /// edits to rows that already exist on the base branch.
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (
+            1,
+            "c4e8536e1d00f04568c9fa32ac8b92385e997f8af7ce4384b1fbdf323bea8bab",
+        ),
+        (
+            2,
+            "8b81c534a91c170dff24956eeb5740a60ac3cc0e17917f883381712085c9eb91",
+        ),
+        (
+            3,
+            "67612684736b25840535bed3b9f63a4aba007e9b7ed0128356c9ecd6ed4df72c",
+        ),
+        (
+            4,
+            "9c1fed237f918b90520937c8e117c3298604e391f0d776f8b7b14d7c814e8473",
+        ),
+        (
+            5,
+            "44037047c6f55d625c506716d322339242b8ba3d305a5754b49e489a5acddac0",
+        ),
+        (
+            6,
+            "588779247289421096efd27f30cd77222590ae048cbd0557c3ce4b68f6d5260f",
+        ),
+        (
+            7,
+            "3a3aeefe2c8b78655c67eca27c94ca5ee8e3847ab412d02f006a4ce50f149d46",
+        ),
+        (
+            8,
+            "46cbf40d546fd119cc69300d092232eb6c193fa1e1fba4ebbc0ceed21bd16084",
+        ),
+        (
+            9,
+            "4d4f4fe78f71da77582e70776debdb5910404c040eb64bd9e24e2e7bde15f3aa",
+        ),
+        (
+            10,
+            "e091d7b3f3d6628914ee1d6a479b098d1c1d56392fadee7f612bf4060a77493a",
+        ),
+        (
+            11,
+            "bd54dd6a8db326dd4808ba3d788af479a2f812aeed6855ab819193e1fc440725",
+        ),
+        (
+            16,
+            "edd64a7f16030955806c9e1e1ea81a158c3c74268cda4daac84e861e195c35f5",
+        ),
+        (
+            17,
+            "1092ee4fed3fa435851684332a0f6a43a70462bcb2ea2eae574aac57182e6a47",
+        ),
+        (
+            18,
+            "e641c11ebbc564d87f9713e82d90c19199c297de6c961d99c6aa6b35d3e713e2",
+        ),
+        (
+            19,
+            "285be59c43dc1225ae7476b8c26e399b191fc54291df567cafcca4495fc1ad1e",
+        ),
+        (
+            20,
+            "e10ba674ae5ff23ec0777a4f27cc713c382b57b911dabe825d8f5684dbec5412",
+        ),
+        (
+            21,
+            "cce72a34aa56c4820d365fd12b546882f875c9bd4e8cb2df22bd7c78ee90d6f5",
+        ),
+        (
+            22,
+            "6a9561aa9d5e22c4519a0e5bcf1f4d89505508df7eed9502d00ab2094438dad3",
+        ),
+        (
+            23,
+            "1d5eb714e41f63474abd139b32d40ceb81fdaa28f9e6f45cff4a67e882344684",
+        ),
+        (
+            24,
+            "8ab6132a35a616f5791eb6480e4553dd29fd3d9f46124f832e214e129cd4e485",
+        ),
+        (
+            25,
+            "068686142daa7a9e0b008c3961c82a44aad8e976afb5bce58a0849568672ab13",
+        ),
+        (
+            26,
+            "ac4c7ae387d580be1f7740e1f3cd7c804bc4a2f18907b99f910d8db0633542ff",
+        ),
+        (
+            27,
+            "5c33888712d5dd1ebb8cdc383bb3e53b8a19d5c4b8ea11d5b80a727ad326a25a",
+        ),
+        (
+            28,
+            "9e7f22e7d469ded905e4da81dc04b568bff834b0d0f2313c6f1fd37698dffe78",
+        ),
+        (
+            29,
+            "b270bc1b03da34c4959a68bc67389dc3c138967cc2b513943e9e984e08773a14",
+        ),
+        (
+            30,
+            "28eac367a1fbbfb03f23dfe3f4ad42a5d3aec2dbf6e8f9eb003a38c0043c0b34",
+        ),
+        (
+            31,
+            "f338852189ace3d09690ddee0cff59002b422cd2000f95464d87c7fb38fe0441",
+        ),
+        (
+            32,
+            "adbfe1aca8f06bd9fd65981b9103f25210e62d7ce94a20aa2973b2054f820b75",
+        ),
+        (
+            33,
+            "9b3dcd00f0608f592ed62b3e425f7bf8e745a1bc42e8b629c6a1c7b8375df9da",
+        ),
+        (
+            34,
+            "35fbed0085bc25bc2eb0dee442098af66faa4b6083071368d216b20ce354eab3",
+        ),
+        (
+            35,
+            "e029663cd5d181cae33629f5b4cb4a7a06d796f3c173427c0790e16248fda2a9",
+        ),
+        (
+            36,
+            "3d243d47975c8ad39fad3acd00131e68081cf515fd22cc898dd725200c31defd",
+        ),
+        (
+            37,
+            "b78ab1c70b44d8f8eae67c6a91bb0a5fa32f8a1cb898323980301547598edd66",
+        ),
+        (
+            38,
+            "4fb10bcdf704664ecd60ba38ac54ab2bc9c601bb86504201aac9826ba8d2fc05",
+        ),
+        (
+            39,
+            "8ff9c1ea04f1da96575c0b39f87a3a5661b679378b57a491cfea2740b52393a8",
+        ),
+        (
+            40,
+            "e15428e13ec8facf18dd9a460a22f9f958a3f3f4a739b540f424dda6110561d8",
+        ),
+        (
+            41,
+            "57a27dcf40a5f77ffde51bb460dcab1630f4ad1bff400e8833d58df3d8685e76",
+        ),
+        (
+            42,
+            "de96405cecb986b738628ce563a1454e0ec1403ef4bf587ee81685f383d777f1",
+        ),
+        (
+            43,
+            "8c8e425fda0a04e561a3044953e3a1ca8f60cd8b34f546392356a9b2cdb0249a",
+        ),
+        (
+            44,
+            "86eb084358d3df0c529f54d1c5da2d49a372e7295090a965c220ee766671fc73",
+        ),
+        (
+            45,
+            "4ff5eb870d21fc7ba25cd1422e58542d6cbc7490f7c790135270e74eb1e1aa07",
+        ),
+        (
+            46,
+            "dbd9d3f11f851bec54bb71a7aa7c5edb7b425f3dcdff1a0f6305b5cb7a395e20",
+        ),
+        (
+            47,
+            "2fa674c448311fbbc33ccf924d98ab330f11145f5fdfdb563f9471e49e170178",
+        ),
+        (
+            48,
+            "2dc0381e5d23a199bc4afafa68c1b6aba689230ed84a13595fa5c740bdb9a884",
+        ),
+        (
+            49,
+            "6e19dccf092a99ac4c5d1304cabe972624c725b5d49d20f975be362e7f57567b",
+        ),
+        (
+            50,
+            "27c7e30b9a636842e244a977d2cd82c165bf2ef60d9665f2e7e994b446b7f411",
+        ),
+        (
+            51,
+            "e6e2fdc78e73a57b2ff3592ba36506db2e8cb09af793f927be370567029bb619",
+        ),
+        (
+            52,
+            "c871d7b31f999ec44dc5df39174f4c0422c3331df443195fc3e94adc92bf1ce9",
+        ),
+        (
+            53,
+            "d6dda4570e3d434b834c8db230354384ca30025bc57df944ca0aa145268f046a",
+        ),
+        (
+            54,
+            "0a36cc41717c97a815d997d2a489a472cd2314d2171ba5dc079f8bf771282d84",
+        ),
+        (
+            55,
+            "ee11c3a365725daed0158e3ae270774c3b98f9484a7287b52b82a0966e3c3445",
+        ),
+        (
+            56,
+            "9d8cd60ec26a939c028e5794255e269ec9244f649316469972ead28aceaab4ce",
+        ),
+    ];
+
+    #[test]
+    fn merged_migrations_are_append_only() {
+        let mut unpinned = Vec::new();
+        for m in MIGRATIONS {
+            let got = migration_digest(m);
+            match MERGED_MIGRATION_DIGESTS
+                .iter()
+                .find(|(v, _)| *v == m.version)
+            {
+                Some((_, want)) => assert_eq!(
+                    got, *want,
+                    "migration v{} ({}) changed after merge. Existing nodes will never \
+                     re-run it. Revert the edit and append a new migration instead.",
+                    m.version, m.name
+                ),
+                None => unpinned.push(format!("        ({}, \"{}\"),", m.version, got)),
+            }
+        }
+        for (v, _) in MERGED_MIGRATION_DIGESTS {
+            assert!(
+                MIGRATIONS.iter().any(|m| m.version == *v),
+                "merged migration v{v} was removed from MIGRATIONS; never delete a merged entry"
+            );
+        }
+        assert!(
+            unpinned.is_empty(),
+            "new migration(s) not pinned in MERGED_MIGRATION_DIGESTS; append:\n{}",
+            unpinned.join("\n")
+        );
+    }
+
     #[test]
     fn migrations_are_non_empty() {
         assert!(
