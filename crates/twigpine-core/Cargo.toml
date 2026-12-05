@@ -32,6 +32,7 @@ chacha20poly1305 = "0.10"
 # model-block format. Streaming over a reader, so memory stays proportional
 # to the block size rather than the file size.
 fastcdc = "5"
+keygraft = { path = "../../../keybind/crates/keygraft", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
@@ -41,3 +42,4 @@ url = { workspace = true }
 
 [features]
 redirect = ["dep:url"]
+keygraft = ["dep:keygraft"]

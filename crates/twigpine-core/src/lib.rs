@@ -7,6 +7,8 @@ pub mod error;
 pub mod http_sig;
 pub mod identity;
 pub mod identity_path;
+#[cfg(feature = "keygraft")]
+pub mod keygraft_adapter;
 pub mod legacy_env;
 pub mod legacy_headers;
 pub mod model;
