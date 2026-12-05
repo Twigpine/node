@@ -14,118 +14,200 @@ base_file="$1"
 head_file="$2"
 
 rows_from_file() {
-  local file="$1" stripped declarations section compact prefix rest inside residual
+  local file="$1"
   if [ ! -r "$file" ]; then
     echo "cannot read $file" >&2
     return 1
   fi
 
-  stripped=$(awk '
-    BEGIN { depth=0; in_str=0; raw_hashes=-1 }
-    {
-      out=""
-      for (i=1; i<=length($0); i++) {
-        c=substr($0,i,1); n=substr($0,i+1,1)
-        if (raw_hashes >= 0) {
-          out=out c
-          if (c=="\"") {
-            hashes=0
-            while (substr($0,i+1+hashes,1)=="#") hashes++
-            if (hashes==raw_hashes) {
-              for (j=0; j<hashes; j++) out=out "#"
-              i += hashes
-              raw_hashes=-1
-            }
-          }
-          continue
-        }
-        if (in_str) {
-          out=out c
-          if (c=="\\") {
-            if (i < length($0)) { out=out n; i++ }
-            continue
-          }
-          if (c=="\"") in_str=0
-          continue
-        }
-        if (depth > 0) {
-          if (c=="/" && n=="*") { depth++; i++; continue }
-          if (c=="*" && n=="/") { depth--; i++; continue }
-          continue
-        }
-        if (c=="r") {
-          hashes=0
-          while (substr($0,i+1+hashes,1)=="#") hashes++
-          if (substr($0,i+1+hashes,1)=="\"") {
-            raw_hashes=hashes
-            out=out c
-            for (j=0; j<hashes; j++) out=out "#"
-            out=out "\""
-            i += hashes + 1
-            continue
-          }
-        }
-        if (c=="\"") { in_str=1; out=out c; continue }
-        if (c=="/" && n=="/") break
-        if (c=="/" && n=="*") { depth++; i++; continue }
-        out=out c
-      }
-      print out
-    }
-  ' "$file")
+  # Token-aware extraction: a small Rust lexer strips line and nested block
+  # comments, keeps string literals opaque so their contents never count as
+  # declarations or rows, and recognizes the const declaration across
+  # whitespace and newlines. Rows are parsed from the token stream, so the
+  # digest values come from the one active table only.
+  python3 - "$file" <<'PYLEX'
+import re
+import sys
 
-  declarations=$(printf '%s\n' "$stripped" | awk '
-    {
-      line=$0
-      while (match(line, /(^|[^A-Za-z0-9_])const[[:space:]]+MERGED_MIGRATION_DIGESTS([^A-Za-z0-9_]|$)/)) {
-        count++
-        line=substr(line, RSTART+RLENGTH)
-      }
-    }
-    END { print count+0 }
-  ')
-  if [ "$declarations" -eq 0 ]; then
-    echo "$file: missing MERGED_MIGRATION_DIGESTS table" >&2
-    return 3
-  fi
-  if [ "$declarations" -gt 1 ]; then
-    echo "$file: more than one active MERGED_MIGRATION_DIGESTS declaration" >&2
-    return 1
-  fi
+path = sys.argv[1]
 
-  section=$(printf '%s\n' "$stripped" | awk '
-    !in_table && $0 ~ /(^|[^A-Za-z0-9_])const[[:space:]]+MERGED_MIGRATION_DIGESTS([^A-Za-z0-9_]|$)/ { in_table=1 }
-    in_table { print }
-    in_table && index($0, "];") { exit }
-  ')
-  if [ -z "$section" ]; then
-    echo "$file: missing MERGED_MIGRATION_DIGESTS table" >&2
-    return 3
-  fi
 
-  compact=$(printf '%s\n' "$section" | tr -d '[:space:]')
-  prefix='MERGED_MIGRATION_DIGESTS:&[(i64,&str)]=&['
-  rest="${compact#*"$prefix"}"
-  if [ "$rest" = "$compact" ]; then
-    echo "$file: malformed MERGED_MIGRATION_DIGESTS declaration" >&2
-    return 1
-  fi
-  if ! printf '%s' "$rest" | grep -qF '];'; then
-    echo "$file: unterminated MERGED_MIGRATION_DIGESTS table" >&2
-    return 1
-  fi
-  inside="${rest%%];*}"
-  if [ -z "$inside" ]; then
-    echo "$file: empty MERGED_MIGRATION_DIGESTS table" >&2
-    return 1
-  fi
+def fail(message, code):
+    print(f"{path}: {message}", file=sys.stderr)
+    sys.exit(code)
 
-  residual=$(printf '%s' "$inside" | sed -E 's/\([0-9]+,"[0-9a-f]{64}",?\),//g')
-  if [ -n "$residual" ]; then
-    echo "$file: malformed row in MERGED_MIGRATION_DIGESTS" >&2
-    return 1
-  fi
-  printf '%s' "$inside" | grep -oE '\([0-9]+,"[0-9a-f]{64}",?\)' | sed -E 's/^\(([0-9]+),"([0-9a-f]{64})",?\)$/(\1,"\2")/'
+
+src = open(path).read()
+
+tokens = []
+i = 0
+n = len(src)
+hexdigest = re.compile(r"^[0-9a-f]{64}$")
+decimal = re.compile(r"^[0-9]+$")
+identifier = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+integer = re.compile(r"[0-9][0-9A-Za-z_]*")
+raw_literal = re.compile(r"[bc]?r(#{0,255})\"")
+string_literal = re.compile(r"(?:b|c)?\"")
+char_literal = re.compile(
+    r"'(?:\\(?:[nrt0\\'\"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\})|[^\\'])'"
+)
+while i < n:
+    c = src[i]
+    if c.isspace():
+        i += 1
+        continue
+    if src.startswith("//", i):
+        nl = src.find("\n", i)
+        i = n if nl == -1 else nl + 1
+        continue
+    if src.startswith("/*", i):
+        depth = 1
+        i += 2
+        while i < n and depth:
+            if src.startswith("/*", i):
+                depth += 1
+                i += 2
+            elif src.startswith("*/", i):
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        continue
+    raw = raw_literal.match(src, i)
+    if raw:
+        closer = '"' + raw.group(1)
+        start = i + len(raw.group(0))
+        end = src.find(closer, start)
+        if end == -1:
+            fail("unterminated raw string literal", 1)
+        tokens.append(("rawstring", src[start:end]))
+        i = end + len(closer)
+        continue
+    string = string_literal.match(src, i)
+    if string:
+        plain = string.group(0) == '"'
+        j = i + len(string.group(0))
+        buf = []
+        escaped = False
+        closed = False
+        while j < n:
+            ch = src[j]
+            if ch == "\\":
+                escaped = True
+                j += 2
+                continue
+            if ch == '"':
+                closed = True
+                j += 1
+                break
+            buf.append(ch)
+            j += 1
+        if not closed:
+            fail("unterminated string literal", 1)
+        tokens.append(("string", "".join(buf) if plain and not escaped else None))
+        i = j
+        continue
+    if c == "'":
+        m = char_literal.match(src, i)
+        if m:
+            i += len(m.group(0))
+        else:
+            i += 1
+        continue
+    m = identifier.match(src, i)
+    if m:
+        tokens.append(("ident", m.group(0)))
+        i += len(m.group(0))
+        continue
+    m = integer.match(src, i)
+    if m:
+        tokens.append(("int", m.group(0)))
+        i += len(m.group(0))
+        continue
+    tokens.append(("punct", c))
+    i += 1
+
+decls = [
+    k
+    for k in range(len(tokens) - 1)
+    if tokens[k] == ("ident", "const")
+    and tokens[k + 1] == ("ident", "MERGED_MIGRATION_DIGESTS")
+]
+if not decls:
+    fail("missing MERGED_MIGRATION_DIGESTS table", 3)
+if len(decls) > 1:
+    fail("more than one active MERGED_MIGRATION_DIGESTS declaration", 1)
+
+pos = decls[0] + 2
+shape = [
+    ("punct", ":"),
+    ("punct", "&"),
+    ("punct", "["),
+    ("punct", "("),
+    ("ident", "i64"),
+    ("punct", ","),
+    ("punct", "&"),
+    ("ident", "str"),
+    ("punct", ")"),
+    ("punct", "]"),
+    ("punct", "="),
+    ("punct", "&"),
+    ("punct", "["),
+]
+if tokens[pos:pos + len(shape)] != shape:
+    fail("malformed MERGED_MIGRATION_DIGESTS declaration", 1)
+pos += len(shape)
+
+
+def malformed_row():
+    fail("malformed row in MERGED_MIGRATION_DIGESTS", 1)
+
+
+rows = []
+while True:
+    if pos >= len(tokens):
+        fail("unterminated MERGED_MIGRATION_DIGESTS table", 1)
+    if tokens[pos] == ("punct", "]"):
+        if pos + 1 < len(tokens) and tokens[pos + 1] == ("punct", ";"):
+            break
+        fail("unterminated MERGED_MIGRATION_DIGESTS table", 1)
+    if tokens[pos] != ("punct", "("):
+        malformed_row()
+    pos += 1
+    if pos >= len(tokens) or tokens[pos][0] != "int" or not decimal.match(tokens[pos][1]):
+        malformed_row()
+    version = tokens[pos][1]
+    pos += 1
+    if pos >= len(tokens) or tokens[pos] != ("punct", ","):
+        malformed_row()
+    pos += 1
+    if (
+        pos >= len(tokens)
+        or tokens[pos][0] != "string"
+        or tokens[pos][1] is None
+        or not hexdigest.match(tokens[pos][1])
+    ):
+        malformed_row()
+    digest = tokens[pos][1]
+    pos += 1
+    if pos < len(tokens) and tokens[pos] == ("punct", ","):
+        pos += 1
+    if pos >= len(tokens) or tokens[pos] != ("punct", ")"):
+        malformed_row()
+    pos += 1
+    if pos >= len(tokens):
+        fail("unterminated MERGED_MIGRATION_DIGESTS table", 1)
+    if tokens[pos] == ("punct", ","):
+        pos += 1
+    elif tokens[pos] != ("punct", "]"):
+        malformed_row()
+    rows.append((version, digest))
+
+if not rows:
+    fail("empty MERGED_MIGRATION_DIGESTS table", 1)
+for version, digest in rows:
+    print(f'({version},"{digest}")')
+PYLEX
 }
 
 version_of() {

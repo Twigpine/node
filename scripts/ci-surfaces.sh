@@ -98,6 +98,9 @@ for path in "${changed[@]}"; do
     # The CI wiring itself: validate everything it gates.
     .github/workflows/pr-checks.yml | .github/workflows/codeql.yml | scripts/ci-surfaces.sh)
       all=true ;;
+    # Pin-checker edits must re-run the semantic migration digest test.
+    scripts/check-migration-pins.sh | scripts/test-check-migration-pins.sh)
+      touch_crate twigpine-node ;;
     # Workspace-wide Rust inputs.
     Cargo.toml | Cargo.lock | .cargo/* | rust-toolchain | rust-toolchain.toml \
       | rustfmt.toml | .rustfmt.toml | clippy.toml | .clippy.toml)

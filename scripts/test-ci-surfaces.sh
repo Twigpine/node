@@ -88,8 +88,12 @@ check "release-please config" "$(map release-please-config.json)" \
   release_versioning=true rust=false
 check "release tag resolver" "$(map scripts/resolve-release-tag.sh)" release_tag=true rust=false
 check "migration definitions" "$(map crates/twigpine-node/src/db/mod.rs)" migration_pins=true rust=true
-check "migration pin checker" "$(map scripts/check-migration-pins.sh)" migration_pins=true rust=false
-check "migration pin checker test" "$(map scripts/test-check-migration-pins.sh)" migration_pins=true rust=false
+out="$(map scripts/check-migration-pins.sh)"
+check "migration pin checker" "$out" migration_pins=true rust=true
+has_packages "migration pin checker" "$out" twigpine-node
+out="$(map scripts/test-check-migration-pins.sh)"
+check "migration pin checker test" "$out" migration_pins=true rust=true
+has_packages "migration pin checker test" "$out" twigpine-node
 check "other workflow" "$(map .github/workflows/release.yml)" "${nothing[@]:0:9}" \
   codeql=true 'codeql_matrix={"include":[{"language":"actions","build-mode":"none","runner":"ubuntu-latest"}]}'
 check "npm" "$(map npm/package.json)" codeql=true \
