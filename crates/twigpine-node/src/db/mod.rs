@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1214,11 +1215,16 @@ pub struct Db {
     /// Last anonymously listable repo count, shared by clones. See
     /// `anonymously_listable_repo_count_cached`.
     anon_listable_count: Arc<tokio::sync::Mutex<AnonListableCount>>,
+    /// Arrival tickets for anonymous count callers. A refresh records the
+    /// tickets that arrived before it completed, so those waiters can share its
+    /// result even when the query outlasted the TTL.
+    anon_listable_count_arrivals: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
 struct AnonListableCount {
     cached: Option<(std::time::Instant, i64)>,
+    served_through: u64,
     #[cfg(test)]
     recounts: u64,
 }
@@ -1240,6 +1246,7 @@ impl Db {
         Self {
             pool,
             anon_listable_count: Arc::default(),
+            anon_listable_count_arrivals: Arc::default(),
         }
     }
 
@@ -1276,6 +1283,7 @@ impl Db {
         let db = Self {
             pool,
             anon_listable_count: Arc::default(),
+            anon_listable_count_arrivals: Arc::default(),
         };
         db.migrate().await?;
         Ok(db)
@@ -4243,13 +4251,20 @@ impl Db {
     /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
     /// count. The lock is held across the query, so concurrent misses share one
     /// count instead of each running it; an anonymous flood therefore costs at most
-    /// one aggregate per window. The refresh runs in its own task that owns the
-    /// lock, so a caller dropped mid-count (client reset) neither releases the lock
-    /// early nor discards the result. A failed count is returned and never cached.
+    /// one aggregate per window. A caller that arrived before a refresh completed
+    /// receives that refresh's result even when the query outlasted `ttl`; a
+    /// caller arriving after completion still treats the expired value as expired.
+    /// The refresh runs in its own task that owns the lock, so a caller dropped
+    /// mid-count (client reset) neither releases the lock early nor discards the
+    /// result. A failed count is returned and never cached.
     pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let ticket = self
+            .anon_listable_count_arrivals
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
         let mut slot = self.anon_listable_count.clone().lock_owned().await;
         if let Some((at, count)) = slot.cached {
-            if at.elapsed() < ttl {
+            if at.elapsed() < ttl || ticket <= slot.served_through {
                 return Ok(count);
             }
         }
@@ -4258,10 +4273,12 @@ impl Db {
             slot.recounts += 1;
         }
         let db = self.clone();
+        let arrivals = self.anon_listable_count_arrivals.clone();
         tokio::spawn(async move {
             let started = std::time::Instant::now();
             let count = db.count_anonymously_listable_repos().await?;
             slot.cached = Some((started, count));
+            slot.served_through = arrivals.load(Ordering::SeqCst);
             Ok(count)
         })
         .await
@@ -23158,6 +23175,62 @@ mod anon_listable_count_tests {
             1,
             "concurrent cold requests must share one count query"
         );
+    }
+
+    /// A waiter that joined a slow refresh receives that refresh's result even
+    /// when the query outlasted the TTL. A later request, arriving after the
+    /// refresh completed, still treats the expired value as expired.
+    #[sqlx::test]
+    async fn anon_count_waiter_reuses_slow_refresh_even_after_ttl(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        let ttl = Duration::from_millis(100);
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cold = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
+        };
+        while db.anon_listable_count.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let waiter = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
+        };
+        while db
+            .anon_listable_count_arrivals
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 2
+        {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        blocker.commit().await.unwrap();
+        assert_eq!(cold.await.unwrap().unwrap(), 1);
+        assert_eq!(waiter.await.unwrap().unwrap(), 1);
+        assert_eq!(
+            db.anon_listable_count.lock().await.recounts,
+            1,
+            "a waiter that joined the slow refresh must not start a second count"
+        );
+
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(ttl)
+                .await
+                .unwrap(),
+            2,
+            "a request arriving after the expired refresh completes must recount"
+        );
+        assert_eq!(db.anon_listable_count.lock().await.recounts, 2);
     }
 
     /// A caller dropped mid-count (client reset) must not release the
