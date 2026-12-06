@@ -570,8 +570,8 @@ fn signature_rejection(resp: &reqwest::Response) -> Option<SignatureRejection> {
         }
         NodeDenial::AuthorityRequired => {
             "this node requires the request signature to name the node it is for, and this \
-             build does not. The request did not happen; upgrade `twigpine` and run the command \
-             again"
+             build does not sign that yet. The request did not happen; ask the node operator \
+             whether the requirement is meant to be on"
         }
         NodeDenial::AuthorityUnconfigured => {
             "the node has no configured public URL to check the request signature against, so \

@@ -143,8 +143,9 @@ pub struct Config {
     pub signature_authorities: Vec<String>,
 
     /// Refuse, on every signed route, a signature that does not cover
-    /// `@authority`. Keep false until every client signs it: a signature
-    /// without it is accepted by any node serving the same path.
+    /// `@authority`. Keep false until every client and every peer node signs
+    /// it: peer announce and notify from a node that does not are refused too,
+    /// and no node release signs it yet.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY",

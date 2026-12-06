@@ -122,7 +122,7 @@ TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
 
 List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities.
 
-`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because current clients do not bind their signatures yet; with it on and no public URL or alias, the node refuses to start.
+`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because current clients and nodes do not bind their signatures yet. Peer nodes are refused as well: with the flag on, announce and notify from a peer that does not cover `@authority` fail, so turning it on now cuts this node off from federation. With it on and no public URL or alias, the node refuses to start.
 
 ## 5. Verify
 

@@ -35,7 +35,7 @@ with **today**. Anything the node does not ship yet is explicitly marked
   is `401 invalid_signature`. A node with no configured authority answers
   `500 signature_authority_unconfigured`. A node started with
   `TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses a signature without it
-  as `400 signature_authority_required`. A node that predates `@authority`
+  as `400 signature_authority_required`, peer-to-peer requests included. A node that predates `@authority`
   rejects a signature covering it, so clients only start covering it once
   the nodes they talk to support it.
 - **`@path` value:** the node binds `@path` to the path *and* query string of
