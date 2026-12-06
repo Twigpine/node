@@ -311,8 +311,9 @@ pub struct AppState {
     /// has a task in flight it coalesces (skips the duplicate spawn) rather than parking
     /// a new waiter, and its tip pairs are recorded for that task's drain loop (#174 F5).
     /// Coalescing only delays the coalesced push's walk — it never drops the withheld-blob
-    /// recovery copy, which `2a54c15` deliberately kept fail-closed (there is no
-    /// reconciliation sweep to re-derive a dropped copy). See [`EncryptInflight`].
+    /// recovery copy, which `2a54c15` deliberately kept fail-closed (a dropped copy waits
+    /// for the reconciliation sweep's next pass, and is lost when the sweep is disabled).
+    /// See [`EncryptInflight`].
     pub encrypt_inflight: EncryptInflight,
     /// Per-repo in-process write serializer that SUPPLEMENTS the cluster-wide pg
     /// advisory lock on the receive-pack path (#174 U2/F3). On a client disconnect
@@ -667,8 +668,9 @@ impl AppState {
 /// only its own pre-spawn object-list snapshot, so the merge is what keeps coalescing
 /// lossless (#174 F5): the task loop-drains the pending slot via
 /// [`EncryptInflightGuard::finish_or_take_pending`] before releasing the key, so a
-/// coalesced push's pins and recovery copies are delayed, never dropped (there is no
-/// reconciliation sweep, so a *dropped* job would be lost forever). Check-then-record
+/// coalesced push's pins and recovery copies are delayed, never dropped (a *dropped*
+/// job waits for the reconciliation sweep's next pass, and is lost for good when the
+/// sweep is disabled). Check-then-record
 /// as two lock acquisitions would race the task's final pending check — hence one
 /// critical section for both.
 ///
@@ -859,8 +861,9 @@ impl Drop for EncryptInflightGuard {
         // Normal exit disarmed us inside finish_or_take_pending's critical section;
         // an armed drop means the task ended abnormally (panic-unwind, or a future
         // code path that returns without finishing). Release the key so the repo is
-        // not permanently locked out, and log any pending work this loses — there
-        // is no sweep, so it stays lost until a later push re-walks the repo.
+        // not permanently locked out, and log any pending work this loses. It stays
+        // lost until the reconciliation sweep's next pass or a later push re-walks the
+        // repo, and with the sweep disabled only the push re-derives it.
         if !self.armed {
             return;
         }

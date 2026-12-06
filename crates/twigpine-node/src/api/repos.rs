@@ -1750,11 +1750,11 @@ async fn commit_request_outcomes_seamed(
 
 /// Attempts allowed for the drain re-read before the lap gives up. The coalesced
 /// push's work is already out of the pending slot (`finish_or_take_pending` took it
-/// in the same critical section that kept the key), and there is no reconciliation
-/// sweep to re-derive it: a transient read error must be RETRIED here or that push's
-/// pin/encrypt pass is gone. The bound keeps a sustained outage from spinning
-/// forever; on exhaustion the work is still lost (the pre-existing residual), but
-/// the give-up is logged at ERROR so it is observable instead of silent.
+/// in the same critical section that kept the key), so a transient read error must be
+/// RETRIED here or that push's pin/encrypt pass waits for the reconciliation sweep's
+/// next pass (and is lost when the sweep is disabled). The bound keeps a sustained
+/// outage from spinning forever; on exhaustion the lap is dropped and the give-up is
+/// logged at ERROR so it is observable instead of silent.
 const DRAIN_REREAD_MAX_ATTEMPTS: usize = 3;
 
 /// Backoff before the next re-read attempt. Doubles per attempt.
@@ -1821,7 +1821,8 @@ async fn drain_refresh_state(ctx: &EncryptTaskCtx) -> DrainRefresh {
         repo = %ctx.repo_id,
         attempts = DRAIN_REREAD_MAX_ATTEMPTS,
         "coalesced drain: re-read failed on every attempt; the coalesced push's \
-         pin/encrypt pass is dropped (no reconciliation sweep re-derives it)"
+         pin/encrypt pass is dropped until the reconciliation sweep's next pass \
+         (never, if the sweep is disabled)"
     );
     #[cfg(test)]
     drain_faults::mark_reread_exhausted(&ctx.repo_id);
@@ -1850,7 +1851,8 @@ async fn resolve_drain_object_list(
 )> {
     // Both re-reads are bounded-retried: a transient blip must not discard the
     // coalesced push's work (`finish_or_take_pending` already took it out of the
-    // pending slot and no sweep re-derives it). The rules come back from the same
+    // pending slot, and only the reconciliation sweep's next pass would re-derive
+    // it). The rules come back from the same
     // refresh, read against the FRESH record.id, never the spawn-time ctx.repo_id.
     let (record, rules_opt) = match drain_refresh_state(ctx).await {
         // A mirror row's rules were never synced, so its empty snapshot means
@@ -14566,8 +14568,9 @@ mod tests {
     // unbounded outstanding set. U4 bounds it by coalescing per repo: before spawning,
     // if a task for the repo is in flight, skip the duplicate. Crucially this DEFERS a
     // duplicate walk (the newer push's objects are covered by the pending one) and does
-    // NOT shed — there is no reconciliation sweep, so a dropped job would permanently
-    // lose the withheld-blob recovery copy (`2a54c15`'s fail-closed durability stance).
+    // NOT shed: a dropped job would leave the withheld-blob recovery copy missing until
+    // the reconciliation sweep's next pass, and for good with the sweep disabled
+    // (`2a54c15`'s fail-closed durability stance).
     //
     // These drive the coalescing seam (`EncryptInflight`) that the detached spawn at
     // `repos.rs` consults directly (the try_begin gate on the in-flight set, guarded by
@@ -14575,7 +14578,7 @@ mod tests {
     // (`pin_git_object` hits the API), so the durability property is proven at this
     // layer: a coalesced repo's key is released when its task ends, so a later push for
     // that repo is processed once — NOT permanently skipped, which is exactly what a
-    // coalesce->shed mutation would break by dropping the job with no sweep to recover it.
+    // coalesce->shed mutation would break by dropping the job and leaving it to the sweep.
 
     /// Bounded outstanding set under saturation (R4). Simulate K rapid path-scoped
     /// pushes to the SAME repo while the encrypt pool is saturated (every spawned task
@@ -14656,7 +14659,8 @@ mod tests {
     /// property: once an in-flight task ENDS (its guard drops — completion, error, or
     /// panic-unwind) the repo key is released, so the NEXT push for that repo is admitted
     /// and processed again. A coalesce->shed mutation would drop the job AND never
-    /// re-admit — with no reconciliation sweep the copy is lost forever. Here re-admission
+    /// re-admit, leaving the copy to the reconciliation sweep (lost forever with the sweep
+    /// disabled). Here re-admission
     /// survives normal completion AND a panic, so no permanent skip / no leaked key.
     #[test]
     fn u4_coalesced_repo_is_reprocessed_after_task_ends_not_permanently_skipped() {
@@ -14685,8 +14689,9 @@ mod tests {
         );
 
         // A LATER push for the SAME repo is admitted again (processed, not skipped
-        // forever). This is what coalesce->shed breaks: shed drops the job and no sweep
-        // re-derives the missing copy, so the recovery copy is permanently lost.
+        // forever). This is what coalesce->shed breaks: shed drops the job, and the
+        // recovery copy stays missing until the reconciliation sweep's next pass (for good
+        // with the sweep disabled).
         let guard2 = admit(&inflight, repo);
         // An errored task (guard dropped without finishing) still releases the key.
         drop(guard2);
