@@ -11,6 +11,9 @@ use std::path::PathBuf;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use twigpine_core::sanitize::{
+    strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
+};
 
 #[derive(Args)]
 pub struct ProfileArgs {
@@ -277,16 +280,16 @@ async fn cmd_set(
     println!("✓ Profile updated");
 
     if let Some(name) = resp_body.get("display_name").and_then(|v| v.as_str()) {
-        println!("  Name:    {name}");
+        println!("  Name:    {}", one_line(name));
     }
     if let Some(bio) = resp_body.get("bio").and_then(|v| v.as_str()) {
-        println!("  Bio:     {bio}");
+        println!("  Bio:     {}", multi_line(bio));
     }
     if let Some(avatar) = resp_body.get("avatar_url").and_then(|v| v.as_str()) {
-        println!("  Avatar:  {avatar}");
+        println!("  Avatar:  {}", one_line(avatar));
     }
     if let Some(cid) = resp_body.get("profile_cid").and_then(|v| v.as_str()) {
-        println!("  IPFS:    ipfs://{cid}");
+        println!("  IPFS:    ipfs://{}", one_line(cid));
     }
 
     Ok(())
@@ -318,15 +321,18 @@ async fn cmd_get(did: String, node: String) -> Result<()> {
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
-        anyhow::bail!("failed to get profile ({status}): {msg}");
+        anyhow::bail!(
+            "failed to get profile ({status}): {}",
+            crate::http::sanitize_node_msg(msg)
+        );
     }
 
-    let did_str = body["did"].as_str().unwrap_or(&did);
-    let name = body["display_name"].as_str().unwrap_or("(not set)");
-    let bio = body["bio"].as_str().unwrap_or("(not set)");
-    let avatar = body["avatar_url"].as_str();
-    let website = body["website"].as_str();
-    let cid = body["profile_cid"].as_str();
+    let did_str = one_line(body["did"].as_str().unwrap_or(&did));
+    let name = one_line(body["display_name"].as_str().unwrap_or("(not set)"));
+    let bio = multi_line(body["bio"].as_str().unwrap_or("(not set)"));
+    let avatar = body["avatar_url"].as_str().map(one_line);
+    let website = body["website"].as_str().map(one_line);
+    let cid = body["profile_cid"].as_str().map(one_line);
 
     println!("Agent Profile");
     println!("  DID:     {did_str}");
@@ -341,28 +347,28 @@ async fn cmd_get(did: String, node: String) -> Result<()> {
 
     if let Some(socials) = body.get("socials") {
         let mut has_any = false;
-        if let Some(t) = socials["twitter"].as_str() {
+        if let Some(t) = socials["twitter"].as_str().map(one_line) {
             if !has_any {
                 println!("  Socials:");
                 has_any = true;
             }
             println!("    Twitter:   @{t}");
         }
-        if let Some(g) = socials["github"].as_str() {
+        if let Some(g) = socials["github"].as_str().map(one_line) {
             if !has_any {
                 println!("  Socials:");
                 has_any = true;
             }
             println!("    GitHub:    {g}");
         }
-        if let Some(f) = socials["farcaster"].as_str() {
+        if let Some(f) = socials["farcaster"].as_str().map(one_line) {
             if !has_any {
                 println!("  Socials:");
                 has_any = true;
             }
             println!("    Farcaster: {f}");
         }
-        if let Some(tg) = socials["telegram"].as_str() {
+        if let Some(tg) = socials["telegram"].as_str().map(one_line) {
             if !has_any {
                 println!("  Socials:");
                 // suppress unused assignment warning
@@ -376,7 +382,7 @@ async fn cmd_get(did: String, node: String) -> Result<()> {
         println!("  IPFS:    ipfs://{c}");
     }
 
-    let updated = body["updated_at"].as_str().unwrap_or("unknown");
+    let updated = one_line(body["updated_at"].as_str().unwrap_or("unknown"));
     println!("  Updated: {updated}");
 
     Ok(())
@@ -440,7 +446,10 @@ async fn cmd_export(node: String, dir: Option<PathBuf>) -> Result<()> {
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
-        anyhow::bail!("failed to export profile ({status}): {msg}");
+        anyhow::bail!(
+            "failed to export profile ({status}): {}",
+            crate::http::sanitize_node_msg(msg)
+        );
     }
 
     let export = json!({

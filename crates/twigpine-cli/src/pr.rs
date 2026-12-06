@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use twigpine_core::sanitize::{
+    strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
+};
 
 #[derive(Args)]
 pub struct PrArgs {
@@ -303,11 +306,11 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     println!("Pull requests for {repo} ({} total)\n", prs.len());
     for pr in &prs {
         let number = pr["number"].as_i64().unwrap_or(0);
-        let title = pr["title"].as_str().unwrap_or("?");
+        let title = one_line(pr["title"].as_str().unwrap_or("?"));
         let status = pr["status"].as_str().unwrap_or("?");
-        let source = pr["source_branch"].as_str().unwrap_or("?");
-        let target = pr["target_branch"].as_str().unwrap_or("?");
-        let author = pr["author_did"].as_str().unwrap_or("?");
+        let source = one_line(pr["source_branch"].as_str().unwrap_or("?"));
+        let target = one_line(pr["target_branch"].as_str().unwrap_or("?"));
+        let author = one_line(pr["author_did"].as_str().unwrap_or("?"));
         let author_short = author
             .split(':')
             .next_back()
@@ -341,12 +344,12 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
     )
     .await?;
 
-    let title = pr["title"].as_str().unwrap_or("?");
-    let status = pr["status"].as_str().unwrap_or("?");
-    let source = pr["source_branch"].as_str().unwrap_or("?");
-    let target = pr["target_branch"].as_str().unwrap_or("?");
-    let author = pr["author_did"].as_str().unwrap_or("?");
-    let body = pr["body"].as_str().unwrap_or("");
+    let title = one_line(pr["title"].as_str().unwrap_or("?"));
+    let status = one_line(pr["status"].as_str().unwrap_or("?"));
+    let source = one_line(pr["source_branch"].as_str().unwrap_or("?"));
+    let target = one_line(pr["target_branch"].as_str().unwrap_or("?"));
+    let author = one_line(pr["author_did"].as_str().unwrap_or("?"));
+    let body = multi_line(pr["body"].as_str().unwrap_or(""));
 
     println!("PR #{number}: {title}");
     println!("  Status: {status}");
@@ -379,15 +382,15 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
     if !reviews.is_empty() {
         println!("\nReviews ({}):", reviews.len());
         for r in &reviews {
-            let reviewer = r["reviewer_did"].as_str().unwrap_or("?");
+            let reviewer = one_line(r["reviewer_did"].as_str().unwrap_or("?"));
             let reviewer_short = reviewer
                 .split(':')
                 .next_back()
                 .map(|s| crate::text::truncate(s, 8))
                 .unwrap_or("?");
-            let rstatus = r["status"].as_str().unwrap_or("?");
-            let rbody = r["body"].as_str().unwrap_or("");
-            let icon = match rstatus {
+            let rstatus = one_line(r["status"].as_str().unwrap_or("?"));
+            let rbody = multi_line(r["body"].as_str().unwrap_or(""));
+            let icon = match rstatus.as_str() {
                 "approved" => "✓",
                 "changes_requested" => "✗",
                 _ => "·",
@@ -419,15 +422,16 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
     if !comments.is_empty() {
         println!("\nComments ({}):", comments.len());
         for c in &comments {
-            let author = c["author_did"].as_str().unwrap_or("?");
+            let author = one_line(c["author_did"].as_str().unwrap_or("?"));
             let author_short = author
                 .split(':')
                 .next_back()
                 .map(|s| crate::text::truncate(s, 8))
                 .unwrap_or("?");
-            let cbody = c["body"].as_str().unwrap_or("");
-            let created = c["created_at"]
-                .as_str()
+            let cbody = multi_line(c["body"].as_str().unwrap_or(""));
+            let created = c["created_at"].as_str().map(one_line);
+            let created = created
+                .as_deref()
                 .map(|s| crate::text::truncate(s, 10))
                 .unwrap_or("?");
             println!("  · {author_short} ({created})");
@@ -454,7 +458,7 @@ async fn cmd_diff(repo: String, number: u64, node: String, dir: Option<PathBuf>)
     )
     .await?;
 
-    let diff = resp["diff"].as_str().unwrap_or("");
+    let diff = multi_line(resp["diff"].as_str().unwrap_or(""));
     if diff.is_empty() {
         println!("No diff (branches may be identical or branches not found)");
     } else {
@@ -478,9 +482,9 @@ async fn cmd_merge(repo: String, number: u64, node: String, dir: Option<PathBuf>
         .context("failed to connect to node")?;
     let result: Value = json_or_denial("merge", resp).await?;
 
-    let sha = result["merge_sha"].as_str().unwrap_or("?");
+    let sha = one_line(result["merge_sha"].as_str().unwrap_or("?"));
     println!("✓ Merged PR #{number}");
-    println!("  Merge commit: {}", crate::text::truncate(sha, 12));
+    println!("  Merge commit: {}", crate::text::truncate(&sha, 12));
     Ok(())
 }
 
@@ -569,15 +573,16 @@ async fn cmd_comments(repo: String, number: u64, node: String, dir: Option<PathB
 
     println!("Comments on PR #{number} ({} total)\n", comments.len());
     for c in &comments {
-        let author = c["author_did"].as_str().unwrap_or("?");
+        let author = one_line(c["author_did"].as_str().unwrap_or("?"));
         let author_short = author
             .split(':')
             .next_back()
             .map(|s| crate::text::truncate(s, 8))
             .unwrap_or("?");
-        let cbody = c["body"].as_str().unwrap_or("");
-        let created = c["created_at"]
-            .as_str()
+        let cbody = multi_line(c["body"].as_str().unwrap_or(""));
+        let created = c["created_at"].as_str().map(one_line);
+        let created = created
+            .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
         println!("  · {author_short} ({created})");
