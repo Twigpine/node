@@ -498,14 +498,13 @@ PS
   else bad "a failed irm | iex install leaves the caller's session as it was"; fi
 
   # The documented way to pin a version passes -Version to a script block.
-  # shellcheck disable=SC2016 # pwsh expands $env:INSTALLER, not sh
   reset_server
   rm -rf "${W:?}/home" && mkdir -p "$W/home"
   if PROCESSOR_ARCHITECTURE=AMD64 INSTALLER="$ROOT/install.ps1" \
     TWIGPINE_INSTALL_DIR="$W/home/bin" TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
     TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
     pwsh -NoProfile -NonInteractive -Command \
-    '& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:INSTALLER))) -Version v9.8.0' \
+    "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath \$env:INSTALLER))) -Version v9.8.0" \
     > "$W/out" 2>&1 && ps1_installed 9.8.0; then
     ok "installs a pinned version through a script block"
   else bad "installs a pinned version through a script block"; fi
