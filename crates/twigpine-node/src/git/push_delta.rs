@@ -298,6 +298,17 @@ pub struct PinCandidateSet {
     pub full_scan: bool,
 }
 
+/// A scan's own git bound, clamped to the caller's pin deadline when it has one,
+/// or `None` once that deadline has passed (the scan then starts no git and
+/// fails closed). Computed after the scan permit is granted, so time spent
+/// waiting on the scan pool comes out of the cap rather than adding to it.
+pub(crate) fn scan_bound(cap: Option<Instant>, own: Duration) -> Option<Duration> {
+    match cap {
+        None => Some(own),
+        Some(cap) => crate::git::repo_store::hold_bounded(cap, own),
+    }
+}
+
 /// Resolve the pin candidate OID set for a push, off the async worker.
 ///
 /// Runs [`resolve_push_delta`] in `spawn_blocking` (git subprocess) and applies
@@ -336,6 +347,33 @@ pub async fn resolve_candidates_for_push(
     timeout: Duration,
     force_full_scan: bool,
 ) -> PinCandidateSet {
+    resolve_candidates_for_push_capped(
+        scan_sem,
+        repo_path,
+        new_tips,
+        old_tips,
+        git_bin,
+        timeout,
+        force_full_scan,
+        None,
+    )
+    .await
+}
+
+/// [`resolve_candidates_for_push`] whose git stops at `cap` as well as at
+/// `timeout`, for a caller holding a pin permit. A cap that has already passed
+/// resolves no candidates without starting any git.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_candidates_for_push_capped(
+    scan_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    repo_path: PathBuf,
+    new_tips: Vec<String>,
+    old_tips: Vec<String>,
+    git_bin: String,
+    timeout: Duration,
+    force_full_scan: bool,
+    cap: Option<Instant>,
+) -> PinCandidateSet {
     let force = force_full_scan || self::force_full_scan();
     // No-git fast path: a deletion-only push resolves to an empty delta without
     // spawning any git child, so it must not park on the scan pool. A forced
@@ -353,6 +391,13 @@ pub async fn resolve_candidates_for_push(
     // `acquire_scan_permit`.
     let permit =
         crate::state::acquire_scan_permit(scan_sem, &repo_path, "pin-candidate scan").await;
+    let Some(timeout) = scan_bound(cap, timeout) else {
+        tracing::warn!(repo = %repo_path.display(), "pin deadline passed before the pin-candidate scan started; pinning nothing this push");
+        return PinCandidateSet {
+            candidates: Vec::new(),
+            full_scan: false,
+        };
+    };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         // ONE shared deadline for the whole scan, per jatmn ("the same deadline").
