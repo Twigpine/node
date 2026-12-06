@@ -28,6 +28,11 @@ use std::path::{Path, PathBuf};
 /// panicked are rejected.
 pub const GIT_SERVICE_TIMEOUT_SECS_MAX: u64 = 100 * 365 * 24 * 60 * 60;
 
+/// Most distinct `@authority` values a node accepts (public URL plus aliases).
+/// The verifier tries each one, so this bounds the signature checks a single
+/// request can cost.
+pub const MAX_SIGNATURE_AUTHORITIES: usize = 8;
+
 /// Optional admin subcommands. When none is given, the binary runs the node
 /// daemon as before — the default (no-subcommand) startup path is unchanged.
 #[derive(Subcommand, Debug, Clone)]
@@ -129,6 +134,23 @@ pub struct Config {
         default_value_t = false
     )]
     pub require_signature_nonce: bool,
+
+    /// Extra hostnames this node answers to, as comma-separated `https://`
+    /// URLs, accepted alongside `TWIGPINE_PUBLIC_URL` when a signature covers
+    /// `@authority`. List only names that reach this node: a name another node
+    /// serves lets that node's operator replay its clients' signatures here.
+    #[arg(long, env = "TWIGPINE_SIGNATURE_AUTHORITIES", value_delimiter = ',')]
+    pub signature_authorities: Vec<String>,
+
+    /// Refuse, on every signed route, a signature that does not cover
+    /// `@authority`. Keep false until every client signs it: a signature
+    /// without it is accepted by any node serving the same path.
+    #[arg(
+        long,
+        env = "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY",
+        default_value_t = false
+    )]
+    pub require_signature_authority: bool,
 
     /// Require the authenticated pusher to be the repo owner on `git-receive-pack`.
     /// Authentication (a valid did:key signature) is not authorization on its own:
@@ -1224,8 +1246,51 @@ impl Config {
     /// advertised on public `GET /`, and any consumer reading
     /// `config.web_url` later must see the same string that was actually
     /// validated.
+    /// The `@authority` values a signature may be bound to on this node: the
+    /// authority of `public_url` plus each alias, normalized and deduplicated.
+    /// A `public_url` that does not parse contributes nothing (the node still
+    /// starts; see `validate`), while a bad alias is refused at start.
+    pub fn accepted_signature_authorities(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let urls = self.public_url.iter().chain(self.signature_aliases());
+        for authority in urls.filter_map(|u| twigpine_core::http_sig::authority_from_url(u).ok()) {
+            if !out.contains(&authority) {
+                out.push(authority);
+            }
+        }
+        out
+    }
+
+    /// The configured aliases, skipping blank entries so an empty
+    /// `TWIGPINE_SIGNATURE_AUTHORITIES` means none.
+    fn signature_aliases(&self) -> impl Iterator<Item = &String> {
+        self.signature_authorities
+            .iter()
+            .filter(|a| !a.trim().is_empty())
+    }
+
     pub fn validate(&mut self) -> Result<(), String> {
         self.settle_default_key_paths()?;
+        for alias in self.signature_aliases() {
+            twigpine_core::http_sig::authority_from_url(alias)
+                .map_err(|e| format!("TWIGPINE_SIGNATURE_AUTHORITIES: {e}"))?;
+        }
+        let accepted = self.accepted_signature_authorities();
+        if accepted.len() > MAX_SIGNATURE_AUTHORITIES {
+            return Err(format!(
+                "TWIGPINE_PUBLIC_URL and TWIGPINE_SIGNATURE_AUTHORITIES name {} distinct \
+                 authorities; at most {MAX_SIGNATURE_AUTHORITIES} are allowed, because a node \
+                 checks a signature against each one",
+                accepted.len()
+            ));
+        }
+        if self.require_signature_authority && accepted.is_empty() {
+            return Err(
+                "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY is on but the node has no authority to \
+                 check signatures against: set TWIGPINE_PUBLIC_URL to the URL clients use"
+                    .to_string(),
+            );
+        }
         // Byte caps land in an i64 quota ledger (`as i64` at claim/session
         // admission); above i64::MAX the cast wraps negative and every admit
         // fails.
@@ -1749,6 +1814,91 @@ mod tests {
             let mut over = Config::parse_from(["twigpine-node", flag, "9223372036854775808"]);
             assert!(over.validate().is_err(), "{flag} above i64::MAX");
         }
+    }
+
+    #[test]
+    fn require_signature_authority_ships_off() {
+        assert!(
+            !Config::parse_from(["twigpine-node"]).require_signature_authority,
+            "the staged flag must default to false"
+        );
+        assert!(
+            Config::parse_from(["twigpine-node", "--require-signature-authority"])
+                .require_signature_authority
+        );
+    }
+
+    fn authority_config(public_url: Option<&str>, aliases: &[&str], require: bool) -> Config {
+        let mut c = Config::parse_from(["twigpine-node"]);
+        c.public_url = public_url.map(str::to_string);
+        c.signature_authorities = aliases.iter().map(|s| s.to_string()).collect();
+        c.require_signature_authority = require;
+        c
+    }
+
+    #[test]
+    fn accepted_signature_authorities_normalize_and_dedupe() {
+        let c = authority_config(
+            Some("https://Node.Example:443"),
+            &["https://node.fly.dev", "https://NODE.example"],
+            false,
+        );
+        assert_eq!(
+            c.accepted_signature_authorities(),
+            ["node.example", "node.fly.dev"]
+        );
+    }
+
+    #[test]
+    fn an_unparseable_public_url_contributes_nothing_and_does_not_block_start() {
+        let mut c = authority_config(Some("not a url"), &[], false);
+        assert!(c.accepted_signature_authorities().is_empty());
+        assert!(
+            c.validate().is_ok(),
+            "a public_url accepted before this change must not stop the node starting"
+        );
+    }
+
+    #[test]
+    fn requiring_authority_with_no_accepted_authority_refuses_start() {
+        let mut none = authority_config(None, &[], true);
+        assert!(none.validate().is_err());
+        let mut garbage = authority_config(Some("not a url"), &[], true);
+        assert!(garbage.validate().is_err());
+        let mut alias_only = authority_config(None, &["https://node.example"], true);
+        assert!(alias_only.validate().is_ok());
+        let mut url_only = authority_config(Some("https://node.example"), &[], true);
+        assert!(url_only.validate().is_ok());
+    }
+
+    #[test]
+    fn the_accepted_authority_set_is_capped_at_eight() {
+        let eight: Vec<String> = (0..8).map(|i| format!("https://a{i}.example")).collect();
+        let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+        let mut over = authority_config(Some("https://node.example"), &eight, false);
+        assert!(over.validate().is_err(), "public_url plus 8 aliases is 9");
+        let mut at_cap = authority_config(Some("https://a0.example"), &eight, false);
+        assert!(
+            at_cap.validate().is_ok(),
+            "duplicates of public_url do not count twice"
+        );
+    }
+
+    #[test]
+    fn an_alias_that_is_not_an_http_url_refuses_start() {
+        for alias in ["not a url", "node.example", "https://u@node.example"] {
+            let mut c = authority_config(Some("https://node.example"), &[alias], false);
+            assert!(c.validate().is_err(), "{alias:?}");
+        }
+    }
+
+    /// `TWIGPINE_SIGNATURE_AUTHORITIES=` (set but empty) means no aliases, not
+    /// a malformed one that stops the node starting.
+    #[test]
+    fn an_empty_alias_entry_is_ignored() {
+        let mut c = authority_config(Some("https://node.example"), &["", " "], false);
+        assert!(c.validate().is_ok());
+        assert_eq!(c.accepted_signature_authorities(), ["node.example"]);
     }
 
     #[test]
