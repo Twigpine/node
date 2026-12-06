@@ -308,6 +308,17 @@ pub async fn run() -> Result<()> {
     });
     info!(addr = %config.bind_addr(), "database ready; starting full HTTP server");
 
+    // A signature bound to a node (`@authority`) is checked against this set.
+    // Empty means bound signatures are refused here, so say why at startup.
+    if let Some(public_url) = config.public_url.as_deref() {
+        if let Err(e) = twigpine_core::http_sig::authority_from_url(public_url) {
+            warn!(public_url, err = %e, "TWIGPINE_PUBLIC_URL does not name an http(s) authority; it is not used to check signatures bound to this node");
+        }
+    }
+    if config.accepted_signature_authorities().is_empty() {
+        warn!("no signature authority configured: requests signed for a specific node will be refused until TWIGPINE_PUBLIC_URL is set to the URL clients use");
+    }
+
     // Prune peer rows that point back at this node (stale self-loop entries)
     if let Some(public_url) = config.public_url.as_deref() {
         match db.prune_self_peers(public_url).await {
