@@ -110,6 +110,20 @@ Outbound requests to URLs other people choose (peer announce and ping, bootstrap
 
 The sync worker writes the same hardening into each peer mirror's own git config, so a later lazy fetch of a promisor mirror (for example a read of an object the peer withheld) stays pinned to the last checked addresses with proxy, redirect, credential and bundle channels off. If the peer legitimately moves to new addresses, that lazy fetch fails until the next sync refresh writes a fresh pin.
 
+### Public URL and signature binding
+
+A client can bind its request signature to the node it is calling by covering `@authority`, the host (and non-default port) of the URL it dialed. The node checks that value against its own configuration, never against the request's `Host` header, so a signature made for another node is refused here. Set `TWIGPINE_PUBLIC_URL` to the URL clients actually use. A node with no usable public URL refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning.
+
+If clients reach the node under more than one name (a custom domain and a `fly.dev` name, say), list the others:
+
+```bash
+TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
+```
+
+List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities.
+
+`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because current clients do not bind their signatures yet; with it on and no public URL or alias, the node refuses to start.
+
 ## 5. Verify
 
 ```bash

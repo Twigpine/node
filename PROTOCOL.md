@@ -25,6 +25,19 @@ with **today**. Anything the node does not ship yet is explicitly marked
   `sig1=("@method" "@path" "content-digest");keyid="did:key:…";alg="ed25519";created=<unix>`
   All three components are mandatory: a `Signature-Input` missing one is
   rejected as `incomplete_signature`.
+- **`@authority` (optional):** a signer may also cover `@authority`, the
+  host of the node URL it is calling, lowercased, with the port only when it
+  is not the scheme's default (`https://Node.Example:443` gives
+  `node.example`; `https://node.example:8443` gives `node.example:8443`).
+  The node supplies the value from its own `TWIGPINE_PUBLIC_URL` and
+  `TWIGPINE_SIGNATURE_AUTHORITIES`, never from the request's `Host` header,
+  so a signature covering it verifies only on the node it names; elsewhere it
+  is `401 invalid_signature`. A node with no configured authority answers
+  `500 signature_authority_unconfigured`. A node started with
+  `TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses a signature without it
+  as `400 signature_authority_required`. A node that predates `@authority`
+  rejects a signature covering it, so clients only start covering it once
+  the nodes they talk to support it.
 - **`@path` value:** the node binds `@path` to the path *and* query string of
   the request, not to the path-only value RFC 9421 defines for `@path`. A
   second implementation must sign the request exactly as it goes on the
