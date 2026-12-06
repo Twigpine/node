@@ -568,6 +568,16 @@ fn signature_rejection(resp: &reqwest::Response) -> Option<SignatureRejection> {
             "a rate limit on the node refused this request. The write did not happen; \
              re-signing will not help, so wait and try again"
         }
+        NodeDenial::AuthorityRequired => {
+            "this node requires the request signature to name the node it is for, and this \
+             build does not. The request did not happen; upgrade `twigpine` and run the command \
+             again"
+        }
+        NodeDenial::AuthorityUnconfigured => {
+            "the node has no configured public URL to check the request signature against, so \
+             it refused the request. The request did not happen; this is a fault on the node, \
+             so report it to the operator"
+        }
     };
     Some(SignatureRejection { denial, hint })
 }
