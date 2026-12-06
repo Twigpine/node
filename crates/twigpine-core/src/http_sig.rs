@@ -52,8 +52,8 @@ pub fn authority_from_url(url: &str) -> Result<String> {
         .split_once("://")
         .ok_or_else(|| bad("expected http:// or https://"))?;
     let default_port = match scheme.to_ascii_lowercase().as_str() {
-        "https" => "443",
-        "http" => "80",
+        "https" => 443u16,
+        "http" => 80,
         _ => return Err(bad("expected http:// or https://")),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -74,6 +74,9 @@ pub fn authority_from_url(url: &str) -> Result<String> {
         (format!("[{addr}]"), port)
     } else {
         match authority.rsplit_once(':') {
+            Some((h, _)) if h.contains(':') => {
+                return Err(bad("an IPv6 literal must be in brackets"))
+            }
             Some((h, p)) => (h.to_string(), Some(p)),
             None => (authority.to_string(), None),
         }
@@ -88,11 +91,16 @@ pub fn authority_from_url(url: &str) -> Result<String> {
     match port {
         None => Ok(host),
         Some(p) => {
-            p.parse::<u16>().map_err(|_| bad("invalid port"))?;
-            if p == default_port {
+            // Digits only: `u16::from_str` also takes a leading `+`, which no
+            // URL parser accepts as a port.
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("invalid port"));
+            }
+            let port: u16 = p.parse().map_err(|_| bad("invalid port"))?;
+            if port == default_port {
                 Ok(host)
             } else {
-                Ok(format!("{host}:{p}"))
+                Ok(format!("{host}:{port}"))
             }
         }
     }
@@ -319,8 +327,8 @@ fn covered_components_list(components: &[&str]) -> String {
         .join(" ")
 }
 
-/// The request-derived value for every component this signer knows how to
-/// cover. Kept alongside [`covered_components_list`] so the guard test can
+/// The request-derived value for every component in [`COVERED_COMPONENTS`];
+/// `sign_with` adds `@authority` itself when the caller names a target. Kept alongside [`covered_components_list`] so the guard test can
 /// check the two agree without signing anything.
 fn request_values_for(
     method: &str,
@@ -1089,6 +1097,9 @@ mod tests {
             ("http://[::1]:7545", "[::1]:7545"),
             ("https://[::1]", "[::1]"),
             ("https://node.example#frag", "node.example"),
+            ("https://h:0443", "h"),
+            ("http://h:080", "h"),
+            ("https://h:08443", "h:8443"),
         ] {
             assert_eq!(authority_from_url(url).unwrap(), want, "{url}");
         }
@@ -1110,6 +1121,9 @@ mod tests {
             "https://h:99999",
             "https://[::1",
             "https://bad host",
+            "https://h:+443",
+            "https://::1",
+            "https://a:b:1",
         ] {
             assert!(authority_from_url(url).is_err(), "{url:?} must be rejected");
         }
