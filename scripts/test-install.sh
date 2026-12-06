@@ -498,6 +498,7 @@ PS
   else bad "a failed irm | iex install leaves the caller's session as it was"; fi
 
   # The documented way to pin a version passes -Version to a script block.
+  # shellcheck disable=SC2016 # pwsh expands $env:INSTALLER, not sh
   reset_server
   rm -rf "${W:?}/home" && mkdir -p "$W/home"
   if PROCESSOR_ARCHITECTURE=AMD64 INSTALLER="$ROOT/install.ps1" \
@@ -508,6 +509,103 @@ PS
     > "$W/out" 2>&1 && ps1_installed 9.8.0; then
     ok "installs a pinned version through a script block"
   else bad "installs a pinned version through a script block"; fi
+
+  # A running program cannot be replaced (Windows: sharing violation, Linux:
+  # text file busy). The upgrade must stop before it changes any file, so an
+  # install is never left half old and half new, and must name what to close.
+  # run <name>: start a real program from the installed <name>.
+  run() {
+    cp /bin/sleep "$W/home/bin/$1" && chmod 755 "$W/home/bin/$1"
+    "$W/home/bin/$1" 120 &
+    HELD="$HELD $!"
+    sleep 0.3
+  }
+  release_held() {
+    # shellcheck disable=SC2086 # HELD is a list of PIDs
+    [ -z "$HELD" ] || { kill $HELD 2>/dev/null; wait $HELD 2>/dev/null || true; }
+    HELD=""
+  }
+  untouched_but() { # untouched_but <ver> <name...>: every other name still holds <ver>
+    ver=$1; shift
+    for n in twigpine twig gl git-remote-twigpine git-remote-gitlawb twigpine-node gitlawb-node; do
+      case " $* " in *" $n "*) continue ;; esac
+      case $n in
+        twigpine | twig | gl) want="twigpine $ver genuine" ;;
+        git-remote-*) want="git-remote-twigpine $ver genuine" ;;
+        *) want="twigpine-node $ver genuine" ;;
+      esac
+      has "$n" "$want" || return 1
+    done
+  }
+  HELD=""
+  # run_ps1_raw [version]: run_ps1, but print a failure as the bare message,
+  # so a check never depends on where pwsh wraps its error view.
+  run_ps1_raw() {
+    PROCESSOR_ARCHITECTURE=AMD64 INSTALLER="$ROOT/install.ps1" \
+      TWIGPINE_INSTALL_DIR="$W/home/bin" \
+      TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+      TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+      pwsh -NoProfile -NonInteractive -Command \
+      "try { & \$env:INSTALLER ${1:+-Version $1} } catch { 'error: ' + \$_.Exception.Message; exit 1 }" \
+      > "$W/out" 2>&1
+  }
+
+  reset_server
+  if run_ps1 -Version v9.8.0; then
+    run gl.exe
+    pid=${HELD# }
+    KEEP_HOME=yes
+    if ! run_ps1_raw && grep -qx "  gl.exe, in use by gl.exe (PID $pid)" "$W/out" \
+      && grep -q "Nothing was installed.$" "$W/out" && untouched_but 9.8.0 gl; then
+      ok "refuses to upgrade while an installed program is running"
+    else bad "refuses to upgrade while an installed program is running"; fi
+    release_held
+    if run_ps1 && ps1_installed 9.9.0; then
+      ok "upgrades once the running program has exited"
+    else bad "upgrades once the running program has exited"; fi
+    KEEP_HOME=""
+  else bad "refuses to upgrade while an installed program is running"; fi
+  release_held
+
+  reset_server
+  if run_ps1 -Version v9.8.0; then
+    run gl.exe
+    run git-remote-gitlawb.exe
+    KEEP_HOME=yes
+    if ! run_ps1_raw && grep -q "^  gl.exe, in use by" "$W/out" && grep -q "^  git-remote-gitlawb.exe, in use by" "$W/out" \
+      && untouched_but 9.8.0 gl git-remote-gitlawb; then
+      ok "names every running program in one error"
+    else bad "names every running program in one error"; fi
+    KEEP_HOME=""
+  else bad "names every running program in one error"; fi
+  release_held
+
+  # A daemon the new archive no longer ships is removed, and a running one
+  # cannot be: refuse before the copies, too.
+  reset_server
+  make_release 9.6.1 genuine no-daemon
+  sh "$UPDATE" "$W/srv/web/install-checksums.txt" v9.6.1 "$W/srv/gh/v9.6.1"/*.sha256 > /dev/null
+  if run_ps1 -Version v9.8.0; then
+    run twigpine-node.exe
+    KEEP_HOME=yes
+    if ! run_ps1_raw v9.6.1 && grep -q "^  twigpine-node.exe, in use by" "$W/out" \
+      && untouched_but 9.8.0 twigpine-node; then
+      ok "refuses to remove a running daemon the new archive no longer ships"
+    else bad "refuses to remove a running daemon the new archive no longer ships"; fi
+    KEEP_HOME=""
+  else bad "refuses to remove a running daemon the new archive no longer ships"; fi
+  release_held
+
+  # Read-only is not in use: Copy-Item -Force replaces it, as before.
+  reset_server
+  if run_ps1 -Version v9.8.0; then
+    chmod 444 "$W/home/bin/twigpine.exe"
+    KEEP_HOME=yes
+    if run_ps1 && ps1_installed 9.9.0; then
+      ok "upgrades over a read-only program that is not running"
+    else bad "upgrades over a read-only program that is not running"; fi
+    KEEP_HOME=""
+  else bad "upgrades over a read-only program that is not running"; fi
 fi
 
 echo "update-install-checksums.sh"

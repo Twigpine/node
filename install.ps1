@@ -166,6 +166,29 @@ try {
     }
   }
 
+  # A running program cannot be replaced or removed: Windows reports a sharing
+  # violation, as it does while an MCP client keeps `twigpine mcp serve` open
+  # or git runs the remote helper. Find every one before anything changes, so
+  # an upgrade never stops halfway with programs from two builds.
+  $busy = @()
+  foreach ($name in @($plan | ForEach-Object { $_.Name }) + $stale) {
+    $dst = [System.IO.Path]::GetFullPath((Join-Path $InstallDir $name))
+    if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { continue }
+    try {
+      [System.IO.File]::Open($dst, "Open", "Write", "None").Dispose()
+    } catch [System.IO.IOException] {
+      # Only "in use" counts. A read-only file is left to Copy-Item -Force.
+      $holders = foreach ($p in Get-Process) {
+        try { if ($p.Path -eq $dst) { "$($p.ProcessName) (PID $($p.Id))" } } catch { }
+      }
+      $by = if ($holders) { $holders -join ", " } else { "another program" }
+      $busy += "  $name, in use by $by"
+    } catch { }
+  }
+  if ($busy) {
+    throw ("These programs are running and cannot be replaced:`n" + ($busy -join "`n") + "`nClose them and run the installer again. Nothing was installed.")
+  }
+
   $installed = @()
   foreach ($item in $plan) {
     Copy-Item -Path $item.Src -Destination (Join-Path $InstallDir $item.Name) -Force
