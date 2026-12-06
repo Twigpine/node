@@ -456,6 +456,58 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
   if run_ps1 && ps1_installed 9.9.0; then
     ok "reads CRLF, upper-case and binary-marker entries"
   else bad "reads CRLF, upper-case and binary-marker entries"; fi
+
+  # irm | iex runs the script in the caller's own session. Whatever it sets
+  # must not outlive it: a leftover $ErrorActionPreference = "Stop" turns the
+  # next harmless error in that terminal into a failed command.
+  cat > "$W/iex.ps1" <<'PS'
+$vars = @(Get-Variable | ForEach-Object Name) + @('vars', 'funcs', 'eap', 'outcome', 'leaks', '_', 'PSItem')
+$funcs = @(Get-ChildItem function: | ForEach-Object Name)
+$eap = $ErrorActionPreference
+try {
+  Invoke-Expression (Get-Content -Raw -LiteralPath $env:INSTALLER)
+  $outcome = 'installed'
+} catch { $outcome = "failed: $_" }
+$leaks = @()
+if ($ErrorActionPreference -ne $eap) { $leaks += "ErrorActionPreference=$ErrorActionPreference" }
+$leaks += @(Get-Variable | Where-Object { $vars -notcontains $_.Name } | ForEach-Object { 'variable ' + $_.Name })
+# Expand-Archive autoloads its module into the session; that is PowerShell, not the script.
+$leaks += @(Get-ChildItem function: | Where-Object { -not $_.ModuleName -and $funcs -notcontains $_.Name } | ForEach-Object { 'function ' + $_.Name })
+"outcome: $outcome"
+if ($leaks) { 'LEAKED: ' + ($leaks -join ', '); exit 1 }
+'session clean'
+PS
+  run_ps1_iex() {
+    rm -rf "${W:?}/home" && mkdir -p "$W/home"
+    PROCESSOR_ARCHITECTURE=AMD64 INSTALLER="$ROOT/install.ps1" \
+      TWIGPINE_INSTALL_DIR="$W/home/bin" \
+      TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+      TWIGPINE_CHECKSUMS_URL="${LIST_URL:-$BASE/web/install-checksums.txt}" \
+      pwsh -NoProfile -NonInteractive -File "$W/iex.ps1" > "$W/out" 2>&1
+  }
+
+  reset_server
+  if run_ps1_iex && grep -qx "outcome: installed" "$W/out" && ps1_installed 9.9.0; then
+    ok "irm | iex leaves the caller's session as it was"
+  else bad "irm | iex leaves the caller's session as it was"; fi
+
+  reset_server
+  LIST_URL="$BASE/web/missing.txt"
+  if run_ps1_iex && grep -q "^outcome: failed" "$W/out" && ps1_nothing; then
+    ok "a failed irm | iex install leaves the caller's session as it was"
+  else bad "a failed irm | iex install leaves the caller's session as it was"; fi
+
+  # The documented way to pin a version passes -Version to a script block.
+  reset_server
+  rm -rf "${W:?}/home" && mkdir -p "$W/home"
+  if PROCESSOR_ARCHITECTURE=AMD64 INSTALLER="$ROOT/install.ps1" \
+    TWIGPINE_INSTALL_DIR="$W/home/bin" TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+    TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+    pwsh -NoProfile -NonInteractive -Command \
+    '& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:INSTALLER))) -Version v9.8.0' \
+    > "$W/out" 2>&1 && ps1_installed 9.8.0; then
+    ok "installs a pinned version through a script block"
+  else bad "installs a pinned version through a script block"; fi
 fi
 
 echo "update-install-checksums.sh"

@@ -17,6 +17,9 @@ param(
   [string]$Version = "latest"
 )
 
+# irm | iex runs this in the caller's own session. The child scope keeps every
+# setting, variable and function below from outliving the install.
+& {
 $ErrorActionPreference = "Stop"
 
 # Windows PowerShell 5.1 may default to TLS 1.0; GitHub requires TLS 1.2+.
@@ -196,3 +199,4 @@ Write-Host "  twigpine doctor"
 Write-Host "  twigpine quickstart"
 Write-Host ""
 Write-Host "Docs: https://explorer.twigpine.com/docs"
+}
