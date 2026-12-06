@@ -2092,8 +2092,10 @@ async fn pin_new_objects_gated(
     // many pin loops run concurrently, and an empty list does no pinning, so parking
     // here would spend a global pin slot on no work. The pool DEFERS rather
     // than sheds, so those calls stall pins for every other repo. Empty is the normal
-    // shape for a push whose walk failed or that may replicate nothing.
-    if object_list.is_empty() {
+    // shape for a push whose walk failed or that may replicate nothing. An empty
+    // `ipfs_api` is the same case: the loop would return without pinning anything,
+    // and it is the stock configuration, so every push on such a node would park.
+    if object_list.is_empty() || ipfs_api.is_empty() {
         return crate::ipfs_pin::PinBatchOutcome {
             confirmed: Vec::new(),
             last_attempted: None,
@@ -13509,15 +13511,17 @@ mod tests {
         // Hold the only pin permit.
         let held = pin_sem.clone().acquire_owned().await.unwrap();
 
-        // Empty ipfs_api makes the pin itself a no-op, but the loop must still DEFER on
-        // the exhausted pin pool rather than run. The object list is non-empty because
-        // an empty one takes no permit at all by design (#174 F2b).
+        // An unreachable endpoint (nothing listens on port 1) keeps the pin itself inert,
+        // but the loop must still DEFER on the exhausted pin pool rather than run. Neither
+        // the object list nor the endpoint may be empty, because each of those takes no
+        // permit at all by design (#174 F2b, #287).
+        let ipfs_api = "http://127.0.0.1:1";
         let objects = vec!["0123456789abcdef0123456789abcdef01234567".to_string()];
         let blocked = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             pin_new_objects_gated(
                 &pin_sem,
-                "",
+                ipfs_api,
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -13539,7 +13543,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             pin_new_objects_gated(
                 &pin_sem,
-                "",
+                ipfs_api,
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -13551,7 +13555,7 @@ mod tests {
         )
         .await
         .expect("the pin loop completes once admission frees");
-        assert!(out.confirmed.is_empty(), "an empty ipfs_api pins nothing");
+        assert!(out.confirmed.is_empty(), "an unreachable endpoint pins nothing");
     }
 
     /// #173 F3, at the layer that actually owns the permit. `pin_new_objects_gated`
@@ -13664,7 +13668,8 @@ mod tests {
             std::time::Duration::from_millis(500),
             pin_new_objects_gated(
                 &pin_sem,
-                "",
+                // Non-empty, so only the empty list can be what takes no permit.
+                "http://127.0.0.1:1",
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -18754,6 +18759,11 @@ exit 0
         );
         let (mut state, rec) = f2a_state(pool, &git_bin, "z6f2bfail", "w1", true).await;
         let (_server, _cid) = f2a_pinata(&mut state).await;
+        // A configured (unreachable) IPFS endpoint, so the recovery task's empty-list
+        // guard, not an unconfigured endpoint, is what keeps it off the pin pool.
+        let mut cfg = (*state.config).clone();
+        cfg.ipfs_api = "http://127.0.0.1:1".to_string();
+        state.config = std::sync::Arc::new(cfg);
         // One pin permit, held: anything that reaches a pin-admission acquire parks
         // instead of running, which is what makes "took no permit" observable.
         state.pin_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -21113,6 +21123,38 @@ exit 0
             "the shed must terminalize its request as a pre-git refusal"
         );
         mock.shutdown();
+    }
+
+    /// #287: with no IPFS endpoint configured the pin loop does no work, so
+    /// `pin_new_objects_gated` must answer without parking on the pin pool. The pool
+    /// defers rather than sheds, so a stock node's parked no-op calls would stall
+    /// pins for every other repo.
+    #[sqlx::test]
+    async fn p287_gated_pin_takes_no_permit_when_ipfs_is_unconfigured(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = pin_sem.clone().acquire_owned().await.unwrap();
+        let objects = vec!["0123456789abcdef0123456789abcdef01234567".to_string()];
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pin_new_objects_gated(
+                &pin_sem,
+                "",
+                tmp.path(),
+                "git",
+                std::time::Duration::from_secs(30),
+                objects,
+                &state.db,
+                "repo-p287-noipfs",
+                crate::ipfs_pin::PIN_BATCH_BUDGET,
+            ),
+        )
+        .await;
+        assert!(
+            out.is_ok(),
+            "an unconfigured IPFS pin must not wait on an exhausted pin pool"
+        );
     }
 }
 
