@@ -30,6 +30,13 @@ fn bad(marker: &str) -> String {
     format!("{marker}{HOSTILE}")
 }
 
+/// For a field the CLI cuts to a few characters (a timestamp): the controls
+/// come first, so a missing sanitizer leaves them inside the cut, and they
+/// strip to nothing, so the marker still fits once they are gone.
+fn bad_lead(marker: &str) -> String {
+    format!("\u{1b}\u{9b}\u{202e}{marker}{HOSTILE}")
+}
+
 fn bad_multiline(marker: &str) -> String {
     format!("{marker}{HOSTILE}\nsecond line\twith tab")
 }
@@ -168,7 +175,7 @@ async fn issue_list_sanitizes_every_field() {
             "id": bad("LSTID1"),
             "title": format!("{}{FORGED_STATUS}", bad("LISTTITLE")),
             "status": "open",
-            "created_at": bad("2026-01-02"),
+            "created_at": bad_lead("2026-01-02"),
         }]}),
     )
     .await;
@@ -256,7 +263,7 @@ async fn issue_comments_sanitizes_every_field() {
         json!({ "comments": [{
             "author_did": format!("did:key:{}", bad("ICAUTH")),
             "body": bad_multiline("ICBODY"),
-            "created_at": bad("2026-03-04"),
+            "created_at": bad_lead("2026-03-04"),
         }]}),
     )
     .await;
@@ -357,7 +364,7 @@ async fn pr_view_sanitizes_header_reviews_and_comments() {
         json!({ "comments": [{
             "author_did": format!("did:key:{}", bad("PVCAUTH")),
             "body": bad_multiline("PVCBODY"),
-            "created_at": bad("2026-05-06"),
+            "created_at": bad_lead("2026-05-06"),
         }]}),
     )
     .await;
@@ -425,7 +432,7 @@ async fn pr_comments_sanitizes_every_field() {
         json!({ "comments": [{
             "author_did": format!("did:key:{}", bad("PCAUTH")),
             "body": bad_multiline("PCBODY"),
-            "created_at": bad("2026-07-08"),
+            "created_at": bad_lead("2026-07-08"),
         }]}),
     )
     .await;
