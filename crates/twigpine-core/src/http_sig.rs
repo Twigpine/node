@@ -410,8 +410,7 @@ fn sign_with(
 
     // Guarded by `sign_request_supplies_every_covered_component`: that test
     // fails cleanly if COVERED_COMPONENTS gains an entry `request_values_for`
-    // cannot supply, which is the only way this could fail. `@authority` is
-    // inserted alongside its component above.
+    // cannot supply, which is the only way this could fail.
     let signing_string = build_signing_string(&components, sig_params_value, &request_values)
         .expect("request_values_for covers COVERED_COMPONENTS (see guard test)");
 

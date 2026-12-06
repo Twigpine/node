@@ -354,8 +354,6 @@ async fn verify_signature(limit: usize, request: Request, next: Next) -> Respons
             .into_response();
     }
 
-    // Binding to this node. The extension is installed by `build_router`; when
-    // it is absent nothing can be checked, so a bound signature is refused.
     let authorities = parts.extensions.get::<SignatureAuthorities>().cloned();
     let covers_authority = sig.components.iter().any(|c| c == AUTHORITY_COMPONENT);
     if !covers_authority && authorities.as_ref().is_some_and(|a| a.require) {
@@ -452,9 +450,6 @@ async fn verify_signature(limit: usize, request: Request, next: Next) -> Respons
 
     let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
 
-    // One signing string per accepted authority (one string when the signature
-    // is unbound). The client's authority is inside the signed bytes, not the
-    // request, so each candidate is tried; the set is capped by config.
     let mut signing_strings = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         if let Some(authority) = candidate {

@@ -1237,15 +1237,6 @@ impl Config {
         )
     }
 
-    /// Cross-field boot validation. Single-field ranges are enforced by clap; this
-    /// catches combinations that ship a denial-of-service under otherwise-valid
-    /// values. Call once at startup and fail fast on `Err`.
-    ///
-    /// `&mut self` is required so the validator can normalize `web_url` to
-    /// its canonical form after validation: the configured value is
-    /// advertised on public `GET /`, and any consumer reading
-    /// `config.web_url` later must see the same string that was actually
-    /// validated.
     /// The `@authority` values a signature may be bound to on this node: the
     /// authority of `public_url` plus each alias, normalized and deduplicated.
     /// A `public_url` that does not parse contributes nothing (the node still
@@ -1269,6 +1260,15 @@ impl Config {
             .filter(|a| !a.trim().is_empty())
     }
 
+    /// Cross-field boot validation. Single-field ranges are enforced by clap; this
+    /// catches combinations that ship a denial-of-service under otherwise-valid
+    /// values. Call once at startup and fail fast on `Err`.
+    ///
+    /// `&mut self` is required so the validator can normalize `web_url` to
+    /// its canonical form after validation: the configured value is
+    /// advertised on public `GET /`, and any consumer reading
+    /// `config.web_url` later must see the same string that was actually
+    /// validated.
     pub fn validate(&mut self) -> Result<(), String> {
         self.settle_default_key_paths()?;
         for alias in self.signature_aliases() {
