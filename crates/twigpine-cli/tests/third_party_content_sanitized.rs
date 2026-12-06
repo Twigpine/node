@@ -728,14 +728,6 @@ async fn clean_pr_output_is_unchanged() {
         { "author_did": "did:key:z6MkAuthorKey", "body": "nit", "created_at": "2026-02-03T00:00:00Z" },
     ]}))
     .await;
-    let crlf_diff = "diff --git a/f.txt b/f.txt\r\n--- a/f.txt\r\n+++ b/f.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n";
-    serve(
-        &mut node,
-        "GET",
-        &format!("{base}/7/diff"),
-        json!({ "diff": crlf_diff }),
-    )
-    .await;
     node.mock("POST", format!("{base}/7/merge").as_str())
         .with_status(200)
         .with_header("content-type", "application/json")
@@ -757,16 +749,6 @@ async fn clean_pr_output_is_unchanged() {
     assert_eq!(
         view.stdout,
         "PR #7: Add X\n  Status: open\n  Branch: feat → main\n  Author: did:key:zA\n\nWhy:\r\n\tbecause\n\nReviews (1):\n  ✓ z6MkRevi: approved\n    ship it\n\nComments (1):\n  · z6MkAuth (2026-02-03)\n    nit\n"
-    );
-    let diff = twigpine(
-        &["pr", "diff", "repo", "7", "--node", &url, "--dir", d],
-        &dir,
-    )
-    .await;
-    assert_eq!(
-        diff.stdout,
-        format!("{crlf_diff}\n"),
-        "a CRLF diff must print byte for byte"
     );
     let comments = twigpine(
         &["pr", "comments", "repo", "7", "--node", &url, "--dir", d],
@@ -814,5 +796,31 @@ async fn clean_profile_output_is_unchanged() {
     assert_eq!(
         empty.stdout,
         "Agent Profile\n  DID:     zEmpty\n  Name:    (not set)\n  Bio:     (not set)\n  Updated: unknown\n"
+    );
+}
+
+#[tokio::test]
+async fn clean_crlf_diff_prints_byte_for_byte() {
+    let dir = identity().await;
+    let d = dir.path().to_str().unwrap();
+    let owner = owner_short(&dir).await;
+    let mut node = mockito::Server::new_async().await;
+    let crlf_diff = "diff --git a/f.txt b/f.txt\r\n--- a/f.txt\r\n+++ b/f.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n";
+    serve(
+        &mut node,
+        "GET",
+        &format!("/api/v1/repos/{owner}/repo/pulls/7/diff"),
+        json!({ "diff": crlf_diff }),
+    )
+    .await;
+    let diff = twigpine(
+        &["pr", "diff", "repo", "7", "--node", &node.url(), "--dir", d],
+        &dir,
+    )
+    .await;
+    assert_eq!(
+        diff.stdout,
+        format!("{crlf_diff}\n"),
+        "a CRLF diff must print byte for byte"
     );
 }
