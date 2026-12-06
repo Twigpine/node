@@ -172,7 +172,9 @@ try {
   # an upgrade never stops halfway with programs from two builds.
   $busy = @()
   foreach ($name in @($plan | ForEach-Object { $_.Name }) + $stale) {
-    $dst = [System.IO.Path]::GetFullPath((Join-Path $InstallDir $name))
+    # Resolved by PowerShell, as Copy-Item resolves it: .NET would read a
+    # relative folder against the process directory, which cd does not move.
+    $dst = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $InstallDir $name))
     if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { continue }
     try {
       [System.IO.File]::Open($dst, "Open", "Write", "None").Dispose()

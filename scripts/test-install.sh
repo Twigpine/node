@@ -579,6 +579,24 @@ PS
   else bad "names every running program in one error"; fi
   release_held
 
+  # A relative install folder resolves against PowerShell's location, which
+  # irm | iex sessions move with cd while the process directory stays behind.
+  reset_server
+  if run_ps1 -Version v9.8.0; then
+    run gl.exe
+    KEEP_HOME=yes
+    if ! (cd "$W" && PROCESSOR_ARCHITECTURE=AMD64 INSTALLER="$ROOT/install.ps1" \
+      TWIGPINE_INSTALL_DIR=bin TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+      TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+      pwsh -NoProfile -NonInteractive -Command \
+      "Set-Location home; try { & \$env:INSTALLER } catch { 'error: ' + \$_.Exception.Message; exit 1 }" \
+      > "$W/out" 2>&1) && grep -q "^  gl.exe, in use by" "$W/out" && untouched_but 9.8.0 gl; then
+      ok "refuses a relative install folder's running program after cd"
+    else bad "refuses a relative install folder's running program after cd"; fi
+    KEEP_HOME=""
+  else bad "refuses a relative install folder's running program after cd"; fi
+  release_held
+
   # A daemon the new archive no longer ships is removed, and a running one
   # cannot be: refuse before the copies, too.
   reset_server
