@@ -349,11 +349,12 @@ fn f2_pinata_enqueues_refs_not_retained_object_lists() {
     );
 
     // (b) the re-derivation runs AFTER the pin permit is acquired. Anchor on the
-    // Pinata pin-admission clone so the window is the Pinata task, not the sibling
-    // IPFS/encrypt spawn (which shares `pin_semaphore` but never re-derives).
+    // Pinata worker's permit-holding function so the window is the Pinata task, not
+    // the sibling IPFS/encrypt spawn (which shares `pin_semaphore` but never
+    // re-derives).
     let anchor = production
-        .find("let pin_sem_pinata")
-        .expect("F2 gate stale: the Pinata pin-admission clone (pin_sem_pinata) moved");
+        .find("async fn pin_to_pinata_under_permit(")
+        .expect("F2 gate stale: the Pinata pin worker (pin_to_pinata_under_permit) moved");
     let tail = &production[anchor..];
     let acquire = tail
         .find(".acquire_owned()")
@@ -374,10 +375,10 @@ fn f2_pinata_enqueues_refs_not_retained_object_lists() {
         tail[rederive..].starts_with("pinata_object_list_for_refs(")
             && tail[rederive..]
                 .get(..400)
-                .map(|w| w.contains("ref_updates_clone"))
+                .map(|w| w.contains("&ctx.ref_updates"))
                 .unwrap_or(false),
         "F2 gate: pinata_object_list_for_refs must re-derive from the push's ref tuples \
-         (ref_updates_clone), the small unit the parked task retains"
+         (ctx.ref_updates), the small unit the parked task retains"
     );
 }
 
