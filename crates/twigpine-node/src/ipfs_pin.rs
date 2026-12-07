@@ -1886,7 +1886,7 @@ pub(crate) fn batch_budget_gate(
 ///   planned vector: the tail may never have been visited, and
 ///   promoting it would rotate an untouched suffix behind the backlog
 ///   forever.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PinBatchOutcome {
     pub confirmed: Vec<(String, String)>,
     pub last_attempted: Option<String>,

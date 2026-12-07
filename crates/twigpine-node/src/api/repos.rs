@@ -5062,16 +5062,6 @@ pub(crate) async fn post_receive_replication_tail(
     // the small ref tuples and RE-DERIVES the object set inside the worker once a pin
     // slot frees (see `pinata_object_list_for_refs`); the MB-scale OID list is never
     // held by a parked task.
-    // Pin new git objects to Pinata, then record branch→CID and announce.
-    //
-    // #174 P2-2 scope note: this SECOND detached spawn is deliberately NOT brought
-    // under the per-repo encryption coalescing above, because unlike the idempotent
-    // recovery-copy walk it does PER-PUSH, PER-REF work — branch→CID upserts, gossip
-    // publish, GraphQL subscription broadcast, Arweave anchoring, and peer notify, each
-    // keyed to THIS push's ref_updates. Coalescing (or shedding) it against an in-flight
-    // task for the same repo would DROP a later push's ref-update announcements (a
-    // correctness regression), not merely delay a duplicate. So the task stays one per
-    // push and every push's effects fire exactly once.
     tokio::spawn(run_pinata_task(PinataTaskCtx {
         pinata_jwt: state.config.pinata_jwt.clone(),
         pinata_upload_url: state.config.pinata_upload_url.clone(),
@@ -5178,10 +5168,7 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
     let pinned = if announce && !ctx.pinata_jwt.is_empty() {
         pin_to_pinata_under_permit(&ctx).await
     } else {
-        crate::ipfs_pin::PinBatchOutcome {
-            confirmed: Vec::new(),
-            last_attempted: None,
-        }
+        crate::ipfs_pin::PinBatchOutcome::default()
     };
 
     if !pinned.confirmed.is_empty() {
@@ -5359,10 +5346,7 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
     // One deadline for the permit's whole hold: the scan-pool wait and the
     // re-derivation's walks, then the upload loop gets what is left.
     let deadline = std::time::Instant::now() + ctx.batch_budget;
-    let empty = || crate::ipfs_pin::PinBatchOutcome {
-        confirmed: Vec::new(),
-        last_attempted: None,
-    };
+    let empty = crate::ipfs_pin::PinBatchOutcome::default;
     let derived = tokio::time::timeout_at(
         deadline.into(),
         pinata_object_list_for_refs(
