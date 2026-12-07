@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use twigpine_core::node_denial::NodeDenial;
 use uuid::Uuid;
 
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::{smart_http, store, visibility_pack};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
@@ -1292,14 +1292,7 @@ pub async fn git_info_refs(
                 .await
                 .map(|p| (p, None))
         };
-        res.map_err(|e| {
-            if e.is::<crate::git::repo_store::RepoUnavailable>() {
-                tracing::warn!(repo = %name, service = %service, err = %e, "repo acquire failed");
-                AppError::from(e)
-            } else {
-                AppError::SmartHttpGit(e.context(format!("{service} acquire failed for {name}")))
-            }
-        })
+        res.map_err(|e| git_info_refs_acquire_app_error(e, name, &service))
     };
     // The snapshot (if any) is kept alive for the whole handler scope below: its
     // Drop removes the temp dir it was unpacked into, so dropping it here would
@@ -1339,6 +1332,19 @@ pub async fn git_info_refs(
             }
             app
         })
+}
+
+fn git_info_refs_acquire_app_error(err: anyhow::Error, repo: &str, service: &str) -> AppError {
+    if is_expected_transient_acquire_failure(&err) {
+        tracing::warn!(repo = %repo, service = %service, err = %format!("{err:#}"), "repo acquire failed");
+        if err.is::<crate::git::repo_store::RepoUnavailable>() {
+            AppError::from(err)
+        } else {
+            AppError::Git(GIT_SERVICE_FAILED_MESSAGE.into())
+        }
+    } else {
+        AppError::SmartHttpGit(err.context(format!("{service} acquire failed for {repo}")))
+    }
 }
 
 /// Acquire a permit from the served-git concurrency semaphore, or shed the
@@ -2225,6 +2231,9 @@ async fn pin_and_encrypt_objects(
 /// tells the client nothing about retrying (#173 F1). Lock contention and a refused
 /// under-lock refresh are transient and map to fixed-body 503s via [`RepoBusy`] and
 /// [`RepoUnavailable`]; only genuine untyped git failures stay on the 500 path.
+///
+/// Issue and pull handlers use this mapper. Receive-pack shares its retry
+/// classifier so write-acquisition retry behavior stays aligned across routes.
 pub(crate) fn acquire_write_app_error(err: &anyhow::Error, repo: &str) -> AppError {
     acquire_write_retry_error(err, repo).unwrap_or_else(|| {
         tracing::error!(repo = %repo, err = %err, "acquire_write failed");
@@ -7992,6 +8001,21 @@ mod tests {
     }
 
     #[test]
+    fn git_info_refs_acquire_uses_non_error_logging_responses_for_transient_failures() {
+        use crate::git::repo_store::{RepoBusy, RepoUnavailable};
+
+        let map = |err| git_info_refs_acquire_app_error(err, "demo", "git-receive-pack");
+        let busy = anyhow::Error::new(RepoBusy).context("path /srv/repos/demo.git");
+        assert!(matches!(map(busy), AppError::Git(msg) if msg == "git service failed"));
+        let unavailable = anyhow::Error::new(RepoUnavailable).context("path /srv/repos/demo.git");
+        assert!(matches!(map(unavailable), AppError::RepoUnavailable));
+        assert!(matches!(
+            map(anyhow::anyhow!("unexpected disk failure")),
+            AppError::SmartHttpGit(_)
+        ));
+    }
+
+    #[test]
     fn acquire_write_app_error_maps_transient_markers_to_retryable_503() {
         let busy = anyhow::Error::new(crate::git::repo_store::RepoBusy)
             .context("another write is in progress for alice/demo");
@@ -8407,6 +8431,53 @@ mod tests {
                 "{uri}",
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn smart_http_receive_pack_spawn_failure_has_opaque_500(pool: sqlx::PgPool) {
+        use axum::body::Body;
+        use axum::http::Method;
+        use axum::routing::post;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(tmp.path().to_path_buf(), pool);
+        let repo = seed_canonical_repo(&state.db, "z6opaque", "push", "/unused").await;
+        state
+            .repo_store
+            .init(&repo.owner_did, &repo.name)
+            .await
+            .unwrap();
+        state.git_bin = tmp.path().join("missing-git").to_str().unwrap().to_owned();
+        let db = state.db.clone();
+
+        let response = Router::new()
+            .route("/{owner}/{repo}/git-receive-pack", post(git_receive_pack))
+            .with_state(state)
+            .oneshot(crate::test_support::signed_request_as(
+                &repo.owner_did,
+                Method::POST,
+                "/z6opaque/push.git/git-receive-pack",
+                Body::from(ref_update_body("1111111111111111111111111111111111111111")),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            crate::test_support::body_json(response).await,
+            serde_json::json!({"error": "git_error", "message": "git service failed"}),
+        );
+        let rows = db
+            .list_pending_ref_transitions_prepared_or_uncertain(2)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, crate::db::pending_state::UNCERTAIN);
     }
 
     /// #174 U4: `withheld_recipients_gated` must hold its encrypt-scan permit INSIDE

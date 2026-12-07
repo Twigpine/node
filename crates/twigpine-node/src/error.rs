@@ -122,6 +122,8 @@ pub const DB_UNAVAILABLE_MESSAGE: &str = "database is temporarily unavailable";
 /// logged server-side; never put sqlx/anyhow detail in the HTTP body (#226).
 pub const INTERNAL_ERROR_MESSAGE: &str = "an internal error occurred";
 
+pub(crate) const GIT_SERVICE_FAILED_MESSAGE: &str = "git service failed";
+
 /// Generic client-facing message for non-unavailable `AppError::Db`. Query /
 /// schema errors stay in logs; the HTTP body must not leak them (#226).
 pub const DB_ERROR_MESSAGE: &str = "a database error occurred";
@@ -267,7 +269,7 @@ impl IntoResponse for AppError {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "git_error",
-                    "git service failed".into(),
+                    GIT_SERVICE_FAILED_MESSAGE.into(),
                 )
             }
             // 504, distinct from the 500 git_error and from the read-gate's 404 /
