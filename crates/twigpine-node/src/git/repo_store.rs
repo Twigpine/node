@@ -23,8 +23,8 @@ use tracing::{debug, info, warn};
 
 use super::store;
 use super::tigris::{
-    AttemptDelete, PublishAttemptId, PublishStage, PublishStageCell, TigrisClient, UploadError,
-    UploadPrecondition,
+    ArchiveTooLarge, AttemptDelete, PublishAttemptId, PublishStage, PublishStageCell, TigrisClient,
+    UploadError, UploadPrecondition,
 };
 
 /// A live tree this store has decided it may hand out: its quarantine sidecar
@@ -569,9 +569,19 @@ impl RepoStore {
                         .download_to(&owner_slug, repo_name, &local_path, false, None, None)
                         .await
                         .map_err(|e| {
-                            anyhow::Error::new(RepoUnavailable).context(format!(
-                                "tigris snapshot download failed during read_snapshot for {owner_slug}/{repo_name}: {e:#}"
-                            ))
+                            let context = format!(
+                                "tigris snapshot download failed during read_snapshot for {owner_slug}/{repo_name}"
+                            );
+                            if e.is::<ArchiveTooLarge>() {
+                                // The byte ceiling is permanent for this object at
+                                // this configuration. Keep the typed error in the
+                                // chain rather than reclassifying it as a retryable
+                                // storage blip.
+                                e.context(context)
+                            } else {
+                                anyhow::Error::new(RepoUnavailable)
+                                    .context(format!("{context}: {e:#}"))
+                            }
                         })?;
                     return match snapshot {
                         super::tigris::DownloadExtract::Snapshot(dir) => {
@@ -5425,6 +5435,87 @@ pub(crate) mod tests {
             "dropping the snapshot must clean up its temp dir"
         );
         let _ = owner_slug;
+
+        server.abort();
+    }
+
+    /// An archive over the configured byte ceiling is permanent for that object
+    /// at that cap. It must stay typed out of `read_snapshot`: wrapping it in
+    /// `RepoUnavailable` would make push advertisement answer a retryable 503
+    /// for a download that cannot succeed on retry.
+    #[sqlx::test]
+    async fn read_snapshot_preserves_archive_too_large_as_non_retryable(pool: PgPool) {
+        use axum::response::IntoResponse;
+
+        let mut archive_bytes = Vec::new();
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(dir.path().join("objects/info")).unwrap();
+            std::fs::create_dir_all(dir.path().join("refs/heads")).unwrap();
+            std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(dir.path().join("objects/info/packs"), "").unwrap();
+            let encoder = zstd::stream::Encoder::new(&mut archive_bytes, 3).unwrap();
+            let mut tar = tar::Builder::new(encoder);
+            tar.append_dir_all(".", dir.path()).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let cap = archive_bytes.len() as u64 - 1;
+        let archive = std::sync::Arc::new(archive_bytes);
+
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(move |method: axum::http::Method| {
+                let archive = archive.clone();
+                async move {
+                    match method {
+                        axum::http::Method::HEAD => axum::http::StatusCode::OK.into_response(),
+                        axum::http::Method::GET => {
+                            axum::body::Body::from(archive.as_ref().clone()).into_response()
+                        }
+                        _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let opts = (*pool.connect_options()).clone();
+        let lock_pool = no_reap_pool(&opts, 2).await;
+        let base = tempfile::TempDir::new().unwrap();
+        let store = RepoStore::for_testing_with_tigris(
+            base.path().to_path_buf(),
+            lock_pool,
+            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+                .with_max_archive_bytes(cap),
+        );
+
+        let err = match store
+            .read_snapshot("did:key:z6MkOverCap", "overcaprepo")
+            .await
+        {
+            Err(e) => e,
+            Ok(snapshot) => {
+                drop(snapshot);
+                panic!("an archive over the configured byte ceiling must fail the snapshot");
+            }
+        };
+        let typed = err
+            .downcast_ref::<crate::git::tigris::ArchiveTooLarge>()
+            .expect("the byte-ceiling rejection must survive read_snapshot as its typed error");
+        assert_eq!(typed.limit, cap);
+        assert!(
+            err.downcast_ref::<RepoUnavailable>().is_none(),
+            "a permanent byte-ceiling rejection must not classify as a transient acquire failure: {err:#}"
+        );
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("read_snapshot") && chain.contains("did_key_z6MkOverCap/overcaprepo"),
+            "the operator-facing chain must still identify the failed snapshot read, got {chain}"
+        );
 
         server.abort();
     }
