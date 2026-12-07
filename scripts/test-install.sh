@@ -388,16 +388,24 @@ run_ps1_iex() {
       Write-Output "left in session: [$($left -join ", ")]"
     ' > "$W/out" 2>&1
 }
-# start_busy <name>: a running program at <name> in the install folder (a copy of
-# sleep), the way a client keeps `twigpine mcp serve` running. stop_busy ends it.
+# run_as <path>: start a real program from <path> and set RUN_PID. It is a copy
+# of perl, which runs under any name; a multi-call coreutils sleep refuses to run
+# as gl.exe and would leave nothing in use. Fails if the program did not stay up.
+run_as() {
+  rm -f "$1"
+  cp "$(command -v perl)" "$1"
+  chmod 755 "$1"
+  "$1" -e 'sleep 60' &
+  RUN_PID=$!
+  sleep 0.2
+  kill -0 "$RUN_PID" 2>/dev/null || { echo "  $1 exited at once; nothing is in use" >&2; return 1; }
+}
+# start_busy <name>: a running program at <name> in the install folder, the way a
+# client keeps `twigpine mcp serve` running. stop_busy ends it.
 BUSY_PID=""
 start_busy() {
-  rm -f "$W/home/bin/$1"
-  cp "$(command -v sleep)" "$W/home/bin/$1"
-  chmod 755 "$W/home/bin/$1"
-  "$W/home/bin/$1" 60 &
-  BUSY_PID=$!
-  sleep 0.2
+  run_as "$W/home/bin/$1" || true
+  BUSY_PID=$RUN_PID
 }
 stop_busy() {
   if [ -n "$BUSY_PID" ]; then
@@ -591,9 +599,8 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
     if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
       KEEP_HOME=yes
       mkdir -p "$W/elsewhere"
-      cp "$(command -v sleep)" "$W/elsewhere/gl.exe"
-      "$W/elsewhere/gl.exe" 60 &
-      OTHER_PID=$!
+      run_as "$W/elsewhere/gl.exe" || true
+      OTHER_PID=$RUN_PID
       start_busy gl.exe
       # shellcheck disable=SC2016 # PowerShell expands these, not sh
       if ! TEST_PS1="$ROOT/install.ps1" PROCESSOR_ARCHITECTURE=AMD64 \
