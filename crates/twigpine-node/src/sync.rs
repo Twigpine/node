@@ -24,6 +24,7 @@ use twigpine_core::identity::Keypair;
 
 use crate::config::Config;
 use crate::db::Db;
+use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
 
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,26 +288,12 @@ impl GitSource {
 
 /// Oldest git that reads config from the environment (`GIT_CONFIG_COUNT`).
 const MIN_ENV_CONFIG_GIT: (u64, u64) = (2, 31);
-/// Oldest git with `http.curloptResolve`. Same floor as the upstream mirror
-/// worker (`MIN_CURL_OPT_RESOLVE_GIT` in `upstream_mirror.rs`).
-const MIN_CURL_OPT_RESOLVE_GIT: (u64, u64) = (2, 37);
 const GIT_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Versions already read, by binary path. Only a successful read is cached, so
 /// a transient spawn failure is retried on the next row instead of sticking.
 static GIT_VERSIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (u64, u64)>>> =
     std::sync::LazyLock::new(Default::default);
-
-/// Same parse as `parse_git_version` in `upstream_mirror.rs`.
-fn parse_git_version(output: &str) -> Option<(u64, u64)> {
-    let version = output.split_whitespace().find(|part| {
-        part.as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_digit())
-    })?;
-    let mut parts = version.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-}
 
 async fn git_version(git_bin: &str) -> Option<(u64, u64)> {
     if let Some(v) = GIT_VERSIONS.lock().ok()?.get(git_bin) {
@@ -5505,6 +5492,19 @@ git "$@"
         let net = NetworkGit::prepare("http://93.184.216.34:8080", "owner/repo", &resolver, &bin)
             .await
             .expect("a literal needs no pin");
+        clone_through(&net).await;
+        assert_eq!(read_record(&record).invocations, 1);
+    }
+
+    #[tokio::test]
+    async fn git_with_a_vendor_suffix_pins_a_hostname() {
+        let td = TempDir::new().unwrap();
+        let (bin, record) = fake_git(td.path(), "git version 2.39.5 (Apple Git-154)");
+        let (resolver, _) = answering(&[PUBLIC_V4]);
+
+        let net = NetworkGit::prepare("http://a.example", "owner/repo", &resolver, &bin)
+            .await
+            .expect("Apple git 2.39 supports the hostname pin");
         clone_through(&net).await;
         assert_eq!(read_record(&record).invocations, 1);
     }

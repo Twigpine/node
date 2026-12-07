@@ -827,7 +827,7 @@ where
 /// second parent. Paging is not a snapshot: each request resolves the head again,
 /// so a head change between pages can skip or repeat commits. `before` is compared
 /// against `git rev-list` output and never handed to git. Head resolution,
-/// position lookup and the page read run under one deadline on a blocking thread
+/// the history walk and page formatting run under one deadline on a blocking thread
 /// that holds the read permits.
 pub async fn list_commits(
     State(state): State<AppState>,
@@ -873,18 +873,12 @@ pub async fn list_commits(
                     None => Ok(Vec::new()),
                 };
             };
-            let skip = match &before {
-                Some(b) => {
-                    match store::commit_position_bounded(git_bin, path, &head, b, deadline)
-                        .map_err(fail)?
-                    {
-                        Some(position) => position + 1,
-                        None => return Err(bad_before()),
-                    }
-                }
-                None => 0,
-            };
-            store::log_bounded(git_bin, path, &head, skip, limit, deadline).map_err(fail)
+            match &before {
+                Some(b) => store::log_after_bounded(git_bin, path, &head, b, limit, deadline)
+                    .map_err(fail)?
+                    .ok_or_else(bad_before),
+                None => store::log_bounded(git_bin, path, &head, limit, deadline).map_err(fail),
+            }
         },
     )
     .await?;
@@ -21870,10 +21864,44 @@ mod commits_tags_tests {
 
     #[cfg(unix)]
     #[sqlx::test]
-    async fn commits_a_git_child_past_the_deadline_is_504_in_head_resolution(pool: sqlx::PgPool) {
+    async fn commits_cursor_git_errors_are_the_same_fixed_500(pool: sqlx::PgPool) {
+        let mut fx = Fx::new(pool).await;
+        let dir = fx.repo("badpage", true).await;
+        let ids = linear(&dir);
+        let shim = tempfile::TempDir::new().unwrap();
+        fx.state.git_bin = fake_git(
+            shim.path(),
+            "#!/bin/sh\nif [ \"$1\" = log ]; then echo secret >&2; exit 1; fi\nexec git \"$@\"\n",
+        );
+        let (status, _, body) = commits(&fx, "badpage", "").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("git read failed"), "{body}");
+        assert!(!body.contains("secret"), "{body}");
+
+        let query = format!("limit=1&before={}", ids[3]);
+        let (status, _, after) = commits(&fx, "badpage", &query).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{after}");
+        assert_eq!(after, body);
+
+        let shim = tempfile::TempDir::new().unwrap();
+        fx.state.git_bin = fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = rev-list ]; then echo {}; echo secret >&2; exit 1; fi\nexec git \"$@\"\n",
+                ids[3]
+            ),
+        );
+        let (status, _, after) = commits(&fx, "badpage", &query).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{after}");
+        assert_eq!(after, body);
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn commits_a_git_child_past_the_deadline_is_the_same_504(pool: sqlx::PgPool) {
         let mut fx = Fx::new(pool).await;
         let dir = fx.repo("slow", true).await;
-        linear(&dir);
+        let ids = linear(&dir);
         let shim = tempfile::TempDir::new().unwrap();
         fx.state.git_bin = fake_git(
             shim.path(),
@@ -21884,6 +21912,22 @@ mod commits_tags_tests {
         let (status, _, body) = commits(&fx, "slow", "").await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+
+        let query = format!("limit=1&before={}", ids[3]);
+        for stage in ["rev-list", "log"] {
+            let shim = tempfile::TempDir::new().unwrap();
+            fx.state.git_bin = fake_git(
+                shim.path(),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = {stage} ]; then sleep 30; fi\nexec git \"$@\"\n"
+                ),
+            );
+            let started = std::time::Instant::now();
+            let (status, _, after) = commits(&fx, "slow", &query).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{stage}: {after}");
+            assert_eq!(after, body);
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        }
     }
 
     fn tags_uri(repo: &str) -> String {
