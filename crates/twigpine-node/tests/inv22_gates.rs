@@ -1141,3 +1141,27 @@ fn inv26_claimed_hook_delivery_never_relists() {
         "the claimed branch must be selected before list_webhooks_for_event can run"
     );
 }
+
+/// #287: the push tail must hand the Pinata worker the production pin budget. The
+/// worker's tests drive it with short budgets of their own, so nothing behavioral
+/// notices if the tail passes a different one, and the pin permit's whole hold is
+/// bounded only by this value.
+#[test]
+fn pinata_worker_runs_on_the_production_pin_budget() {
+    let repos = src("api/repos.rs");
+    let production = repos
+        .split("\nmod tests {")
+        .next()
+        .expect("split always yields a first chunk");
+    let spawn = production
+        .find("tokio::spawn(run_pinata_task(PinataTaskCtx {")
+        .expect("pin budget gate stale: the tail no longer spawns run_pinata_task");
+    let ctx = &production[spawn..];
+    let end = ctx
+        .find("}));")
+        .expect("pin budget gate stale: the PinataTaskCtx literal has no end");
+    assert!(
+        ctx[..end].contains("batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,"),
+        "the push tail must bound the Pinata worker's pin permit hold by PIN_BATCH_BUDGET"
+    );
+}
