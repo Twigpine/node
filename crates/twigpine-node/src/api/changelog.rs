@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::HeaderMap;
 use axum::Json;
 use chrono::DateTime;
 use serde::Deserialize;
@@ -32,6 +33,8 @@ pub async fn get_changelog(
     Path((owner, repo)): Path<(String, String)>,
     Query(query): Query<ChangelogQuery>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
@@ -40,16 +43,27 @@ pub async fn get_changelog(
     let limit = query.limit.min(100);
 
     // ── Commits from git log ─────────────────────────────────────────────
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    let head_ref = store::resolve_head(&disk_path, &record.default_branch);
-    // A read failure is not an empty history: returning a bare 200 with no
-    // events makes a degraded repo look identical to a brand-new one (#400).
-    let commits =
-        store::log(&disk_path, &head_ref, limit).map_err(|e| AppError::Git(e.to_string()))?;
+    let default_branch = record.default_branch.clone();
+    let commits = super::repos::run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "changelog",
+        move |git_bin, path, deadline| {
+            // A read failure is not an empty history (#400).
+            store::changelog_log_bounded(git_bin, path, &default_branch, limit, deadline).map_err(
+                |err| {
+                    if err.is::<crate::git::smart_http::GitServiceTimeout>() {
+                        AppError::Timeout("git service timed out".into())
+                    } else {
+                        AppError::Git(err.to_string())
+                    }
+                },
+            )
+        },
+    )
+    .await?;
 
     let mut events: Vec<_> = commits
         .into_iter()
@@ -245,6 +259,29 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn changelog_gates_reads_before_git_admission(pool: PgPool) {
+        let owner = "did:key:zCHANGELOGADMISSIONAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = seeded_state(&pool, dir.path(), owner, "at-capacity").await;
+        init_bare(&repo_disk_path(dir.path(), owner, "at-capacity"));
+        let permits = state.git_read_semaphore.available_permits();
+        let _held = state
+            .git_read_semaphore
+            .clone()
+            .try_acquire_many_owned(permits.try_into().unwrap())
+            .unwrap();
+
+        let response = oneshot_changelog(state.clone(), owner, "at-capacity").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER));
+
+        let missing = oneshot_changelog(state, owner, "missing").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[sqlx::test]
