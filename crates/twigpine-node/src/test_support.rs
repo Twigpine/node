@@ -431,6 +431,44 @@ pub(crate) fn pending_child(
     }
 }
 
+/// Write an executable fake `git` script at `path`, and return only once it execs.
+///
+/// A script written in this process cannot be exec'd while any process still holds
+/// a write descriptor to it. A concurrent test thread that forks while the
+/// descriptor is open hands the child a copy until the child execs, so the first
+/// exec fails with "Text file busy" and the code under test reports a spawn
+/// failure. Run the script until that stops, which also proves later execs
+/// succeed: nothing reopens the file for writing. The line inserted after the
+/// shebang makes that settle exec exit at once without running the body.
+#[cfg(unix)]
+pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    // std has no stable `ErrorKind` for ETXTBSY. EAGAIN is a transient spawn
+    // failure under process pressure; neither means the script ran.
+    const ETXTBSY: i32 = 26;
+    const EAGAIN: i32 = 11;
+    let (shebang, rest) = body
+        .split_once('\n')
+        .expect("a fake git body starts with a shebang line");
+    let body = format!("{shebang}\nif [ -n \"$FAKE_GIT_SETTLE\" ]; then exit 0; fi\n{rest}");
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..100 {
+        match Command::new(path).env("FAKE_GIT_SETTLE", "1").status() {
+            Ok(_) => return,
+            Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("settle exec of fake git failed: {}: {e}", path.display()),
+        }
+    }
+    panic!(
+        "fake git still ETXTBSY after 100 attempts: {}",
+        path.display()
+    );
+}
+
 /// Body of the `for-each-ref` arm of a fake-git fixture in the
 /// COLUMN SHAPE `blob_paths` phase 2 parses. The caller is
 /// responsible for wrapping this in a full `case "$1" in ... esac`
@@ -7994,6 +8032,77 @@ mod tests {
             0,
             "empty DB yields repos == 0 without error"
         );
+    }
+
+    /// A cold-cache DB failure must render as 0, never as an over-count, so the
+    /// endpoint cannot leak withheld repos while degraded.
+    #[sqlx::test]
+    async fn stats_repos_count_fails_closed_on_db_error_with_cold_cache(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&seed_repo(
+                "did:key:zSTATSFAILAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "pub-repo",
+            ))
+            .await
+            .expect("seed public");
+        state.db.pool().close().await;
+        assert_eq!(
+            stats_repos_count(state).await,
+            0,
+            "a failed count must fail closed to 0"
+        );
+    }
+
+    /// A warm hit inside the TTL does not touch Postgres, so it survives an
+    /// outage with the last successful count.
+    #[sqlx::test]
+    async fn stats_repos_count_serves_warm_cache_during_db_outage(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&seed_repo(
+                "did:key:zSTATSWARMAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "pub-repo",
+            ))
+            .await
+            .expect("seed public");
+        assert_eq!(
+            stats_repos_count(state.clone()).await,
+            1,
+            "the first count primes the cache"
+        );
+        state.db.pool().close().await;
+        assert_eq!(
+            stats_repos_count(state).await,
+            1,
+            "inside the TTL the cached count is served without a database refresh"
+        );
+    }
+
+    /// The anonymous stats handler must take its repo count from the cached
+    /// aggregate. Loading the inventory and every rule per request produces the
+    /// same number, so only a source check can see that regression.
+    #[test]
+    fn stats_handler_uses_cached_count_only() {
+        let src = include_str!("server.rs");
+        let start = src
+            .find("pub(crate) async fn stats(")
+            .expect("stats handler present");
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("end of stats handler");
+        let body = &body[..end];
+        assert!(
+            body.contains("anonymously_listable_repo_count_cached"),
+            "stats must use the cached anonymous count"
+        );
+        for forbidden in ["list_all_repos_deduped", "list_visibility_rules_for_repos"] {
+            assert!(
+                !body.contains(forbidden),
+                "stats must not call {forbidden}: it loads the whole inventory per request"
+            );
+        }
     }
 
     // ---- #110: GET /ipfs/{cid} per-caller visibility gate ----

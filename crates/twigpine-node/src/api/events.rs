@@ -66,21 +66,29 @@ async fn collect_visible_ref_updates_inner(
         return Ok(visible);
     }
 
-    // Gate inputs loaded once; DB errors abort (fail closed, never serve).
-    let deduped = db.list_all_repos_deduped().await?;
-    // Quarantined mirrors are excluded from the deduped set, and quarantine must
-    // be withheld from every surface INCLUDING the owner: it's a status decided
-    // at admission, checked separately from the mirror's (untrustworthy)
-    // visibility fields. A folded is_public=false cannot enforce that here —
+    // Gate inputs are loaded per page, only for the repo names the page's rows
+    // name, so an anonymous request costs work in proportion to the rows it
+    // scans rather than to the repo table. They accumulate for the whole request:
+    // each name is loaded once, and the stores below only ever grow. A store
+    // rebuilt from one page's loads would lose an earlier page's records or
+    // rules, and a row whose local repo is missing is served as remote, so that
+    // would fail open. DB errors abort (fail closed, never serve), on any page.
+    //
+    // Quarantined repos are excluded from the deduped set, and quarantine must be
+    // withheld from every surface INCLUDING the owner: it's a status decided at
+    // admission, checked separately from the mirror's (untrustworthy) visibility
+    // fields. A folded is_public=false cannot enforce that here, because
     // visibility_check short-circuits to Allow for the owner before is_public is
-    // read, so an owner-matched row would leak. Instead, the loop below calls
-    // RefUpdateRepoIndex::row_visible, which vetoes any row that names a
-    // quarantined repo before it checks visibility, so the drop bypasses that
-    // owner short-circuit entirely.
-    let quarantined = db.list_quarantined_repos().await?;
-    let ids: Vec<String> = deduped.iter().map(|r| r.id.clone()).collect();
-    let rules = db.list_visibility_rules_for_repos(&ids).await?;
-    let repos = crate::visibility::RefUpdateRepoIndex::new(&deduped, &quarantined);
+    // read. Instead RefUpdateRepoIndex::row_visible vetoes any row that names a
+    // quarantined repo before it checks visibility.
+    //
+    // Each name is gated against the database as it was when that name was first
+    // loaded in this walk, never older than the request's start.
+    let mut requested: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active: Vec<crate::db::RepoRecord> = Vec::new();
+    let mut quarantined: Vec<crate::db::RepoRecord> = Vec::new();
+    let mut rules: std::collections::HashMap<String, Vec<crate::db::VisibilityRule>> =
+        std::collections::HashMap::new();
 
     // Never scan fewer rows than the caller asked for (no regression vs the old
     // single LIMIT), but cap the walk so a feed of newest-private rows can't
@@ -111,6 +119,30 @@ async fn collect_visible_ref_updates_inner(
         if let Some(last) = rows.last() {
             after = Some((last.received_at.clone(), last.id.clone()));
         }
+        let mut new_names: Vec<String> = rows
+            .iter()
+            .filter_map(|u| crate::visibility::ref_update_slug_name(&u.repo))
+            .filter(|name| !requested.contains(*name))
+            .map(str::to_string)
+            .collect();
+        new_names.sort_unstable();
+        new_names.dedup();
+        if !new_names.is_empty() {
+            let loaded = db.list_ref_update_gate_repos_by_names(&new_names).await?;
+            let ids: Vec<String> = loaded.active.iter().map(|r| r.id.clone()).collect();
+            let new_rules = db.list_visibility_rules_for_repos(&ids).await?;
+            #[cfg(test)]
+            note_gate_rows(
+                loaded.active.len()
+                    + loaded.quarantined.len()
+                    + new_rules.values().map(Vec::len).sum::<usize>(),
+            );
+            active.extend(loaded.active);
+            quarantined.extend(loaded.quarantined);
+            rules.extend(new_rules);
+            requested.extend(new_names);
+        }
+        let repos = crate::visibility::RefUpdateRepoIndex::new(&active, &quarantined);
         for u in rows {
             if repos.row_visible(&rules, caller, &u.repo) {
                 visible.push(u);
@@ -125,6 +157,26 @@ async fn collect_visible_ref_updates_inner(
         }
     }
     Ok(visible)
+}
+
+// Test-only cost counter: how many repo and visibility-rule rows the feed gate
+// loaded this request (active and quarantined records plus rule rows). A query
+// counter cannot see the cost it guards, since one unbounded SELECT is a single
+// query; counting rows is what goes red if the load widens back to the whole
+// table. Thread-local because `#[sqlx::test]` runs tests in one process.
+#[cfg(test)]
+thread_local! {
+    static GATE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_gate_rows(n: usize) {
+    GATE_ROWS.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(test)]
+fn take_gate_rows() -> usize {
+    GATE_ROWS.with(|c| c.replace(0))
 }
 
 /// GET /api/v1/events/ref-updates?limit=50
@@ -1083,9 +1135,9 @@ mod ref_updates_feed_tests {
     }
 
     // Scenario 10 — a quarantined mirror is withheld from every listing surface.
-    // Its rows are excluded from list_all_repos_deduped, so without folding them
-    // into the match universe the gate would misclassify the row as remote and
-    // serve it to anon.
+    // Quarantined rows are excluded from the deduped survivors, so without loading
+    // them into the match universe the gate would misclassify the row as remote
+    // and serve it to anon.
     #[sqlx::test]
     async fn feed_quarantined_mirror_withheld_from_anon(pool: PgPool) {
         let state = test_state(pool).await;
@@ -1764,6 +1816,675 @@ mod ref_updates_feed_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "a DB error in the cert fetch must fail closed (500), never an empty 200"
         );
+    }
+
+    // --- the feed gate loads only the repos its scanned rows name ---
+
+    const READER: &str = "did:key:z6MkReader";
+    const STRANGER: &str = "did:key:z6MkStranger";
+
+    /// Insert feed rows newest first: `slugs[0]` is the newest row, so with a
+    /// small page size the position in this list decides which page a row is on.
+    /// A slash-free slug is written with raw SQL: insert validation rejects it
+    /// today, but stored rows from before that validation can carry one, and it
+    /// names no repo, so it is the one row shape that loads nothing.
+    async fn seed_feed(db: &crate::db::Db, slugs: &[&str]) {
+        let n = slugs.len();
+        for (i, slug) in slugs.iter().enumerate() {
+            let mut r = ref_row(&format!("row{i:03}"), slug);
+            let age = n - i;
+            r.received_at = format!("2026-07-01T10:{:02}:{:02}+00:00", age / 60, age % 60);
+            if slug.contains('/') {
+                db.insert_ref_update(&r).await.unwrap();
+            } else {
+                sqlx::query(
+                    "INSERT INTO received_ref_updates
+                     (id, node_did, pusher_did, repo, ref_name, old_sha, new_sha, timestamp,
+                      cert_id, received_at, from_peer, owner_did)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                )
+                .bind(&r.id)
+                .bind(&r.node_did)
+                .bind(&r.pusher_did)
+                .bind(&r.repo)
+                .bind(&r.ref_name)
+                .bind(&r.old_sha)
+                .bind(&r.new_sha)
+                .bind(&r.timestamp)
+                .bind(&r.cert_id)
+                .bind(&r.received_at)
+                .bind(&r.from_peer)
+                .bind(&r.owner_did)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    /// Many private repos, each with a root rule, that no feed row names.
+    async fn seed_unrelated_repos_with_rules(pool: &PgPool, n: i32) {
+        sqlx::query(
+            "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
+                 created_at, updated_at, disk_path, forked_from, machine_id, quarantined)
+             SELECT 'unrel-' || g, 'unrel-name-' || g, 'did:key:z6MkUnrel' || g, NULL,
+                 false, 'main', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                 '/tmp/unrel-' || g, NULL, NULL, false
+             FROM generate_series(1, $1) AS g",
+        )
+        .bind(n)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO visibility_rules
+                 (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+             SELECT 'unrel-rule-' || g, 'unrel-' || g, '/**', 'b', '[]',
+                 'did:key:z6MkUnrel' || g, '2026-01-01T00:00:00Z'
+             FROM generate_series(1, $1) AS g",
+        )
+        .bind(n)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn collect_slugs(db: &crate::db::Db, caller: Option<&str>, page: i64) -> Vec<String> {
+        super::collect_visible_ref_updates_inner(db, None, 50, caller, page)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|u| u.repo)
+            .collect()
+    }
+
+    // Cost: an anonymous feed request must load only the repos its rows name.
+    // Five hundred unrelated private repos with rules sit in the table; the feed
+    // names one public repo, so the gate loads exactly that one record.
+    #[sqlx::test]
+    async fn feed_gate_loads_only_the_repos_its_rows_name(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        seed_unrelated_repos_with_rules(&pool, 500).await;
+        state
+            .db
+            .create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        seed_feed(&state.db, &["z6MkOwner/openrepo"]).await;
+
+        super::take_gate_rows();
+        let got = collect_slugs(&state.db, None, 2).await;
+        assert_eq!(got, vec!["z6MkOwner/openrepo"]);
+        let loaded = super::take_gate_rows();
+        assert_eq!(
+            loaded, 1,
+            "the gate must load only the named repo, not the inventory; loaded {loaded} rows"
+        );
+    }
+
+    // Cost: a request whose rows name no local repo, an empty feed, and a zero
+    // limit load nothing at all.
+    #[sqlx::test]
+    async fn feed_gate_loads_nothing_when_no_row_names_a_repo(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        seed_unrelated_repos_with_rules(&pool, 500).await;
+
+        super::take_gate_rows();
+        assert!(collect_slugs(&state.db, None, 2).await.is_empty());
+        assert_eq!(
+            super::take_gate_rows(),
+            0,
+            "an empty feed must load no repo rows"
+        );
+
+        seed_feed(&state.db, &["noslash", "alsonoslash"]).await;
+        assert_eq!(collect_slugs(&state.db, None, 2).await.len(), 2);
+        assert_eq!(
+            super::take_gate_rows(),
+            0,
+            "slash-free slugs name no repo and must load no repo rows"
+        );
+
+        let none = super::collect_visible_ref_updates_inner(&state.db, None, 0, None, 2)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(super::take_gate_rows(), 0, "limit 0 must load nothing");
+    }
+
+    // Cost: a name repeated across pages is loaded once per request, not once
+    // per page.
+    #[sqlx::test]
+    async fn feed_gate_loads_each_name_once_per_request(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        seed_feed(&state.db, &["z6MkOwner/openrepo"; 6]).await;
+
+        super::take_gate_rows();
+        let got = collect_slugs(&state.db, None, 2).await;
+        assert_eq!(got.len(), 6);
+        assert_eq!(
+            super::take_gate_rows(),
+            1,
+            "a name seen on three pages must be loaded once"
+        );
+    }
+
+    // Must-not: a public repo whose root rule restricts it to one reader keeps
+    // that rule on every page. If later pages lost the rule, the gate would fall
+    // back to is_public and serve the repo's rows to anyone. Page 2 also names a
+    // new repo, so it runs a fresh load that must add to the rules, not replace
+    // them.
+    #[sqlx::test]
+    async fn feed_root_rule_holds_on_every_page(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("ruled", OWNER, "ruled", true))
+            .await
+            .unwrap();
+        state
+            .db
+            .set_visibility_rule(
+                "ruled",
+                "/**",
+                crate::db::VisibilityMode::B,
+                &[READER.to_string()],
+                OWNER,
+            )
+            .await
+            .unwrap();
+        seed_feed(
+            &state.db,
+            &[
+                "z6MkOwner/ruled",
+                "z6MkOwner/ruled",
+                "z6MkRemote/a",
+                "z6MkOwner/ruled",
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkRemote/a"],
+            "anonymous caller must get no ruled row on any page"
+        );
+        assert_eq!(
+            collect_slugs(&state.db, Some(STRANGER), 2).await,
+            vec!["z6MkRemote/a"],
+            "a stranger must get no ruled row on any page"
+        );
+        assert_eq!(collect_slugs(&state.db, Some(READER), 2).await.len(), 4);
+    }
+
+    // Must-not: a private repo first named on page 2 is still withheld.
+    #[sqlx::test]
+    async fn feed_private_repo_first_named_on_a_later_page_is_withheld(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("priv", OWNER, "secret", false))
+            .await
+            .unwrap();
+        seed_feed(
+            &state.db,
+            &[
+                "z6MkRemote/a",
+                "z6MkRemote/b",
+                "z6MkOwner/secret",
+                "z6MkRemote/c",
+            ],
+        )
+        .await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkRemote/a", "z6MkRemote/b", "z6MkRemote/c"],
+            "a private repo first named on page 2 must be withheld"
+        );
+    }
+
+    // Must-not: a private repo named on several pages is withheld on each one,
+    // including the pages after its records were first loaded.
+    #[sqlx::test]
+    async fn feed_private_repo_named_on_several_pages_is_withheld_on_each(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("priv", OWNER, "secret", false))
+            .await
+            .unwrap();
+        seed_feed(
+            &state.db,
+            &[
+                "z6MkOwner/secret",
+                "z6MkRemote/a",
+                "z6MkOwner/secret",
+                "z6MkRemote/b",
+                "z6MkOwner/secret",
+            ],
+        )
+        .await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkRemote/a", "z6MkRemote/b"],
+            "a private repo named on several pages must be withheld on each"
+        );
+    }
+
+    // Must-not: quarantine vetoes a row named only on a later page, for the
+    // owner in both the bare-key and full did:key forms.
+    #[sqlx::test]
+    async fn feed_quarantine_on_a_later_page_is_withheld_from_owner(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .upsert_mirror_repo("z6MkQuar", "jail", "/tmp/q", None, true)
+            .await
+            .unwrap();
+        state
+            .db
+            .create_repo(&repo("q2", "did:key:z6MkQuarTwo", "cell", false))
+            .await
+            .unwrap();
+        state.db.set_repo_quarantine("q2", true).await.unwrap();
+        seed_feed(
+            &state.db,
+            &[
+                "z6MkRemote/a",
+                "z6MkRemote/b",
+                "z6MkQuar/jail",
+                "z6MkQuarTwo/cell",
+            ],
+        )
+        .await;
+        for caller in [
+            None,
+            Some("z6MkQuar"),
+            Some("did:key:z6MkQuar"),
+            Some("z6MkQuarTwo"),
+            Some("did:key:z6MkQuarTwo"),
+        ] {
+            assert_eq!(
+                collect_slugs(&state.db, caller, 2).await,
+                vec!["z6MkRemote/a", "z6MkRemote/b"],
+                "quarantined rows must be withheld from {caller:?}"
+            );
+        }
+    }
+
+    // Must-not: a public mirror row does not unlock its private canonical twin
+    // when the pair is first named on a later page.
+    #[sqlx::test]
+    async fn feed_public_mirror_on_a_later_page_does_not_unlock_private_canonical(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("canon", "did:key:z6MkPair", "pair", false))
+            .await
+            .unwrap();
+        state
+            .db
+            .upsert_mirror_repo("z6MkPair", "pair", "/tmp/m", None, false)
+            .await
+            .unwrap();
+        seed_feed(
+            &state.db,
+            &["z6MkRemote/a", "z6MkRemote/b", "z6MkPair/pair"],
+        )
+        .await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkRemote/a", "z6MkRemote/b"]
+        );
+    }
+
+    // Must-not: two owners sharing a repo name are gated per owner on a later
+    // page; the public owner's row passes and the private owner's row drops.
+    #[sqlx::test]
+    async fn feed_shared_name_on_a_later_page_is_gated_per_owner(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("alice", "did:key:z6MkAlice", "shared", true))
+            .await
+            .unwrap();
+        state
+            .db
+            .create_repo(&repo("bob", "did:key:z6MkBob", "shared", false))
+            .await
+            .unwrap();
+        seed_feed(
+            &state.db,
+            &[
+                "z6MkRemote/a",
+                "z6MkRemote/b",
+                "z6MkAlice/shared",
+                "z6MkBob/shared",
+            ],
+        )
+        .await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkRemote/a", "z6MkRemote/b", "z6MkAlice/shared"]
+        );
+    }
+
+    // Names match byte for byte, as on main: a row naming a different case of a
+    // private local repo's name names no local repo and passes as remote.
+    #[sqlx::test]
+    async fn feed_name_match_is_exact_bytes(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("priv", OWNER, "widget", false))
+            .await
+            .unwrap();
+        seed_feed(&state.db, &["z6MkOwner/WIDGET", "z6MkOwner/widget"]).await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkOwner/WIDGET"]
+        );
+    }
+
+    // Must-not-over-drop: loading one page's names never suppresses unrelated
+    // rows on another page.
+    #[sqlx::test]
+    async fn feed_later_page_rows_are_not_over_dropped(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        state
+            .db
+            .upsert_mirror_repo("z6MkQuar", "jail", "/tmp/q", None, true)
+            .await
+            .unwrap();
+        seed_feed(
+            &state.db,
+            &[
+                "z6MkOwner/openrepo",
+                "z6MkQuar/jail",
+                "z6MkRemote/a",
+                "noslash",
+            ],
+        )
+        .await;
+        assert_eq!(
+            collect_slugs(&state.db, None, 2).await,
+            vec!["z6MkOwner/openrepo", "z6MkRemote/a", "noslash"]
+        );
+    }
+
+    /// Page 1 names no repo, so nothing is loaded until page 2, which names a
+    /// local public repo. A gate-load failure there must fail the request, not
+    /// return the page 1 rows already collected.
+    async fn seed_late_failure_feed(db: &crate::db::Db) {
+        db.create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        seed_feed(db, &["noslash1", "noslash2", "z6MkOwner/openrepo"]).await;
+    }
+
+    #[sqlx::test]
+    async fn feed_repo_load_error_on_a_later_page_fails_closed(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        seed_late_failure_feed(&state.db).await;
+        sqlx::query("ALTER TABLE repos DROP COLUMN is_public")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let got = super::collect_visible_ref_updates_inner(&state.db, None, 50, None, 2).await;
+        assert!(
+            got.is_err(),
+            "a repo-load error on page 2 must fail the request, got {:?}",
+            got.map(|v| v.len())
+        );
+    }
+
+    #[sqlx::test]
+    async fn feed_rule_load_error_on_a_later_page_fails_closed(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        seed_late_failure_feed(&state.db).await;
+        sqlx::query("ALTER TABLE visibility_rules DROP COLUMN reader_dids")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let got = super::collect_visible_ref_updates_inner(&state.db, None, 50, None, 2).await;
+        assert!(
+            got.is_err(),
+            "a rule-load error on page 2 must fail the request, got {:?}",
+            got.map(|v| v.len())
+        );
+    }
+
+    #[sqlx::test]
+    async fn feed_gate_load_error_is_an_opaque_500(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        seed_late_failure_feed(&state.db).await;
+        sqlx::query("ALTER TABLE repos DROP COLUMN is_public")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resp = router(state).oneshot(anon_get()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({
+                "error": "db_error",
+                "message": crate::error::DB_ERROR_MESSAGE,
+            })
+        );
+    }
+
+    /// The gate as it ran before the per-page load: every deduped repo, every
+    /// quarantined repo, and every rule, loaded once before the walk. The new
+    /// collector must agree with it row for row on a database that does not
+    /// change during the request.
+    async fn reference_collect(
+        db: &crate::db::Db,
+        limit: i64,
+        caller: Option<&str>,
+        page: i64,
+    ) -> Vec<String> {
+        let want = limit.clamp(0, super::MAX_VISIBLE_REF_UPDATES) as usize;
+        let deduped = db.list_all_repos_deduped().await.unwrap();
+        let quarantined_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM repos WHERE quarantined = TRUE")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        let mut quarantined = Vec::new();
+        for id in quarantined_ids {
+            quarantined.push(db.get_repo_by_id(&id).await.unwrap().unwrap());
+        }
+        let ids: Vec<String> = deduped.iter().map(|r| r.id.clone()).collect();
+        let rules = db.list_visibility_rules_for_repos(&ids).await.unwrap();
+        let index = crate::visibility::RefUpdateRepoIndex::new(&deduped, &quarantined);
+        let mut out = Vec::new();
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let rows = db
+                .list_ref_updates_keyset(
+                    None,
+                    page,
+                    after.as_ref().map(|(t, i)| (t.as_str(), i.as_str())),
+                )
+                .await
+                .unwrap();
+            if rows.is_empty() {
+                return out;
+            }
+            let last = rows.last().unwrap();
+            after = Some((last.received_at.clone(), last.id.clone()));
+            let fetched = rows.len() as i64;
+            for u in rows {
+                if index.row_visible(&rules, caller, &u.repo) {
+                    out.push(u.id);
+                    if out.len() == want {
+                        return out;
+                    }
+                }
+            }
+            if fetched < page {
+                return out;
+            }
+        }
+    }
+
+    // Differential: on a mixed corpus, the per-page gate serves exactly the rows
+    // the full preload served, for every caller class and page size.
+    #[sqlx::test]
+    async fn feed_gate_matches_the_full_preload(pool: PgPool) {
+        let state = test_state(pool).await;
+        let db = &state.db;
+        db.create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        db.create_repo(&repo("priv", OWNER, "secret", false))
+            .await
+            .unwrap();
+        db.create_repo(&repo("ruled", OWNER, "ruled", true))
+            .await
+            .unwrap();
+        db.set_visibility_rule(
+            "ruled",
+            "/**",
+            crate::db::VisibilityMode::B,
+            &[READER.to_string()],
+            OWNER,
+        )
+        .await
+        .unwrap();
+        db.create_repo(&repo("canon", "did:key:z6MkPair", "pair", false))
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkPair", "pair", "/tmp/m", None, false)
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkLone", "lonely", "/tmp/l", None, false)
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkQuar", "jail", "/tmp/q", None, true)
+            .await
+            .unwrap();
+        db.create_repo(&repo("alice", "did:key:z6MkAlice", "shared", true))
+            .await
+            .unwrap();
+        db.create_repo(&repo("bob", "did:key:z6MkBob", "shared", false))
+            .await
+            .unwrap();
+        let slugs = [
+            "z6MkOwner/secret",
+            "z6MkRemote/a",
+            "z6MkOwner/ruled",
+            "z6MkPair/pair",
+            "noslash",
+            "z6MkOwner/openrepo",
+            "z6MkQuar/jail",
+            "z6MkAlice/shared",
+            "z6MkBob/shared",
+            "z6MkLone/lonely",
+            "x/SECRET",
+            "z6MkOwner/ruled",
+            "z6MkOwner/secret",
+            "z6MkRemote/b",
+            "did:key:z6MkOwner/secret",
+            "z6MkOwn/secret",
+            "z6MkQuar/jail",
+            "z6MkOwner/openrepo",
+        ];
+        seed_feed(db, &slugs).await;
+
+        for caller in [
+            None,
+            Some("z6MkOwner"),
+            Some(OWNER),
+            Some(READER),
+            Some(STRANGER),
+            Some("did:key:z6MkQuar"),
+            Some("did:key:z6MkBob"),
+        ] {
+            for page in [1, 2, 128] {
+                for limit in [3, 50] {
+                    let expect = reference_collect(db, limit, caller, page).await;
+                    let got: Vec<String> =
+                        super::collect_visible_ref_updates_inner(db, None, limit, caller, page)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .map(|u| u.id)
+                            .collect();
+                    assert_eq!(got, expect, "caller {caller:?}, page {page}, limit {limit}");
+                }
+            }
+        }
+    }
+
+    // The collector must not load the whole deduped repo listing. The row
+    // counter only sees loads made at the gate's counted call site, so this
+    // catches the listing being called anywhere else in the collector body.
+    #[test]
+    fn collector_does_not_preload_the_whole_inventory() {
+        let src = include_str!("events.rs");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod ref_updates_feed_tests {")
+            .next()
+            .unwrap();
+        assert_ne!(prod.len(), src.len(), "test module marker not found");
+        let start = prod
+            .find("async fn collect_visible_ref_updates_inner")
+            .expect("collector present");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n}\n").expect("collector end")];
+        assert!(
+            !body.contains("list_all_repos_deduped"),
+            "the feed collector must not call list_all_repos_deduped"
+        );
+    }
+
+    // The repo-scoped path (list_repo_events, GraphQL refUpdates with a repo)
+    // walks one slug across pages. A private repo's rows stay withheld on every
+    // page, its owner still sees them all, and the repo is loaded once.
+    #[sqlx::test]
+    async fn feed_repo_scoped_walk_gates_every_page_and_loads_once(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("priv", OWNER, "secret", false))
+            .await
+            .unwrap();
+        seed_feed(&state.db, &["z6MkOwner/secret"; 5]).await;
+
+        super::take_gate_rows();
+        let anon = super::collect_visible_ref_updates_inner(
+            &state.db,
+            Some("z6MkOwner/secret"),
+            50,
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(anon.is_empty(), "repo-scoped walk must withhold every page");
+        assert_eq!(super::take_gate_rows(), 1, "the repo must be loaded once");
+
+        let owner = super::collect_visible_ref_updates_inner(
+            &state.db,
+            Some("z6MkOwner/secret"),
+            50,
+            Some(OWNER),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.len(), 5, "the owner sees every page");
     }
 }
 
