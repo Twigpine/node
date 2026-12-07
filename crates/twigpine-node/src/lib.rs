@@ -394,8 +394,12 @@ pub async fn run() -> Result<()> {
 
     // Initialize Tigris S3 client if bucket is configured
     let tigris = if !config.tigris_bucket.is_empty() {
-        match git::tigris::TigrisClient::new(&config.tigris_bucket, config.max_tigris_archive_bytes)
-            .await
+        match git::tigris::TigrisClient::new(
+            &config.tigris_bucket,
+            config.max_tigris_archive_bytes,
+            std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+        )
+        .await
         {
             Ok(client) => {
                 info!(bucket = %config.tigris_bucket, "tigris storage enabled");
@@ -1084,6 +1088,7 @@ async fn run_admin_command(command: config::Command, config: &Config) -> Result<
                 match git::tigris::TigrisClient::new(
                     &config.tigris_bucket,
                     config.max_tigris_archive_bytes,
+                    std::time::Duration::from_secs(config.git_acquire_timeout_secs),
                 )
                 .await
                 {

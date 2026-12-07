@@ -70,11 +70,6 @@ fn classify_put_failure<E, R>(
     }
 }
 
-/// Default for [`TigrisClient::get_stall_timeout`]: equal to the default read
-/// budget (`git_acquire_timeout_secs`), so a stalled archive GET is abandoned
-/// within the time a bounded reader would wait for it anyway.
-const GET_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Default compressed-archive byte ceiling, used when the operator does not set
 /// one. Kept independent of the per-push pack ceiling: a repo accumulated over
 /// many pushes can be larger than any one push.
@@ -153,7 +148,11 @@ impl BlockingGate {
 impl TigrisClient {
     /// Create a new client. Uses AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and
     /// AWS_ENDPOINT_URL_S3 env vars, all set automatically by Fly for Tigris buckets.
-    pub async fn new(bucket: &str, max_archive_bytes: u64) -> Result<Self> {
+    pub async fn new(
+        bucket: &str,
+        max_archive_bytes: u64,
+        get_stall_timeout: std::time::Duration,
+    ) -> Result<Self> {
         let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         let s3 = S3Client::new(&config);
         info!(bucket = %bucket, "tigris storage client initialized");
@@ -161,7 +160,7 @@ impl TigrisClient {
             s3,
             bucket: bucket.to_string(),
             max_archive_bytes,
-            get_stall_timeout: GET_STALL_TIMEOUT,
+            get_stall_timeout,
             #[cfg(test)]
             compress_gate: None,
             #[cfg(test)]
@@ -194,7 +193,7 @@ impl TigrisClient {
             s3: S3Client::from_conf(config),
             bucket: bucket.to_string(),
             max_archive_bytes: DEFAULT_MAX_ARCHIVE_BYTES,
-            get_stall_timeout: GET_STALL_TIMEOUT,
+            get_stall_timeout: std::time::Duration::from_secs(30),
             compress_gate: None,
             extract_gate: None,
         }
@@ -696,23 +695,32 @@ impl TigrisClient {
         // does not grow with the archive. The guard owns the file from before it
         // exists: a cancelled or failed download removes it here, and once it
         // moves into the extraction below, the blocking task removes it.
+        //
+        // The file and its cleanup guard are created together in one blocking task
+        // so a cancellation that drops this future cannot strand the create after
+        // the guard has been dropped (Tokio performs the create on a blocking
+        // thread; dropping the await does not cancel that work).
         let parent = target.parent().context("repo path has no parent")?;
         std::fs::create_dir_all(parent).context("creating parent dir")?;
         let file_name = target
             .file_name()
             .context("repo path has no file name")?
             .to_string_lossy();
-        let spool = SpoolFile {
-            path: parent.join(format!(
-                ".{file_name}.tmp-download.{}",
-                uuid::Uuid::new_v4()
-            )),
-        };
-        let mut file = tokio::fs::File::create(&spool.path)
-            .await
-            .context("creating download spool file")?;
+        let spool_path = parent.join(format!(
+            ".{file_name}.tmp-download.{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (std_file, spool) = tokio::task::spawn_blocking(move || {
+            let file =
+                std::fs::File::create(&spool_path).context("creating download spool file")?;
+            Ok::<_, anyhow::Error>((file, SpoolFile { path: spool_path }))
+        })
+        .await
+        .context("download spool create task panicked")??;
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut body = resp.body;
         let mut received = 0u64;
+        let mut empty_chunks: u32 = 0;
         loop {
             // Bounded per wait, not in total: a slow archive that keeps arriving
             // completes, a stalled one is abandoned.
@@ -722,6 +730,18 @@ impl TigrisClient {
                 .context("reading tigris response body")?;
             match chunk {
                 Some(bytes) => {
+                    if bytes.is_empty() {
+                        // A zero-length data chunk makes no progress; endless empties
+                        // would spin this loop and hold the cold-download lock.
+                        empty_chunks += 1;
+                        if empty_chunks >= 16 {
+                            anyhow::bail!(
+                                "tigris GET {key}: body produced repeated empty chunks with no progress"
+                            );
+                        }
+                        continue;
+                    }
+                    empty_chunks = 0;
                     let len = bytes.len() as u64;
                     if len > self.max_archive_bytes.saturating_sub(received) {
                         return Err(ArchiveTooLarge {
@@ -1157,6 +1177,8 @@ mod tests {
         HalfThenStall,
         /// The archive split into `chunks` pieces, one every `every`.
         Drip { chunks: usize, every: Duration },
+        /// Endless zero-length data chunks: no progress, never ends.
+        EmptyForever,
     }
 
     /// An in-process HTTP server answering every GET with `archive` per `plan`.
@@ -1225,6 +1247,16 @@ mod tests {
                                     let end = (at + size).min(bytes.len());
                                     Some((Ok::<_, std::io::Error>(bytes.slice(at..end)), end))
                                 }
+                            });
+                            axum::body::Body::from_stream(stream)
+                        }
+                        BodyPlan::EmptyForever => {
+                            let stream = futures::stream::unfold((), move |_| async move {
+                                // Yield an empty data chunk. This makes no progress but
+                                // also never ends and never hits the stall timer on its own.
+                                // Yield to the runtime so the client/stall timeout can run.
+                                tokio::task::yield_now().await;
+                                Some((Ok::<_, std::io::Error>(bytes::Bytes::new()), ()))
                             });
                             axum::body::Body::from_stream(stream)
                         }
@@ -1571,6 +1603,62 @@ mod tests {
         server.abort();
         let out = out.expect("a GET that never answered must be given up on well inside 5s");
         assert!(out.is_err(), "an unanswered GET must fail the download");
+    }
+
+    /// A zero-length chunk makes no progress. Endless empty chunks must not spin
+    /// the spool loop or hold the cold-download lock forever.
+    #[tokio::test]
+    async fn endless_empty_chunks_are_abandoned_as_stalled() {
+        let archive = archive_with_payload(b"payload");
+        let (endpoint, server) = serve_archive(archive, BodyPlan::EmptyForever).await;
+        let repos = tempfile::TempDir::new().unwrap();
+        let target = snapshot_target(repos.path());
+        let parent = target.parent().unwrap().to_path_buf();
+        let client = TigrisClient::for_testing_with_endpoint("b", &endpoint)
+            .with_get_stall_timeout(Duration::from_millis(300));
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.download("owner", "spool", &target, None),
+        )
+        .await;
+        server.abort();
+        let out = out.expect("endless empty chunks must be abandoned well inside 5s");
+        assert!(out.is_err(), "endless empty chunks must fail the download");
+        assert!(
+            entries_named(&parent, ".tmp-download.").is_empty(),
+            "an abandoned empty-chunk download left its spool file"
+        );
+        assert!(
+            !target.exists(),
+            "an abandoned empty-chunk download must not install a tree"
+        );
+    }
+
+    /// The configured stall timeout is the bound used for GET progress, so an
+    /// operator-set acquire timeout above the default is honored.
+    #[tokio::test]
+    async fn a_configured_stall_timeout_above_default_is_honored() {
+        let archive = archive_with_payload(&incompressible(64 * 1024));
+        // Pause longer than the old default would be comfortable in this test
+        // harness, but within the configured stall timeout: 800ms gap, 1500ms bound.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (endpoint, server) =
+            serve_archive(archive, BodyPlan::HalfThenGate(release.clone())).await;
+        let repos = tempfile::TempDir::new().unwrap();
+        let target = snapshot_target(repos.path());
+        let client = TigrisClient::for_testing_with_endpoint("b", &endpoint)
+            .with_get_stall_timeout(Duration::from_millis(1500));
+
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            release.notify_one();
+        });
+        let out = client.download("owner", "spool", &target, None).await;
+        let _ = releaser.await;
+        server.abort();
+        out.expect("a body that resumes within the configured stall timeout must complete");
+        assert!(target.join("HEAD").exists());
     }
 
     /// The stall bound limits time WITHOUT PROGRESS, not total time: a body that
