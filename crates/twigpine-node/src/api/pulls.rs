@@ -938,7 +938,7 @@ mod tests {
         write_executable(
             &fake,
             &format!(
-                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = check-ref-format ]; then exit 0; fi\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
                 log.display(),
                 count_log.display(),
                 count_log.display(),
