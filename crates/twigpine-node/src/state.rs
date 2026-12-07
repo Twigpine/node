@@ -298,6 +298,12 @@ pub struct AppState {
     /// parked-task count is capped only per repo by `encrypt_inflight`. Cross-repo
     /// retained memory is therefore not bounded by this pool. The Pinata twin acquires
     /// before it derives and does not carry that residual.
+    ///
+    /// A permit is taken only when its loop has work to do: the IPFS path skips the
+    /// pool when no IPFS endpoint is configured, and the Pinata path when no Pinata JWT
+    /// is, or when the push will not announce. A push's announce decision never waits
+    /// here. The Pinata worker's whole hold, its re-derivation included, runs under one
+    /// deadline of `PIN_BATCH_BUDGET` from acquire (#287).
     pub pin_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds the outstanding post-push encryption-task set to at most one PER REPO by
     /// coalescing (#174 P2-2). This is NOT a global cap: N distinct repos still admit N

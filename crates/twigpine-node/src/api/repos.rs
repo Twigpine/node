@@ -5335,8 +5335,6 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
     }
 }
 
-/// Take a pin permit, re-derive this push's object set, and pin it to Pinata.
-/// The object list exists only inside the permit (#174 F2 / KTD-3).
 /// Below this much of the pin deadline, the Pinata call is skipped rather than
 /// started: the loop could not finish an upload before the permit must free.
 const PINATA_MIN_PIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
@@ -5348,6 +5346,9 @@ fn pinata_upload_window(deadline: std::time::Instant) -> Option<std::time::Durat
     (remaining >= PINATA_MIN_PIN_WINDOW).then_some(remaining)
 }
 
+/// Take a pin permit, re-derive this push's object set, and pin it to Pinata.
+/// The object list exists only inside the permit (#174 F2 / KTD-3). The permit's
+/// whole hold runs under one deadline of `batch_budget` from acquire (#287).
 async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::PinBatchOutcome {
     let _pin_permit = ctx
         .pin_sem

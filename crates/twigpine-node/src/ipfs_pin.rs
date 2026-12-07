@@ -1841,15 +1841,9 @@ pub(crate) fn batch_budget_gate(
 /// per object, because the next iteration's first statement is `batch_budget_gate`,
 /// which breaks the batch, so the overrun is one iteration's worth however many
 /// objects the push carried. Against the 120s `PIN_BATCH_BUDGET` that is roughly a 5%
-/// overrun for the batch, not an unbounded hold. One thing inside that region still is
-/// not bounded at all, and the gate cannot fix it:
-///
-/// - the pool. `api::repos` acquires the same `pin_semaphore` for the Pinata
-///   replication task and holds it across `pinata_object_list_for_refs`, a full git
-///   re-derivation that runs BEFORE `pinata::pin_new_objects` is entered and whose
-///   per-child timeouts carry no aggregate deadline. What is bounded is each pin
-///   loop's own hold, not the permit's total hold and not the semaphore's worst-case
-///   queue.
+/// overrun for the batch, not an unbounded hold. The Pinata worker in `api::repos`
+/// shares this `pin_semaphore` and bounds its whole hold, re-derivation included, by
+/// one deadline from acquire (#287). The semaphore's worst-case queue is not bounded.
 ///
 /// # Truncation semantics
 ///
