@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::db::{Db, InboundMirrorTarget, MirrorStatus, MirrorTransitionPhase};
+use crate::git::dns_pin::resolve_pins;
 use crate::git::repo_store::RepoStore;
 use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
 use crate::state::{repo_identity_key, RepoWriteLeases};
@@ -89,46 +90,6 @@ impl EgressPolicy {
         }
         Ok(())
     }
-}
-
-/// The `http.curloptResolve` entries pinning `host:port` to `addrs`, the
-/// validated answer set. Callers must pass a non-empty set; nothing here
-/// checks it, and [`EgressPolicy::resolve`], the only caller, refuses an empty
-/// answer before calling.
-///
-/// There is deliberately no `+` prefix: that expiring-entry form arrived in
-/// libcurl 7.75, and an older libcurl reads the `+` as part of the hostname,
-/// so the entry never matches and git falls back to DNS at connect time. The
-/// worker's Git 2.37 floor does not imply a libcurl that understands `+`.
-///
-/// A comma-separated address list needs libcurl 7.59; older versions reject
-/// the whole entry and would re-resolve at connect time. Duplicate host:port
-/// entries also have opposite semantics: libcurl 7.59/7.60 keep the first one,
-/// while 7.61+ keep the last. Emit the full list at both ends with a single
-/// checked address in the middle, so each generation keeps a valid pin:
-/// pre-7.59 rejects both lists and keeps the single address, 7.59/7.60 keep
-/// the first list, and 7.61+ keep the last. None can fall back to DNS.
-///
-/// The single-address entry writes an IPv6 address without brackets: libcurl
-/// before 7.57 rejects `[addr]`, which would leave an IPv6-only answer with no
-/// pin, and every version accepts the bare form in a single-address entry. The
-/// lists keep brackets because only 7.59+ reads them.
-fn resolve_pins(host: &str, port: u16, mut addrs: Vec<IpAddr>) -> Vec<String> {
-    addrs.sort_unstable();
-    let single = format!("{host}:{port}:{}", addrs[0]);
-    if addrs.len() == 1 {
-        return vec![single];
-    }
-    let list = addrs
-        .iter()
-        .map(|ip| match ip {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => format!("[{v6}]"),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let full = format!("{host}:{port}:{list}");
-    vec![full.clone(), single, full]
 }
 
 fn normalize_policy_host(host: &str) -> String {
