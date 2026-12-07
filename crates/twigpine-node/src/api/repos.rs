@@ -1298,16 +1298,7 @@ pub async fn git_info_refs(
             } else {
                 tracing::error!(repo = %name, service = %service, err = %e, "repo acquire failed");
             }
-            // This closure bypasses the `From<anyhow::Error>` chain, so a typed
-            // refusal would otherwise be stringified into a 500 `git_error`. Route
-            // just that one case through `From` and leave every other failure on
-            // exactly today's behavior: this call site also serves the read path via
-            // `acquire`, whose error vocabulary is out of scope here.
-            if e.is::<crate::git::repo_store::RepoUnavailable>() {
-                AppError::from(e)
-            } else {
-                AppError::Git(e.to_string())
-            }
+            acquire_app_error(e)
         })
     };
     // The snapshot (if any) is kept alive for the whole handler scope below: its
@@ -2259,6 +2250,20 @@ pub(crate) fn acquire_write_app_error(err: &anyhow::Error, repo: &str) -> AppErr
     }
 }
 
+/// Map a read-side `acquire` failure to the right `AppError`. A typed storage
+/// refusal ([`RepoUnavailable`]: a HEAD or download that failed on a cache miss,
+/// or a quarantined tree that could not be reconciled) is the retryable 503 with
+/// a fixed body; anything else stays on the git 500 path.
+///
+/// [`RepoUnavailable`]: crate::git::repo_store::RepoUnavailable
+pub(crate) fn acquire_app_error(err: anyhow::Error) -> AppError {
+    if err.is::<crate::git::repo_store::RepoUnavailable>() {
+        AppError::RepoUnavailable
+    } else {
+        AppError::Git(err.to_string())
+    }
+}
+
 /// Map an error from a `smart_http` git service call to the right `AppError`:
 /// [`smart_http::GitServiceTimeout`] to 504, a malformed client request to 400,
 /// anything else to a 500 git error. Pure (no logging) so it is unit-testable;
@@ -2365,7 +2370,7 @@ pub async fn git_upload_pack(
         tracing::warn!(repo = %name, "repo acquire timed out; shedding with 503");
         AppError::Overloaded("git service acquisition timed out, retry shortly".into())
     })?
-    .map_err(|e| AppError::Git(e.to_string()))?;
+    .map_err(acquire_app_error)?;
     let body_len = body.len();
     // Whether this POST finalized negotiation (carries `done`), computed before
     // `body` is moved into upload_pack. Gates the completed-fetch metric below.
@@ -5870,7 +5875,7 @@ pub async fn fork_repo(
         .repo_store
         .acquire(&source.owner_did, &source.name)
         .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
+        .map_err(acquire_app_error)?;
 
     // Serialize against a concurrent purge of the SAME forker/fork_name, the
     // same advisory lock create_repo takes: held across the conflict check,
@@ -20252,6 +20257,171 @@ exit 0
             matches!(res, Err(crate::error::AppError::Git(_))),
             "a damaged ref must surface as a git error, not an empty listing"
         );
+    }
+
+    /// #300: on a cache miss a failed object-storage HEAD is a retryable 503 on
+    /// every cold HTTP read, while a HEAD that answers "not stored" keeps its
+    /// absence answer. Before the fix the failure was folded into absence, so
+    /// the tree listing answered `200 {"entries": []}` and the commits listing
+    /// and the clone path answered a non-retryable 500.
+    #[sqlx::test]
+    async fn cold_reads_refuse_retryably_when_the_storage_head_fails(pool: sqlx::PgPool) {
+        use crate::git::repo_store::tests as rs_tests;
+
+        let owner = "did:key:zCOLDHEADFAILAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let name = "cold";
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+            rs_tests::mock_tigris(&mock),
+        );
+        let now = chrono::Utc::now();
+        state
+            .db
+            .create_repo(&crate::db::RepoRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.to_string(),
+                owner_did: owner.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+                created_at: now,
+                updated_at: now,
+                disk_path: format!("/tmp/{name}"),
+                forked_from: None,
+                machine_id: None,
+            })
+            .await
+            .unwrap();
+
+        let commits = || {
+            super::list_commits(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((owner.to_string(), name.to_string())),
+                axum::extract::Query(super::CommitsQuery {
+                    limit: None,
+                    before: None,
+                }),
+                None,
+                crate::rate_limit::PeerAddr(None),
+                axum::http::HeaderMap::new(),
+            )
+        };
+        let tree = || {
+            super::get_tree_root(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((owner.to_string(), name.to_string())),
+                None,
+                crate::rate_limit::PeerAddr(None),
+                axum::http::HeaderMap::new(),
+            )
+        };
+        let clone = || {
+            super::git_upload_pack(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((owner.to_string(), format!("{name}.git"))),
+                None,
+                crate::rate_limit::PeerAddr(None),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from_static(b"0000"),
+            )
+        };
+        let fail_head = || mock.fail_next_head_for(&rs_tests::owner_slug_of(owner), name);
+
+        // Unavailable: the HEAD fails, so every cold read refuses retryably.
+        fail_head();
+        let res = commits().await;
+        assert!(
+            matches!(res, Err(AppError::RepoUnavailable)),
+            "commits on a failed HEAD must be the retryable 503, got {res:?}"
+        );
+        fail_head();
+        let res = tree().await;
+        assert!(
+            matches!(res, Err(AppError::RepoUnavailable)),
+            "tree on a failed HEAD must be the retryable 503, not an empty listing, got {res:?}"
+        );
+        fail_head();
+        let res = clone().await;
+        assert!(
+            matches!(res, Err(AppError::RepoUnavailable)),
+            "upload-pack on a failed HEAD must be the retryable 503, got {:?}",
+            res.map(|r| r.status())
+        );
+        let disk = crate::git::repo_store::validated_repo_disk_path(repos_dir.path(), owner, name)
+            .expect("test repo path");
+        assert!(
+            !disk.as_path().exists(),
+            "a refused cold read must not materialize a tree"
+        );
+
+        // Missing: the HEAD answers "not stored", which is not a storage failure.
+        let res = commits().await;
+        assert!(
+            matches!(res, Err(AppError::Git(_))),
+            "commits on a definitely absent archive keeps its git error, got {res:?}"
+        );
+        let axum::Json(v) = tree()
+            .await
+            .expect("tree on an absent archive keeps its listing");
+        assert!(v["entries"].as_array().unwrap().is_empty());
+        let res = clone().await;
+        assert!(
+            !matches!(res, Err(AppError::RepoUnavailable)),
+            "upload-pack on a definitely absent archive must not claim a storage failure"
+        );
+
+        mock.shutdown();
+    }
+
+    /// #300 on the fork path: the source acquire runs before any target work, so
+    /// a failed HEAD on a cold source must refuse the fork retryably and leave no
+    /// fork behind.
+    #[sqlx::test]
+    async fn fork_of_a_cold_source_refuses_retryably_when_the_storage_head_fails(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::git::repo_store::tests as rs_tests;
+
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+            rs_tests::mock_tigris(&mock),
+        );
+        let state = fork_test_state(repos_dir.path(), repo_store, pool).await;
+        // Cold source: the row exists but this node holds no local copy.
+        std::fs::remove_dir_all(
+            repos_dir
+                .path()
+                .join(FORK_SRC_OWNER)
+                .join(format!("{FORK_SRC_NAME}.git")),
+        )
+        .unwrap();
+        mock.fail_next_head_for(FORK_SRC_OWNER, FORK_SRC_NAME);
+
+        let forker = "did:key:z6MkForkColdHeadFailAAAAAAAAAAAAAAAAAAAAAAAA";
+        let fork_name = "coldfork";
+        let res = call_fork(&state, forker, fork_name).await;
+        assert!(
+            matches!(res, Err(AppError::RepoUnavailable)),
+            "a fork of a cold source whose HEAD failed must be the retryable 503, got {:?}",
+            res.map(|r| r.status())
+        );
+        assert!(
+            state
+                .db
+                .get_repo(forker, fork_name)
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused fork must insert no row"
+        );
+        mock.shutdown();
     }
 
     /// The record the read gate authorized is only an owner+name on disk: if the

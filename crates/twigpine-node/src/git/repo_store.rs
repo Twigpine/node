@@ -254,14 +254,33 @@ impl RepoStore {
             }
         }
 
-        // Try downloading from Tigris
+        // Cache miss: there is no local copy to fall back on, so a HEAD that
+        // cannot be answered must refuse retryably rather than read as "no
+        // archive", which would hand out a path that does not exist and render a
+        // populated repo as missing or empty.
         if let Some(ref tigris) = self.tigris {
-            if tigris.exists(&owner_slug, repo_name).await.unwrap_or(false) {
+            let stored = match tigris.exists(&owner_slug, repo_name).await {
+                Ok(stored) => stored,
+                Err(e) => {
+                    warn!(repo = %repo_name, err = %e,
+                        "acquire: tigris HEAD failed on a cache miss, refusing rather than guessing the archive is absent");
+                    return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                        "tigris HEAD failed on a cache miss during acquire for {owner_slug}/{repo_name}"
+                    )));
+                }
+            };
+            if stored {
                 debug!(repo = %repo_name, "cache miss — downloading from tigris");
                 tigris
                     .download(&owner_slug, repo_name, &local_path, None)
                     .await
-                    .context("downloading repo from tigris")?;
+                    .map_err(|e| {
+                        warn!(repo = %repo_name, err = %format!("{e:#}"),
+                            "acquire: tigris download failed on a cache miss");
+                        anyhow::Error::new(RepoUnavailable).context(format!(
+                            "tigris download failed on a cache miss during acquire for {owner_slug}/{repo_name}: {e:#}"
+                        ))
+                    })?;
                 // Mark as migrated since we just downloaded it
                 self.migrated
                     .lock()
@@ -277,11 +296,11 @@ impl RepoStore {
             }
         }
 
-        // Not found anywhere — return path anyway; caller will get a meaningful
-        // error from git when the path doesn't exist. Still through the gate: an
-        // attempt-bearing marker with no tree beside it means a PUT that may have
-        // landed is unresolved, and answering that with a path is what the gate
-        // exists to prevent.
+        // Definitely not stored (or no backend): return the path anyway; the
+        // caller gets a meaningful error from git when the path doesn't exist.
+        // Still through the gate: an attempt-bearing marker with no tree beside
+        // it means a PUT that may have landed is unresolved, and answering that
+        // with a path is what the gate exists to prevent.
         Ok(self
             .confirm_live_tree(&owner_slug, repo_name, local_path)
             .await?
@@ -5054,6 +5073,100 @@ pub(crate) mod tests {
             err.downcast_ref::<RepoUnavailable>().is_some(),
             "the refusal must be typed so the handler layer maps it to a retryable 503, got {err:#}"
         );
+    }
+
+    /// #300. The read-side sibling: on a cache miss there is no local copy to
+    /// serve, so a HEAD that cannot be answered must refuse retryably. Folding
+    /// the error into "not stored" handed out a path that does not exist, which
+    /// the read endpoints rendered as a missing or empty repo.
+    #[sqlx::test]
+    async fn acquire_refuses_a_cold_miss_when_the_head_check_fails(pool: PgPool) {
+        let opts = (*pool.connect_options()).clone();
+        let lock_pool = no_reap_pool(&opts, 2).await;
+        let repos = TempDir::new().unwrap();
+        let store = RepoStore::for_testing_with_tigris(
+            repos.path().to_path_buf(),
+            lock_pool,
+            unreachable_tigris(),
+        );
+
+        let err = store
+            .acquire("did:key:z6MkColdHeadFail", "readrepo")
+            .await
+            .expect_err("a failed HEAD on a cache miss must not hand out an absent path");
+        assert!(
+            err.downcast_ref::<RepoUnavailable>().is_some(),
+            "the refusal must be typed so the handler layer maps it to a retryable 503, got {err:#}"
+        );
+    }
+
+    /// #300: a HEAD that finds the archive followed by a download that fails is
+    /// the same storage outage, so the cold read refuses with the same typed,
+    /// retryable error instead of an untyped 500.
+    #[sqlx::test]
+    async fn acquire_refuses_a_cold_miss_when_the_download_fails(pool: PgPool) {
+        use axum::response::IntoResponse;
+
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(|method: axum::http::Method| async move {
+                if method == axum::http::Method::HEAD {
+                    axum::http::StatusCode::OK.into_response()
+                } else {
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let opts = (*pool.connect_options()).clone();
+        let lock_pool = no_reap_pool(&opts, 2).await;
+        let repos = TempDir::new().unwrap();
+        let store = RepoStore::for_testing_with_tigris(
+            repos.path().to_path_buf(),
+            lock_pool,
+            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+        );
+
+        let err = store
+            .acquire("did:key:z6MkColdGetFail", "readrepo")
+            .await
+            .expect_err("a failed download on a cache miss has nothing to serve");
+        assert!(
+            err.downcast_ref::<RepoUnavailable>().is_some(),
+            "the refusal must be typed so the handler layer maps it to a retryable 503, got {err:#}"
+        );
+        server.abort();
+    }
+
+    /// #300, the other half: a HEAD that answers "not stored" is a definite
+    /// absence, not a storage failure, so the cold read still hands out the
+    /// (absent) path rather than refusing.
+    #[sqlx::test]
+    async fn acquire_hands_out_the_absent_path_on_a_cold_miss_when_nothing_is_stored(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let opts = (*pool.connect_options()).clone();
+        let lock_pool = no_reap_pool(&opts, 2).await;
+        let repos = TempDir::new().unwrap();
+        let store = RepoStore::for_testing_with_tigris(
+            repos.path().to_path_buf(),
+            lock_pool,
+            mock_tigris(&mock),
+        );
+
+        let path = store
+            .acquire("did:key:z6MkColdAbsent", "readrepo")
+            .await
+            .expect("a definite absence is not a storage failure");
+        assert!(
+            !path.exists(),
+            "nothing is stored, so nothing may be materialized"
+        );
+        mock.shutdown();
     }
 
     /// P2 (cold-cache): the under-lock refresh's HEAD succeeds but the GET fails
