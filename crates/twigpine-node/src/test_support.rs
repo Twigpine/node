@@ -6281,6 +6281,54 @@ mod tests {
         }
     }
 
+    #[sqlx::test]
+    async fn receive_pack_advertisement_returns_retryable_503_on_storage_head_failure(
+        pool: PgPool,
+    ) {
+        use crate::git::repo_store::{tests as rs_tests, RepoStore};
+
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = test_state(pool.clone()).await;
+        state.repo_store = RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool,
+            rs_tests::mock_tigris(&mock),
+        );
+        let owner = Keypair::generate().did().to_string();
+        let repo = "advert-head-fault";
+        let live = crate::git::repo_store::validated_repo_disk_path(repos_dir.path(), &owner, repo)
+            .unwrap();
+        crate::git::store::init_bare(&live).unwrap();
+        let mut record = seed_repo(&owner, repo);
+        record.disk_path = live.to_string_lossy().into_owned();
+        state.db.create_repo(&record).await.unwrap();
+
+        let router = Router::new()
+            .route(
+                "/{owner}/{repo}/info/refs",
+                axum::routing::get(crate::api::repos::git_info_refs),
+            )
+            .with_state(state);
+        let short = crate::db::normalize_owner_key(&owner);
+        let uri = format!("/{short}/{repo}.git/info/refs?service=git-receive-pack");
+
+        mock.fail_next_head_for(&rs_tests::owner_slug_of(&owner), repo);
+        let response = router.clone().oneshot(anon_get(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({
+                "error": "repo_unavailable",
+                "message": "repository is temporarily unavailable, retry",
+            })
+        );
+
+        let retry = router.oneshot(anon_get(&uri)).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+    }
+
     /// Push is signature-gated, not merely owner-gated: an UNSIGNED
     /// git-receive-pack POST is rejected by `require_signature` (401) before
     /// reaching `git_receive_pack`. 401 (not the handler's 404/500) is the
