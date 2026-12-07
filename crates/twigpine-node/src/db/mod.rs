@@ -5427,7 +5427,7 @@ impl Db {
     /// Insert a PR with a caller-supplied number (test seeding only).
     /// Production callers must use `create_pr_next_number` so allocation and
     /// insert happen under one per-repo lock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
     pub async fn create_pr(&self, pr: &PullRequest) -> Result<()> {
         sqlx::query(
             "INSERT INTO pull_requests
