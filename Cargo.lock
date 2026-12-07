@@ -7393,7 +7393,6 @@ dependencies = [
  "libp2p-quic",
  "libp2p-swarm",
  "mockito",
- "multiaddr",
  "multibase",
  "percent-encoding",
  "prometheus",
