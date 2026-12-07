@@ -18,11 +18,11 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::db::{Db, InboundMirrorTarget, MirrorStatus, MirrorTransitionPhase};
 use crate::git::repo_store::RepoStore;
+use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
 use crate::state::{repo_identity_key, RepoWriteLeases};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PINNED_ADDRESSES: usize = 32;
-const MIN_CURL_OPT_RESOLVE_GIT: (u64, u64) = (2, 37);
 
 #[derive(Debug, Clone, Copy)]
 struct EgressPolicy;
@@ -149,16 +149,6 @@ fn reject_always_local_hostname(host: &str) -> Result<()> {
 
 fn address_is_permitted(ip: IpAddr) -> bool {
     crate::api::peers::mirror_upstream_ip_permitted(ip)
-}
-
-fn parse_git_version(output: &str) -> Option<(u64, u64)> {
-    let version = output.split_whitespace().find(|part| {
-        part.as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_digit())
-    })?;
-    let mut parts = version.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 fn ensure_safe_git_runtime(git_bin: &str) -> Result<()> {
@@ -705,15 +695,30 @@ esac
         (git, calls)
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_version_gate_requires_curlopt_resolve_support() {
-        assert_eq!(parse_git_version("git version 2.37.0"), Some((2, 37)));
-        assert_eq!(
-            parse_git_version("git version 2.39.5 (Apple Git-154)"),
-            Some((2, 39))
-        );
-        assert_eq!(parse_git_version("not git"), None);
-        assert!((2, 36) < MIN_CURL_OPT_RESOLVE_GIT);
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (version_text, accepted)) in [
+            ("git version 2.37.0", true),
+            ("git version 2.39.5 (Apple Git-154)", true),
+            ("git version 2.43.0.windows.1", true),
+            ("git version 2.36.1", false),
+            ("git version 2.30.2", false),
+            ("not git", false),
+            ("git version 2.x", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let git = dir.path().join(format!("git-{i}"));
+            crate::test_support::write_fake_git(
+                &git,
+                &format!("#!/bin/sh\necho '{version_text}'\n"),
+            );
+            let res = ensure_safe_git_runtime(git.to_str().unwrap());
+            assert_eq!(res.is_ok(), accepted, "{version_text:?}: {res:?}");
+        }
     }
 
     #[test]
