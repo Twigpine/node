@@ -199,8 +199,12 @@ try {
   }
   if ($busy.Count -gt 0) {
     $busy = @($busy | Select-Object -Unique)
-    $procNames = @($busy | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
-    $running = @(Get-Process -Name $procNames -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" })
+    # Match on the executable path, so a program of the same name started from
+    # another folder is not named. A process whose path cannot be read is skipped.
+    $busyPaths = @($busy | ForEach-Object { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $InstallDir $_)) })
+    $running = @(foreach ($p in Get-Process) {
+      try { if ($busyPaths -contains $p.Path) { "$($p.ProcessName) (pid $($p.Id))" } } catch { }
+    })
     $hint = if ($running.Count -gt 0) { " Running now: $($running -join ', ')." } else { "" }
     throw "in use, cannot be replaced: $($busy -join ', ').$hint Quit what started them (an agent client running 'twigpine mcp serve' or 'gl mcp serve', a git fetch on a gitlawb:// remote, or the node), then run the installer again. Nothing was installed."
   }

@@ -568,6 +568,34 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
       KEEP_HOME=""
     else bad "stops before changing anything when a program is in use"; fi
 
+    # The error names the process running the installed file, and not a program
+    # of the same name started from another folder. The message is printed bare,
+    # so the check does not depend on where pwsh wraps its error view.
+    reset_server
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      KEEP_HOME=yes
+      mkdir -p "$W/elsewhere"
+      cp "$(command -v sleep)" "$W/elsewhere/gl.exe"
+      "$W/elsewhere/gl.exe" 60 &
+      OTHER_PID=$!
+      start_busy gl.exe
+      # shellcheck disable=SC2016 # PowerShell expands these, not sh
+      if ! TEST_PS1="$ROOT/install.ps1" PROCESSOR_ARCHITECTURE=AMD64 \
+        TWIGPINE_INSTALL_DIR="$W/home/bin" TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+        TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+        pwsh -NoProfile -NonInteractive -Command \
+        'try { & $env:TEST_PS1 } catch { $_.Exception.Message; exit 1 }' > "$W/out" 2>&1 \
+        && grep -qF "Running now: gl.exe (pid $BUSY_PID)." "$W/out" \
+        && ! grep -qF "pid $OTHER_PID" "$W/out"; then
+        ok "names the process running the installed program, not a namesake"
+      else bad "names the process running the installed program, not a namesake"; fi
+      stop_busy
+      kill "$OTHER_PID" 2>/dev/null || true
+      wait "$OTHER_PID" 2>/dev/null || true
+      OTHER_PID=""
+      KEEP_HOME=""
+    else bad "names the process running the installed program, not a namesake"; fi
+
     # The daemon a newer release no longer ships is removed, so it is checked too.
     reset_server
     make_release 9.6.1 genuine no-daemon
