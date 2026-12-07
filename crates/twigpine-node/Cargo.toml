@@ -118,7 +118,6 @@ tempfile = { version = "3", optional = true }
 ipnet = "2.12.0"
 
 [dev-dependencies]
-multibase = { workspace = true }
 mockito = "1"
 tempfile = "3"
 # test-util enables tokio::test(start_paused): the delayed claim re-sweep
