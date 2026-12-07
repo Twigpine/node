@@ -4919,9 +4919,9 @@ pub(crate) async fn post_receive_replication_tail(
 
     // The walk feeds this push's own pin/encrypt snapshot, so it is skipped both
     // when nothing may replicate and when this push coalesced (the in-flight
-    // task drains its tips). The walk's own announce decision is deliberately
-    // not kept here: it does not exist on the coalesced path, and the Pinata /
-    // announce tail below re-derives it (see `do_pinata_replication`).
+    // task drains its tips). Its verdict is handed to the Pinata worker as
+    // `announce_verdict` below; a coalesced push has no walk here and its worker
+    // runs one (#287).
     let withheld = if coalesced || !announce_at_root {
         None
     } else {
@@ -5322,20 +5322,11 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
     }
 }
 
-/// Below this much of the pin deadline, the Pinata call is skipped rather than
-/// started: the loop could not finish an upload before the permit must free.
-const PINATA_MIN_PIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// What is left of the pin deadline for the upload loop, or `None` when that is
-/// below `PINATA_MIN_PIN_WINDOW`.
-fn pinata_upload_window(deadline: std::time::Instant) -> Option<std::time::Duration> {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    (remaining >= PINATA_MIN_PIN_WINDOW).then_some(remaining)
-}
-
 /// Take a pin permit, re-derive this push's object set, and pin it to Pinata.
 /// The object list exists only inside the permit (#174 F2 / KTD-3). The permit's
-/// whole hold runs under one deadline of `batch_budget` from acquire (#287).
+/// whole hold runs under one deadline of `batch_budget` from acquire (#287), so a
+/// push whose re-derivation outlasts that budget pins nothing here and announces
+/// with no CID; the reconciliation sweep, when enabled, is what pins it later.
 async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::PinBatchOutcome {
     let _pin_permit = ctx
         .pin_sem
@@ -5372,13 +5363,9 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
     if object_list.is_empty() {
         return empty();
     }
-    let Some(remaining) = pinata_upload_window(deadline) else {
-        tracing::warn!(
-            repo = %ctx.repo_slug,
-            "Pinata pin skipped: too little of the pin deadline left to upload"
-        );
-        return empty();
-    };
+    // What is left of the deadline. The loop's own `batch_budget_gate` starts no
+    // upload with less than `PIN_READ_FLOOR` of it left.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     crate::pinata::pin_new_objects(
         ctx.operator_client,
         &ctx.pinata_upload_url,
@@ -21809,27 +21796,6 @@ exit 0
         no_upload.assert_async().await;
     }
 
-    /// #287: the upload gets what is left of the pin deadline, and nothing when
-    /// that is below the floor: the loop could not finish before the permit must
-    /// free.
-    #[test]
-    fn p287_upload_window_is_withheld_below_the_floor() {
-        let now = std::time::Instant::now();
-        assert_eq!(
-            pinata_upload_window(now + PINATA_MIN_PIN_WINDOW / 2),
-            None,
-            "an upload window below the floor must be withheld"
-        );
-        assert_eq!(
-            pinata_upload_window(now),
-            None,
-            "a passed deadline leaves no window"
-        );
-        let w = pinata_upload_window(now + PINATA_MIN_PIN_WINDOW * 5)
-            .expect("a window above the floor is granted");
-        assert!(w > PINATA_MIN_PIN_WINDOW * 4 && w <= PINATA_MIN_PIN_WINDOW * 5);
-    }
-
     /// #287: under the bounded hold, a healthy push still pins.
     #[cfg(unix)]
     #[sqlx::test]
@@ -21857,6 +21823,133 @@ exit 0
             "with the full budget the push pins"
         );
         drop(server);
+    }
+
+    /// A fake git whose withheld walk (`log --all --raw`) sleeps `secs` before
+    /// running, logging every invocation.
+    #[cfg(unix)]
+    fn p287_slow_walk_git(dir: &std::path::Path, log: &std::path::Path, secs: &str) -> String {
+        write_fake_git(
+            dir,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{log}\"\n\
+                 case \"$*\" in 'log --all --raw'*) sleep {secs} ;; esac\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+            ),
+        )
+    }
+
+    /// #287: a pin set that is ready with less than the upload loop's
+    /// `PIN_READ_FLOOR` of the pin deadline left is not uploaded. The walk ends
+    /// about 0.8s before the deadline, so the re-derivation completes and the skip
+    /// is the floor's.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_pin_set_ready_below_the_floor_is_not_uploaded(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let bin = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let log = bin.path().join("git.log");
+        let git_bin = p287_slow_walk_git(bin.path(), &log, "2.2");
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287flr", "h4", true).await;
+        let mut server = mockito::Server::new_async().await;
+        let no_upload = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(r#"{"data":{"cid":"bafyp287floor"}}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut cfg = (*state.config).clone();
+        cfg.pinata_jwt = "p287-test-jwt".to_string();
+        cfg.pinata_upload_url = server.url();
+        state.config = std::sync::Arc::new(cfg);
+        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
+        let ctx = p287_pinata_ctx(
+            &state,
+            &rec,
+            repo.path(),
+            &c1,
+            rules,
+            std::time::Duration::from_secs(3),
+        );
+
+        let out = pin_to_pinata_under_permit(&ctx).await;
+        let calls = f2a_log(&log);
+        let walk = calls
+            .lines()
+            .position(|l| l.starts_with("log --all --raw"))
+            .expect("the re-derivation ran its withheld walk");
+        assert!(
+            calls.lines().count() > walk + 1,
+            "the re-derivation must finish (git ran after the walk), so the skip is the floor's; log:\n{calls}"
+        );
+        assert!(
+            out.confirmed.is_empty(),
+            "a pin set ready below the floor must not be uploaded"
+        );
+        no_upload.assert_async().await;
+    }
+
+    /// #287: the upload loop gets only what is left of the pin deadline, not a
+    /// fresh batch budget. The walk takes about half the budget and each upload
+    /// takes 500ms. The loop starts no upload with less than `PIN_READ_FLOOR`
+    /// left, so it finishes inside the budget; handed the full budget again it
+    /// would hold the permit well past the deadline.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_upload_gets_only_the_rest_of_the_pin_deadline(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let bin = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let mut tip = String::new();
+        for i in 0..16 {
+            tip = u5_commit_file(repo.path(), &format!("f{i}.txt"), &format!("{i}\n"));
+        }
+        let log = bin.path().join("git.log");
+        let git_bin = p287_slow_walk_git(bin.path(), &log, "2");
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287rest", "h5", true).await;
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let counter = std::sync::Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    axum::Json(serde_json::json!({"data": {"cid": "bafyp287slow"}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut cfg = (*state.config).clone();
+        cfg.pinata_jwt = "p287-test-jwt".to_string();
+        cfg.pinata_upload_url = url;
+        state.config = std::sync::Arc::new(cfg);
+        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
+        let budget = std::time::Duration::from_secs(4);
+        let ctx = p287_pinata_ctx(&state, &rec, repo.path(), &tip, rules, budget);
+
+        let start = std::time::Instant::now();
+        let _ = pin_to_pinata_under_permit(&ctx).await;
+        let took = start.elapsed();
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the upload loop must have started"
+        );
+        assert!(
+            took < budget,
+            "the upload must end at the pin deadline, took {took:?}"
+        );
     }
 
     /// #287: the scan-pool wait under the pin permit is part of the bounded hold.
