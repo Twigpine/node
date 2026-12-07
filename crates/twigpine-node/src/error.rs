@@ -87,6 +87,9 @@ pub enum AppError {
     #[error("git error: {0}")]
     Git(String),
 
+    #[error("git service failed: {0}")]
+    SmartHttpGit(anyhow::Error),
+
     #[error("git service timed out: {0}")]
     Timeout(String),
 
@@ -259,6 +262,14 @@ impl IntoResponse for AppError {
                 format!("pull request diff exceeds the {limit}-byte limit"),
             ),
             AppError::Git(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error", msg.clone()),
+            AppError::SmartHttpGit(e) => {
+                tracing::error!(error = %format!("{e:#}"), "smart HTTP git failure");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_error",
+                    "git service failed".into(),
+                )
+            }
             // 504, distinct from the 500 git_error and from the read-gate's 404 /
             // the auth 401, so the client can tell a deadline from a failure.
             AppError::Timeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "git_timeout", msg.clone()),
