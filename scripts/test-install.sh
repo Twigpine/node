@@ -521,6 +521,32 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
     KEEP_HOME=""
   else bad "replaces a read-only program that is not running"; fi
 
+  # Read-only and in use at once: the ReadWrite open is refused for the
+  # permission before sharing is checked, so the check must try again with Read.
+  # A second pwsh holding the file with no sharing stands in for the running
+  # program (.NET enforces FileShare.None across processes with flock).
+  reset_server
+  if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+    chmod 444 "$W/home/bin/git-remote-twigpine.exe"
+    rm -f "$W/held"
+    # shellcheck disable=SC2016 # PowerShell expands these, not sh
+    HOLD="$W/home/bin/git-remote-twigpine.exe" MARK="$W/held" pwsh -NoProfile -NonInteractive -Command '
+      $f = [System.IO.File]::Open($env:HOLD, "Open", "Read", "None")
+      New-Item -ItemType File -Path $env:MARK | Out-Null
+      Start-Sleep -Seconds 60' > /dev/null 2>&1 &
+    HOLD_PID=$!
+    i=0
+    while [ ! -e "$W/held" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+    KEEP_HOME=yes
+    if ! run_ps1 && grep -q "in use" "$W/out" && grep -q "git-remote-twigpine.exe" "$W/out" \
+      && has twigpine "twigpine 9.8.0 genuine" && has twig "twigpine 9.8.0 genuine"; then
+      ok "stops when a read-only program is in use"
+    else bad "stops when a read-only program is in use"; fi
+    KEEP_HOME=""
+    kill "$HOLD_PID" 2>/dev/null || true
+    wait "$HOLD_PID" 2>/dev/null || true
+  else bad "stops when a read-only program is in use"; fi
+
   # A program that is running cannot be replaced (on Windows; on Linux it cannot
   # be opened for writing, ETXTBSY), so an upgrade must stop before it changes
   # anything rather than leave some names on the new build. A copy of sleep
