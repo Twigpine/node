@@ -5337,6 +5337,17 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
 
 /// Take a pin permit, re-derive this push's object set, and pin it to Pinata.
 /// The object list exists only inside the permit (#174 F2 / KTD-3).
+/// Below this much of the pin deadline, the Pinata call is skipped rather than
+/// started: the loop could not finish an upload before the permit must free.
+const PINATA_MIN_PIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What is left of the pin deadline for the upload loop, or `None` when that is
+/// below `PINATA_MIN_PIN_WINDOW`.
+fn pinata_upload_window(deadline: std::time::Instant) -> Option<std::time::Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    (remaining >= PINATA_MIN_PIN_WINDOW).then_some(remaining)
+}
+
 async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::PinBatchOutcome {
     let _pin_permit = ctx
         .pin_sem
@@ -5344,18 +5355,45 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
         .acquire_owned()
         .await
         .expect("pin_semaphore is never closed");
-    let object_list = pinata_object_list_for_refs(
-        ctx.scan_sem.clone(),
-        ctx.repo_path.clone(),
-        &ctx.ref_updates,
-        ctx.rules_opt.clone(),
-        ctx.is_public,
-        ctx.owner_did.clone(),
-        ctx.git_bin.clone(),
-        ctx.git_timeout,
-        None,
+    // One deadline for the permit's whole hold: the scan-pool wait and the
+    // re-derivation's walks, then the upload loop gets what is left.
+    let deadline = std::time::Instant::now() + ctx.batch_budget;
+    let empty = || crate::ipfs_pin::PinBatchOutcome {
+        confirmed: Vec::new(),
+        last_attempted: None,
+    };
+    let derived = tokio::time::timeout_at(
+        deadline.into(),
+        pinata_object_list_for_refs(
+            ctx.scan_sem.clone(),
+            ctx.repo_path.clone(),
+            &ctx.ref_updates,
+            ctx.rules_opt.clone(),
+            ctx.is_public,
+            ctx.owner_did.clone(),
+            ctx.git_bin.clone(),
+            ctx.git_timeout,
+            Some(deadline),
+        ),
     )
     .await;
+    let Ok(object_list) = derived else {
+        tracing::warn!(
+            repo = %ctx.repo_slug,
+            "Pinata pin skipped: re-deriving the pin set ran past the pin deadline"
+        );
+        return empty();
+    };
+    if object_list.is_empty() {
+        return empty();
+    }
+    let Some(remaining) = pinata_upload_window(deadline) else {
+        tracing::warn!(
+            repo = %ctx.repo_slug,
+            "Pinata pin skipped: too little of the pin deadline left to upload"
+        );
+        return empty();
+    };
     crate::pinata::pin_new_objects(
         ctx.operator_client,
         &ctx.pinata_upload_url,
@@ -5368,7 +5406,7 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
         object_list,
         &ctx.db,
         &ctx.repo_id,
-        ctx.batch_budget,
+        remaining,
         // Push path: no sweep-style batch snapshot to fence (see PolicyFence's doc).
         None,
     )
@@ -21619,6 +21657,264 @@ exit 0
             "the pin set, built once the permit frees",
         )
         .await;
+    }
+
+    /// A Pinata worker context for one push, as the tail builds it, with the batch
+    /// budget under the test's control.
+    #[cfg(unix)]
+    fn p287_pinata_ctx(
+        state: &AppState,
+        rec: &crate::db::RepoRecord,
+        repo_path: &std::path::Path,
+        new_sha: &str,
+        rules_opt: Option<Vec<crate::db::VisibilityRule>>,
+        batch_budget: std::time::Duration,
+    ) -> PinataTaskCtx {
+        PinataTaskCtx {
+            pinata_jwt: state.config.pinata_jwt.clone(),
+            pinata_upload_url: state.config.pinata_upload_url.clone(),
+            repo_path: repo_path.to_path_buf(),
+            db: state.db.clone(),
+            repo_id: rec.id.clone(),
+            http_client: Arc::clone(&state.http_client),
+            operator_client: crate::operator_http_client(),
+            node_did: state.node_did.to_string(),
+            repo_slug: f2a_slug(rec),
+            ref_updates: vec![(
+                "refs/heads/main".to_string(),
+                ZERO_SHA.to_string(),
+                new_sha.to_string(),
+            )],
+            p2p: None,
+            pusher_did: F2A_PUSHER.to_string(),
+            ref_update_tx: state.ref_update_tx.clone(),
+            irys_url: String::new(),
+            owner_did: rec.owner_did.clone(),
+            self_public_url: None,
+            node_keypair: Arc::clone(&state.node_keypair),
+            origin_timestamp: chrono::Utc::now().to_rfc3339(),
+            // The tail's own walk vetted this push.
+            announce_verdict: Some(true),
+            rules_opt,
+            is_public: rec.is_public,
+            git_bin: state.git_bin.clone(),
+            git_timeout: std::time::Duration::from_secs(120),
+            scan_sem: state.git_encrypt_semaphore.clone(),
+            pin_sem: state.pin_semaphore.clone(),
+            batch_budget,
+        }
+    }
+
+    /// Wait for the pin pool's only permit to come back, bounded so a regression
+    /// fails rather than hangs. Returns how long that took.
+    #[cfg(unix)]
+    async fn p287_wait_for_permit_release(
+        pin_sem: &tokio::sync::Semaphore,
+        within: std::time::Duration,
+    ) -> std::time::Duration {
+        let start = std::time::Instant::now();
+        while pin_sem.available_permits() == 0 {
+            assert!(
+                start.elapsed() < within,
+                "the Pinata worker must release its pin permit by the pin deadline; still held after {:?}",
+                start.elapsed()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        start.elapsed()
+    }
+
+    /// #287: the pin permit's whole hold is bounded by the batch budget, the
+    /// re-derivation included. The re-derivation's withheld walk is wedged far past
+    /// the budget and its own 120s git bound, so only the pin deadline can end the
+    /// hold. The push still announces: it was vetted before the permit.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_wedged_rederivation_releases_the_pin_permit_at_the_deadline(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let bin = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        u5_commit_file(repo.path(), "a.txt", "one\n");
+        let c2 = u5_commit_file(repo.path(), "secret/s.txt", "two\n");
+        let log = bin.path().join("git.log");
+        let pid_file = bin.path().join("walk.pid");
+        let git_bin = write_fake_git(
+            bin.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{log}\"\n\
+                 case \"$*\" in 'log --all --raw'*) printf '%s' $$ > \"{pid}\"; exec sleep 60 ;; esac\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                pid = pid_file.display(),
+            ),
+        );
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287hold", "h1", true).await;
+        let (_server, _cid) = f2a_pinata(&mut state).await;
+        state.pin_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
+        let mut updates = state.ref_update_tx.subscribe();
+        let ctx = p287_pinata_ctx(
+            &state,
+            &rec,
+            repo.path(),
+            &c2,
+            rules,
+            std::time::Duration::from_secs(2),
+        );
+
+        let start = std::time::Instant::now();
+        tokio::spawn(run_pinata_task(ctx));
+        f2a_wait_for(
+            || {
+                f2a_log(&log)
+                    .lines()
+                    .any(|l| l.starts_with("log --all --raw"))
+            },
+            "the re-derivation's walk, under the pin permit",
+        )
+        .await;
+        assert_eq!(
+            state.pin_semaphore.available_permits(),
+            0,
+            "the worker holds the pin permit while it re-derives"
+        );
+        p287_wait_for_permit_release(&state.pin_semaphore, std::time::Duration::from_secs(10))
+            .await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(7),
+            "the pin permit must free at the 2s budget plus the git child's teardown, took {:?}",
+            start.elapsed()
+        );
+        // The walk runs on a blocking thread, so a timeout that only dropped its
+        // future would free the permit and leave this git child running to the
+        // 120s git-service bound. It must be stopped at the pin deadline too.
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|st| !st.contains(") Z "))
+                .unwrap_or(false)
+        };
+        let since = std::time::Instant::now();
+        while alive() && since.elapsed() < std::time::Duration::from_secs(5) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !alive(),
+            "the re-derivation's git child must stop at the pin deadline, not run on to its own bound"
+        );
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv()).await;
+        assert!(
+            matches!(got, Ok(Ok(_))),
+            "a vetted push must still announce when its re-derivation runs out of time; got {got:?}"
+        );
+    }
+
+    /// #287: the upload gets what is left of the pin deadline, and nothing when
+    /// that is below the floor: the loop could not finish before the permit must
+    /// free.
+    #[test]
+    fn p287_upload_window_is_withheld_below_the_floor() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            pinata_upload_window(now + PINATA_MIN_PIN_WINDOW / 2),
+            None,
+            "an upload window below the floor must be withheld"
+        );
+        assert_eq!(
+            pinata_upload_window(now),
+            None,
+            "a passed deadline leaves no window"
+        );
+        let w = pinata_upload_window(now + PINATA_MIN_PIN_WINDOW * 5)
+            .expect("a window above the floor is granted");
+        assert!(w > PINATA_MIN_PIN_WINDOW * 4 && w <= PINATA_MIN_PIN_WINDOW * 5);
+    }
+
+    /// #287: under the bounded hold, a healthy push still pins.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_healthy_pin_set_pins_within_the_budget(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let bin = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let log = bin.path().join("git.log");
+        let git_bin = f2a_logging_git(bin.path(), &log);
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287pins", "h3", true).await;
+        let (server, _cid) = f2a_pinata(&mut state).await;
+        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
+        let ctx = p287_pinata_ctx(
+            &state,
+            &rec,
+            repo.path(),
+            &c1,
+            rules,
+            std::time::Duration::from_secs(30),
+        );
+        let out = pin_to_pinata_under_permit(&ctx).await;
+        assert!(
+            !out.confirmed.is_empty(),
+            "with the full budget the push pins"
+        );
+        drop(server);
+    }
+
+    /// #287: the scan-pool wait under the pin permit is part of the bounded hold.
+    /// With the scan pool exhausted the re-derivation never starts, and the permit
+    /// still frees at the pin deadline.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_scan_pool_wait_under_the_pin_permit_ends_at_the_deadline(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let bin = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        u5_commit_file(repo.path(), "a.txt", "one\n");
+        let c2 = u5_commit_file(repo.path(), "secret/s.txt", "two\n");
+        let log = bin.path().join("git.log");
+        let git_bin = f2a_logging_git(bin.path(), &log);
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287scan", "h2", true).await;
+        let (_server, _cid) = f2a_pinata(&mut state).await;
+        state.pin_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        state.git_encrypt_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let _scan_held = state
+            .git_encrypt_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
+        let ctx = p287_pinata_ctx(
+            &state,
+            &rec,
+            repo.path(),
+            &c2,
+            rules,
+            std::time::Duration::from_secs(2),
+        );
+
+        tokio::spawn(run_pinata_task(ctx));
+        let start = std::time::Instant::now();
+        while state.pin_semaphore.available_permits() == 1 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the worker never took the pin permit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        p287_wait_for_permit_release(&state.pin_semaphore, std::time::Duration::from_secs(10))
+            .await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "a re-derivation parked on the scan pool must not hold the pin permit past the 2s budget, took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            f2a_log(&log).is_empty(),
+            "no git ran: the scan pool never admitted the re-derivation; log:\n{}",
+            f2a_log(&log)
+        );
     }
 
     /// #287: a node with no Pinata JWT has nothing to pin to Pinata, so its push
