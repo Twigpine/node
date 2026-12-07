@@ -569,6 +569,7 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
     KEEP_HOME=""
     kill "$HOLD_PID" 2>/dev/null || true
     wait "$HOLD_PID" 2>/dev/null || true
+    HOLD_PID=""
   else bad "stops when a read-only program is in use"; fi
 
   # A program that is running cannot be replaced (on Windows; on Linux it cannot
