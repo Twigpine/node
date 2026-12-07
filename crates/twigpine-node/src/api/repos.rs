@@ -643,10 +643,11 @@ const MAX_GIT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// How long the post-read repo row re-check may run past the read deadline.
 const POST_READ_RECHECK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Query of `GET /api/v1/repos/:owner/:repo/commits`. Unknown keys are ignored on
-/// purpose: `gl repo commits` sends `branch`, which the server has never honored.
+/// Query of `GET /api/v1/repos/:owner/:repo/commits`.
 #[derive(Debug, Deserialize)]
 pub struct CommitsQuery {
+    #[serde(default)]
+    branch: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
@@ -820,7 +821,8 @@ where
 
 /// GET /api/v1/repos/:owner/:repo/commits
 ///
-/// `limit` (default 30, clamped into 1..=100) and `before=<commit id>`. `before`
+/// `branch` selects an exact local branch by short name. Omit it to use the
+/// existing served head. `limit` defaults to 30 and is clamped into 1..=100. `before`
 /// is a position in the served head's own history order: the page is what follows
 /// that commit in the order an unpaged listing prints. Within one head the walk
 /// visits every commit once, including history reachable only through a merge's
@@ -862,12 +864,24 @@ pub async fn list_commits(
         move |git_bin, path, deadline| {
             let fail = |e: anyhow::Error| git_read_app_error(&e, &repo);
             let bad_before = || AppError::BadRequest(BAD_BEFORE_MESSAGE.into());
-            // A read failure is not an empty history (#400): only an unborn head
-            // is empty, and it has no commit a `before` could name.
-            let Some(head) =
+            let head = if let Some(branch) = &query.branch {
+                Some(
+                    store::resolve_branch_id_bounded(git_bin, path, branch, deadline)
+                        .map_err(|e| match e.downcast_ref::<store::GitRefValidationError>() {
+                            Some(store::GitRefValidationError::Invalid(msg)) => {
+                                AppError::BadRequest(msg.clone())
+                            }
+                            _ => fail(e),
+                        })?
+                        .ok_or_else(|| AppError::NotFound(format!("branch not found: {branch}")))?,
+                )
+            } else {
                 store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
                     .map_err(fail)?
-            else {
+            };
+            // A read failure is not an empty history (#400): only an unborn head
+            // is empty, and it has no commit a `before` could name.
+            let Some(head) = head else {
                 return match before {
                     Some(_) => Err(bad_before()),
                     None => Ok(Vec::new()),
@@ -20208,6 +20222,7 @@ exit 0
                     axum::extract::State(state),
                     axum::extract::Path((owner.to_string(), name)),
                     axum::extract::Query(super::CommitsQuery {
+                        branch: None,
                         limit: None,
                         before: None,
                     }),
@@ -21502,10 +21517,56 @@ mod commits_tags_tests {
     }
 
     #[sqlx::test]
+    async fn commits_select_an_exact_local_branch(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("branched", true).await;
+        let base = commit_at(&dir, "base", T0);
+        let main = commit_at(&dir, "main-only", T0 + 100);
+        git_at(&dir, &["checkout", "-qb", "feature/topic", &base], T0 + 200);
+        let feature = commit_at(&dir, "feature-only", T0 + 300);
+        git_at(&dir, &["checkout", "-q", "main"], T0 + 400);
+        git_at(&dir, &["tag", "tag-only", &feature], T0 + 400);
+        git_at(&dir, &["tag", "refs/heads/tag-only", &feature], T0 + 400);
+
+        let (status, _, body) = commits(&fx, "branched", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hashes(&body), [main.as_str(), base.as_str()]);
+
+        let (status, _, body) = commits(&fx, "branched", "branch=feature%2Ftopic&limit=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hashes(&body), [feature.as_str()], "selected branch tip");
+
+        let query = format!("branch=feature%2Ftopic&before={feature}&limit=1");
+        let (status, _, body) = commits(&fx, "branched", &query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hashes(&body), [base]);
+
+        let query = format!("branch=feature%2Ftopic&before={main}");
+        let (status, _, body) = commits(&fx, "branched", &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        for query in [
+            "branch=",
+            "branch=main~1",
+            "branch=refs%2Fheads%2Fmain",
+            "branch=main%00",
+        ] {
+            let (status, _, body) = commits(&fx, "branched", query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+
+        for branch in ["missing", "feature", "tag-only", &feature] {
+            let (status, _, body) = commits(&fx, "branched", &format!("branch={branch}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{branch}: {body}");
+        }
+    }
+
+    #[sqlx::test]
     async fn commits_limit_is_clamped_into_one_to_one_hundred(pool: sqlx::PgPool) {
         let fx = Fx::new(pool).await;
         let dir = fx.repo("many", true).await;
         fast_import_linear(&dir, 150);
+        git_at(&dir, &["branch", "dev", "main"], T0);
         for (query, want) in [
             ("limit=10", 10),
             ("limit=1", 1),
