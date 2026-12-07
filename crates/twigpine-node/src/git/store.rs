@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Instant;
 /// Ref namespaces clients must never see: `refs/gitlawb/requests/*` is
 /// internal bookkeeping, and `refs/gitlawb/releases/*` pins published model
 /// releases so gc never prunes them. One shared list keeps the
@@ -904,8 +905,11 @@ pub fn list_refs(repo_path: &Path) -> Result<Vec<(String, String)>> {
         bail!("git for-each-ref failed: {stderr}");
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let refs = stdout
+    Ok(parse_refs(&output.stdout))
+}
+
+fn parse_refs(stdout: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| {
             let mut parts = line.splitn(2, ' ');
@@ -913,9 +917,7 @@ pub fn list_refs(repo_path: &Path) -> Result<Vec<(String, String)>> {
             let hash = parts.next()?.to_string();
             Some((refname, hash))
         })
-        .collect();
-
-    Ok(refs)
+        .collect()
 }
 
 /// #26 Split PR 1 step 5 — read a single ref's value. Returns
@@ -1009,67 +1011,52 @@ pub fn marker_value_for(repo_path: &Path, request_bytes_hash: &[u8]) -> Result<S
         .to_string())
 }
 
-/// Read the current HEAD commit hash of a repository.
-/// Returns None if the repo is empty (no commits yet).
-pub fn head_commit(repo_path: &Path) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git rev-parse")?;
-
-    if !output.status.success() {
-        // Empty repo — HEAD doesn't resolve
-        return Ok(None);
-    }
-
-    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(Some(hash))
-}
-
-/// Resolve the best available ref to use for tree/log operations.
-///
-/// Priority:
-///   1. HEAD (if it resolves to a commit)
-///   2. `preferred_branch` (e.g. the DB default_branch)
-///   3. Any branch ref returned by `list_refs` (first alphabetically — main/master preferred)
-///
-/// Returns the refname string to pass to `log` / `ls_tree`.
-pub fn resolve_head(repo_path: &Path, preferred_branch: &str) -> String {
-    // 1. Try HEAD
-    if head_commit(repo_path).ok().flatten().is_some() {
-        return "HEAD".to_string();
-    }
-
-    // 2. Try preferred branch
+/// Changelog history uses named refs so its fallback order and git error
+/// messages stay the same. Every child shares one deadline.
+pub fn changelog_log_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    preferred_branch: &str,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Vec<CommitInfo>> {
+    let run = |args: &[&str]| -> Result<Output> {
+        let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+            git_bin, args, repo_path, b"", deadline,
+        )?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let probe = |args: &[&str]| match run(args) {
+        Ok(output) if output.status.success() => Ok(Some(output)),
+        Err(err) if err.is::<crate::git::smart_http::GitServiceTimeout>() => Err(err),
+        _ => Ok(None),
+    };
     let preferred = format!("refs/heads/{preferred_branch}");
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", &preferred])
-        .current_dir(repo_path)
-        .output();
-    if matches!(output, Ok(ref o) if o.status.success()) {
-        return preferred;
-    }
-
-    // 3. Walk all refs — prefer main/master, then take the first one
-    if let Ok(refs) = list_refs(repo_path) {
-        let branches: Vec<_> = refs
-            .iter()
-            .filter(|(r, _)| r.starts_with("refs/heads/"))
-            .collect();
-        // Preferred names in order
-        for name in &["refs/heads/main", "refs/heads/master", "refs/heads/develop"] {
-            if branches.iter().any(|(r, _)| r == name) {
-                return name.to_string();
-            }
-        }
-        if let Some((r, _)) = branches.first() {
-            return r.clone();
+    for name in ["HEAD", &preferred] {
+        if probe(&["rev-parse", "--verify", name])?.is_some() {
+            return log_with(&run, name, limit);
         }
     }
-
-    // Fallback: return HEAD even if it doesn't resolve
-    "HEAD".to_string()
+    if let Some(refs) = probe(&["for-each-ref", "--format=%(refname) %(objectname)"])? {
+        let refs = parse_refs(&refs.stdout);
+        let branches = || {
+            refs.iter()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| name.starts_with("refs/heads/"))
+        };
+        if let Some(name) = ["refs/heads/main", "refs/heads/master", "refs/heads/develop"]
+            .into_iter()
+            .find(|wanted| branches().any(|name| name == *wanted))
+            .or_else(|| branches().next())
+        {
+            return log_with(&run, name, limit);
+        }
+    }
+    log_with(&run, "HEAD", limit)
 }
 
 /// True only when `refname` names a ref that does not exist (an unborn or
@@ -1077,15 +1064,12 @@ pub fn resolve_head(repo_path: &Path, preferred_branch: &str) -> String {
 /// from a ref file holding garbage (both exit 1), so ask `for-each-ref`, which
 /// is silent for an absent ref and warns on stderr for a broken one. A HEAD
 /// that is not a symbolic ref (detached or malformed) is never "absent".
-fn ref_is_genuinely_absent(repo_path: &Path, refname: &str) -> Result<bool> {
+fn ref_is_genuinely_absent(
+    run: &impl Fn(&[&str]) -> Result<Output>,
+    refname: &str,
+) -> Result<bool> {
     let target = if refname == "HEAD" {
-        // allow-unbounded-git: failure-path classification probe; module
-        // convention, bounded by the one failed log that reached it.
-        let sym = Command::new("git")
-            .args(["symbolic-ref", "-q", "HEAD"])
-            .current_dir(repo_path)
-            .output()
-            .context("failed to run git symbolic-ref")?;
+        let sym = run(&["symbolic-ref", "-q", "HEAD"]).context("failed to run git symbolic-ref")?;
         if !sym.status.success() {
             return Ok(false);
         }
@@ -1098,11 +1082,7 @@ fn ref_is_genuinely_absent(repo_path: &Path, refname: &str) -> Result<bool> {
         // resolve): the pre-existing "nothing there" reading stands.
         return Ok(true);
     }
-    // allow-unbounded-git: failure-path classification probe, same bound.
-    let listed = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname)", &target])
-        .current_dir(repo_path)
-        .output()
+    let listed = run(&["for-each-ref", "--format=%(refname)", &target])
         .context("failed to run git for-each-ref")?;
     if !listed.status.success() {
         anyhow::bail!(
@@ -1118,12 +1098,26 @@ fn ref_is_genuinely_absent(repo_path: &Path, refname: &str) -> Result<bool> {
     Ok(!exact && listed.stderr.iter().all(u8::is_ascii_whitespace))
 }
 
-/// Get commit log for a ref (up to `limit` entries).
-pub fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitInfo>> {
-    let output = Command::new("git")
-        .args(["log", LOG_FORMAT, "-n", &limit.to_string(), refname])
-        .current_dir(repo_path)
-        .output()
+#[cfg(test)]
+fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitInfo>> {
+    log_with(
+        &|args| {
+            Ok(Command::new("git")
+                .args(args)
+                .current_dir(repo_path)
+                .output()?)
+        },
+        refname,
+        limit,
+    )
+}
+
+fn log_with(
+    run: &impl Fn(&[&str]) -> Result<Output>,
+    refname: &str,
+    limit: usize,
+) -> Result<Vec<CommitInfo>> {
+    let output = run(&["log", LOG_FORMAT, "-n", &limit.to_string(), refname])
         .context("failed to run git log")?;
 
     if !output.status.success() {
@@ -1131,12 +1125,7 @@ pub fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitIn
         // resolves but fails to log is a read failure (corrupt object store, a
         // gc mid-read): report it rather than passing an empty log off as no
         // history (#400). rev-parse resolves the name without reading objects.
-        // allow-unbounded-git: failure-path existence recheck; module
-        // convention, at most one extra spawn per failed log.
-        let resolved = Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", refname])
-            .current_dir(repo_path)
-            .output()
+        let resolved = run(&["rev-parse", "--verify", "--quiet", refname])
             .context("failed to run git rev-parse")?;
         // --quiet exits 1 only for "ref does not resolve"; other failures
         // (not a repo, broken config) are real errors, not an empty history.
@@ -1145,7 +1134,7 @@ pub fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitIn
             // garbage, so it only proves emptiness once the ref is shown to
             // be genuinely absent.
             Some(1) => {
-                if ref_is_genuinely_absent(repo_path, refname)? {
+                if ref_is_genuinely_absent(run, refname)? {
                     return Ok(vec![]);
                 }
                 anyhow::bail!("git log failed for {refname}: ref is present but unreadable");
@@ -1269,10 +1258,10 @@ fn head_is_genuinely_absent_bounded(
 
 /// Resolve the served head to one commit id, every git child bounded by `deadline`.
 ///
-/// Decision order is [`resolve_head`]'s: HEAD, then `refs/heads/<preferred_branch>`,
+/// Decision order is HEAD, then `refs/heads/<preferred_branch>`,
 /// then the branch scan (main, master, develop, else the first branch). `None`
 /// means the head ref is genuinely absent (an unborn branch); a head that is
-/// present but unreadable is an error, as in [`log`] (#400). Both later steps of a
+/// present but unreadable is an error (#400). Both later steps of a
 /// paged read use the returned id, so a push between them cannot shift the page.
 pub fn resolve_head_id_bounded(
     git_bin: &str,
