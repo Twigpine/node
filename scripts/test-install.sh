@@ -573,8 +573,8 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
 
   # A program that is running cannot be replaced (on Windows; on Linux it cannot
   # be opened for writing, ETXTBSY), so an upgrade must stop before it changes
-  # anything rather than leave some names on the new build. A copy of sleep
-  # stands in for the running program.
+  # anything rather than leave some names on the new build. run_as starts the
+  # stand-in for the running program.
   if [ "$(uname -s)" = Linux ]; then
     reset_server
     if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
@@ -591,6 +591,21 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
       else bad "upgrades once the program in use has quit"; fi
       KEEP_HOME=""
     else bad "stops before changing anything when a program is in use"; fi
+
+    # A running program holds no handle that refuses an open with no sharing, so
+    # a read-only one that is running must be found by its process, not the open.
+    reset_server
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      KEEP_HOME=yes
+      start_busy gl.exe
+      chmod 444 "$W/home/bin/gl.exe"
+      if ! run_ps1 && grep -q "in use" "$W/out" && grep -q "gl.exe" "$W/out" \
+        && has twigpine "twigpine 9.8.0 genuine" && has twig "twigpine 9.8.0 genuine"; then
+        ok "stops when a read-only program is running"
+      else bad "stops when a read-only program is running"; fi
+      stop_busy
+      KEEP_HOME=""
+    else bad "stops when a read-only program is running"; fi
 
     # The error names the process running the installed file, and not a program
     # of the same name started from another folder. The message is printed bare,

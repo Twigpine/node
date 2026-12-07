@@ -175,9 +175,9 @@ try {
   # writes or removes first, and stop before the install folder changes.
   # A file that is only read-only is not "in use": the ReadWrite open fails with
   # UnauthorizedAccessException before Windows checks sharing, and Copy-Item
-  # -Force replaces it as before. A read-only file can still be running, though,
-  # so that case is opened again for Read with no sharing, which a running image
-  # (or any other open handle) refuses with a sharing violation.
+  # -Force replaces it as before. A read-only file can still be in use, though,
+  # so that case is opened again for Read with no sharing, which another open
+  # handle refuses, and checked against the running processes' paths.
   $busy = @()
   foreach ($name in @($plan | ForEach-Object { $_.Name }) + $stale) {
     # Resolve the way PowerShell does: .NET resolves a relative path against the
@@ -191,6 +191,9 @@ try {
     } catch [System.UnauthorizedAccessException] {
       try {
         [System.IO.File]::Open($path, "Open", "Read", "None").Dispose()
+        foreach ($p in Get-Process) {
+          try { if ($p.Path -eq $path) { $busy += $name } } catch { }
+        }
       } catch [System.IO.IOException] {
         $busy += $name
       } catch [System.UnauthorizedAccessException] {
