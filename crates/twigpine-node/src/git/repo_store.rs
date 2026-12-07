@@ -41,7 +41,8 @@ struct ConfirmedLiveTree(ValidatedRepoDiskPath);
 
 impl ConfirmedLiveTree {
     /// Is the tree still there? A marker naming no attempt resolves by deleting
-    /// the tree, so a confirmed path can legitimately be absent.
+    /// the tree when object storage confirms a replacement, so a confirmed path
+    /// can legitimately be absent.
     fn exists(&self) -> bool {
         self.0.exists()
     }
@@ -189,9 +190,10 @@ impl RepoStore {
             let confirmed = self
                 .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
                 .await?;
-            // A marker naming no attempt is resolved by deleting the tree, so the
-            // path can be gone by the time it is confirmed. Fall through to the
-            // download branch and serve the stored generation instead.
+            // A marker naming no attempt is resolved by deleting the tree once a
+            // replacement is confirmed, so the path can be gone by the time it is
+            // confirmed. Fall through to the download branch and serve the stored
+            // generation instead.
             if confirmed.exists() {
                 // Lazy migration: if Tigris is enabled and we haven't confirmed this
                 // repo is in Tigris yet, check and upload in the background.
@@ -295,12 +297,12 @@ impl RepoStore {
     /// - no marker: the tree is a confirmed generation, hand it out;
     /// - a marker naming an ATTEMPT: unresolved, reconcile it against the store
     ///   and refuse unless the store holds that attempt;
-    /// - a marker naming NO attempt: a DEFINITE non-publication left by a write
-    ///   that was abandoned before anything reached the wire. Resolvable, and it
-    ///   must be resolved: it is handled exactly the way `release` handles the
-    ///   same state, by invalidating the local write cache, after which the next
-    ///   read serves the stored generation. A definite non-publication that
-    ///   refused forever would wedge a repo at 503 with nothing able to lift it;
+    /// - a marker naming NO attempt: a definite non-publication left by a write
+    ///   that was abandoned before anything reached the wire. It resolves by
+    ///   invalidating the local write cache when object storage confirms a
+    ///   replacement generation, after which the next read serves that generation.
+    ///   With no confirmed replacement the tree is the only copy and stays fenced
+    ///   rather than being deleted;
     /// - an UNREADABLE sidecar: fail shut. That is the corrupt-marker case the
     ///   shape exists for, and it must not be the routine outcome of a
     ///   disconnect, which is why it is a distinct value from "no attempt".
@@ -320,14 +322,45 @@ impl RepoStore {
                     Ok(ConfirmedLiveTree(local_path))
                 }
                 None => {
-                    invalidate_local_write_cache(
-                        &local_path,
-                        repo_name,
-                        "definite non-publication left by an abandoned write",
-                    );
-                    // An absent tree is trivially confirmed: nothing at that path
-                    // can carry unconfirmed refs.
-                    Ok(ConfirmedLiveTree(local_path))
+                    if !local_path.exists() {
+                        invalidate_local_write_cache(
+                            &local_path,
+                            repo_name,
+                            "definite non-publication left by an abandoned write",
+                        );
+                        return Ok(ConfirmedLiveTree(local_path));
+                    }
+                    let replacement_confirmed = match self.tigris.as_ref() {
+                        Some(tigris) => match tigris.head_etag(owner_slug, repo_name).await {
+                            Ok(Some(_)) => true,
+                            Ok(None) => false,
+                            Err(e) => {
+                                warn!(
+                                    repo = %repo_name,
+                                    err = %e,
+                                    "keeping a no-attempt quarantine: object storage could not confirm a replacement"
+                                );
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    if replacement_confirmed {
+                        invalidate_local_write_cache(
+                            &local_path,
+                            repo_name,
+                            "definite non-publication left by an abandoned write",
+                        );
+                        Ok(ConfirmedLiveTree(local_path))
+                    } else {
+                        warn!(
+                            repo = %repo_name,
+                            "refusing a no-attempt quarantine: no confirmed replacement generation exists"
+                        );
+                        Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                            "local tree for {owner_slug}/{repo_name} is quarantined and no confirmed replacement exists"
+                        )))
+                    }
                 }
             },
             Some(Quarantine::Unreadable) => {
@@ -1556,9 +1589,10 @@ const RECONCILE_BOUND: Duration = Duration::from_secs(5);
 /// directory wholesale must not carry the old marker along inside it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct QuarantineMarker {
-    /// The attempt whose PUT was left unresolved. `None` when the bound expired
-    /// with no dispatched attempt to name (a state that should compensate rather
-    /// than quarantine, kept representable so a marker is never unparseable).
+    /// The attempt whose PUT was left unresolved. `None` when the write ended
+    /// with no dispatched attempt to name. That is a definite non-publication,
+    /// but it still does not license deleting the only copy before object storage
+    /// confirms a replacement.
     attempt: Option<String>,
     at: chrono::DateTime<chrono::Utc>,
 }
@@ -1566,9 +1600,9 @@ struct QuarantineMarker {
 /// What the sidecar says about a live tree, when it says anything.
 ///
 /// `Unreadable` is a value of its own rather than a marker with no attempt,
-/// because the two license opposite actions: a corrupt sidecar must fail shut,
+/// because the two license different actions: a corrupt sidecar must fail shut,
 /// and a marker that genuinely names no attempt is a definite non-publication
-/// that has to be resolvable or a disconnected first push wedges the repo.
+/// that can resolve once a confirmed replacement exists.
 enum Quarantine {
     Marker(QuarantineMarker),
     Unreadable,
@@ -2806,8 +2840,8 @@ impl TreeSettlement {
                 }
             }
             // A definite non-publication after a successful write. The marker
-            // names no attempt, and the next read resolves it by invalidating
-            // the cache and serving the stored generation. Deliberately NOT a
+            // names no attempt, and the next read resolves it against object
+            // storage before invalidating anything. Deliberately NOT a
             // `remove_dir_all` here: that would run a blocking delete inside
             // `Drop` on a runtime worker, when the read path already runs one.
             PublishStage::PreparingArchive | PublishStage::Refused => {
@@ -8806,11 +8840,11 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
-    /// U3 / gap A, the same cancellation on a repo with nothing stored. There
-    /// is no confirmed generation to fall back to, so the only safe answer is
-    /// that the abandoned refs are not left on disk.
+    /// U3 / gap A, the same cancellation on a repo with nothing stored. The
+    /// tree cannot be served as confirmed state, but deleting it would destroy
+    /// the only copy. It stays fenced until object storage has a replacement.
     #[sqlx::test]
-    async fn a_write_guard_dropped_during_compression_with_nothing_stored_leaves_no_servable_refs(
+    async fn a_write_guard_dropped_during_compression_with_nothing_stored_preserves_the_only_copy(
         pool: PgPool,
     ) {
         let _sink = log_sink();
@@ -8853,11 +8887,44 @@ pub(crate) mod tests {
         drop(fut);
         gate.open();
 
-        let _ = store.acquire(owner, repo).await;
+        let refused = store.acquire(owner, repo).await;
         assert!(
-            !local_path.exists(),
-            "a definite non-publication on a repo with nothing stored must not leave its \
-             refs on disk"
+            refused.is_err(),
+            "with no confirmed replacement, the quarantined only copy must stay fenced"
+        );
+        assert!(
+            local_path.exists(),
+            "with no confirmed replacement, the read must not delete the only copy"
+        );
+        assert!(
+            quarantine_path(&local_path).unwrap().exists(),
+            "the unresolved quarantine must remain until a replacement is confirmed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local_path.join("MARKER")).unwrap(),
+            "abandoned",
+            "the preserved tree is the only copy of the abandoned write"
+        );
+
+        let slug = owner_slug_of(owner);
+        let seed = TempDir::new().unwrap();
+        marked_repo(seed.path(), "replacement");
+        mock_tigris(&mock)
+            .upload(&slug, repo, seed.path(), UploadPrecondition::Unconditional)
+            .await
+            .expect("seeding a replacement archive");
+        let served = store
+            .acquire(owner, repo)
+            .await
+            .expect("a confirmed replacement must resolve the no-attempt quarantine");
+        assert_eq!(
+            std::fs::read_to_string(served.join("MARKER")).unwrap(),
+            "replacement",
+            "once object storage confirms a replacement, the read serves that generation"
+        );
+        assert!(
+            !quarantine_path(&local_path).unwrap().exists(),
+            "the confirmed replacement clears the quarantine"
         );
 
         mock.shutdown();

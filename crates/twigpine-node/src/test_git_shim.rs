@@ -36,6 +36,34 @@ impl Deref for GitShim {
     }
 }
 
+/// Return once the copied executable can spawn. A concurrent test thread can
+/// fork while the copy's write descriptor is open and transiently fail the
+/// first exec with ETXTBSY.
+#[cfg(unix)]
+fn settle_executable(executable: &Path) {
+    const ETXTBSY: i32 = 26;
+    const EAGAIN: i32 = 11;
+    for _ in 0..100 {
+        match std::process::Command::new(executable).output() {
+            Ok(_) => return,
+            Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!(
+                "settle exec of git shim failed: {}: {e}",
+                executable.display()
+            ),
+        }
+    }
+    panic!(
+        "git shim still cannot exec after 100 attempts: {}",
+        executable.display()
+    );
+}
+
+#[cfg(not(unix))]
+fn settle_executable(_executable: &Path) {}
+
 #[allow(dead_code)]
 pub(crate) fn create(name: &str, behavior: Behavior<'_>) -> GitShim {
     static COMPILED: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -86,6 +114,7 @@ pub(crate) fn create(name: &str, behavior: Behavior<'_>) -> GitShim {
         Behavior::StallRefDelete => "stall-ref-delete\n".to_owned(),
     };
     std::fs::write(directory.path().join("config"), config).expect("configure native Git fixture");
+    settle_executable(&executable);
     GitShim {
         _directory: directory,
         executable,

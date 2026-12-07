@@ -373,7 +373,8 @@ pub async fn merge_pr(
         }
         Err(store::MergeError::AfterMerge(e)) => {
             let recovery_deadline = std::time::Instant::now() + git_timeout;
-            match store::read_ref_at_deadline(&git_bin, &disk_path, &target_ref, recovery_deadline)
+            let commit_spec = format!("{target_ref}^{{commit}}");
+            match store::read_ref_at_deadline(&git_bin, &disk_path, &commit_spec, recovery_deadline)
             {
                 Ok(Some(sha)) => sha,
                 Ok(None) => {
@@ -1028,16 +1029,10 @@ mod merge_rollback_tests {
         assert_eq!(pr.0, "open", "a failed merge must leave the PR open");
     }
 
-    async fn assert_no_merged_webhook(pool: &PgPool) {
-        tokio::task::yield_now().await;
-        let count: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM webhook_deliveries WHERE event = 'pull_request.merged'",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("count webhook deliveries");
+    fn assert_no_merged_webhook(repo_id: &str) {
         assert_eq!(
-            count.0, 0,
+            crate::webhooks::fired_event_count_for_test(repo_id, "pull_request.merged"),
+            0,
             "a failed merge must not fire pull_request.merged"
         );
     }
@@ -1113,7 +1108,7 @@ mod merge_rollback_tests {
             "the merge must stop at its deadline plus teardown, not run the shim's 30s hang: {elapsed:?}"
         );
         assert_pr_open(&pool, &repo_id).await;
-        assert_no_merged_webhook(&pool).await;
+        assert_no_merged_webhook(&repo_id);
         assert_eq!(
             git(&live, &["rev-parse", "refs/heads/main"]),
             main_tip,
@@ -1213,6 +1208,15 @@ mod merge_rollback_tests {
             crate::git::repo_store::live_tree_publish_unresolved(&live),
             "when the rewind cannot prove the pre-merge tip, the tree must be quarantined"
         );
+        let read = state.repo_store.acquire(owner, repo_name).await;
+        assert!(
+            read.is_err(),
+            "without a confirmed replacement archive, a quarantined only copy must stay fenced"
+        );
+        assert!(
+            live.exists(),
+            "without a confirmed replacement archive, the read must not delete the only copy"
+        );
         mock.shutdown();
     }
 
@@ -1223,7 +1227,7 @@ mod merge_rollback_tests {
 
         let owner = "did:key:zMERGELOCALONLYAAAAAAAAAAAAAAAAAAAA";
         let repo_name = "local-only-merge";
-        let (mut state, _disk, live, _repo_id, _main_tip) =
+        let (mut state, _disk, live, _repo_id, main_tip) =
             merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
         let shim = git_shim::create(
             "gl-merge-pr-local-rewind-stall-git",
@@ -1246,6 +1250,24 @@ mod merge_rollback_tests {
         assert!(
             !crate::git::repo_store::live_tree_publish_unresolved(&live),
             "a local-only node writes no quarantine marker"
+        );
+        assert!(
+            shim.parent().unwrap().join("committed").exists(),
+            "the merge must have committed before the timeout, or the rewind assertion is vacuous"
+        );
+        assert!(
+            shim.parent().unwrap().join("stalled").exists(),
+            "the rewind must have been attempted, or the test only proves setup timed out"
+        );
+        let landed_tip = git(&live, &["rev-parse", "refs/heads/main"]);
+        assert_ne!(
+            landed_tip, main_tip,
+            "the unrewound target must still point at the landed merge commit"
+        );
+        assert_eq!(
+            git(&live, &["cat-file", "-t", &landed_tip]),
+            "commit",
+            "the landed target must be a commit"
         );
         assert_lock_is_free(&state, owner, repo_name).await;
     }
@@ -1338,6 +1360,56 @@ exec git "$@"
         );
         let merged = state.db.get_pr(&repo_id, 1).await.unwrap().unwrap();
         assert_eq!(merged.status, "merged");
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_pr_after_merge_recovery_requires_a_readable_commit(pool: PgPool) {
+        let owner = "did:key:zMERGEOBJECTGONEAAAAAAAAAAAAAAAAA";
+        let repo_name = "after-merge-object-gone";
+        let (mut state, _disk, _live, repo_id, _main_tip) =
+            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
+        let bin_dir = tempfile::TempDir::new().unwrap();
+        let wrapper = write_shell_git(
+            bin_dir.path(),
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "merge" ]; then
+  git "$@"
+  code=$?
+  if [ "$code" -eq 0 ]; then
+    common=$(git rev-parse --git-common-dir)
+    oid=$(git rev-parse refs/heads/main)
+    fanout=$(printf '%s' "$oid" | cut -c 1-2)
+    rest=$(printf '%s' "$oid" | cut -c 3-)
+    rm -f "$common/objects/$fanout/$rest"
+    : > "$dir/object-removed"
+  fi
+  exit "$code"
+fi
+exec git "$@"
+"#,
+        );
+        state.git_bin = wrapper;
+
+        let res = merge_pr(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            Path((owner.to_string(), repo_name.to_string(), 1)),
+        )
+        .await;
+
+        let err =
+            res.expect_err("a merge commit whose object cannot be read must stay quarantined");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            bin_dir.path().join("object-removed").exists(),
+            "the fixture must remove the merge commit object, or the recovery assertion is vacuous"
+        );
+        assert_pr_open(&pool, &repo_id).await;
     }
 
     /// On a definite publish refusal, the local merge commit must be rewound:

@@ -244,15 +244,19 @@ fn run_bounded_git_sink_impl(
     // pipe) before the others can deadlock once a pipe buffer fills.
     let mut stdin = child.stdin.take();
     let input = stdin_bytes.to_vec();
+    let (writer_done_tx, writer_done_rx) = mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
         if let Some(mut s) = stdin.take() {
             let _ = s.write_all(&input);
         }
+        let _ = writer_done_tx.send(());
     });
     let mut stderr = child.stderr.take().context("git stderr was not piped")?;
+    let (err_done_tx, err_done_rx) = mpsc::channel::<()>();
     let err_reader = std::thread::spawn(move || {
         let mut err = Vec::new();
         let _ = stderr.read_to_end(&mut err);
+        let _ = err_done_tx.send(());
         err
     });
     let mut stdout = child.stdout.take().context("git stdout was not piped")?;
@@ -297,8 +301,24 @@ fn run_bounded_git_sink_impl(
     // full SIGTERM -> grace -> SIGKILL; joining it before `child.wait()` keeps every
     // `kill(-pgid)` firing while the pid is still unreaped and guarantees a
     // stdout-closing-then-hanging member has been SIGKILLed rather than left running.
+    let mut child_done = false;
+    let mut err_done = false;
+    let mut writer_done = false;
     loop {
-        if child_terminated_without_reaping(pgid) {
+        if !child_done && child_terminated_without_reaping(pgid) {
+            child_done = true;
+        }
+        if !err_done {
+            err_done = !matches!(err_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        if !writer_done {
+            writer_done = !matches!(writer_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        // EOF on stdout is not completion while a descendant still holds stderr
+        // or stdin open. Keep the watchdog armed until those pipe workers finish
+        // too, or their join below can hold the caller past the deadline after
+        // the group leader has already exited.
+        if child_done && err_done && writer_done {
             let _ = done_tx.send(());
             break;
         }
@@ -3265,8 +3285,12 @@ mod tests {
     #[test]
     fn run_bounded_git_raw_with_env_overlays_only_the_supplied_environment() {
         let tmp = TempDir::new().unwrap();
-        let body = "#!/bin/sh\nprintf '%s' \"${TWIGPINE_ENV_PROBE:-}\"\n";
-        let git_bin = write_fake_git(tmp.path(), body);
+        let key = (0..100)
+            .map(|n| format!("TWIGPINE_ENV_PROBE_{n}"))
+            .find(|candidate| std::env::var_os(candidate).is_none())
+            .expect("a fresh environment probe key");
+        let body = format!("#!/bin/sh\nprintf '%s' \"${{{key}:-}}\"\n");
+        let git_bin = write_fake_git(tmp.path(), &body);
         let deadline = std::time::Instant::now() + SH_STARTUP_HEADROOM;
 
         let (status, out, _) =
@@ -3284,7 +3308,7 @@ mod tests {
             tmp.path(),
             b"",
             deadline,
-            &[("TWIGPINE_ENV_PROBE", "present")],
+            &[(&key, "present")],
         )
         .expect("env-carrying bounded child");
         assert!(status.success());
@@ -3462,6 +3486,55 @@ esac\n";
         assert!(
             gone,
             "a SIGTERM-ignoring descendant (pid {desc}) must be SIGKILLed even after the leader exits cleanly, not orphaned"
+        );
+    }
+
+    /// A wrapper can exit successfully while a descendant keeps stderr open.
+    /// stdout reaches EOF and the leader is done, but the stderr pipe worker is
+    /// not. The watchdog must stay armed for that worker: otherwise joining it
+    /// after `child.wait()` can hold the caller for the descendant's lifetime.
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_git_reaps_a_descendant_that_holds_stderr_after_the_leader_exits() {
+        use std::time::{Duration, Instant};
+        let tmp = TempDir::new().unwrap();
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list)\n    sh -c 'echo $$ > desc.pid; exec 1>&-; sleep 30' 1>&- &\n    exit 0 ;;\n  *) : ;;\nesac\n";
+        let git_bin = write_fake_git(tmp.path(), body);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = tmp.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_bounded_git(
+                &git_bin,
+                &["rev-list"],
+                &path,
+                b"",
+                Instant::now() + Duration::from_secs(2),
+            ));
+        });
+        let out = rx
+            .recv_timeout(Duration::from_secs(8))
+            .expect("run_bounded_git must not join a stderr pipe worker past the watchdog budget");
+        assert!(
+            out.is_ok(),
+            "the successful leader may still succeed once the watchdog closes the pipe at the deadline: {out:?}"
+        );
+        let desc: i32 = std::fs::read_to_string(tmp.path().join("desc.pid"))
+            .expect("the fixture must record its stderr-holding descendant")
+            .trim()
+            .parse()
+            .expect("descendant pid parses");
+        let mut gone = false;
+        for _ in 0..200 {
+            if unsafe { libc::kill(desc, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { libc::kill(desc, libc::SIGKILL) };
+        assert!(
+            gone,
+            "the stderr-holding descendant (pid {desc}) must be gone when the call returns"
         );
     }
 

@@ -23,6 +23,34 @@ use twigpine_core::legacy_headers;
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[cfg(test)]
+static FIRED_EVENTS_FOR_TEST: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn record_fired_event_for_test(repo_id: &str, event: &str) {
+    let map = FIRED_EVENTS_FOR_TEST.get_or_init(Default::default);
+    *map.lock()
+        .expect("fired-event test map poisoned")
+        .entry((repo_id.to_string(), event.to_string()))
+        .or_insert(0) += 1;
+}
+
+/// Count events synchronously fired for one repo. The count is taken before the
+/// detached delivery work starts, so a negative assertion cannot finish before
+/// the event it is meant to catch.
+#[cfg(test)]
+pub(crate) fn fired_event_count_for_test(repo_id: &str, event: &str) -> usize {
+    FIRED_EVENTS_FOR_TEST
+        .get_or_init(Default::default)
+        .lock()
+        .expect("fired-event test map poisoned")
+        .get(&(repo_id.to_string(), event.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Compute `sha256=<hex>` HMAC signature for a webhook payload.
 fn sign_payload(secret: &str, payload: &[u8]) -> String {
     let mut mac =
@@ -97,6 +125,8 @@ pub fn fire_event_occurrence(
     request_id: Option<&str>,
     ref_name: Option<&str>,
 ) {
+    #[cfg(test)]
+    record_fired_event_for_test(repo_id, event);
     let repo_id = repo_id.to_string();
     let event = event.to_string();
     let request_id = request_id.map(|s| s.to_string());

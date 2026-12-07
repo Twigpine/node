@@ -52,6 +52,13 @@ fn main() -> std::io::Result<()> {
                     .as_ref()
                     .is_some_and(|bytes| String::from_utf8_lossy(bytes).trim() == parameter)));
     if hang {
+        if mode == "commit-then-hang-then-stall" && subcommand.as_deref() == Some(second_parameter)
+        {
+            std::fs::write(executable.parent().unwrap().join("stalled"), b"1")?;
+        }
+        if mode == "hang-subcommand" && subcommand.as_deref() == Some(parameter) {
+            std::fs::write(executable.parent().unwrap().join("hung"), b"1")?;
+        }
         std::thread::sleep(Duration::from_secs(30));
         std::process::exit(1);
     }

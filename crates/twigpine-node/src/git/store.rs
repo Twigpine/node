@@ -2646,7 +2646,11 @@ pub fn read_ref_at_deadline(
                 .to_string();
             Ok((!sha.is_empty()).then_some(sha))
         }
-        Some(1) => Ok(None),
+        Some(1) if stderr.is_empty() => Ok(None),
+        Some(1) => bail!(
+            "git rev-parse --verify {ref_name} could not read the ref: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ),
         _ => bail!(
             "git rev-parse --verify {ref_name} failed: {}",
             String::from_utf8_lossy(&stderr).trim()
@@ -3245,20 +3249,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn read_ref_at_deadline_distinguishes_missing_from_unreadable() {
+        let (_td, bare, main) = bare_merge_fixture(false);
+        let target = format!("refs/heads/{main}");
+        let deadline = merge_call_deadline(5);
+        assert_eq!(
+            super::read_ref_at_deadline("git", &bare, "refs/heads/absent", deadline)
+                .expect("a missing ref is a verified absence"),
+            None
+        );
+
+        std::fs::write(bare.join(&target), "corrupt\n").unwrap();
+        assert!(
+            super::read_ref_at_deadline("git", &bare, &target, deadline).is_err(),
+            "an unreadable ref must be an error, never the same None as a missing ref"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn update_ref_at_deadline_passes_the_old_value_as_a_cas_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("args.log");
         let script = tmp.path().join("git");
-        std::fs::write(
+        write_fake_git(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         super::update_ref_at_deadline(
             script.to_str().unwrap(),
@@ -3333,7 +3353,28 @@ mod tests {
             "t",
             merge_call_deadline(1),
         );
-        assert!(first.is_err(), "the first merge must time out");
+        match first {
+            Err(super::MergeError::Merge(err)) => assert!(
+                err.downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
+                    .is_some(),
+                "the first failure must be the merge-phase deadline, got: {err:#}"
+            ),
+            other => panic!("the first merge must fail in the merge phase, got: {other:?}"),
+        }
+        assert!(
+            shim.parent().unwrap().join("hung").exists(),
+            "the shim must have reached the hung merge, or the retry proves nothing"
+        );
+        let worktrees = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&bare)
+            .output()
+            .expect("list worktrees before retry");
+        assert!(
+            String::from_utf8_lossy(&worktrees.stdout).contains("_merge_worktree"),
+            "the timed-out merge must leave its worktree registered for the retry to heal: {}",
+            String::from_utf8_lossy(&worktrees.stdout)
+        );
         drop(shim);
 
         merge_branch(
