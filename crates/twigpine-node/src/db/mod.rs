@@ -12417,17 +12417,6 @@ impl Db {
             .await?;
         Ok(row.get::<i64, _>("cnt"))
     }
-
-    /// Check whether a specific agent has starred a repo.
-    #[allow(dead_code)]
-    pub async fn is_starred(&self, repo_id: &str, agent_did: &str) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM repo_stars WHERE repo_id = $1 AND agent_did = $2")
-            .bind(repo_id)
-            .bind(agent_did)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.is_some())
-    }
 }
 
 // ── Bounties ─────────────────────────────────────────────────────────────────
