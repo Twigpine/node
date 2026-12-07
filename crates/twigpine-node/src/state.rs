@@ -467,12 +467,6 @@ impl AppState {
         })
     }
 
-    /// `true` once shutdown has been signalled.
-    #[allow(dead_code)] // used by tests and any future handler that wants to short-circuit
-    pub fn is_shutting_down(&self) -> bool {
-        *self.shutdown_tx.borrow()
-    }
-
     /// Reclaim expired entries from EVERY rate limiter. Single source of truth for
     /// the periodic cleanup loop (main.rs), co-located with the limiter fields so a
     /// newly-added limiter is cleaned here rather than silently omitted from a
