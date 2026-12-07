@@ -76,56 +76,57 @@ pub async fn create_issue(
         tracing::warn!(repo = %repo, "lock-hold deadline expired before the issue write; refusing");
         return Err(AppError::RepoUnavailable);
     };
-    let create_result = git_issues::create_issue_bounded(
-        &state.git_bin,
-        guard.path(),
-        &issue_id,
-        &json_str,
-        write_deadline,
-    );
-
-    let deadline = std::time::Instant::now() + git_timeout;
     let git_bin = state.git_bin.clone();
-    let issue_id_for_comp = issue_id.clone();
+    let write_id = issue_id.clone();
+    let write_repo = repo.clone();
+    let (guard, write) = guard
+        .run_blocking(Some(write_deadline), move |guard| {
+            let result = git_issues::create_issue_bounded(
+                &git_bin,
+                guard.path(),
+                &write_id,
+                &json_str,
+                write_deadline,
+            );
+            let publish_compensation_deadline = std::time::Instant::now() + git_timeout;
+            // A killed update-ref may already have committed. Undo it before
+            // unlocking, using only the remaining hold budget. If the delete
+            // fails, dropping the unreleased guard quarantines the live tree.
+            let removed = result.is_err()
+                && guard.hold_deadline(git_timeout).is_some_and(|deadline| {
+                    git_issues::delete_issue_ref(&git_bin, guard.path(), &write_id, deadline)
+                        .map_err(|e| {
+                            tracing::warn!(repo = %write_repo, err = %e, "could not remove the issue ref after a failed create");
+                        })
+                        .is_ok()
+                });
+            (result, removed, publish_compensation_deadline)
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(repo = %repo, err = %e, "issue write task failed");
+            AppError::Git("issue write task failed".into())
+        })?;
+    let Some((create_result, removed, deadline)) = write else {
+        let _ = guard.release(false).await;
+        tracing::warn!(repo = %repo, "lock-hold deadline expired while waiting for the issue write worker; refusing");
+        return Err(AppError::RepoUnavailable);
+    };
 
-    let release_result = if create_result.is_ok() {
+    if create_result.is_ok() {
+        let git_bin = state.git_bin.clone();
         guard
             .release_compensating(true, move |path| {
-                git_issues::delete_issue_ref(&git_bin, path, &issue_id_for_comp, deadline)
+                git_issues::delete_issue_ref(&git_bin, path, &issue_id, deadline)
             })
             .await
-            .into_result()
+            .into_result()?;
+    } else if removed {
+        guard.release(false).await.into_result()?;
     } else {
-        // The bounded runner reports failure for a child it killed after
-        // `update-ref` had already committed, so an error does not prove the
-        // ref is absent. A refused create publishes nothing, so drop any such
-        // ref before the lock goes; left behind, a later writer would publish
-        // an issue whose id the client never received.
-        //
-        // The removal runs on the guard's hold budget, never a fresh git
-        // timeout: it holds the lock-pool session, which the hold deadline
-        // exists to cap. When the hold is spent, or the delete fails or is
-        // killed at it, the ref may still be on the live tree. Dropping the
-        // guard unreleased then quarantines that tree (a later read reconciles
-        // it with the stored generation) and closes the session, so the lock
-        // is freed on time and the unacknowledged issue is never served or
-        // published.
-        let removed = guard.hold_deadline(git_timeout).is_some_and(|deadline| {
-            git_issues::delete_issue_ref(&git_bin, guard.path(), &issue_id_for_comp, deadline)
-                .map_err(|e| {
-                    tracing::warn!(repo = %repo, err = %e, "could not remove the issue ref after a failed create");
-                })
-                .is_ok()
-        });
-        if removed {
-            guard.release(false).await.into_result()
-        } else {
-            tracing::warn!(repo = %repo, "failed-create cleanup did not finish inside the lock-hold budget; quarantining the tree");
-            drop(guard);
-            Ok(())
-        }
-    };
-    release_result?;
+        tracing::warn!(repo = %repo, "failed-create cleanup did not finish inside the lock-hold budget; quarantining the tree");
+        drop(guard);
+    }
 
     create_result.map_err(|e| AppError::Git(e.to_string()))?;
 
@@ -244,15 +245,27 @@ pub async fn create_issue_comment(
     // request rate. Still ahead of every write, so replay arbitration is intact.
     ticket.spend(&state).await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
-    // Verify issue exists
-    crate::git::issues::get_issue(&disk_path, &issue_id)
-        .map_err(|e| AppError::Git(e.to_string()))?
-        .ok_or_else(|| AppError::NotFound(format!("issue {issue_id} not found")))?;
+    let lookup_id = issue_id.clone();
+    super::repos::run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "issue comment",
+        move |git_bin, path, deadline| {
+            git_issues::get_issue_with_id_bounded(git_bin, path, &lookup_id, deadline).map_err(
+                |e| {
+                    if e.is::<crate::git::smart_http::GitServiceTimeout>() {
+                        AppError::Timeout("git service timed out".into())
+                    } else {
+                        AppError::Git(e.to_string())
+                    }
+                },
+            )
+        },
+    )
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("issue {issue_id} not found")))?;
 
     let comment = IssueComment {
         id: Uuid::new_v4().to_string(),
@@ -1841,6 +1854,295 @@ mod lock_pool_shed_tests {
             issues.is_empty(),
             "no issue ref may be written once the hold deadline expired, got {issues:?}"
         );
+    }
+
+    #[cfg(unix)]
+    mod issue_write_workers {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        const OWNER: &str = "did:key:z6MkIssueWriteWorkers";
+        const REPO: &str = "issue-write-workers";
+        const ISSUE: &str = "abc12345-0000-0000-0000-000000000000";
+
+        async fn fixture(
+            pool: &PgPool,
+            script: &str,
+        ) -> (AppState, std::path::PathBuf, tempfile::TempDir) {
+            let (mut state, live, disk) = nostore_zero_hold_state(pool, OWNER, REPO).await;
+            state.repo_store = crate::git::repo_store::RepoStore::for_testing(
+                disk.path().to_path_buf(),
+                crate::git::repo_store::build_lock_pool(pool, 2, Duration::from_secs(1)),
+            )
+            .with_lock_hold_timeout(Duration::from_secs(10));
+            let shim = disk.path().join("git-shim");
+            std::fs::write(&shim, script).unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            state.git_bin = shim.to_str().unwrap().to_string();
+            (state, live, disk)
+        }
+
+        async fn slow_git(
+            pool: &PgPool,
+            subcommand: &str,
+        ) -> (AppState, std::path::PathBuf, tempfile::TempDir) {
+            fixture(
+                pool,
+                &format!(
+                    r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "{subcommand}" ]; then
+  : > "$dir/started"
+  for i in $(seq 100); do
+    [ -e "$dir/probe" ] && break
+    sleep 0.02
+  done
+  : > "$dir/finished"
+fi
+exec git "$@"
+"#
+                ),
+            )
+            .await
+        }
+
+        async fn wait_for_git(disk: &tempfile::TempDir, handler: &str) {
+            let started = disk.path().join("started");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the handler must reach the slow Git command");
+            let elapsed = SystemTime::now()
+                .duration_since(started.metadata().unwrap().modified().unwrap())
+                .unwrap();
+            eprintln!("{handler}: Tokio probe ran {elapsed:?} after slow Git started");
+            assert!(
+                !disk.path().join("finished").exists(),
+                "{handler}: the Tokio probe was blocked until Git finished"
+            );
+        }
+
+        async fn create(state: AppState) -> Result<(StatusCode, Json<IssueRecord>)> {
+            create_issue(
+                State(state),
+                Extension(AuthenticatedDid(OWNER.to_string())),
+                Path((OWNER.to_string(), REPO.to_string())),
+                Json(CreateIssueRequest {
+                    title: "test issue".to_string(),
+                    body: None,
+                    signed_payload: None,
+                }),
+            )
+            .await
+        }
+
+        async fn comment(state: AppState, issue: &str) -> Result<(StatusCode, Json<IssueComment>)> {
+            create_issue_comment(
+                State(state),
+                Extension(AuthenticatedDid(OWNER.to_string())),
+                Path((OWNER.to_string(), REPO.to_string(), issue.to_string())),
+                axum::http::HeaderMap::new(),
+                crate::rate_limit::PeerAddr(Some("203.0.113.62:7000".parse().unwrap())),
+                crate::auth::LedgerTicket::already_spent(),
+                Json(CreateIssueCommentRequest {
+                    body: "test comment".to_string(),
+                }),
+            )
+            .await
+        }
+
+        #[sqlx::test]
+        async fn slow_create_git_leaves_the_runtime_responsive(pool: PgPool) {
+            let (state, live, disk) = slow_git(&pool, "hash-object").await;
+            let write = tokio::spawn(create(state));
+            wait_for_git(&disk, "create").await;
+            std::fs::write(disk.path().join("probe"), []).unwrap();
+            let (status, Json(issue)) = write.await.unwrap().expect("create issue");
+            assert_eq!(status, StatusCode::CREATED);
+            assert!(git_issues::get_issue(&live, &issue.id).unwrap().is_some());
+        }
+
+        #[sqlx::test]
+        async fn slow_comment_git_leaves_the_runtime_responsive(pool: PgPool) {
+            let (state, live, disk) = slow_git(&pool, "for-each-ref").await;
+            git_issues::create_issue(&live, ISSUE, "{}").unwrap();
+            let write = tokio::spawn(comment(state.clone(), ISSUE));
+            wait_for_git(&disk, "comment").await;
+            std::fs::write(disk.path().join("probe"), []).unwrap();
+            let (status, Json(saved)) = write.await.unwrap().expect("create comment");
+            assert_eq!(status, StatusCode::CREATED);
+            let comments = state.db.list_issue_comments(ISSUE).await.unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].id, saved.id);
+
+            let missing = "absent00";
+            assert!(matches!(
+                comment(state.clone(), missing).await,
+                Err(AppError::NotFound(_))
+            ));
+            assert!(state
+                .db
+                .list_issue_comments(missing)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        #[sqlx::test]
+        async fn cancelled_create_keeps_the_lock_until_git_finishes(pool: PgPool) {
+            use sqlx::Connection;
+
+            let (state, _live, disk) = slow_git(&pool, "update-ref").await;
+            let mut probe = sqlx::PgConnection::connect_with(&pool.connect_options())
+                .await
+                .unwrap();
+            let key = crate::git::repo_store::advisory_lock_key_for_test(
+                &OWNER.replace([':', '/'], "_"),
+                REPO,
+            );
+            let write = tokio::spawn(create(state));
+            wait_for_git(&disk, "cancelled create").await;
+            write.abort();
+            assert!(write.await.unwrap_err().is_cancelled());
+            let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(key)
+                .fetch_one(&mut probe)
+                .await
+                .unwrap();
+            assert!(!acquired, "cancellation must not unlock a running write");
+            assert!(!disk.path().join("finished").exists());
+            std::fs::write(disk.path().join("probe"), []).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(key)
+                    .execute(&mut probe)
+                    .await
+            })
+            .await
+            .expect("the lock must be freed after Git finishes")
+            .unwrap();
+            assert!(disk.path().join("finished").exists());
+        }
+
+        #[sqlx::test]
+        async fn failed_create_removes_a_ref_that_landed_before_git_failed(pool: PgPool) {
+            let (state, live, disk) = fixture(
+                &pool,
+                r#"#!/bin/sh
+if [ "$1" = "update-ref" ] && [ "$2" != "-d" ]; then
+  git "$@" || exit 2
+  : > "$(dirname "$0")/committed"
+  exit 1
+fi
+exec git "$@"
+"#,
+            )
+            .await;
+            assert!(matches!(create(state).await, Err(AppError::Git(_))));
+            assert!(disk.path().join("committed").exists());
+            assert!(git_issues::list_issues(
+                "git",
+                &live,
+                std::time::Instant::now() + Duration::from_secs(5)
+            )
+            .unwrap()
+            .is_empty());
+        }
+
+        #[sqlx::test]
+        async fn queued_create_expires_without_starting_git(pool: PgPool) {
+            use sqlx::Connection;
+
+            let (mut state, _live, disk) = slow_git(&pool, "hash-object").await;
+            std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 1;
+            let mut probe = sqlx::PgConnection::connect_with(&pool.connect_options())
+                .await
+                .unwrap();
+            let key = crate::git::repo_store::advisory_lock_key_for_test(
+                &OWNER.replace([':', '/'], "_"),
+                REPO,
+            );
+            state
+                .repo_store
+                .acquire_write(OWNER, REPO)
+                .await
+                .unwrap()
+                .release(false)
+                .await
+                .into_result()
+                .unwrap();
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .max_blocking_threads(1)
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                        let (release_tx, release_rx) = std::sync::mpsc::channel();
+                        let blocker = tokio::task::spawn_blocking(move || {
+                            started_tx.send(()).unwrap();
+                            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                        });
+                        started_rx.await.unwrap();
+                        let result =
+                            tokio::time::timeout(Duration::from_secs(5), create(state.clone()))
+                                .await
+                                .expect(
+                                    "queued create must refuse before the blocking pool drains",
+                                );
+                        assert!(matches!(result, Err(AppError::RepoUnavailable)));
+                        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                            .bind(key)
+                            .fetch_one(&mut probe)
+                            .await
+                            .unwrap();
+                        assert!(
+                            acquired,
+                            "the queue deadline must free the lock before the blocking pool drains"
+                        );
+                        release_tx.send(()).unwrap();
+                        blocker.await.unwrap();
+                        tokio::task::spawn_blocking(|| {}).await.unwrap();
+                        assert!(!disk.path().join("started").exists());
+                    });
+            })
+            .await
+            .unwrap();
+        }
+
+        #[sqlx::test]
+        async fn comment_lookup_timeout_does_not_insert_a_comment(pool: PgPool) {
+            let (mut state, live, disk) = fixture(
+                &pool,
+                r#"#!/bin/sh
+if [ "$1" = "for-each-ref" ]; then
+  : > "$(dirname "$0")/started"
+  exec sleep 30
+fi
+exec git "$@"
+"#,
+            )
+            .await;
+            std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 1;
+            git_issues::create_issue(&live, ISSUE, "{}").unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), comment(state.clone(), ISSUE))
+                    .await
+                    .expect("the Git lookup deadline must bound the comment request");
+            assert!(matches!(result, Err(AppError::Timeout(_))));
+            assert!(disk.path().join("started").exists());
+            assert!(state
+                .db
+                .list_issue_comments(ISSUE)
+                .await
+                .unwrap()
+                .is_empty());
+        }
     }
 
     /// Same refusal on the close path: the seeded issue must stay open.
