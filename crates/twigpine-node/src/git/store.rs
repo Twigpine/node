@@ -885,12 +885,6 @@ pub fn ref_reflog_entries(repo_path: &Path, ref_name: &str) -> Result<Option<Vec
     Ok(Some(out))
 }
 
-/// Check if a path contains a valid bare git repository.
-#[allow(dead_code)]
-pub fn is_valid_bare(path: &Path) -> bool {
-    path.join("HEAD").exists() && path.join("objects").exists()
-}
-
 /// List all refs in a bare repository.
 /// Returns (ref_name, commit_hash) pairs.
 pub fn list_refs(repo_path: &Path) -> Result<Vec<(String, String)>> {
