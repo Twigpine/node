@@ -79,6 +79,7 @@ async fn replication_withheld_set(
         git_bin,
         timeout,
         None,
+        Vec::new(),
     )
     .await
 }
@@ -87,6 +88,10 @@ async fn replication_withheld_set(
 /// The Pinata worker runs this under a global pin permit, so its walk must end
 /// by the pin deadline even when the scan-pool wait used part of it. A cap that
 /// has already passed fails the walk closed without starting any git.
+///
+/// `roots` are the commits the caller resolves pin candidates from. The walk
+/// covers them as well as every ref, so a force-push that moves a ref off a tip
+/// before this runs cannot leave that tip's withheld objects unclassified.
 #[allow(clippy::too_many_arguments)]
 async fn replication_withheld_set_capped(
     encrypt_sem: std::sync::Arc<tokio::sync::Semaphore>,
@@ -97,6 +102,7 @@ async fn replication_withheld_set_capped(
     git_bin: String,
     timeout: std::time::Duration,
     cap: Option<std::time::Instant>,
+    roots: Vec<String>,
 ) -> (bool, Option<std::collections::HashSet<String>>) {
     let announce = match &rules {
         Some(rules) => crate::visibility::listable_at_root(rules, is_public, owner_did, None),
@@ -135,8 +141,8 @@ async fn replication_withheld_set_capped(
                 let Some(timeout) = crate::git::push_delta::scan_bound(cap, timeout) else {
                     anyhow::bail!("pin deadline passed while the withheld walk waited for a blocking thread");
                 };
-                crate::git::visibility_pack::withheld_object_oids_bounded(
-                    &disk_path, &git_bin, timeout, &rules, is_public, &owner_did, None,
+                crate::git::visibility_pack::withheld_object_oids_bounded_from(
+                    &disk_path, &git_bin, timeout, &rules, is_public, &owner_did, None, &roots,
                 )
             })
             .await
@@ -1955,27 +1961,6 @@ async fn resolve_drain_object_list(
             return None;
         }
     };
-    let (_announce, withheld) = replication_withheld_set(
-        ctx.encrypt_sem.clone(),
-        rules_opt.clone(),
-        &record.owner_did,
-        record.is_public,
-        ctx.repo_path.clone(),
-        ctx.git_bin.clone(),
-        ctx.git_timeout,
-    )
-    .await;
-    let withheld_set = match withheld {
-        Some(w) => w,
-        None => {
-            tracing::info!(
-                repo = %ctx.repo_id,
-                "coalesced drain: repo is not announceable under current rules; \
-                 pinning nothing (fail closed)"
-            );
-            return None;
-        }
-    };
     let (new_tips, old_tips, force_full_scan) = match pending {
         crate::state::PendingWork::Tips(pairs) => {
             let new_tips: Vec<String> = pairs
@@ -1994,6 +1979,30 @@ async fn resolve_drain_object_list(
         // never be encoded as a plain empty-tips call: empty tips resolve to an
         // empty delta and would pin nothing (the F5 silent loss again).
         crate::state::PendingWork::FullScan => (Vec::new(), Vec::new(), true),
+    };
+    let (_announce, withheld) = replication_withheld_set_capped(
+        ctx.encrypt_sem.clone(),
+        rules_opt.clone(),
+        &record.owner_did,
+        record.is_public,
+        ctx.repo_path.clone(),
+        ctx.git_bin.clone(),
+        ctx.git_timeout,
+        None,
+        // The drained tips may already be off every ref; classify them too.
+        new_tips.clone(),
+    )
+    .await;
+    let withheld_set = match withheld {
+        Some(w) => w,
+        None => {
+            tracing::info!(
+                repo = %ctx.repo_id,
+                "coalesced drain: repo is not announceable under current rules; \
+                 pinning nothing (fail closed)"
+            );
+            return None;
+        }
     };
     let pin_set = crate::git::push_delta::resolve_candidates_for_push(
         ctx.encrypt_sem.clone(),
@@ -2067,6 +2076,13 @@ async fn pinata_object_list_for_refs(
     timeout: std::time::Duration,
     cap: Option<std::time::Instant>,
 ) -> Vec<String> {
+    let new_tips: Vec<String> = ref_updates
+        .iter()
+        .map(|(_, _, new)| new.clone())
+        .filter(|s| s != ZERO_SHA)
+        .collect();
+    // The candidates come from these tips, so the walk classifies their history
+    // even if a later push has moved the refs off them.
     let (_announce, withheld) = replication_withheld_set_capped(
         encrypt_sem.clone(),
         rules_opt.clone(),
@@ -2076,6 +2092,7 @@ async fn pinata_object_list_for_refs(
         git_bin.clone(),
         timeout,
         cap,
+        new_tips.clone(),
     )
     .await;
     // Not announceable, or the withheld walk failed or ran out of time: replicate
@@ -2087,11 +2104,6 @@ async fn pinata_object_list_for_refs(
         Some(w) => w,
         None => return Vec::new(),
     };
-    let new_tips: Vec<String> = ref_updates
-        .iter()
-        .map(|(_, _, new)| new.clone())
-        .filter(|s| s != ZERO_SHA)
-        .collect();
     let old_tips: Vec<String> = ref_updates
         .iter()
         .map(|(_, old, _)| old.clone())
@@ -4935,7 +4947,7 @@ pub(crate) async fn post_receive_replication_tail(
     let withheld = if coalesced || !announce_at_root {
         None
     } else {
-        replication_withheld_set(
+        replication_withheld_set_capped(
             state.git_encrypt_semaphore.clone(),
             rules_opt.clone(),
             &record.owner_did,
@@ -4943,6 +4955,13 @@ pub(crate) async fn post_receive_replication_tail(
             disk_path.clone(),
             state.git_bin.clone(),
             std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+            None,
+            // Candidates below come from this push's tips; walk them too.
+            ref_updates
+                .iter()
+                .map(|u| u.new_sha.clone())
+                .filter(|s| s != ZERO_SHA)
+                .collect(),
         )
         .await
         .1
@@ -21319,6 +21338,7 @@ exit 0
             git_bin.clone(),
             own,
             Some(past),
+            Vec::new(),
         )
         .await;
         assert_eq!(w, (false, None), "an expired cap must fail the walk closed");
@@ -21368,6 +21388,7 @@ exit 0
             git_bin.clone(),
             own,
             Some(Instant::now() + Duration::from_secs(1)),
+            Vec::new(),
         )
         .await;
         assert_eq!(w, (false, None));
@@ -22012,6 +22033,7 @@ exit 0
             git_bin.clone(),
             own,
             Some(cap),
+            Vec::new(),
         ));
         assert_eq!(
             w,
@@ -22101,6 +22123,82 @@ exit 0
             f2a_log(&log).is_empty(),
             "a deletion-only push walks nothing for Pinata; log:\n{}",
             f2a_log(&log)
+        );
+    }
+
+    /// A push's withheld blob must stay withheld when the ref moves away before the
+    /// deferred worker re-derives the pin set. The candidates come from the push's
+    /// own tip, so the withheld walk must classify that tip's history too, not only
+    /// what the refs reach now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p287_force_push_before_rederivation_keeps_the_withheld_blob_out() {
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let base = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let pushed = u5_commit_file(repo.path(), "secret/s.txt", "classified\n");
+        let secret = u5_git(
+            repo.path(),
+            &["rev-parse", &format!("{pushed}:secret/s.txt")],
+        );
+        // A later force-push moves the branch back, so no ref reaches `pushed`.
+        u5_git(repo.path(), &["reset", "-q", "--hard", &base]);
+        let updates = vec![("refs/heads/main".to_string(), base.clone(), pushed.clone())];
+
+        let pin_set = pinata_object_list_for_refs(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            repo.path().to_path_buf(),
+            &updates,
+            Some(vec![vis_rule("/secret/**", &[])]),
+            true,
+            OWNER_DID.to_string(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .await;
+        assert!(
+            !pin_set.contains(&secret),
+            "a withheld blob from the pushed tip must not be pinned after the ref moved away"
+        );
+    }
+
+    /// The coalesced drain has the same window: its tips were queued at push time
+    /// and the ref can move off them before the drain runs.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_force_push_before_drain_keeps_the_withheld_blob_out(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let base = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let pushed = u5_commit_file(repo.path(), "secret/s.txt", "classified\n");
+        let secret = u5_git(
+            repo.path(),
+            &["rev-parse", &format!("{pushed}:secret/s.txt")],
+        );
+        u5_git(repo.path(), &["reset", "-q", "--hard", &base]);
+        let (state, rec) = f2a_state(pool, "git", "z6p287drain", "d1", true).await;
+        let ctx = u5_ctx(
+            &state,
+            &rec,
+            repo.path().to_path_buf(),
+            "git",
+            std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        );
+
+        let (_id, list, _rules, _pub) = resolve_drain_object_list(
+            &ctx,
+            crate::state::PendingWork::Tips(vec![(base.clone(), pushed.clone())]),
+        )
+        .await
+        .expect("a public repo drains to a pin list");
+        assert!(
+            list.contains(&pushed),
+            "fixture: the drained tip's commit is a candidate"
+        );
+        assert!(
+            !list.contains(&secret),
+            "a withheld blob from a drained tip must not be pinned after the ref moved away"
         );
     }
 

@@ -1788,9 +1788,37 @@ pub fn withheld_object_oids_bounded(
     owner_did: &str,
     caller: Option<&str>,
 ) -> Result<HashSet<String>> {
+    withheld_object_oids_bounded_from(
+        repo_path,
+        git_bin,
+        timeout,
+        rules,
+        is_public,
+        owner_did,
+        caller,
+        &[],
+    )
+}
+
+/// [`withheld_object_oids_bounded`] that also walks `roots`, commit OIDs a caller
+/// will derive replication candidates from. A ref can move off a pushed tip before
+/// a deferred worker re-derives its pin set; walking only what the refs reach then
+/// leaves that tip's withheld blobs unclassified while they are still candidates.
+/// Each root must be a hex object id, so none can be read as a git option.
+#[allow(clippy::too_many_arguments)]
+pub fn withheld_object_oids_bounded_from(
+    repo_path: &Path,
+    git_bin: &str,
+    timeout: Duration,
+    rules: &[VisibilityRule],
+    is_public: bool,
+    owner_did: &str,
+    caller: Option<&str>,
+    roots: &[String],
+) -> Result<HashSet<String>> {
     let deadline = Instant::now() + timeout;
     assert_all_refs_are_commits(repo_path, git_bin, deadline)?;
-    let history = object_paths(repo_path, git_bin, deadline, true)?;
+    let history = object_paths_from(repo_path, git_bin, deadline, true, roots)?;
     let pairs: Vec<_> = history.blobs.into_iter().chain(history.trees).collect();
     Ok(withheld_from_pairs(
         &pairs, rules, is_public, owner_did, caller,
@@ -2176,6 +2204,23 @@ fn object_paths(
     deadline: Instant,
     include_trees: bool,
 ) -> Result<HistoryPaths> {
+    object_paths_from(repo_path, git_bin, deadline, include_trees, &[])
+}
+
+/// [`object_paths`] that also walks from `roots`, which must be hex object ids.
+fn object_paths_from(
+    repo_path: &Path,
+    git_bin: &str,
+    deadline: Instant,
+    include_trees: bool,
+    roots: &[String],
+) -> Result<HistoryPaths> {
+    for root in roots {
+        anyhow::ensure!(
+            matches!(root.len(), 40 | 64) && root.bytes().all(|b| b.is_ascii_hexdigit()),
+            "withheld walk root is not an object id: {root:?}"
+        );
+    }
     let mut args = vec![
         "log",
         "--all",
@@ -2200,12 +2245,21 @@ fn object_paths(
     if include_trees {
         args.push("-t");
     }
+    // Roots go on stdin: a push can name more tips than fit on argv.
+    let mut stdin = Vec::new();
+    if !roots.is_empty() {
+        args.push("--stdin");
+        for root in roots {
+            stdin.extend_from_slice(root.as_bytes());
+            stdin.push(b'\n');
+        }
+    }
     args.push("--");
 
     let mut raw = RawHistory::default();
     let mut parse_result = Ok(());
     let (status, stderr, _) =
-        run_bounded_git_streaming(git_bin, &args, repo_path, b"", deadline, &mut |chunk| {
+        run_bounded_git_streaming(git_bin, &args, repo_path, &stdin, deadline, &mut |chunk| {
             parse_result = raw.chunk(chunk, include_trees);
             parse_result.is_ok()
         })?;
@@ -7141,5 +7195,66 @@ exec yes abcdefgh\n";
             .downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
             .is_some());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A walk root that is not an object id is refused before any git runs, so a
+    /// caller-supplied root can never reach git's argv as an option.
+    #[cfg(unix)]
+    #[test]
+    fn withheld_walk_refuses_a_root_that_is_not_an_object_id() {
+        let tmp = TempDir::new().unwrap();
+        let marker = tmp.path().join("ran.marker");
+        let git = write_fake_git(
+            tmp.path(),
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        );
+        for root in ["--output=/tmp/x", "HEAD", &"a".repeat(39), &"g".repeat(40)] {
+            let err = object_paths_from(
+                tmp.path(),
+                &git,
+                Instant::now() + std::time::Duration::from_secs(5),
+                true,
+                &[root.to_string()],
+            )
+            .err()
+            .unwrap_or_else(|| panic!("root {root:?} must be refused"));
+            assert!(
+                err.to_string().contains("not an object id"),
+                "root {root:?} refused for the wrong reason: {err}"
+            );
+        }
+        assert!(!marker.exists(), "git must not run for a refused root");
+    }
+
+    /// A push can update thousands of refs, so the walk's roots must not ride on
+    /// argv: past ARG_MAX the spawn fails and the walk fails closed, suppressing
+    /// that push's announcements. 60k roots is about 2.4 MB of hex.
+    #[test]
+    fn withheld_walk_takes_more_roots_than_fit_on_argv() {
+        let (_td, bare, secret, _public) = fixture();
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&bare)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let roots = vec![head; 60_000];
+        let got = object_paths_from(
+            &bare,
+            "git",
+            Instant::now() + std::time::Duration::from_secs(60),
+            true,
+            &roots,
+        )
+        .expect("a large root set must walk, not fail to spawn");
+        assert!(
+            got.blobs.iter().any(|(oid, _)| *oid == secret),
+            "the walk still classifies the roots' blobs"
+        );
     }
 }
