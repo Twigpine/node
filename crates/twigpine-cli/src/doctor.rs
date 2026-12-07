@@ -256,6 +256,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
     // empty with unset. The probe must apply the same normalization or it
     // would dial "" and Fail while the env row only Warns.
     let node_url = effective_node_url(&args.node);
+    let display_url = sanitize_node_msg(node_url);
     let client = NodeClient::new(node_url, None);
     match client.get("/").await {
         Ok(resp) if resp.status().is_success() => {
@@ -265,7 +266,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
             let short_did = did.chars().take(30).collect::<String>();
             checks.push(Check::pass(
                 "node",
-                format!("{} — v{version} ({short_did}…)", node_url),
+                format!("{display_url} \u{2014} v{version} ({short_did}…)"),
             ));
             // Capability drift: a node newer than this CLI may require features
             // (RFC 9421 signing, iCaptcha) the CLI doesn't speak.
@@ -284,14 +285,17 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
         Ok(resp) => {
             checks.push(Check::fail(
                 "node",
-                format!("{} returned HTTP {}", node_url, resp.status()),
+                format!("{display_url} returned HTTP {}", resp.status()),
                 "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }
         Err(e) => {
             checks.push(Check::fail(
                 "node",
-                format!("{} unreachable: {e}", node_url),
+                format!(
+                    "{display_url} unreachable: {}",
+                    sanitize_node_msg(&e.to_string())
+                ),
                 "check your internet connection or set TWIGPINE_NODE",
             ));
         }
