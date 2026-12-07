@@ -82,7 +82,7 @@ pub fn resolve_push_delta(
 }
 
 /// Whether the force-full-scan kill-switch env var is set.
-fn force_full_scan() -> bool {
+pub(crate) fn force_full_scan() -> bool {
     std::env::var_os(FORCE_FULL_SCAN_ENV).is_some()
 }
 
@@ -400,6 +400,12 @@ pub async fn resolve_candidates_for_push_capped(
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // Re-clamp: a closure queued behind a busy blocking pool can start after
+        // the cap, and its git bound would otherwise run from now.
+        let Some(timeout) = scan_bound(cap, timeout) else {
+            tracing::warn!(repo = %repo_path.display(), "pin deadline passed while the pin-candidate scan waited for a blocking thread; pinning nothing this push");
+            return PinCandidateSet { candidates: Vec::new(), full_scan: false };
+        };
         // ONE shared deadline for the whole scan, per jatmn ("the same deadline").
         let deadline = Instant::now() + timeout;
         let new_refs: Vec<&str> = new_tips.iter().map(String::as_str).collect();

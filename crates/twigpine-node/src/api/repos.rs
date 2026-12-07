@@ -130,6 +130,11 @@ async fn replication_withheld_set_capped(
                 // The permit lives inside the blocking closure: a started walk
                 // always completes holding it.
                 let _permit = permit;
+                // Re-clamp: a closure queued behind a busy blocking pool can start
+                // after the cap, and its git bound would otherwise run from now.
+                let Some(timeout) = crate::git::push_delta::scan_bound(cap, timeout) else {
+                    anyhow::bail!("pin deadline passed while the withheld walk waited for a blocking thread");
+                };
                 crate::git::visibility_pack::withheld_object_oids_bounded(
                     &disk_path, &git_bin, timeout, &rules, is_public, &owner_did, None,
                 )
@@ -220,6 +225,11 @@ async fn fail_closed_full_scan_objects_capped(
     };
     tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
         let _permit = permit;
+        // Re-clamp: a closure queued behind a busy blocking pool can start after
+        // the cap, and its git bound would otherwise run from now.
+        let Some(timeout) = crate::git::push_delta::scan_bound(cap, timeout) else {
+            anyhow::bail!("pin deadline passed while the full scan waited for a blocking thread");
+        };
         // One whole-scan deadline shared across every phase (#174 F4). A fresh
         // `Instant::now() + timeout` for a later phase let a large-but-successful
         // earlier phase plus a full later phase hold the scan permit ~Nx the
@@ -5165,7 +5175,11 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
             .0
         }
     };
-    let pinned = if announce && !ctx.pinata_jwt.is_empty() {
+    // A deletion-only push has no new tip to pin from, so it takes no pin permit
+    // and walks nothing; only the full-scan kill switch still scans for it.
+    let has_pin_work = ctx.ref_updates.iter().any(|(_, _, new)| new != ZERO_SHA)
+        || crate::git::push_delta::force_full_scan();
+    let pinned = if announce && !ctx.pinata_jwt.is_empty() && has_pin_work {
         pin_to_pinata_under_permit(&ctx).await
     } else {
         crate::ipfs_pin::PinBatchOutcome::default()
@@ -21949,6 +21963,144 @@ exit 0
         assert!(
             took < budget,
             "the upload must end at the pin deadline, took {took:?}"
+        );
+    }
+
+    /// #287: a scan helper's walk queued behind a busy blocking pool must not start
+    /// git once the pin deadline has passed. Each helper's cap check runs before
+    /// `spawn_blocking`; with the runtime's only blocking thread held past the cap,
+    /// the closure starts after the deadline and must give its fail-closed answer
+    /// without spawning git.
+    #[cfg(unix)]
+    #[test]
+    fn p287_scan_helpers_queued_past_the_deadline_start_no_git() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio::sync::Semaphore;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("git.ran");
+        let body = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nsleep 5\n",
+            marker.display()
+        );
+        let git_bin = write_fake_git(tmp.path(), &body);
+        let rules = vec![vis_rule("/secret/**", &[])];
+        let tip = "3333333333333333333333333333333333333333".to_string();
+        let own = Duration::from_secs(60);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Hold the runtime's only blocking thread past the cap, so a helper that
+        // passed its cap check before `spawn_blocking` runs its closure late.
+        let hold_blocking_pool = || {
+            rt.spawn_blocking(|| std::thread::sleep(Duration::from_millis(1500)));
+            Instant::now() + Duration::from_millis(500)
+        };
+        let sem = || Arc::new(Semaphore::new(4));
+
+        let cap = hold_blocking_pool();
+        let w = rt.block_on(replication_withheld_set_capped(
+            sem(),
+            Some(rules.clone()),
+            OWNER_DID,
+            true,
+            tmp.path().to_path_buf(),
+            git_bin.clone(),
+            own,
+            Some(cap),
+        ));
+        assert_eq!(
+            w,
+            (false, None),
+            "a walk queued past the cap must fail closed"
+        );
+        assert!(
+            !marker.exists(),
+            "the withheld walk must not start git after the pin deadline"
+        );
+
+        let cap = hold_blocking_pool();
+        let c = rt.block_on(crate::git::push_delta::resolve_candidates_for_push_capped(
+            sem(),
+            tmp.path().to_path_buf(),
+            vec![tip.clone()],
+            vec![],
+            git_bin.clone(),
+            own,
+            false,
+            Some(cap),
+        ));
+        assert!(c.candidates.is_empty());
+        assert!(
+            !marker.exists(),
+            "the candidate scan must not start git after the pin deadline"
+        );
+
+        let cap = hold_blocking_pool();
+        let f = rt.block_on(fail_closed_full_scan_objects_capped(
+            sem(),
+            tmp.path().to_path_buf(),
+            rules,
+            true,
+            OWNER_DID.to_string(),
+            vec![tip],
+            git_bin,
+            own,
+            Some(cap),
+        ));
+        assert!(f.is_empty());
+        assert!(
+            !marker.exists(),
+            "the full scan must not start git after the pin deadline"
+        );
+    }
+
+    /// #287: a deletion-only push has nothing to pin, so it must not wait for a pin
+    /// permit or walk history under one. With the pin pool exhausted on a Pinata
+    /// node, its announcement still goes out and no git runs.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn p287_deletion_only_push_announces_without_a_pin_permit(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let bin = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let log = bin.path().join("git.log");
+        let git_bin = f2a_logging_git(bin.path(), &log);
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287del", "h6", true).await;
+        let (_server, _cid) = f2a_pinata(&mut state).await;
+        state.pin_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = state.pin_semaphore.clone().acquire_owned().await.unwrap();
+        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
+        let mut updates = state.ref_update_tx.subscribe();
+        let mut ctx = p287_pinata_ctx(
+            &state,
+            &rec,
+            repo.path(),
+            &c1,
+            rules,
+            std::time::Duration::from_secs(30),
+        );
+        ctx.ref_updates = vec![(
+            "refs/heads/gone".to_string(),
+            c1.clone(),
+            ZERO_SHA.to_string(),
+        )];
+
+        tokio::spawn(run_pinata_task(ctx));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv()).await;
+        assert!(
+            matches!(got, Ok(Ok(_))),
+            "a deletion-only push must announce while the pin pool is exhausted; got {got:?}"
+        );
+        assert!(
+            f2a_log(&log).is_empty(),
+            "a deletion-only push walks nothing for Pinata; log:\n{}",
+            f2a_log(&log)
         );
     }
 
