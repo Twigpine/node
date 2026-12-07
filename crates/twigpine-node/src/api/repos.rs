@@ -21751,7 +21751,18 @@ exit 0
             ),
         );
         let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287hold", "h1", true).await;
-        let (_server, _cid) = f2a_pinata(&mut state).await;
+        let mut server = mockito::Server::new_async().await;
+        let no_upload = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(r#"{"data":{"cid":"bafyp287hold"}}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut cfg = (*state.config).clone();
+        cfg.pinata_jwt = "p287-test-jwt".to_string();
+        cfg.pinata_upload_url = server.url();
+        state.config = std::sync::Arc::new(cfg);
         state.pin_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let rules = state.db.list_visibility_rules(&rec.id).await.ok();
         let mut updates = state.ref_update_tx.subscribe();
@@ -21810,6 +21821,8 @@ exit 0
             matches!(got, Ok(Ok(_))),
             "a vetted push must still announce when its re-derivation runs out of time; got {got:?}"
         );
+        // The pin set never arrived, so nothing was uploaded.
+        no_upload.assert_async().await;
     }
 
     /// #287: the upload gets what is left of the pin deadline, and nothing when
