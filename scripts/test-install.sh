@@ -21,7 +21,9 @@ TARGETS="aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86
 W=$(mktemp -d)
 SERVER_PID=""
 cleanup() {
-  if [ -n "${BUSY_PID:-}" ]; then kill "$BUSY_PID" 2>/dev/null || true; fi
+  for pid in "${BUSY_PID:-}" "${HOLD_PID:-}" "${OTHER_PID:-}"; do
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+  done
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
