@@ -2850,170 +2850,169 @@ pub(crate) fn scan_branch_diff_names(
     Ok(())
 }
 
-/// Merge source_branch into target_branch in a bare repo using a temporary worktree.
-/// Returns the new merge commit hash.
-pub fn merge_branch(
+pub(crate) struct BranchMerge {
+    pub(crate) previous_tip: String,
+    pub(crate) source_tip: String,
+    pub(crate) merge_tip: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not determine whether the merge updated the target ref")]
+pub(crate) struct MergeOutcomeUnknown;
+
+/// Prepare the merge on a detached worktree. Until update-ref runs, a timeout
+/// cannot change the target branch.
+pub(crate) fn merge_branch(
+    git_bin: &str,
     repo_path: &Path,
     target_branch: &str,
     source_branch: &str,
     author_did: &str,
     pr_title: &str,
-) -> Result<String> {
-    guard_refs(target_branch, source_branch)?;
-    let source_ref = local_branch_ref(source_branch);
-    let target_ref = local_branch_ref(target_branch);
-    let worktree_path = repo_path.join("_merge_worktree");
+    deadline: Instant,
+) -> Result<BranchMerge> {
+    use crate::git::smart_http::GitServiceTimeout;
+    use crate::git::visibility_pack::{run_bounded_git, run_bounded_git_with_env};
 
-    let remove_worktree = || {
-        // Two --force flags, not one. A single --force refuses a LOCKED worktree
-        // ("cannot remove a locked working tree") and `git worktree prune` skips
-        // locked registrations too, so with one flag a locked leftover survives
-        // the whole cleanup and wedges this endpoint for good. With both flags a
-        // separate prune adds nothing: over every leftover state that can reach
-        // here (registered/unregistered x directory present/gone/locked/corrupt)
-        // `remove -f -f` plus the removal below already clears the registration.
-        let _ = Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                "--force",
-                "_merge_worktree",
-            ])
-            .current_dir(repo_path)
-            .output();
-        let _ = std::fs::remove_dir_all(&worktree_path);
+    let recovery_budget = std::time::Duration::from_secs(5);
+    let run = |path: &Path, args: &[&str]| {
+        if Instant::now() >= deadline {
+            return Err(GitServiceTimeout.into());
+        }
+        run_bounded_git(git_bin, args, path, b"", deadline)
     };
+    guard_refs(target_branch, source_branch)?;
+    let target_ref = local_branch_ref(target_branch);
+    let source_ref = local_branch_ref(source_branch);
+    let tips = run(
+        repo_path,
+        &["show-ref", "--verify", "--hash", &target_ref, &source_ref],
+    )?;
+    let mut tips = std::str::from_utf8(&tips)?.lines();
+    let (Some(previous_tip), Some(source_tip), None) = (tips.next(), tips.next(), tips.next())
+    else {
+        bail!("merge branch refs did not resolve to exactly two object IDs");
+    };
+    guard_commit_ids(previous_tip, source_tip)?;
+    let worktree_path = repo_path.join("_merge_worktree");
+    let remove = [
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        "_merge_worktree",
+    ];
 
-    // Clean up any leftover worktree. This cannot be gated on the directory
-    // existing: a registration whose directory is gone is the one state
-    // `worktree add` refuses outright ("missing but already registered"), and
-    // it is reachable from the cleanup above, so gating on .exists() would let
-    // one failed removal wedge every later merge on this repo.
-    remove_worktree();
+    // Even a missing directory can have a stale or locked registration.
+    let _ = run(repo_path, &remove);
+    remove_merge_worktree_dir(&worktree_path)?;
+    let prepared = (|| {
+        run(
+            repo_path,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "_merge_worktree",
+                &previous_tip,
+            ],
+        )?;
+        if Instant::now() >= deadline {
+            return Err(GitServiceTimeout.into());
+        }
+        let email = format!("{author_did}@gitlawb");
+        run_bounded_git_with_env(
+            git_bin,
+            &[
+                "merge",
+                "--no-ff",
+                source_tip,
+                "-m",
+                &format!("Merge branch '{source_branch}' into {target_branch} ({pr_title})"),
+            ],
+            &worktree_path,
+            b"",
+            deadline,
+            &[
+                ("GIT_AUTHOR_NAME", author_did),
+                ("GIT_AUTHOR_EMAIL", &email),
+                ("GIT_COMMITTER_NAME", author_did),
+                ("GIT_COMMITTER_EMAIL", &email),
+            ],
+        )?;
+        parse_merge_oid(run(
+            &worktree_path,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )?)
+    })();
 
-    // The merge must land on the LOCAL target branch, so the worktree has to end
-    // up attached to exactly refs/heads/{target}. validate_git_ref proves
-    // branch-name grammar only: it does not prove refs/heads/{target} exists,
-    // and it cannot stop git's revision DWIM rules from resolving the same
-    // short name in another namespace (refs/tags/{name}, refs/remotes/...). If
-    // DWIM won, `worktree add` would check out a detached HEAD at the foreign
-    // ref, the merge would succeed on that disposable HEAD, and cleanup would
-    // discard the commit without ever advancing refs/heads/{target}.
-    //
-    // (1) Require the exact local ref before creating the worktree. show-ref
-    // --verify matches the full refname literally — no DWIM, no abbreviation —
-    // so a same-named tag with no local branch fails here instead of being
-    // silently resolved.
-    //
-    // allow-unbounded-git: read-only `show-ref --verify` on one literal refname,
-    // no network and no object walk. It also sits alongside the pre-existing bare
-    // `git diff`, `git merge` and `git rev-parse` spawns in this same function,
-    // all under the same acquire_write lock, so bounding only this one would not
-    // change the function's exposure. Bounding merge_branch as a whole is a
-    // separate change against already-reviewed code, tracked as follow-up.
-    let target_exists = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", &target_ref])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git show-ref")?;
-    if !target_exists.status.success() {
-        bail!("target branch {target_ref} does not exist as a local branch");
-    }
+    // Reap even timed-out cleanup before continuing. Cleanup can spend its own
+    // short budget so a stalled add or merge doesn't leave a registered checkout.
+    let cleanup = run_bounded_git(
+        git_bin,
+        &remove,
+        repo_path,
+        b"",
+        Instant::now() + recovery_budget,
+    );
+    let remove_dir = remove_merge_worktree_dir(&worktree_path);
+    let merge_tip = prepared?;
+    cleanup?;
+    remove_dir?;
 
-    // (2) Check out the local target branch in the worktree. The bare short
-    // name is what makes git attach HEAD to the branch (passing
-    // refs/heads/{name} would detach, so a successful merge would not advance
-    // refs/heads/{target}); step (1) guarantees the branch exists, so an
-    // attached checkout is the only acceptable outcome — verified right below.
-    //
-    // allow-unbounded-git: local `worktree add`, no network. Same reasoning as the
-    // show-ref spawn above: the surrounding function's other git children are
-    // already bare under this lock, so this one is not the thing that would need
-    // bounding first.
-    let wt = Command::new("git")
-        .args(["worktree", "add", "_merge_worktree", target_branch])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to create worktree")?;
-    if !wt.status.success() {
-        bail!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&wt.stderr)
+    if previous_tip != merge_tip {
+        let update = run(
+            repo_path,
+            &["update-ref", &target_ref, &merge_tip, previous_tip],
         );
+        if let Err(err) = update {
+            // update-ref can commit and then stall (for example in the
+            // committed reference-transaction hook). Check the exact ref after
+            // the runner has killed and reaped the child, not its exit status.
+            let landed = run_bounded_git(
+                git_bin,
+                &["show-ref", "--verify", "--hash", &target_ref],
+                repo_path,
+                b"",
+                Instant::now() + recovery_budget,
+            )
+            .and_then(parse_merge_oid);
+            match landed.as_deref() {
+                Ok(tip) if tip == merge_tip => {}
+                Ok(tip) if tip == previous_tip => return Err(err),
+                _ => {
+                    tracing::warn!(
+                        ?err,
+                        ?landed,
+                        "could not verify the PR target ref after update-ref"
+                    );
+                    return Err(MergeOutcomeUnknown.into());
+                }
+            }
+        }
     }
 
-    // The worktree's HEAD must be a symbolic ref to exactly refs/heads/{target}.
-    // A detached or differently-attached HEAD means git resolved the name as
-    // something other than the local target branch; a merge committed on it
-    // would be thrown away by cleanup, so refuse before merging rather than
-    // relying on any denylist of symbolic shapes.
-    //
-    // allow-unbounded-git: read-only `symbolic-ref` resolving one local HEAD, no
-    // network. Same reasoning as the two spawns above.
-    let head_ref = Command::new("git")
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .current_dir(&worktree_path)
-        .output()
-        .context("failed to run git symbolic-ref")?;
-    let head_ref_name = String::from_utf8_lossy(&head_ref.stdout).trim().to_string();
-    if !head_ref.status.success() || head_ref_name != target_ref {
-        remove_worktree();
-        bail!("merge worktree is not attached to {target_ref} (HEAD is {head_ref_name:?})");
+    Ok(BranchMerge {
+        previous_tip: previous_tip.to_owned(),
+        source_tip: source_tip.to_owned(),
+        merge_tip,
+    })
+}
+
+fn remove_merge_worktree_dir(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("failed to remove merge worktree"),
     }
+}
 
-    // Run merge in worktree
-    let merge = Command::new("git")
-        .args([
-            "merge",
-            "--no-ff",
-            &source_ref,
-            "-m",
-            &format!(
-                "Merge branch '{}' into {} ({})",
-                source_branch, target_branch, pr_title
-            ),
-        ])
-        .current_dir(&worktree_path)
-        .env("GIT_AUTHOR_NAME", author_did)
-        .env("GIT_AUTHOR_EMAIL", format!("{}@gitlawb", author_did))
-        .env("GIT_COMMITTER_NAME", author_did)
-        .env("GIT_COMMITTER_EMAIL", format!("{}@gitlawb", author_did))
-        .output()
-        .context("failed to run git merge")?;
-
-    let success = merge.status.success();
-
-    // Always remove worktree
-    remove_worktree();
-
-    if !success {
-        bail!(
-            "git merge failed: {}",
-            String::from_utf8_lossy(&merge.stderr)
-        );
+fn parse_merge_oid(output: Vec<u8>) -> Result<String> {
+    let oid = std::str::from_utf8(&output)?.trim();
+    if !valid_commit_id(oid) {
+        bail!("merge ref did not resolve to an object ID");
     }
-
-    // (3) The merge only counts if the exact target ref now points at a commit.
-    // Plain `rev-parse` echoes an unresolvable token back on stdout with a
-    // nonzero exit status, so an unchecked call here would hand the literal
-    // string "refs/heads/{target}" upward as an apparently valid merge SHA and
-    // the caller would mark the PR merged and fire the webhook. --verify plus
-    // ^{commit} plus an explicit status check turn "target ref missing or not a
-    // commit" into a hard failure before any of that happens.
-    let head = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to get merge commit")?;
-    if !head.status.success() {
-        bail!(
-            "merge completed but {target_ref} does not resolve to a commit: {}",
-            String::from_utf8_lossy(&head.stderr)
-        );
-    }
-
-    Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
+    Ok(oid.to_owned())
 }
 
 /// Resolve a repo disk path: {repos_dir}/{owner_slug}/{repo_name}.git
@@ -5035,8 +5034,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("a stale worktree registration must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("a stale worktree registration must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -5045,7 +5052,10 @@ mod tests {
             .unwrap();
         let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
         assert_ne!(before, after, "the merge must advance refs/heads/{main}");
-        assert_eq!(after, merged, "the returned sha must be the new branch tip");
+        assert_eq!(
+            after, merged.merge_tip,
+            "the returned sha must be the new branch tip"
+        );
     }
 
     /// Companion to the stale-registration case: the leftover worktree is also LOCKED.
@@ -5112,8 +5122,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("a locked leftover worktree must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("a locked leftover worktree must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -5122,7 +5140,10 @@ mod tests {
             .unwrap();
         let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
         assert_ne!(before, after, "the merge must advance refs/heads/{main}");
-        assert_eq!(after, merged, "the returned sha must be the new branch tip");
+        assert_eq!(
+            after, merged.merge_tip,
+            "the returned sha must be the new branch tip"
+        );
     }
 
     /// The third leftover shape: a `_merge_worktree` DIRECTORY with no registration
@@ -5195,8 +5216,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("an unregistered leftover directory must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("an unregistered leftover directory must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -5205,7 +5234,10 @@ mod tests {
             .unwrap();
         let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
         assert_ne!(before, after, "the merge must advance refs/heads/{main}");
-        assert_eq!(after, merged, "the returned sha must be the new branch tip");
+        assert_eq!(
+            after, merged.merge_tip,
+            "the returned sha must be the new branch tip"
+        );
     }
 
     // #400: `log` may fold a failed `git log` into Ok(vec![]) only when the ref

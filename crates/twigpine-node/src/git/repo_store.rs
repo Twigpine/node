@@ -512,12 +512,8 @@ impl RepoStore {
             .await
     }
 
-    /// For writers whose under-lock work never consults the hold deadline
-    /// (merge). Stamping one would only turn a slow but completed merge into a
-    /// refused publish and a rollback at release, while its unbounded git
-    /// already holds the lock past it. Issue writes keep the deadline: their
-    /// git is one ref write, so the deadline is what bounds their refresh and
-    /// publish.
+    /// For merges, whose Git work has a separate deadline. Once the target
+    /// ref lands, publication still gets its own transfer budget.
     pub async fn acquire_write_without_hold_deadline(
         &self,
         owner_did: &str,
@@ -2471,8 +2467,11 @@ impl RepoWriteGuard {
     /// Tigris (and to every node that later downloads it). The lock is always
     /// released regardless, to avoid stale locks blocking future writes.
     pub async fn release(self, success: bool) -> ReleaseOutcome {
-        self.release_maybe_compensate(success, None::<fn(&Path) -> anyhow::Result<()>>)
-            .await
+        self.release_maybe_compensate(success, |guard| {
+            guard.settle_refusal(|_| Ok(()));
+            std::future::ready(guard)
+        })
+        .await
     }
 
     /// Like [`release`], but runs `compensate` on the live tree while the advisory
@@ -2483,17 +2482,56 @@ impl RepoWriteGuard {
     where
         F: FnOnce(&Path) -> anyhow::Result<()>,
     {
-        self.release_maybe_compensate(success, Some(compensate))
-            .await
+        self.release_maybe_compensate(success, |guard| {
+            guard.settle_refusal(compensate);
+            std::future::ready(guard)
+        })
+        .await
     }
 
-    async fn release_maybe_compensate<F>(
-        mut self,
+    pub(crate) async fn release_compensating_blocking<F>(
+        self,
         success: bool,
-        compensate: Option<F>,
+        compensate: F,
     ) -> ReleaseOutcome
     where
-        F: FnOnce(&Path) -> anyhow::Result<()>,
+        F: FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
+    {
+        self.release_maybe_compensate(success, |guard| async move {
+            // The task keeps the lock even if its awaiting future is dropped.
+            tokio::task::spawn_blocking(move || {
+                guard.settle_refusal(compensate);
+                guard
+            })
+            .await
+            .expect("repository compensation task panicked")
+        })
+        .await
+    }
+
+    fn settle_refusal(&self, compensate: impl FnOnce(&Path) -> anyhow::Result<()>) {
+        invalidate_local_write_cache(
+            &self.local_path,
+            &self.repo_name,
+            "definite publish refusal",
+        );
+        if let Err(e) = compensate(&self.local_path) {
+            warn!(
+                repo = %self.repo_name,
+                err = %e,
+                "compensation after a definite publish refusal failed"
+            );
+        }
+    }
+
+    async fn release_maybe_compensate<F, Fut>(
+        mut self,
+        success: bool,
+        on_refusal: F,
+    ) -> ReleaseOutcome
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: std::future::Future<Output = Self>,
     {
         let mut outcome = ReleaseOutcome::Released;
         // Upload to Tigris only on success.
@@ -2606,20 +2644,7 @@ impl RepoWriteGuard {
         if success {
             match outcome {
                 ReleaseOutcome::Fenced | ReleaseOutcome::UploadFailed => {
-                    invalidate_local_write_cache(
-                        &self.local_path,
-                        &self.repo_name,
-                        "definite publish refusal",
-                    );
-                    if let Some(compensate) = compensate {
-                        if let Err(e) = compensate(self.path()) {
-                            warn!(
-                                repo = %self.repo_name,
-                                err = %e,
-                                "compensation after a definite publish refusal failed"
-                            );
-                        }
-                    }
+                    self = on_refusal(self).await;
                 }
                 ReleaseOutcome::Released => {
                     // Publication confirmed: the live tree IS the stored
