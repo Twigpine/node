@@ -2914,7 +2914,7 @@ pub(crate) fn merge_branch(
                 "add",
                 "--detach",
                 "_merge_worktree",
-                &previous_tip,
+                previous_tip,
             ],
         )?;
         if Instant::now() >= deadline {
