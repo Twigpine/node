@@ -702,17 +702,6 @@ impl TestNode {
         self.db.create_pr(&pr).await.expect("seed pr");
     }
 
-    /// Seed issue `issue_id` (a git-ref JSON blob authored by `author_did`) in the
-    /// repo's bare on-disk store. Like [`Self::seed_pr`], the `close_issue`
-    /// owner-or-author gate loads the issue before it runs, so the deny-prober row
-    /// for `.../issues/{id}/close` needs the issue present to reach the 403.
-    pub fn seed_issue(&self, owner_did: &str, name: &str, issue_id: &str, author_did: &str) {
-        let slug = owner_did.replace([':', '/'], "_");
-        let bare = self.repos_dir.join(&slug).join(format!("{name}.git"));
-        let json = format!(r#"{{"author":"{author_did}"}}"#);
-        crate::git::issues::create_issue(&bare, issue_id, &json).expect("seed issue");
-    }
-
     /// Add a path-scoped visibility rule restricting `path_glob` to
     /// `reader_dids` (empty = only the owner). Mode B keeps object SHAs intact
     /// and withholds blob content, which is what the read/replication gates
