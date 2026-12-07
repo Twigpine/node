@@ -133,6 +133,12 @@ async fn graphql_playground() -> impl IntoResponse {
 /// to be accepted starts failing) and purely a memory fix.
 pub const SIGNED_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Wall-clock deadline for buffering a non-git signed request body in
+/// [`auth::require_signature`] and [`auth::optional_signature`]. Caps slow-loris
+/// and stalled senders on the 2 MB API routes while keeping the git smart-HTTP
+/// groups on their configured `git_service_timeout_secs` budget.
+pub const SIGNED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Applies the standard auth middleware stack to a router. Axum runs the LAST
 /// `.layer` first, so the three below run in this order for every matched
 /// request: `require_signature` (verifies the RFC 9421 signature, sets
@@ -155,13 +161,15 @@ pub const SIGNED_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// per-IP brake layered outside this stack rejects a request before the ledger
 /// is charged.
 ///
-/// `body_limit` bounds the request body `require_signature` buffers before it has
-/// authenticated anything (see [`auth::SignatureBodyLimit`]): `max_pack_bytes` for
-/// the git write group, [`SIGNED_BODY_LIMIT`] for every other group.
+/// `body_limit` bounds both the bytes and wall-clock read time `require_signature`
+/// spends buffering the request body before it has authenticated anything (see
+/// [`auth::SignatureBodyLimit`]): `max_pack_bytes` with `git_service_timeout_secs`
+/// for the git write group, [`auth::SignatureBodyLimit::standard`] for every
+/// other group.
 fn add_auth_layers(
     router: Router<AppState>,
     state: AppState,
-    body_limit: usize,
+    body_limit: auth::SignatureBodyLimit,
 ) -> Router<AppState> {
     router
         .layer(middleware::from_fn_with_state(
@@ -173,7 +181,7 @@ fn add_auth_layers(
             auth::require_ucan_chain,
         ))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(body_limit),
+            body_limit,
             auth::require_signature,
         ))
 }
@@ -217,14 +225,14 @@ pub fn build_router(state: AppState) -> Router {
         // tell a query POST from a mutation POST, so it counts every /graphql
         // request — acceptable, both cost work); /graphql/ws stays unbraked.
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .write_braked(&write_ip_limiter);
     let graphql_ws = Router::new()
         .route("/graphql/ws", get(graphql_ws_handler))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
     let graphql_routes = graphql_http.merge(graphql_ws);
@@ -237,7 +245,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/v1/tasks/{id}/complete", post(tasks::complete_task))
             .route("/api/v1/tasks/{id}/fail", post(tasks::fail_task)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -263,7 +271,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tasks", get(tasks::list_tasks))
         .route("/api/v1/tasks/{id}", get(tasks::get_task))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -296,7 +304,7 @@ pub fn build_router(state: AppState) -> Router {
             .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
             .layer(axum::Extension(limiter)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
     .layer(axum::Extension(create_ip_limiter));
@@ -381,7 +389,7 @@ pub fn build_router(state: AppState) -> Router {
                 axum::routing::delete(agents::deregister_agent),
             ),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -398,7 +406,7 @@ pub fn build_router(state: AppState) -> Router {
             .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
             .layer(axum::Extension(state.rate_limiter.clone())),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     // The route's advertised body bound, applied at the transport. It sits
     // OUTSIDE the auth layers because `require_signature` collects and hashes
@@ -448,7 +456,7 @@ pub fn build_router(state: AppState) -> Router {
             get(status::pull_request_status),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -457,6 +465,8 @@ pub fn build_router(state: AppState) -> Router {
     // HTTP Signature is enforced on receive-pack (push) — the git-remote-twigpine
     // helper signs requests with RFC 9421 signatures using the agent's keypair.
     let pack_limit = state.config.max_pack_bytes;
+    let pack_read_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+    let pack_body_limit = auth::SignatureBodyLimit::new(pack_limit, pack_read_timeout);
     // Per-IP throttle wraps the auth layer (outermost = runs first): flood
     // traffic is rejected before signature verification burns CPU. Per-DID
     // limiting is deliberately NOT used here — a DID farm (one throwaway
@@ -475,7 +485,7 @@ pub fn build_router(state: AppState) -> Router {
             .layer(DefaultBodyLimit::disable())
             .layer(RequestBodyLimitLayer::new(pack_limit)),
         state.clone(),
-        pack_limit,
+        pack_body_limit,
     )
     .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
     .layer(axum::Extension(push_limiter));
@@ -512,7 +522,7 @@ pub fn build_router(state: AppState) -> Router {
     let ipfs_cid_routes = Router::new()
         .route("/ipfs/{cid}", get(ipfs::get_by_cid))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -520,7 +530,7 @@ pub fn build_router(state: AppState) -> Router {
     let ipfs_pins_routes = Router::new()
         .route("/api/v1/ipfs/pins", get(ipfs::list_pins))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
     let ipfs_routes = ipfs_cid_routes.merge(ipfs_pins_routes);
@@ -533,7 +543,7 @@ pub fn build_router(state: AppState) -> Router {
     let resolve_routes = Router::new()
         .route("/api/v1/resolve/{did}", get(resolve::resolve_did))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -549,7 +559,7 @@ pub fn build_router(state: AppState) -> Router {
     let arweave_routes = Router::new()
         .route("/api/v1/arweave/anchors", get(arweave::list_anchors))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -578,7 +588,7 @@ pub fn build_router(state: AppState) -> Router {
                 post(bounties::dispute_bounty),
             ),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -596,7 +606,7 @@ pub fn build_router(state: AppState) -> Router {
             get(bounties::agent_bounty_stats),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -604,7 +614,7 @@ pub fn build_router(state: AppState) -> Router {
     let profile_write_routes = add_auth_layers(
         Router::new().route("/api/v1/profile", axum::routing::put(profiles::set_profile)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -625,7 +635,7 @@ pub fn build_router(state: AppState) -> Router {
                 post(issues::create_issue_comment),
             ),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     // Both handlers spend the signature themselves, after the read gate and the
     // source-budget debit (see `auth::SpendsSignatureInHandler`). Outside the
@@ -648,7 +658,7 @@ pub fn build_router(state: AppState) -> Router {
     let sync_trigger_routes = add_auth_layers(
         Router::new().route("/api/v1/sync/trigger", post(peers::trigger_sync)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
     .layer(axum::Extension(rate_limit::IpRateLimiter {
@@ -666,10 +676,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/peers/announce", post(peers::announce))
         .route("/api/v1/sync/notify", post(peers::notify_sync));
     peer_write_routes = if state.config.require_signed_peer_writes {
-        add_auth_layers(peer_write_routes, state.clone(), SIGNED_BODY_LIMIT)
+        add_auth_layers(
+            peer_write_routes,
+            state.clone(),
+            auth::SignatureBodyLimit::standard(),
+        )
     } else {
         peer_write_routes.layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
     };
@@ -793,7 +807,7 @@ pub fn build_router(state: AppState) -> Router {
             get(replicas::list_replicas),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -827,7 +841,7 @@ pub fn build_router(state: AppState) -> Router {
         // the group has deliberately raised its ceiling, so the pre-auth buffer for
         // a signed fetch negotiation must match rather than narrow it.
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(pack_limit),
+            pack_body_limit,
             auth::optional_signature,
         ));
 
@@ -848,7 +862,7 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::get(crate::api::encrypted::get_encrypted_blob),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -877,7 +891,7 @@ pub fn build_router(state: AppState) -> Router {
                     get(models::get_model_session),
                 ),
             state.clone(),
-            SIGNED_BODY_LIMIT,
+            auth::SignatureBodyLimit::standard(),
         )
         .write_braked(&write_ip_limiter);
         let claims = add_auth_layers(
@@ -886,7 +900,7 @@ pub fn build_router(state: AppState) -> Router {
                 post(models::claim_model_release),
             ),
             state.clone(),
-            SIGNED_BODY_LIMIT,
+            auth::SignatureBodyLimit::standard(),
         )
         .layer(RequestBodyLimitLayer::new(status::MAX_REQUEST_BODY_BYTES))
         .layer(axum::Extension(auth::PersistsSignedBody))
@@ -912,7 +926,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(models::get_model_reconstruction),
             )
             .layer(middleware::from_fn_with_state(
-                auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+                auth::SignatureBodyLimit::standard(),
                 auth::optional_signature,
             ));
         // HF-compatible read surface (KTD8/KTD9): anonymous reads of a fully
@@ -942,7 +956,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(hf::hf_resolve),
             )
             .layer(middleware::from_fn_with_state(
-                auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+                auth::SignatureBodyLimit::standard(),
                 auth::optional_signature,
             ))
             .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
