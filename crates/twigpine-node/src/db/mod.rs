@@ -1537,28 +1537,6 @@ impl Db {
             .map(|(version, name)| RecordedOrphanMigration { version, name })
             .collect())
     }
-
-    /// Returns `(version, name, applied_at)` for every applied migration,
-    /// oldest first. Useful for ops/observability — surface via `twigpine status`
-    /// or `/api/v1/stats` in a follow-up.
-    #[allow(dead_code)]
-    pub async fn migration_status(&self) -> Result<Vec<(i64, String, String)>> {
-        let rows = sqlx::query(
-            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get::<i64, _>("version"),
-                    r.get("name"),
-                    r.get("applied_at"),
-                )
-            })
-            .collect())
-    }
 }
 
 // ── Migration catalogue ──────────────────────────────────────────────────────
