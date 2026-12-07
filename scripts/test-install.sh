@@ -510,6 +510,20 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
     ok "a failed install under iex leaves the session as it was"
   else bad "a failed install under iex leaves the session as it was"; fi
 
+  # The documented way to pin a version passes -Version to a script block, which
+  # must still reach the body now that it runs in a child scope.
+  reset_server
+  rm -rf "${W:?}/home" && mkdir -p "$W/home"
+  # shellcheck disable=SC2016 # PowerShell expands these, not sh
+  if TEST_PS1="$ROOT/install.ps1" PROCESSOR_ARCHITECTURE=AMD64 \
+    TWIGPINE_INSTALL_DIR="$W/home/bin" TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+    TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+    pwsh -NoProfile -NonInteractive -Command \
+    '& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:TEST_PS1))) -Version v9.8.0' \
+    > "$W/out" 2>&1 && ps1_installed 9.8.0; then
+    ok "installs a pinned version through a script block"
+  else bad "installs a pinned version through a script block"; fi
+
   # A read-only program that nothing runs is replaced, as Copy-Item -Force does.
   reset_server
   if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
