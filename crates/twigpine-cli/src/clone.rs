@@ -13,12 +13,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
-use crate::http::{read_body_capped_bytes, sanitize_node_msg, NodeClient};
+use crate::http::{decode_success_json, read_body_capped_bytes, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::encrypted_manifest::{
     canonical_repo_slug, repo_digest, validate_did_key_anchor, verify_signed_manifest,
     VerifiedManifest, VERIFIER_MANIFEST_CAP_BYTES,
 };
+
+const WITHHELD_PATHS_JSON_CAP: usize = 1024 * 1024;
+// The inventory is unpaginated and includes every encrypted blob in the repo.
+const ENCRYPTED_BLOBS_JSON_CAP: usize = 16 * 1024 * 1024;
 
 /// Report why one candidate blob could not be recovered, in the register of the
 /// recovery loop's other warnings.
@@ -355,10 +359,8 @@ async fn fetch_withheld(node: &str, owner: &str, name: &str) -> Result<(Vec<Stri
         Ok(r) => bail!("withheld-paths lookup failed: {}", r.status()),
         Err(err) => return Err(err).context("fetching withheld paths"),
     };
-    let body: WithheldPathsResponse = resp
-        .json()
-        .await
-        .context("parsing withheld-paths response")?;
+    let body: WithheldPathsResponse =
+        decode_success_json(resp, "withheld-paths", WITHHELD_PATHS_JSON_CAP).await?;
     Ok((body.withheld, body.reinclude))
 }
 
@@ -476,7 +478,8 @@ async fn recover_encrypted_blobs(
         Ok(r) => bail!("encrypted-blobs inventory unavailable: {}", r.status()),
         Err(err) => return Err(err).context("fetching encrypted-blobs inventory"),
     };
-    let body: EncryptedBlobsResponse = resp.json().await.context("parsing encrypted-blobs")?;
+    let body: EncryptedBlobsResponse =
+        decode_success_json(resp, "encrypted-blobs", ENCRYPTED_BLOBS_JSON_CAP).await?;
     if body.blobs.is_empty() {
         return Ok(vec![]);
     }
@@ -1753,6 +1756,27 @@ mod tests {
             r#"{"withheld":"nope","reinclude":[]}"#
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn success_json_rejects_oversized_withheld_paths() {
+        let mut server = mockito::Server::new_async().await;
+        let mut body = String::from(r#"{"withheld":[],"reinclude":[]}"#);
+        body.push_str(&" ".repeat(1024 * 1024 + 1 - body.len()));
+        let _m = server
+            .mock("GET", "/api/v1/repos/alice/repo/withheld-paths")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+
+        let err = fetch_withheld(&server.url(), "alice", "repo")
+            .await
+            .expect_err("oversized JSON must not be accepted");
+        assert_eq!(
+            err.to_string(),
+            "withheld-paths response exceeds 1048576 bytes"
+        );
     }
 
     #[test]
