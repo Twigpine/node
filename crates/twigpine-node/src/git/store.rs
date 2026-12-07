@@ -1361,26 +1361,39 @@ pub fn resolve_head_id_bounded(
 /// digits). Anything longer without a line break is not rev-list output.
 const MAX_REV_LIST_LINE: usize = 128;
 
-/// Line scanner for `rev-list` output: finds the zero-based line equal to a target
-/// id while holding at most one partial line, however long the output is.
-struct PositionScan<'a> {
+/// Collect the first page of object IDs after the cursor, retaining no prefix.
+struct CommitPageScan<'a> {
     target: &'a [u8],
-    line: usize,
+    remaining: usize,
     partial: Vec<u8>,
-    found: Option<usize>,
+    page: Option<Vec<u8>>,
 }
 
-impl<'a> PositionScan<'a> {
-    fn new(target: &'a [u8]) -> Self {
+impl<'a> CommitPageScan<'a> {
+    fn new(target: &'a [u8], limit: usize) -> Self {
         Self {
             target,
-            line: 0,
+            remaining: limit,
             partial: Vec::new(),
-            found: None,
+            page: None,
         }
     }
 
-    /// Feed the next chunk. `Ok(false)` means the target was found and the caller
+    fn line(&mut self, id: &[u8]) -> Result<bool> {
+        if let Some(page) = &mut self.page {
+            if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
+                bail!("git rev-list printed an invalid object id");
+            }
+            page.extend_from_slice(id);
+            page.push(b'\n');
+            self.remaining -= 1;
+        } else if id == self.target {
+            self.page = Some(Vec::new());
+        }
+        Ok(self.remaining != 0 || self.page.is_none())
+    }
+
+    /// Feed the next chunk. `Ok(false)` means the page is full and the caller
     /// can stop reading.
     fn feed(&mut self, chunk: &[u8]) -> Result<bool> {
         let mut rest = chunk;
@@ -1390,19 +1403,19 @@ impl<'a> PositionScan<'a> {
             if self.partial.len() + head.len() > MAX_REV_LIST_LINE {
                 bail!("git rev-list printed a line longer than an object id");
             }
-            let matched = if self.partial.is_empty() {
-                head == self.target
+            let keep_reading = if self.partial.is_empty() {
+                self.line(head)?
             } else {
-                self.partial.extend_from_slice(head);
-                let m = self.partial == self.target;
-                self.partial.clear();
-                m
+                let mut partial = std::mem::take(&mut self.partial);
+                partial.extend_from_slice(head);
+                let keep_reading = self.line(&partial)?;
+                partial.clear();
+                self.partial = partial;
+                keep_reading
             };
-            if matched {
-                self.found = Some(self.line);
+            if !keep_reading {
                 return Ok(false);
             }
-            self.line += 1;
         }
         if self.partial.len() + rest.len() > MAX_REV_LIST_LINE {
             bail!("git rev-list printed a line longer than an object id");
@@ -1412,34 +1425,29 @@ impl<'a> PositionScan<'a> {
     }
 
     /// Account for a final line with no trailing line break.
-    fn finish(&mut self) {
-        if self.found.is_none() && !self.partial.is_empty() && self.partial == self.target {
-            self.found = Some(self.line);
+    fn finish(mut self) -> Result<Option<Vec<u8>>> {
+        if !self.partial.is_empty() {
+            let partial = std::mem::take(&mut self.partial);
+            self.line(&partial)?;
         }
-    }
-
-    fn found(&self) -> Option<usize> {
-        self.found
+        Ok(self.page)
     }
 }
 
-/// Zero-based position of `commit_id` in the order of `git rev-list <head_id>`,
-/// which is the order [`log_bounded`] pages in. `None` means the id is not in that
-/// history: an id naming nothing, a non-commit, or a commit the head does not
-/// contain. `commit_id` is compared here against output lines and never passed to
-/// git. The output is read as it arrives and the child is killed as soon as the
-/// id is found, so memory stays at one chunk however long the history is; a
-/// history that never contains the id is read to its end or to `deadline`.
-pub fn commit_position_bounded(
+/// Read a page after `commit_id` in the order of `git rev-list <head_id>`.
+/// Compare the cursor only against stdout, then format the selected ids without
+/// walking the history again. `None` means the cursor is not in that history.
+pub fn log_after_bounded(
     git_bin: &str,
     repo_path: &Path,
     head_id: &str,
     commit_id: &str,
+    limit: usize,
     deadline: std::time::Instant,
-) -> Result<Option<usize>> {
-    let mut scan = PositionScan::new(commit_id.as_bytes());
+) -> Result<Option<Vec<CommitInfo>>> {
+    let mut scan = CommitPageScan::new(commit_id.as_bytes(), limit);
     let mut scan_error = None;
-    let (status, err, _stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
+    let (status, err, stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
         git_bin,
         &["rev-list", head_id],
         repo_path,
@@ -1456,44 +1464,69 @@ pub fn commit_position_bounded(
     if let Some(e) = scan_error {
         return Err(e);
     }
-    if scan.found().is_some() {
-        return Ok(scan.found());
-    }
-    if !status.success() {
+    if !stopped && !status.success() {
         bail!(
             "git rev-list failed: {}",
             String::from_utf8_lossy(&err).trim()
         );
     }
-    scan.finish();
-    Ok(scan.found())
+    let Some(ids) = scan.finish()? else {
+        return Ok(None);
+    };
+    if ids.is_empty() {
+        return read_log_bounded(
+            git_bin,
+            repo_path,
+            head_id,
+            &["--no-walk=unsorted", "-n", "0", head_id],
+            b"",
+            deadline,
+        )
+        .map(Some);
+    }
+    read_log_bounded(
+        git_bin,
+        repo_path,
+        head_id,
+        &["--no-walk=unsorted", "--stdin"],
+        &ids,
+        deadline,
+    )
+    .map(Some)
 }
 
-/// One page of commits reachable from `head_id`: skip `skip`, then take `limit`.
+/// First page of up to `limit` commits reachable from `head_id`.
 /// `head_id` is an id from [`resolve_head_id_bounded`], so a failing `git log` is a
 /// read failure and never an empty page; the absent-ref case was settled there.
 pub fn log_bounded(
     git_bin: &str,
     repo_path: &Path,
     head_id: &str,
-    skip: usize,
     limit: usize,
     deadline: std::time::Instant,
 ) -> Result<Vec<CommitInfo>> {
-    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+    read_log_bounded(
         git_bin,
-        &[
-            "log",
-            "--no-show-signature",
-            LOG_FORMAT,
-            &format!("--skip={skip}"),
-            "-n",
-            &limit.to_string(),
-            head_id,
-        ],
         repo_path,
+        head_id,
+        &["--skip=0", "-n", &limit.to_string(), head_id],
         b"",
         deadline,
+    )
+}
+
+fn read_log_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    head_id: &str,
+    options: &[&str],
+    input: &[u8],
+    deadline: std::time::Instant,
+) -> Result<Vec<CommitInfo>> {
+    let mut args = vec!["log", "--no-show-signature", LOG_FORMAT];
+    args.extend_from_slice(options);
+    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin, &args, repo_path, input, deadline,
     )?;
     if !status.success() {
         bail!(
@@ -6013,31 +6046,30 @@ mod tests {
     }
 
     #[test]
-    fn bounded_log_pages_a_linear_history_by_position() {
+    fn bounded_log_pages_a_linear_history_by_cursor() {
         let (_td, git_dir, ids) = linear_repo();
         let head = super::resolve_head_id_bounded("git", &git_dir, "main", far_deadline())
             .unwrap()
             .expect("a populated repo has a head");
         assert_eq!(head, ids[4], "head is the newest commit");
 
-        let page = |skip: usize, limit: usize| {
-            hashes(super::log_bounded("git", &git_dir, &head, skip, limit, far_deadline()).unwrap())
-        };
-        let pos = |id: &str| {
-            super::commit_position_bounded("git", &git_dir, &head, id, far_deadline()).unwrap()
+        let after = |id: &str| {
+            hashes(
+                super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                    .unwrap()
+                    .unwrap(),
+            )
         };
 
-        assert_eq!(page(0, 2), vec![ids[4].clone(), ids[3].clone()]);
-        assert_eq!(pos(&ids[3]), Some(1));
-        assert_eq!(page(2, 2), vec![ids[2].clone(), ids[1].clone()]);
-        assert_eq!(pos(&ids[1]), Some(3));
-        assert_eq!(page(4, 2), vec![ids[0].clone()]);
-        assert_eq!(pos(&ids[0]), Some(4));
-        assert_eq!(page(5, 2), Vec::<String>::new());
-        assert_eq!(pos(&ids[4]), Some(0));
+        let first = super::log_bounded("git", &git_dir, &head, 2, far_deadline()).unwrap();
+        assert_eq!(hashes(first), vec![ids[4].clone(), ids[3].clone()]);
+        assert_eq!(after(&ids[3]), vec![ids[2].clone(), ids[1].clone()]);
+        assert_eq!(after(&ids[1]), vec![ids[0].clone()]);
+        assert_eq!(after(&ids[0]), Vec::<String>::new());
+        assert_eq!(after(&ids[4]), vec![ids[3].clone(), ids[2].clone()]);
 
         // The row format is the one `log` serves.
-        let first = super::log_bounded("git", &git_dir, &head, 0, 1, far_deadline()).unwrap();
+        let first = super::log_bounded("git", &git_dir, &head, 1, far_deadline()).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].subject, "c5");
         assert_eq!(first[0].author_name, "Test Author");
@@ -6051,14 +6083,14 @@ mod tests {
         let head = super::resolve_head_id_bounded("git", &git_dir, "main", far_deadline())
             .unwrap()
             .unwrap();
-        let bounded = super::log_bounded("git", &git_dir, &head, 0, 3, far_deadline()).unwrap();
+        let bounded = super::log_bounded("git", &git_dir, &head, 3, far_deadline()).unwrap();
         let unbounded = super::log(&git_dir, "HEAD", 3).unwrap();
         assert_eq!(hashes(bounded.clone()), hashes(unbounded.clone()));
         assert_eq!(
             hashes(bounded),
             vec![ids[4].clone(), ids[3].clone(), ids[2].clone()]
         );
-        for (b, u) in super::log_bounded("git", &git_dir, &head, 0, 3, far_deadline())
+        for (b, u) in super::log_bounded("git", &git_dir, &head, 3, far_deadline())
             .unwrap()
             .iter()
             .zip(unbounded.iter())
@@ -6086,15 +6118,8 @@ mod tests {
              printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'Test Author' 'author@example.com' '1700000100' 'signed row'\n",
         );
 
-        let rows = super::log_bounded(
-            fake.to_str().unwrap(),
-            td.path(),
-            "head",
-            0,
-            1,
-            far_deadline(),
-        )
-        .unwrap();
+        let rows = super::log_bounded(fake.to_str().unwrap(), td.path(), "head", 1, far_deadline())
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hash, "a".repeat(40));
         assert_eq!(rows[0].subject, "signed row");
@@ -6131,32 +6156,53 @@ mod tests {
             .unwrap();
         assert_eq!(head, order[0]);
 
-        // The positions are the documented order, not derived from the code.
+        // The expected skips are the documented order, not derived from the code.
         for (i, id) in order.iter().enumerate() {
+            let skip = format!("--skip={}", i + 1);
+            let (status, old, _) = crate::git::visibility_pack::run_bounded_git_raw(
+                "git",
+                &[
+                    "log",
+                    "--no-show-signature",
+                    super::LOG_FORMAT,
+                    &skip,
+                    "-n",
+                    "2",
+                    &head,
+                ],
+                &git_dir,
+                b"",
+                far_deadline(),
+            )
+            .unwrap();
+            assert!(status.success());
+            let new = super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                super::commit_position_bounded("git", &git_dir, &head, id, far_deadline()).unwrap(),
-                Some(i),
-                "position of {id}"
+                serde_json::to_vec(&new).unwrap(),
+                serde_json::to_vec(&super::parse_log_output(&old)).unwrap(),
+                "page after {id}"
             );
         }
 
         // Page by the last row's id, as a client would.
         let mut seen: Vec<Vec<String>> = Vec::new();
-        let mut skip = 0usize;
+        let mut after: Option<String> = None;
         loop {
-            let page = hashes(
-                super::log_bounded("git", &git_dir, &head, skip, 2, far_deadline()).unwrap(),
-            );
+            let rows = match &after {
+                Some(id) => super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                    .unwrap()
+                    .unwrap(),
+                None => super::log_bounded("git", &git_dir, &head, 2, far_deadline()).unwrap(),
+            };
+            let page = hashes(rows);
             if page.is_empty() {
                 seen.push(page);
                 break;
             }
-            let last = page.last().unwrap().clone();
+            after = page.last().cloned();
             seen.push(page);
-            skip = super::commit_position_bounded("git", &git_dir, &head, &last, far_deadline())
-                .unwrap()
-                .unwrap()
-                + 1;
         }
         assert_eq!(
             seen,
@@ -6170,7 +6216,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_position_is_not_found_for_commits_outside_the_head_history() {
+    fn commit_page_is_not_found_for_commits_outside_the_head_history() {
         let td = tempfile::TempDir::new().unwrap();
         let work = td.path().to_path_buf();
         git_at(&work, &["init", "-q", "-b", "main"], T0);
@@ -6203,15 +6249,16 @@ mod tests {
             ("tree id", tree.as_str()),
             ("well-formed id naming nothing", &"a".repeat(40)),
         ] {
-            assert_eq!(
-                super::commit_position_bounded("git", &git_dir, &head, id, far_deadline()).unwrap(),
-                None,
+            assert!(
+                super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                    .unwrap()
+                    .is_none(),
                 "{label} must read as not found"
             );
         }
         // Control: a commit in the history is found.
         assert!(
-            super::commit_position_bounded("git", &git_dir, &head, &m2, far_deadline())
+            super::log_after_bounded("git", &git_dir, &head, &m2, 2, far_deadline())
                 .unwrap()
                 .is_some()
         );
@@ -6362,10 +6409,9 @@ mod tests {
     fn log_bounded_failure_is_an_error_not_an_empty_page() {
         let (_td, git_dir, _ids) = linear_repo();
         let missing = "b".repeat(40);
-        let out = super::log_bounded("git", &git_dir, &missing, 0, 5, far_deadline());
+        let out = super::log_bounded("git", &git_dir, &missing, 5, far_deadline());
         assert!(out.is_err(), "an unreadable head is an error: {out:?}");
-        let out =
-            super::commit_position_bounded("git", &git_dir, &missing, &missing, far_deadline());
+        let out = super::log_after_bounded("git", &git_dir, &missing, &missing, 5, far_deadline());
         assert!(out.is_err(), "a failed rev-list is an error: {out:?}");
     }
 
@@ -6407,7 +6453,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn position_scan_times_out_when_rev_list_hangs() {
+    fn commit_page_scan_times_out_when_rev_list_hangs() {
         let (td, git_dir, ids) = linear_repo();
         let fake = slow_on(td.path(), "rev-list");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -6415,7 +6461,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let started = std::time::Instant::now();
-        let err = super::commit_position_bounded(&fake, &git_dir, &head, &ids[0], deadline)
+        let err = super::log_after_bounded(&fake, &git_dir, &head, &ids[0], 5, deadline)
             .expect_err("a hung rev-list must time out");
         assert!(is_service_timeout(&err), "got: {err:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -6431,36 +6477,42 @@ mod tests {
             .unwrap()
             .unwrap();
         let started = std::time::Instant::now();
-        let err = super::log_bounded(&fake, &git_dir, &head, 0, 5, deadline)
+        let err = super::log_bounded(&fake, &git_dir, &head, 5, deadline)
             .expect_err("a hung log must time out");
         assert!(is_service_timeout(&err), "got: {err:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
-    /// A rev-list that prints the target on its second line and then never stops:
-    /// the scan must return as soon as it sees the target, not read to the deadline.
+    /// A rev-list that prints the cursor and a page, then never stops:
+    /// the scan must return the page instead of reading to the deadline.
     #[cfg(unix)]
     #[test]
-    fn position_scan_stops_reading_once_the_commit_is_found() {
+    fn commit_page_scan_stops_reading_once_the_page_is_full() {
+        let (_repo, git_dir, ids) = linear_repo();
         let td = tempfile::TempDir::new().unwrap();
         let fake = td.path().join("endless");
         write_fake_git(
             &fake,
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo aaaa; echo bbbb; exec yes cccc ;;\nesac\n",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo {}; echo {}; echo {}; exec yes cccc ;;\n  log) case \"$*\" in *' --no-walk=unsorted --stdin') exec git \"$@\" ;; *) exit 1 ;; esac ;;\nesac\n",
+                ids[4], ids[3], ids[2]
+            ),
         );
         let started = std::time::Instant::now();
-        let found = super::commit_position_bounded(
+        let found = super::log_after_bounded(
             fake.to_str().unwrap(),
-            td.path(),
-            "head",
-            "bbbb",
+            &git_dir,
+            &ids[4],
+            &ids[3],
+            1,
             std::time::Instant::now() + std::time::Duration::from_secs(20),
         )
+        .unwrap()
         .unwrap();
-        assert_eq!(found, Some(1));
+        assert_eq!(hashes(found), vec![ids[2].clone()]);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
-            "the scan kept reading after it found the commit"
+            "the scan kept reading after it found a page"
         );
     }
 
@@ -6468,7 +6520,7 @@ mod tests {
     /// than buffer it without bound.
     #[cfg(unix)]
     #[test]
-    fn position_scan_rejects_an_unbounded_line_instead_of_buffering_it() {
+    fn commit_page_scan_rejects_an_unbounded_line_instead_of_buffering_it() {
         let td = tempfile::TempDir::new().unwrap();
         let fake = td.path().join("noline");
         write_fake_git(
@@ -6476,11 +6528,12 @@ mod tests {
             "#!/bin/sh\ncase \"$1\" in\n  rev-list) yes x | tr -d '\\n' ;;\nesac\n",
         );
         let started = std::time::Instant::now();
-        let err = super::commit_position_bounded(
+        let err = super::log_after_bounded(
             fake.to_str().unwrap(),
             td.path(),
             "head",
             "bbbb",
+            1,
             std::time::Instant::now() + std::time::Duration::from_secs(20),
         )
         .expect_err("a line with no end must be refused");
@@ -6489,21 +6542,26 @@ mod tests {
     }
 
     #[test]
-    fn position_scan_matches_a_line_split_across_chunks() {
-        let mut scan = super::PositionScan::new(b"bbb");
+    fn commit_page_scan_matches_a_line_split_across_chunks() {
+        let mut scan = super::CommitPageScan::new(b"bbb", 1);
+        let id = "a".repeat(40);
         for byte in b"aa\nbb" {
             assert!(scan.feed(&[*byte]).unwrap());
         }
         assert!(scan.feed(b"b").unwrap());
         // The id is complete but its line has not ended: not yet a match.
-        assert_eq!(scan.found(), None);
-        assert!(!scan.feed(b"\ncc\n").unwrap());
-        assert_eq!(scan.found(), Some(1));
+        assert_eq!(scan.page, None);
+        assert!(scan.feed(b"\n").unwrap());
+        assert!(scan.feed(&id.as_bytes()[..39]).unwrap());
+        assert!(!scan.feed(b"a\n").unwrap());
+        assert_eq!(scan.finish().unwrap(), Some(format!("{id}\n").into_bytes()));
 
         // A longer line that merely starts with the target is not a match.
-        let mut scan = super::PositionScan::new(b"bbb");
-        assert!(!scan.feed(b"bbbb\nbbb\n").unwrap());
-        assert_eq!(scan.found(), Some(1));
+        let mut scan = super::CommitPageScan::new(b"bbb", 1);
+        assert!(scan.feed(b"bbbb\n").unwrap());
+        assert_eq!(scan.page, None);
+        assert!(scan.feed(b"bbb\n").unwrap());
+        assert_eq!(scan.finish().unwrap(), Some(vec![]));
     }
 
     /// `run_git_blob_digest` answers `None` only for a proven-absent path:
@@ -6625,8 +6683,8 @@ mod tests {
     /// A complete line longer than an object id is refused the same way whether
     /// its bytes arrive in one chunk or split across several.
     #[test]
-    fn position_scan_rejects_an_overlong_complete_line_in_one_chunk() {
-        let mut scan = super::PositionScan::new(b"bbb");
+    fn commit_page_scan_rejects_an_overlong_complete_line_in_one_chunk() {
+        let mut scan = super::CommitPageScan::new(b"bbb", 1);
         let mut chunk = vec![b'x'; super::MAX_REV_LIST_LINE + 1];
         chunk.extend_from_slice(b"\nbbb\n");
         assert!(
