@@ -5424,6 +5424,10 @@ impl Db {
 // ── Pull Requests ─────────────────────────────────────────────────────────────
 
 impl Db {
+    /// Insert a PR with a caller-supplied number (test seeding only).
+    /// Production callers must use `create_pr_next_number` so allocation and
+    /// insert happen under one per-repo lock.
+    #[cfg(test)]
     pub async fn create_pr(&self, pr: &PullRequest) -> Result<()> {
         sqlx::query(
             "INSERT INTO pull_requests
@@ -5446,14 +5450,52 @@ impl Db {
         Ok(())
     }
 
-    pub async fn next_pr_number(&self, repo_id: &str) -> Result<i64> {
-        let row = sqlx::query(
-            "SELECT COALESCE(MAX(number), 0) + 1 AS next FROM pull_requests WHERE repo_id = $1",
+    /// Allocate the next per-repo PR number and insert the row atomically.
+    ///
+    /// Takes `FOR NO KEY UPDATE` on the `repos` row so concurrent PR creates
+    /// for the same repository serialize without blocking unrelated repos or
+    /// foreign-key `FOR KEY SHARE` inserts on child tables. Returns `Ok(None)`
+    /// if the repository row does not exist (e.g. deleted concurrently).
+    pub async fn create_pr_next_number(&self, pr: &PullRequest) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let locked: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM repos WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(&pr.repo_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let number: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM pull_requests WHERE repo_id = $1",
         )
-        .bind(repo_id)
-        .fetch_one(&self.pool)
+        .bind(&pr.repo_id)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(row.get::<i64, _>("next"))
+
+        sqlx::query(
+            "INSERT INTO pull_requests
+             (id, repo_id, number, title, body, author_did, source_branch, target_branch,
+              status, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10)",
+        )
+        .bind(&pr.id)
+        .bind(&pr.repo_id)
+        .bind(number)
+        .bind(&pr.title)
+        .bind(&pr.body)
+        .bind(&pr.author_did)
+        .bind(&pr.source_branch)
+        .bind(&pr.target_branch)
+        .bind(&pr.created_at)
+        .bind(&pr.updated_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(number))
     }
 
     pub async fn list_prs(&self, repo_id: &str) -> Result<Vec<PullRequest>> {

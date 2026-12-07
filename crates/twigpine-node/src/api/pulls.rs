@@ -63,13 +63,12 @@ pub async fn create_pr(
         .map_err(crate::api::map_git_ref_validation_error)?;
     crate::api::validate_git_ref_with_git(&state.git_bin, &target_branch)
         .map_err(crate::api::map_git_ref_validation_error)?;
-    let number = state.db.next_pr_number(&record.id).await?;
     let now = Utc::now().to_rfc3339();
 
-    let pr = PullRequest {
+    let mut pr = PullRequest {
         id: Uuid::new_v4().to_string(),
         repo_id: record.id.clone(),
-        number,
+        number: 0,
         title: req.title,
         body: req.body,
         author_did,
@@ -83,7 +82,10 @@ pub async fn create_pr(
         updated_at: now,
     };
 
-    state.db.create_pr(&pr).await?;
+    let Some(number) = state.db.create_pr_next_number(&pr).await? else {
+        return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
+    };
+    pr.number = number;
 
     // Bump trust score for the PR author — increment current score by 0.05
     // (avoids the push_count=0 stuck-at-0.05 bug for agents who only open PRs)
@@ -1327,5 +1329,200 @@ mod lock_pool_shed_tests {
             "with the lock pool free, merge_pr must not be shed as capacity; got {:?}",
             admitted.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod create_pr_concurrency_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::Router;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tower::ServiceExt;
+
+    fn seed_repo(owner_did: &str, name: &str) -> crate::db::RepoRecord {
+        let now = Utc::now();
+        crate::db::RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: format!("/tmp/gitlawb-pr-race/{name}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    #[sqlx::test]
+    async fn create_pr_concurrent_requests_allocate_distinct_numbers(pool: sqlx::PgPool) {
+        let owner = "did:key:zPRRACEOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(owner, "pr-race");
+        let repo_id = repo.id.clone();
+        state.db.create_repo(&repo).await.expect("seed repo");
+
+        let n = 16usize;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let state = state.clone();
+            let barrier = Arc::clone(&barrier);
+            let uri = format!("/api/v1/repos/{owner}/pr-race/pulls");
+            handles.push(tokio::spawn(async move {
+                let router = Router::new()
+                    .route(
+                        "/api/v1/repos/{owner}/{repo}/pulls",
+                        axum::routing::post(create_pr),
+                    )
+                    .with_state(state);
+                let payload = serde_json::json!({
+                    "title": format!("concurrent pr {i}"),
+                    "source_branch": format!("feature-{i}"),
+                })
+                .to_string();
+                let req = crate::test_support::signed_request_as(
+                    owner,
+                    axum::http::Method::POST,
+                    &uri,
+                    Body::from(payload),
+                );
+                barrier.wait().await;
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = crate::test_support::body_json(resp).await;
+                (status, body)
+            }));
+        }
+
+        let mut numbers = BTreeSet::new();
+        let mut failures = Vec::new();
+        for handle in handles {
+            let (status, body) = handle.await.unwrap();
+            if status != StatusCode::CREATED {
+                failures.push((status, body));
+            } else {
+                let num = body["number"].as_i64().expect("numeric PR number");
+                assert!(
+                    numbers.insert(num),
+                    "duplicate PR number {num} returned by concurrent creates"
+                );
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "all {n} concurrent PR creates must return 201 Created, got {} failure(s): {failures:?}",
+            failures.len()
+        );
+        let expected: BTreeSet<i64> = (1..=(n as i64)).collect();
+        assert_eq!(numbers, expected, "PR numbers must be contiguous 1..={n}");
+
+        let stored = state.db.list_prs(&repo_id).await.unwrap();
+        assert_eq!(stored.len(), n);
+    }
+
+    #[sqlx::test]
+    async fn create_pr_allocator_lock_is_per_repo(pool: sqlx::PgPool) {
+        use std::time::Duration;
+
+        let owner = "did:key:zPRLOCKOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let repo_held = seed_repo(owner, "repo-held");
+        let repo_free = seed_repo(owner, "repo-free");
+        state.db.create_repo(&repo_held).await.expect("seed held");
+        state.db.create_repo(&repo_free).await.expect("seed free");
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM repos WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&repo_held.id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let post_pr = |repo_name: &str, branch: &str| {
+            let state = state.clone();
+            let uri = format!("/api/v1/repos/{owner}/{repo_name}/pulls");
+            let payload = serde_json::json!({
+                "title": format!("pr on {repo_name}"),
+                "source_branch": branch,
+            })
+            .to_string();
+            async move {
+                let router = Router::new()
+                    .route(
+                        "/api/v1/repos/{owner}/{repo}/pulls",
+                        axum::routing::post(create_pr),
+                    )
+                    .with_state(state);
+                let req = crate::test_support::signed_request_as(
+                    owner,
+                    axum::http::Method::POST,
+                    &uri,
+                    Body::from(payload),
+                );
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = crate::test_support::body_json(resp).await;
+                (status, body)
+            }
+        };
+
+        // An unrelated repo must not wait on repo-held's allocator lock.
+        let (free_status, free_body) =
+            tokio::time::timeout(Duration::from_secs(10), post_pr("repo-free", "feat-free"))
+                .await
+                .expect("create_pr on unrelated repo must not block on repo-held's lock");
+        assert_eq!(free_status, StatusCode::CREATED);
+        assert_eq!(free_body["number"], 1);
+
+        // Same repo must wait while its repo row lock is held, then succeed once released.
+        let mut held_task = tokio::spawn(post_pr("repo-held", "feat-held"));
+        let still_blocked = tokio::time::timeout(Duration::from_millis(250), &mut held_task).await;
+        assert!(
+            still_blocked.is_err(),
+            "create_pr on repo-held must wait while its row lock is held"
+        );
+
+        holder.commit().await.unwrap();
+
+        let (held_status, held_body) = tokio::time::timeout(Duration::from_secs(10), held_task)
+            .await
+            .expect("create_pr on repo-held must finish once lock is released")
+            .unwrap();
+        assert_eq!(held_status, StatusCode::CREATED);
+        assert_eq!(held_body["number"], 1);
+    }
+
+    #[sqlx::test]
+    async fn create_pr_next_number_returns_none_when_repo_missing(pool: sqlx::PgPool) {
+        let db = crate::db::Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        let now = Utc::now().to_rfc3339();
+        let pr = PullRequest {
+            id: Uuid::new_v4().to_string(),
+            repo_id: "nonexistent-repo-id".to_string(),
+            number: 0,
+            title: "orphan".to_string(),
+            body: None,
+            author_did: "did:key:zORPHANAUTHORAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            source_branch: "feature".to_string(),
+            target_branch: "main".to_string(),
+            status: "open".to_string(),
+            merged_by_did: None,
+            merged_at: None,
+            head_commit: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let allocated = db.create_pr_next_number(&pr).await.unwrap();
+        assert_eq!(allocated, None);
+        assert!(db.list_prs("nonexistent-repo-id").await.unwrap().is_empty());
     }
 }
