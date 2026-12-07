@@ -44,7 +44,10 @@ fn settle_executable(executable: &Path) {
     const ETXTBSY: i32 = 26;
     const EAGAIN: i32 = 11;
     for _ in 0..100 {
-        match std::process::Command::new(executable).output() {
+        match std::process::Command::new(executable)
+            .env("GIT_SHIM_SETTLE", "1")
+            .output()
+        {
             Ok(_) => return,
             Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
                 std::thread::sleep(std::time::Duration::from_millis(20));

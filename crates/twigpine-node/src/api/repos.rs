@@ -17976,13 +17976,12 @@ mod tests {
             marker.exists(),
             "a push cancelled before its PUT was dispatched must leave a marker beside the live tree"
         );
-        // The read resolves the marker: a definite non-publication, so the tree
-        // is dropped and the stored generation (there is none here) is what
-        // would serve.
-        let _ = state.repo_store.acquire(&rec.owner_did, "c1").await;
+        // The read resolves the marker. With no confirmed replacement in object
+        // storage, the only copy stays fenced rather than being deleted or served.
+        let served = state.repo_store.acquire(&rec.owner_did, "c1").await;
         assert!(
-            !live.exists(),
-            "a push cancelled before its PUT was dispatched left its refs servable on the live path"
+            served.is_err() && live.exists(),
+            "a push cancelled before its PUT was dispatched must leave the only copy fenced, not served or deleted: {served:?}"
         );
 
         server.abort();
@@ -18073,10 +18072,10 @@ exit 0
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        let _ = state.repo_store.acquire(&rec.owner_did, "c1").await;
+        let served = state.repo_store.acquire(&rec.owner_did, "c1").await;
         assert!(
-            !ref_path.exists(),
-            "refs applied by a disconnected push must not be served"
+            served.is_err() && ref_path.exists(),
+            "refs applied by a disconnected push must stay fenced as the only copy, neither served nor deleted: {served:?}"
         );
 
         server.abort();
@@ -18204,13 +18203,11 @@ exit 0
             "the settlement must land at the disconnect, not at reaper exit: no quarantine \
              marker existed when the probe read inside the reap window (acquire={served:?})"
         );
-        // Unconditional on the refs, not `!(served_ok && refs_after)`. That form
-        // also passed when `acquire` failed for a reason unrelated to the
-        // withholding while the abandoned refs were still sitting on the live
-        // tree, which is a pass for the wrong reason.
+        // The only copy must remain on disk but fenced: deleting it loses the
+        // write, while handing it out publishes refs object storage does not hold.
         assert!(
-            !refs_after,
-            "a read inside the reap window left the abandoned refs on the live tree: \
+            !served_ok && refs_after,
+            "a read inside the reap window must fence the abandoned refs without deleting the only copy: \
              marker_before={marker_before}, acquire={served:?}, served_ok={served_ok}"
         );
 

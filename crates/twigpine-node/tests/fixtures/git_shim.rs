@@ -19,6 +19,9 @@ fn first_subcommand(args: &[std::ffi::OsString]) -> Option<String> {
 }
 
 fn main() -> std::io::Result<()> {
+    if std::env::var_os("GIT_SHIM_SETTLE").is_some() {
+        return Ok(());
+    }
     let executable = std::env::current_exe()?;
     let config = std::fs::read_to_string(executable.parent().unwrap().join("config"))?;
     let mut lines = config.lines();
