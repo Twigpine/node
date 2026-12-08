@@ -3,6 +3,25 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use thiserror::Error;
+use twigpine_core::node_denial::NodeDenial;
+
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct LedgerRejection {
+    pub(crate) denial: NodeDenial,
+    pub(crate) message: String,
+    pub(crate) retry_after_secs: Option<i64>,
+}
+
+impl LedgerRejection {
+    pub(crate) fn new(denial: NodeDenial, message: impl Into<String>) -> Self {
+        Self {
+            denial,
+            message: message.into(),
+            retry_after_secs: None,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -57,16 +76,9 @@ pub enum AppError {
     #[error("too many requests: retry in {}s", .0.as_secs())]
     RateLimited(std::time::Duration),
 
-    /// The signature replay ledger refused a write whose handler spends the
-    /// signature itself (see `auth::LedgerTicket`). Carries the shared
-    /// [`NodeDenial`](twigpine_core::node_denial::NodeDenial) so the status, the
-    /// `X-Twigpine-Error` header and the body code are exactly what the
-    /// `consume_signature` layer answers on every other route.
-    #[error("signature ledger refused: {message}")]
-    LedgerDenial {
-        denial: twigpine_core::node_denial::NodeDenial,
-        message: String,
-    },
+    /// A signature ledger refusal, shared by the middleware and handler spends.
+    #[error("signature ledger refused: {0}")]
+    LedgerDenial(#[from] LedgerRejection),
 
     #[error("incomplete: {0}")]
     Incomplete(String),
@@ -86,6 +98,9 @@ pub enum AppError {
 
     #[error("git error: {0}")]
     Git(String),
+
+    #[error("git service failed: {0}")]
+    SmartHttpGit(anyhow::Error),
 
     #[error("git service timed out: {0}")]
     Timeout(String),
@@ -119,20 +134,27 @@ pub const DB_UNAVAILABLE_MESSAGE: &str = "database is temporarily unavailable";
 /// logged server-side; never put sqlx/anyhow detail in the HTTP body (#226).
 pub const INTERNAL_ERROR_MESSAGE: &str = "an internal error occurred";
 
+pub(crate) const GIT_SERVICE_FAILED_MESSAGE: &str = "git service failed";
+
 /// Generic client-facing message for non-unavailable `AppError::Db`. Query /
 /// schema errors stay in logs; the HTTP body must not leak them (#226).
 pub const DB_ERROR_MESSAGE: &str = "a database error occurred";
 
-/// Connection-level sqlx failures that mean the database is unreachable right
-/// now (retryable, 503), as opposed to server-reported query errors.
+/// Pool and transport failures, plus server-reported Postgres shutdown/startup
+/// errors, mean the database is temporarily unavailable (retryable, 503).
+/// Other server-reported errors, such as query errors, are not retryable here.
 pub(crate) fn db_unavailable(e: &sqlx::Error) -> bool {
-    matches!(
-        e,
+    match e {
         sqlx::Error::PoolTimedOut
-            | sqlx::Error::PoolClosed
-            | sqlx::Error::Io(_)
-            | sqlx::Error::Tls(_)
-    )
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_) => true,
+        // admin_shutdown, crash_shutdown, cannot_connect_now
+        sqlx::Error::Database(db) => db
+            .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .is_some_and(|pg| matches!(pg.code(), "57P01" | "57P02" | "57P03")),
+        _ => false,
+    }
 }
 
 /// The db layer returns `anyhow::Result`, so sqlx errors reach handlers inside
@@ -174,34 +196,6 @@ impl From<anyhow::Error> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        // iCaptcha challenges carry structured discovery so clients don't have to
-        // scrape the message: the service URL and required level are returned as
-        // both JSON fields and `x-icaptcha-url` / `x-icaptcha-level` headers
-        // (mirroring the header-bearing `human_detected` response in auth/mod.rs).
-        if let AppError::IcaptchaProofRequired {
-            message,
-            url,
-            level,
-        } = &self
-        {
-            use axum::http::HeaderValue;
-            let body = Json(json!({
-                "error": "icaptcha_proof_required",
-                "message": message,
-                "icaptcha_url": url,
-                "required_level": level,
-            }));
-            let mut resp = (StatusCode::FORBIDDEN, body).into_response();
-            let headers = resp.headers_mut();
-            if let Ok(v) = HeaderValue::from_str(url) {
-                headers.insert("x-icaptcha-url", v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&level.to_string()) {
-                headers.insert("x-icaptcha-level", v);
-            }
-            return resp;
-        }
-
         let (status, code, message) = match &self {
             AppError::RepoNotFound(r) => (
                 StatusCode::NOT_FOUND,
@@ -217,8 +211,32 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "not_an_agent", msg.clone()),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
-            // IcaptchaProofRequired is handled above (it carries extra headers/fields).
-            AppError::IcaptchaProofRequired { .. } => unreachable!("handled before this match"),
+            // iCaptcha challenges carry structured discovery so clients don't have to
+            // scrape the message: the service URL and required level are returned as
+            // both JSON fields and `x-icaptcha-url` / `x-icaptcha-level` headers
+            // (mirroring the header-bearing `human_detected` response in auth/mod.rs).
+            AppError::IcaptchaProofRequired {
+                message,
+                url,
+                level,
+            } => {
+                use axum::http::HeaderValue;
+                let body = Json(json!({
+                    "error": "icaptcha_proof_required",
+                    "message": message,
+                    "icaptcha_url": url,
+                    "required_level": level,
+                }));
+                let mut resp = (StatusCode::FORBIDDEN, body).into_response();
+                let headers = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(url) {
+                    headers.insert("x-icaptcha-url", v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&level.to_string()) {
+                    headers.insert("x-icaptcha-level", v);
+                }
+                return resp;
+            }
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             AppError::UnresolvableDid(msg) => {
                 (StatusCode::BAD_REQUEST, "unresolvable_did", msg.clone())
@@ -235,7 +253,9 @@ impl IntoResponse for AppError {
                 twigpine_core::node_denial::NodeDenial::RateLimited.as_str(),
                 crate::rate_limit::RATE_LIMIT_MESSAGE.to_string(),
             ),
-            AppError::LedgerDenial { denial, message } => (
+            AppError::LedgerDenial(LedgerRejection {
+                denial, message, ..
+            }) => (
                 StatusCode::from_u16(denial.status())
                     .expect("NodeDenial status is a valid HTTP code"),
                 denial.as_str(),
@@ -259,6 +279,14 @@ impl IntoResponse for AppError {
                 format!("pull request diff exceeds the {limit}-byte limit"),
             ),
             AppError::Git(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error", msg.clone()),
+            AppError::SmartHttpGit(e) => {
+                tracing::error!(error = %format!("{e:#}"), "smart HTTP git failure");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_error",
+                    GIT_SERVICE_FAILED_MESSAGE.into(),
+                )
+            }
             // 504, distinct from the 500 git_error and from the read-gate's 404 /
             // the auth 401, so the client can tell a deadline from a failure.
             AppError::Timeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "git_timeout", msg.clone()),
@@ -352,10 +380,17 @@ impl IntoResponse for AppError {
                 resp.headers_mut().insert("X-Twigpine-Error", v);
             }
         }
-        if let AppError::LedgerDenial { denial, .. } = &self {
-            use axum::http::HeaderValue;
-            if let Ok(v) = HeaderValue::from_str(denial.as_str()) {
-                resp.headers_mut().insert("X-Twigpine-Error", v);
+        if let AppError::LedgerDenial(rejection) = &self {
+            let headers = resp.headers_mut();
+            headers.insert(
+                "X-Twigpine-Error",
+                axum::http::HeaderValue::from_static(code),
+            );
+            if let Some(seconds) = rejection.retry_after_secs {
+                headers.insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(seconds),
+                );
             }
         }
         // Both retryable 503s advertise when to retry: Overloaded (capacity shed) and
@@ -530,6 +565,80 @@ mod tests {
         );
     }
 
+    async fn assert_postgres_sqlstate_response(
+        pool: &sqlx::PgPool,
+        code: &str,
+        status: StatusCode,
+        body: serde_json::Value,
+    ) {
+        let sql =
+            format!("DO $$ BEGIN RAISE EXCEPTION 'server detail' USING ERRCODE = '{code}'; END $$");
+        let err = sqlx::query(&sql).execute(pool).await.unwrap_err();
+        assert_eq!(
+            err.as_database_error()
+                .and_then(|err| err.code())
+                .as_deref(),
+            Some(code)
+        );
+
+        let err = AppError::from(anyhow::Error::new(err).context("running query"));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), status, "SQLSTATE {code}");
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("json body"),
+            body,
+            "SQLSTATE {code}"
+        );
+    }
+
+    async fn assert_postgres_shutdown_response(pool: &sqlx::PgPool, code: &str) {
+        assert_postgres_sqlstate_response(
+            pool,
+            code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": DB_UNAVAILABLE_CODE,
+                "message": DB_UNAVAILABLE_MESSAGE,
+            }),
+        )
+        .await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_admin_shutdown_is_retryable(pool: sqlx::PgPool) {
+        assert_postgres_shutdown_response(&pool, "57P01").await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_crash_shutdown_is_retryable(pool: sqlx::PgPool) {
+        assert_postgres_shutdown_response(&pool, "57P02").await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_cannot_connect_now_is_retryable(pool: sqlx::PgPool) {
+        assert_postgres_shutdown_response(&pool, "57P03").await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_other_errors_stay_opaque_500(pool: sqlx::PgPool) {
+        for code in ["57014", "57P04", "57P05", "08P01", "42703", "53300"] {
+            assert_postgres_sqlstate_response(
+                &pool,
+                code,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "error": "db_error",
+                    "message": DB_ERROR_MESSAGE,
+                }),
+            )
+            .await;
+        }
+    }
+
     /// #251: bare `?` on anyhow-wrapped sqlx relies on this downcast so a
     /// closed pool becomes 503 `db_unavailable`, not 500 `internal_error`.
     #[test]
@@ -537,6 +646,71 @@ mod tests {
         let err: AppError = anyhow::Error::from(sqlx::Error::PoolClosed).into();
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn db_io_error_stays_503_unavailable_direct_and_via_anyhow() {
+        use serde_json::{json, Value};
+
+        let expected = json!({
+            "error": DB_UNAVAILABLE_CODE,
+            "message": DB_UNAVAILABLE_MESSAGE,
+        });
+
+        let direct = AppError::Db(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        )))
+        .into_response();
+        assert_eq!(direct.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(direct.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+
+        let wrapped: AppError = anyhow::Error::from(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )))
+        .context("running query")
+        .into();
+        let resp = wrapped.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+    }
+
+    #[tokio::test]
+    async fn db_row_not_found_stays_opaque_500() {
+        use serde_json::{json, Value};
+
+        let expected = json!({
+            "error": "db_error",
+            "message": DB_ERROR_MESSAGE,
+        });
+
+        let direct = AppError::Db(sqlx::Error::RowNotFound).into_response();
+        assert_eq!(direct.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(direct.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+
+        let wrapped: AppError = anyhow::Error::from(sqlx::Error::RowNotFound)
+            .context("fetching row")
+            .into();
+        let resp = wrapped.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
     }
 
     #[test]

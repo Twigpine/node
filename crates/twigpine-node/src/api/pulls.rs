@@ -1,6 +1,6 @@
 //! Pull request API handlers.
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
@@ -15,6 +15,16 @@ use crate::state::AppState;
 use crate::webhooks;
 
 const MAX_PR_DIFF_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_PR_PAGE_LIMIT: i64 = 50;
+pub const MAX_PR_PAGE_LIMIT: i64 = 200;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListPrsQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub before: Option<i64>,
+}
 
 #[derive(Deserialize)]
 pub struct CreatePrRequest {
@@ -63,13 +73,12 @@ pub async fn create_pr(
         .map_err(crate::api::map_git_ref_validation_error)?;
     crate::api::validate_git_ref_with_git(&state.git_bin, &target_branch)
         .map_err(crate::api::map_git_ref_validation_error)?;
-    let number = state.db.next_pr_number(&record.id).await?;
     let now = Utc::now().to_rfc3339();
 
-    let pr = PullRequest {
+    let mut pr = PullRequest {
         id: Uuid::new_v4().to_string(),
         repo_id: record.id.clone(),
-        number,
+        number: 0,
         title: req.title,
         body: req.body,
         author_did,
@@ -83,7 +92,10 @@ pub async fn create_pr(
         updated_at: now,
     };
 
-    state.db.create_pr(&pr).await?;
+    let Some(number) = state.db.create_pr_next_number(&pr).await? else {
+        return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
+    };
+    pr.number = number;
 
     // Bump trust score for the PR author — increment current score by 0.05
     // (avoids the push_count=0 stuck-at-0.05 bug for agents who only open PRs)
@@ -112,20 +124,55 @@ pub async fn create_pr(
     Ok((StatusCode::CREATED, Json(pr)))
 }
 
-/// GET /api/v1/repos/:owner/:repo/pulls
+/// GET /api/v1/repos/:owner/:repo/pulls[?limit=N&before=NUMBER]
+///
+/// Without pagination parameters, returns every PR in descending `number`
+/// order with the legacy `{"pulls", "count"}` shape. Passing `limit` and/or
+/// `before` opts into keyset pagination on `(repo_id, number)` descending and
+/// adds `"limit"`, `"has_more"`, and `"next_before"` to the response.
 pub async fn list_prs(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
+    Query(query): Query<ListPrsQuery>,
     auth: Option<Extension<AuthenticatedDid>>,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, "/").await?;
 
-    let prs = state.db.list_prs(&record.id).await?;
-    Ok(Json(
-        serde_json::json!({ "pulls": prs, "count": prs.len() }),
-    ))
+    if query.limit.is_none() && query.before.is_none() {
+        let prs = state.db.list_prs(&record.id).await?;
+        return Ok(Json(
+            serde_json::json!({ "pulls": prs, "count": prs.len() }),
+        ));
+    }
+
+    let raw_limit = query.limit.unwrap_or(DEFAULT_PR_PAGE_LIMIT);
+    if raw_limit < 1 {
+        return Err(AppError::BadRequest("limit must be at least 1".into()));
+    }
+    if let Some(before) = query.before {
+        if before < 1 {
+            return Err(AppError::BadRequest("before must be at least 1".into()));
+        }
+    }
+    let limit = raw_limit.min(MAX_PR_PAGE_LIMIT);
+    let (prs, has_more) = state
+        .db
+        .list_prs_page(&record.id, query.before, limit)
+        .await?;
+    let next_before = if has_more {
+        prs.last().map(|pr| pr.number)
+    } else {
+        None
+    };
+    Ok(Json(serde_json::json!({
+        "pulls": prs,
+        "count": prs.len(),
+        "limit": limit,
+        "has_more": has_more,
+        "next_before": next_before,
+    })))
 }
 
 /// GET /api/v1/repos/:owner/:repo/pulls/:number
@@ -252,16 +299,6 @@ pub async fn get_pr_diff(
     })))
 }
 
-fn merge_git_app_error(e: anyhow::Error) -> AppError {
-    if e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
-        .is_some()
-    {
-        AppError::RepoUnavailable
-    } else {
-        AppError::Git(e.to_string())
-    }
-}
-
 /// POST /api/v1/repos/:owner/:repo/pulls/:number/merge
 pub async fn merge_pr(
     State(state): State<AppState>,
@@ -291,180 +328,94 @@ pub async fn merge_pr(
         .acquire_write_without_hold_deadline(&record.owner_did, &record.name)
         .await
         .map_err(|e| crate::api::repos::acquire_write_app_error(&e, &name))?;
-    let disk_path = guard.path().to_path_buf();
-    let merger_did = auth.0;
+    // Once Git starts, a disconnected client must not cancel publication or
+    // leave the PR row open after its target has advanced.
+    let tasks = state.pr_merge_tasks.clone();
+    tasks
+        .spawn(merge_locked(state, record, pr, auth.0, guard))
+        .await
+        .map_err(|err| AppError::Internal(err.into()))?
+}
+
+async fn merge_locked(
+    state: AppState,
+    record: crate::db::RepoRecord,
+    pr: PullRequest,
+    merger_did: String,
+    guard: crate::git::repo_store::RepoWriteGuard,
+) -> Result<Json<serde_json::Value>> {
     let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-    let Some(merge_deadline) = guard.hold_deadline(git_timeout) else {
-        let _ = guard.release(false).await;
-        return Err(AppError::RepoUnavailable);
-    };
     let git_bin = state.git_bin.clone();
-
-    // The source head this merge is about to consume, read under the write lock.
-    // The PR row above was loaded before the lock, so a push landing in between
-    // already moved the branch and the row's own `head_commit` is stale; the
-    // value frozen on the merged PR has to be what was merged. `None` when the
-    // ref cannot be resolved, which leaves whatever the push path last stored.
-    let source_ref = store::local_branch_ref(&pr.source_branch);
-    let merged_source_head =
-        match store::read_ref_at_deadline(&git_bin, &disk_path, &source_ref, merge_deadline) {
-            Ok(head) => head,
-            Err(e) => {
-                let app_error = merge_git_app_error(e);
-                let _ = guard.release(false).await;
-                return Err(app_error);
-            }
-        };
-    // Snapshot the target ref's pre-merge OID so a refused durable upload or a
-    // merge child killed after it committed can rewind the local merge. An
-    // absent ref means no pre-merge tip could be proven, so there is no
-    // rollback closure: the merge still applies and a refused publish still
-    // surfaces as 5xx.
-    let target_ref = format!("refs/heads/{}", pr.target_branch);
-    let prior_tip =
-        match store::read_ref_at_deadline(&git_bin, &disk_path, &target_ref, merge_deadline) {
-            Ok(tip) => tip,
-            Err(e) => {
-                let app_error = merge_git_app_error(e);
-                let _ = guard.release(false).await;
-                return Err(app_error);
-            }
-        };
-
-    let merge_result = store::merge_branch(
-        &git_bin,
-        &disk_path,
-        &pr.target_branch,
-        &pr.source_branch,
-        &merger_did,
-        &pr.title,
-        merge_deadline,
-    );
-
-    let merge_sha = match merge_result {
-        Ok(sha) => sha,
-        Err(store::MergeError::BeforeMerge(e)) => {
-            let app_error = merge_git_app_error(e);
-            let _ = guard.release(false).await;
-            return Err(app_error);
-        }
-        Err(store::MergeError::Merge(e)) => {
-            let recovery_deadline = std::time::Instant::now() + git_timeout;
-            let observed =
-                store::read_ref_at_deadline(&git_bin, &disk_path, &target_ref, recovery_deadline);
-            let restored = match observed {
-                Ok(observed) if observed == prior_tip => true,
-                Ok(Some(observed_tip)) => match prior_tip.as_deref() {
-                    Some(prior_tip) => {
-                        match store::update_ref_at_deadline(
-                            &git_bin,
-                            &disk_path,
-                            &target_ref,
-                            prior_tip,
-                            &observed_tip,
-                            recovery_deadline,
-                        ) {
-                            Ok(()) => true,
-                            Err(rewind_error) => {
-                                tracing::warn!(
-                                    repo = %name,
-                                    err = %rewind_error,
-                                    "could not rewind the target after a failed merge"
-                                );
-                                false
-                            }
-                        }
-                    }
-                    None => false,
-                },
-                Ok(None) => false,
-                Err(read_error) => {
-                    tracing::warn!(
-                        repo = %name,
-                        err = %read_error,
-                        "could not read the target after a failed merge"
-                    );
-                    false
-                }
-            };
-            if restored {
-                let app_error = merge_git_app_error(e);
-                let _ = guard.release(false).await;
-                return Err(app_error);
-            }
-            tracing::error!(
-                repo = %name,
-                "a failed merge could not be restored to its pre-merge tip; quarantining the tree"
-            );
-            drop(guard);
+    let target_ref = store::local_branch_ref(&pr.target_branch);
+    let target = pr.target_branch.clone();
+    let source = pr.source_branch.clone();
+    let author = merger_did.clone();
+    let title = pr.title.clone();
+    let deadline = std::time::Instant::now() + git_timeout;
+    // Own the guard in the blocking task, not in the future awaiting it.
+    let (guard, merged) = tokio::task::spawn_blocking(move || {
+        let merged = store::merge_branch(
+            &git_bin,
+            guard.path(),
+            &target,
+            &source,
+            &author,
+            &title,
+            deadline,
+        );
+        (guard, merged)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.into()))?;
+    let store::BranchMerge {
+        previous_tip,
+        source_tip,
+        merge_tip: merge_sha,
+    } = match merged {
+        Ok(merged) => merged,
+        // Do not declare failure or publish when the ref can't be observed.
+        // Dropping an unsettled guard quarantines a mirrored local tree.
+        Err(err) if err.is::<store::MergeOutcomeUnknown>() => {
             return Err(AppError::RepoUnavailable);
         }
-        Err(store::MergeError::AfterMerge(e)) => {
-            let recovery_deadline = std::time::Instant::now() + git_timeout;
-            let commit_spec = format!("{target_ref}^{{commit}}");
-            match store::read_ref_at_deadline(&git_bin, &disk_path, &commit_spec, recovery_deadline)
-            {
-                Ok(Some(sha)) => sha,
-                Ok(None) => {
-                    tracing::error!(
-                        repo = %name,
-                        err = %e,
-                        "a completed merge left no readable target ref; quarantining the tree"
-                    );
-                    drop(guard);
-                    return Err(AppError::RepoUnavailable);
-                }
-                Err(read_error) => {
-                    tracing::error!(
-                        repo = %name,
-                        err = %read_error,
-                        "a completed merge's target ref could not be read; quarantining the tree"
-                    );
-                    drop(guard);
-                    return Err(AppError::RepoUnavailable);
-                }
-            }
+        Err(err) => {
+            guard.release(false).await.into_result()?;
+            return Err(if err.is::<crate::git::smart_http::GitServiceTimeout>() {
+                AppError::Timeout("pull request merge".into())
+            } else {
+                AppError::Git(err.to_string())
+            });
         }
     };
 
-    // Publish the successful merge and release the advisory lock. Short-circuit
-    // on a refused publish before the PR is marked merged and
-    // before the webhook fires. Both are irreversible announcements of a merge
-    // commit that only exists on this node's disk.
-    let release_result = match prior_tip {
-        Some(tip) => {
-            let git_bin = state.git_bin.clone();
-            let deadline = std::time::Instant::now() + git_timeout;
-            guard
-                .release_compensating(true, move |path| {
-                    crate::git::visibility_pack::run_bounded_git(
-                        &git_bin,
-                        &["update-ref", &target_ref, &tip],
-                        path,
-                        b"",
-                        deadline,
-                    )
-                    .map(|_| ())
-                })
-                .await
-                .into_result()
-        }
-        None => guard.release(true).await.into_result(),
-    };
-    release_result?;
+    let git_bin = state.git_bin.clone();
+    let landed = merge_sha.clone();
+    guard
+        .release_compensating(true, move |path| {
+            if previous_tip == landed || !path.exists() {
+                return Ok(());
+            }
+            crate::git::visibility_pack::run_bounded_git(
+                &git_bin,
+                &["update-ref", &target_ref, &previous_tip, &landed],
+                path,
+                b"",
+                std::time::Instant::now() + git_timeout,
+            )
+            .map(|_| ())
+        })
+        .await
+        .into_result()?;
 
     state
         .db
-        .merge_pr(&pr.id, &merger_did, merged_source_head.as_deref())
+        .merge_pr(&pr.id, &merger_did, Some(&source_tip))
         .await?;
     let _ = state.db.touch_repo(&record.id).await;
 
-    webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
+    webhooks::fire_tracked_pr_merge(
+        &state,
         &record.id,
-        "pull_request.merged",
         serde_json::json!({
             "event": "pull_request.merged",
             "repository": { "id": record.id, "name": record.name, "owner_did": record.owner_did },
@@ -693,18 +644,6 @@ mod tests {
 
     const OWNER_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
     const STALE_SHA: &str = "9999999999999999999999999999999999999999";
-    #[test]
-    fn merge_git_timeout_maps_to_repo_unavailable() {
-        let timeout: anyhow::Error = crate::git::smart_http::GitServiceTimeout.into();
-        assert!(matches!(
-            merge_git_app_error(timeout),
-            AppError::RepoUnavailable
-        ));
-        assert!(matches!(
-            merge_git_app_error(anyhow::anyhow!("plain git failure")),
-            AppError::Git(_)
-        ));
-    }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let out = Command::new("git")
@@ -938,7 +877,7 @@ mod tests {
         write_executable(
             &fake,
             &format!(
-                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = check-ref-format ]; then exit 0; fi\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = check-ref-format ]; then exec git \"$@\"; fi\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
                 log.display(),
                 count_log.display(),
                 count_log.display(),
@@ -1182,58 +1121,56 @@ mod merge_rollback_tests {
         (root, tip2)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn merge_handler_fixture(
-        pool: &PgPool,
-        owner: &str,
-        repo_name: &str,
-        git_timeout_secs: u64,
-        tigris: Option<crate::git::tigris::TigrisClient>,
-    ) -> (
-        AppState,
-        tempfile::TempDir,
-        std::path::PathBuf,
-        String,
-        String,
-    ) {
-        let mut state = crate::test_support::test_state_with(pool.clone(), |c| {
-            c.git_service_timeout_secs = git_timeout_secs
+    #[cfg(unix)]
+    const MERGE_OWNER: &str = "did:key:zMERGESTALLAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[cfg(unix)]
+    async fn stalled_merge_fixture(
+        pool: PgPool,
+        disk: &std::path::Path,
+        command: &str,
+        land_first: bool,
+    ) -> (AppState, crate::db::RepoRecord, String, String) {
+        use crate::git::repo_store::{build_lock_pool, validated_repo_disk_path, RepoStore};
+
+        let repo_path = validated_repo_disk_path(disk, MERGE_OWNER, "demo").unwrap();
+        let (main_tip, source_tip) = seeded_merge_repo(&repo_path);
+        let mut state = crate::test_support::test_state_with(pool.clone(), |config| {
+            config.git_service_timeout_secs = 2;
         })
         .await;
-        let disk = tempfile::TempDir::new().unwrap();
-        let live = crate::git::repo_store::validated_repo_disk_path(disk.path(), owner, repo_name)
-            .expect("repo path");
-        let (main_tip, _feature_tip) = seeded_merge_repo(&live);
-
-        let mut seeded = crate::db::RepoRecord {
+        state.repo_store = RepoStore::for_testing(
+            disk.to_path_buf(),
+            build_lock_pool(&pool, 2, std::time::Duration::from_secs(2)),
+        );
+        let now = Utc::now();
+        let repo = crate::db::RepoRecord {
             id: Uuid::new_v4().to_string(),
-            name: repo_name.to_string(),
-            owner_did: owner.to_string(),
+            name: "demo".into(),
+            owner_did: MERGE_OWNER.into(),
             description: None,
             is_public: true,
-            default_branch: "main".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            disk_path: String::new(),
+            default_branch: "main".into(),
+            created_at: now,
+            updated_at: now,
+            disk_path: repo_path.to_string_lossy().into_owned(),
             forked_from: None,
             machine_id: None,
         };
-        seeded.disk_path = live.to_string_lossy().to_string();
-        let repo_id = seeded.id.clone();
-        state.db.create_repo(&seeded).await.expect("seed repo");
-        let now = Utc::now().to_rfc3339();
+        state.db.create_repo(&repo).await.unwrap();
+        let now = now.to_rfc3339();
         state
             .db
             .create_pr(&PullRequest {
                 id: Uuid::new_v4().to_string(),
-                repo_id: repo_id.clone(),
+                repo_id: repo.id.clone(),
                 number: 1,
-                title: "bounded".to_string(),
+                title: "bounded merge".into(),
                 body: None,
-                author_did: owner.to_string(),
-                source_branch: "feature".to_string(),
-                target_branch: "main".to_string(),
-                status: "open".to_string(),
+                author_did: MERGE_OWNER.into(),
+                source_branch: "feature".into(),
+                target_branch: "main".into(),
+                status: "open".into(),
                 merged_by_did: None,
                 merged_at: None,
                 head_commit: None,
@@ -1241,431 +1178,220 @@ mod merge_rollback_tests {
                 updated_at: now,
             })
             .await
-            .expect("seed PR");
-        let lock_pool =
-            crate::git::repo_store::build_lock_pool(pool, 1, std::time::Duration::from_secs(1));
-        state.repo_store = match tigris {
-            Some(tigris) => crate::git::repo_store::RepoStore::for_testing_with_tigris(
-                disk.path().to_path_buf(),
-                lock_pool,
-                tigris,
-            ),
-            None => {
-                crate::git::repo_store::RepoStore::for_testing(disk.path().to_path_buf(), lock_pool)
-            }
+            .unwrap();
+        let git_bin = disk.join("fake-git");
+        let pid = disk.join("git-pid");
+        let land = if land_first {
+            "git \"$@\" || exit $?"
+        } else {
+            ":"
         };
-        (state, disk, live.to_path_buf(), repo_id, main_tip)
-    }
-
-    async fn assert_pr_open(pool: &PgPool, repo_id: &str) {
-        let pr: (String,) =
-            sqlx::query_as("SELECT status FROM pull_requests WHERE repo_id = $1 AND number = 1")
-                .bind(repo_id)
-                .fetch_one(pool)
-                .await
-                .expect("read PR status");
-        assert_eq!(pr.0, "open", "a failed merge must leave the PR open");
-    }
-
-    fn assert_no_merged_webhook(repo_id: &str) {
-        assert_eq!(
-            crate::webhooks::fired_event_count_for_test(repo_id, "pull_request.merged"),
-            0,
-            "a failed merge must not fire pull_request.merged"
+        crate::test_support::write_fake_git(
+            &git_bin,
+            &format!(
+                "#!/bin/sh\nif {command}; then\n{land}\ntrap '' TERM\necho $$ > '{}'\nexec sleep 60\nfi\nexec git \"$@\"\n",
+                pid.display()
+            ),
         );
-    }
-
-    async fn assert_lock_is_free(state: &AppState, owner: &str, repo_name: &str) {
-        let guard = state
-            .repo_store
-            .acquire_write(owner, repo_name)
-            .await
-            .expect("the merge must return the write lock promptly");
-        guard
-            .release(false)
-            .await
-            .into_result()
-            .expect("probe release");
+        state.git_bin = git_bin.to_string_lossy().into_owned();
+        (state, repo, main_tip, source_tip)
     }
 
     #[cfg(unix)]
-    fn write_shell_git(dir: &std::path::Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join("git-wrapper");
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_str().unwrap().to_string()
+    async fn call_merge(state: AppState) -> Result<Json<serde_json::Value>> {
+        merge_pr(
+            State(state),
+            Extension(AuthenticatedDid(MERGE_OWNER.into())),
+            Path((MERGE_OWNER.into(), "demo".into(), 1)),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    fn assert_git_reaped(disk: &std::path::Path) {
+        let pid: i32 = std::fs::read_to_string(disk.join("git-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "Git child survived");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 
     #[cfg(unix)]
     #[sqlx::test]
-    async fn merge_pr_hung_merge_is_503_leaves_pr_open_and_frees_the_lock(pool: PgPool) {
-        use crate::test_support::git_shim;
+    async fn stalled_merge_reaps_git_before_returning_timeout(pool: PgPool) {
+        let disk = tempfile::tempdir().unwrap();
+        let (state, repo, main_tip, _) =
+            stalled_merge_fixture(pool, disk.path(), "[ \"$1\" = merge ]", false).await;
 
-        let owner = "did:key:zMERGEHANGAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let repo_name = "hung-merge";
-        let (mut state, _disk, live, repo_id, main_tip) =
-            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
+        let merge = tokio::spawn(call_merge(state.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !disk.path().join("git-pid").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fake merge never started");
+        // The single async worker can poll the test while Git is stalled.
+        assert!(!merge.is_finished());
+        let next_guard = state
+            .repo_store
+            .acquire_write(MERGE_OWNER, "demo")
+            .await
+            .unwrap();
+        assert_git_reaped(disk.path());
+        let err = merge
+            .await
+            .unwrap()
+            .expect_err("stalled merge must not succeed");
+        assert_eq!(err.into_response().status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(git(next_guard.path(), &["rev-parse", "main"]), main_tip);
+        assert!(!next_guard.path().join("_merge_worktree").exists());
+        next_guard.release(false).await.into_result().unwrap();
+        assert_eq!(
+            state.db.get_pr(&repo.id, 1).await.unwrap().unwrap().status,
+            "open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn merge_ref_that_landed_before_timeout_is_reported_merged(pool: PgPool) {
+        let disk = tempfile::tempdir().unwrap();
+        let (state, repo, main_tip, source_tip) =
+            stalled_merge_fixture(pool, disk.path(), "[ \"$1\" = update-ref ]", true).await;
+
+        let Json(body) = call_merge(state.clone()).await.unwrap();
+        assert_git_reaped(disk.path());
+        let landed = git(
+            std::path::Path::new(&repo.disk_path),
+            &["rev-parse", "main"],
+        );
+        assert_ne!(landed, main_tip);
+        assert_eq!(body["merge_sha"], landed);
+        let stored = state.db.get_pr(&repo.id, 1).await.unwrap().unwrap();
+        assert_eq!(stored.status, "merged");
+        assert_eq!(stored.head_commit.as_deref(), Some(source_tip.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn shutdown_drains_landed_merge_and_webhook_after_handler_cancellation(pool: PgPool) {
+        use std::{sync::Arc, time::Duration};
+
+        let disk = tempfile::tempdir().unwrap();
+        let (mut state, repo, main_tip, source_tip) =
+            stalled_merge_fixture(pool, disk.path(), "[ \"$1\" = update-ref ]", true).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.http_client = Arc::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .resolve("webhook.example", addr)
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+        );
         state
             .db
             .create_webhook(&crate::db::Webhook {
                 id: Uuid::new_v4().to_string(),
-                repo_id: repo_id.clone(),
-                url: "http://127.0.0.1:1/hook".to_string(),
+                repo_id: repo.id.clone(),
+                url: format!("http://webhook.example:{}", addr.port()),
                 secret: None,
-                events: vec!["pull_request.merged".to_string()],
-                created_by_did: owner.to_string(),
+                events: vec!["pull_request.merged".into()],
+                created_by_did: MERGE_OWNER.into(),
                 created_at: Utc::now().to_rfc3339(),
                 active: true,
             })
             .await
-            .expect("seed webhook");
-        let shim = git_shim::create(
-            "gl-merge-pr-hang-git",
-            git_shim::Behavior::HangSubcommand("merge"),
-        );
-        state.git_bin = shim.to_str().unwrap().to_string();
+            .unwrap();
 
-        let started = std::time::Instant::now();
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-        let elapsed = started.elapsed();
+        let (delivery_tx, mut deliveries) = tokio::sync::mpsc::channel(1);
+        let respond = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let respond = respond.clone();
+                move |Json(payload): Json<serde_json::Value>| {
+                    let respond = respond.clone();
+                    let delivery_tx = delivery_tx.clone();
+                    async move {
+                        delivery_tx.send(payload).await.unwrap();
+                        respond.notified().await;
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+        let webhook_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let err = res.expect_err("a hung merge must be refused");
+        let handler = tokio::spawn(call_merge(state.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !disk.path().join("git-pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fake git never advanced the target ref");
+        let landed = git(
+            std::path::Path::new(&repo.disk_path),
+            &["rev-parse", "main"],
+        );
+        assert_ne!(landed, main_tip);
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
         assert_eq!(
-            err.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a merge child killed at the deadline is a retryable 503"
+            state.db.get_pr(&repo.id, 1).await.unwrap().unwrap().status,
+            "open"
         );
-        assert!(
-            elapsed < std::time::Duration::from_secs(7),
-            "the merge must stop at its deadline plus teardown, not run the shim's 30s hang: {elapsed:?}"
-        );
-        assert_pr_open(&pool, &repo_id).await;
-        assert_no_merged_webhook(&repo_id);
-        assert_eq!(
-            git(&live, &["rev-parse", "refs/heads/main"]),
-            main_tip,
-            "a merge killed before committing must leave main unmoved"
-        );
-        assert_lock_is_free(&state, owner, repo_name).await;
+
+        let drain = crate::drain_pr_merges(&state.pr_merge_tasks, Duration::ZERO);
+        tokio::pin!(drain);
+        let payload = tokio::select! {
+            () = &mut drain => panic!("shutdown finished before webhook delivery"),
+            result = tokio::time::timeout(Duration::from_secs(10), deliveries.recv()) => {
+                result.expect("no merge webhook arrived").unwrap()
+            }
+        };
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert_eq!(payload["event"], "pull_request.merged");
+        assert_eq!(payload["merge_sha"], landed);
+        let stored = state.db.get_pr(&repo.id, 1).await.unwrap().unwrap();
+        assert_eq!(stored.status, "merged");
+        assert_eq!(stored.head_commit.as_deref(), Some(source_tip.as_str()));
+        respond.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("shutdown did not finish after webhook delivery");
+        assert_git_reaped(disk.path());
+        webhook_server.abort();
     }
 
-    #[cfg(unix)]
+    /// A definite publish refusal must discard the landed local tree and
+    /// leave the PR open.
     #[sqlx::test]
-    async fn merge_pr_rewinds_a_merge_that_committed_before_its_child_hung(pool: PgPool) {
-        use crate::git::repo_store::tests as rs_tests;
-        use crate::test_support::git_shim;
-
-        let owner = "did:key:zMERGEREWINDHANGAAAAAAAAAAAAAAAAAAA";
-        let repo_name = "rewind-hung-merge";
-        let mock = rs_tests::S3Mock::start().await;
-        let (mut state, _disk, live, repo_id, main_tip) = merge_handler_fixture(
-            &pool,
-            owner,
-            repo_name,
-            1,
-            Some(rs_tests::mock_tigris(&mock)),
-        )
-        .await;
-        let shim = git_shim::create(
-            "gl-merge-pr-commit-hang-git",
-            git_shim::Behavior::CommitThenHang("merge"),
-        );
-        state.git_bin = shim.to_str().unwrap().to_string();
-
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-
-        let err = res.expect_err("a merge killed after committing must be refused");
-        assert_eq!(
-            err.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            shim.parent().unwrap().join("committed").exists(),
-            "the merge must have committed before the kill, or the rewind assertion is vacuous"
-        );
-        assert_eq!(
-            git(&live, &["rev-parse", "refs/heads/main"]),
-            main_tip,
-            "the handler must rewind the possibly-published local merge"
-        );
-        assert!(
-            !crate::git::repo_store::live_tree_publish_unresolved(&live),
-            "a successful rewind is released clean rather than quarantined"
-        );
-        assert_pr_open(&pool, &repo_id).await;
-        mock.shutdown();
-    }
-
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn merge_pr_quarantines_when_the_rewind_cannot_complete(pool: PgPool) {
-        use crate::git::repo_store::tests as rs_tests;
-        use crate::test_support::git_shim;
-
-        let owner = "did:key:zMERGEQUARANTINEAAAAAAAAAAAAAAAAAA";
-        let repo_name = "quarantine-merge";
-        let mock = rs_tests::S3Mock::start().await;
-        let (mut state, _disk, live, _repo_id, _main_tip) = merge_handler_fixture(
-            &pool,
-            owner,
-            repo_name,
-            1,
-            Some(rs_tests::mock_tigris(&mock)),
-        )
-        .await;
-        let shim = git_shim::create(
-            "gl-merge-pr-rewind-stall-git",
-            git_shim::Behavior::CommitThenHangThenStall("merge", "update-ref"),
-        );
-        state.git_bin = shim.to_str().unwrap().to_string();
-
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-
-        let err = res.expect_err("an unrewound merge must be refused");
-        assert_eq!(
-            err.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            crate::git::repo_store::live_tree_publish_unresolved(&live),
-            "when the rewind cannot prove the pre-merge tip, the tree must be quarantined"
-        );
-        let read = state.repo_store.acquire(owner, repo_name).await;
-        assert!(
-            read.is_err(),
-            "without a confirmed replacement archive, a quarantined only copy must stay fenced"
-        );
-        assert!(
-            live.exists(),
-            "without a confirmed replacement archive, the read must not delete the only copy"
-        );
-        mock.shutdown();
-    }
-
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn merge_pr_rewind_failure_on_a_local_only_node_is_503_without_a_marker(pool: PgPool) {
-        use crate::test_support::git_shim;
-
-        let owner = "did:key:zMERGELOCALONLYAAAAAAAAAAAAAAAAAAAA";
-        let repo_name = "local-only-merge";
-        let (mut state, _disk, live, _repo_id, main_tip) =
-            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
-        let shim = git_shim::create(
-            "gl-merge-pr-local-rewind-stall-git",
-            git_shim::Behavior::CommitThenHangThenStall("merge", "update-ref"),
-        );
-        state.git_bin = shim.to_str().unwrap().to_string();
-
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-
-        let err = res.expect_err("an unrewound merge must be refused");
-        assert_eq!(
-            err.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            !crate::git::repo_store::live_tree_publish_unresolved(&live),
-            "a local-only node writes no quarantine marker"
-        );
-        assert!(
-            shim.parent().unwrap().join("committed").exists(),
-            "the merge must have committed before the timeout, or the rewind assertion is vacuous"
-        );
-        assert!(
-            shim.parent().unwrap().join("stalled").exists(),
-            "the rewind must have been attempted, or the test only proves setup timed out"
-        );
-        let landed_tip = git(&live, &["rev-parse", "refs/heads/main"]);
-        assert_ne!(
-            landed_tip, main_tip,
-            "the unrewound target must still point at the landed merge commit"
-        );
-        assert_eq!(
-            git(&live, &["cat-file", "-t", &landed_tip]),
-            "commit",
-            "the landed target must be a commit"
-        );
-        assert_lock_is_free(&state, owner, repo_name).await;
-    }
-
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn merge_pr_hung_source_head_read_is_503_before_the_merge(pool: PgPool) {
-        use crate::test_support::git_shim;
-
-        let owner = "did:key:zMERGESOURCEHANGAAAAAAAAAAAAAAAAAAA";
-        let repo_name = "source-hang-merge";
-        let (mut state, _disk, live, repo_id, main_tip) =
-            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
-        let shim = git_shim::create(
-            "gl-merge-pr-source-hang-git",
-            git_shim::Behavior::HangSubcommand("rev-parse"),
-        );
-        state.git_bin = shim.to_str().unwrap().to_string();
-
-        let started = std::time::Instant::now();
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-        let elapsed = started.elapsed();
-
-        let err = res.expect_err("a hung bounded read must refuse the merge");
-        assert_eq!(
-            err.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "the source-head read must stop at the merge deadline: {elapsed:?}"
-        );
-        assert_eq!(
-            git(&live, &["rev-parse", "refs/heads/main"]),
-            main_tip,
-            "the merge must not run when its source head cannot be read"
-        );
-        assert_pr_open(&pool, &repo_id).await;
-        assert_lock_is_free(&state, owner, repo_name).await;
-    }
-
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn merge_pr_after_merge_read_recovery_never_rewinds_a_completed_merge(pool: PgPool) {
-        let owner = "did:key:zMERGEAFTERMERGEAAAAAAAAAAAAAAAAAA";
-        let repo_name = "after-merge-recovery";
-        let (mut state, _disk, live, repo_id, _main_tip) =
-            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
-        let bin_dir = tempfile::TempDir::new().unwrap();
-        let wrapper = write_shell_git(
-            bin_dir.path(),
-            r#"#!/bin/sh
-dir=$(dirname "$0")
-if [ "$1" = "merge" ]; then
-  git "$@"
-  code=$?
-  if [ "$code" -eq 0 ]; then
-    : > "$dir/hang-rev-parse"
-  fi
-  exit "$code"
-fi
-if [ "$1" = "rev-parse" ] && [ -e "$dir/hang-rev-parse" ]; then
-  rm -f "$dir/hang-rev-parse"
-  sleep 30
-  exit 1
-fi
-exec git "$@"
-"#,
-        );
-        state.git_bin = wrapper;
-
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-
-        let ok = res.expect("a readable post-merge target must continue as a successful merge");
-        let sha = ok["merge_sha"].as_str().expect("merge sha").to_string();
-        assert_eq!(
-            sha,
-            git(&live, &["rev-parse", "refs/heads/main"]),
-            "the observed target SHA is the merge result"
-        );
-        let merged = state.db.get_pr(&repo_id, 1).await.unwrap().unwrap();
-        assert_eq!(merged.status, "merged");
-    }
-
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn merge_pr_after_merge_recovery_requires_a_readable_commit(pool: PgPool) {
-        let owner = "did:key:zMERGEOBJECTGONEAAAAAAAAAAAAAAAAA";
-        let repo_name = "after-merge-object-gone";
-        let (mut state, _disk, _live, repo_id, _main_tip) =
-            merge_handler_fixture(&pool, owner, repo_name, 1, None).await;
-        let bin_dir = tempfile::TempDir::new().unwrap();
-        let wrapper = write_shell_git(
-            bin_dir.path(),
-            r#"#!/bin/sh
-dir=$(dirname "$0")
-if [ "$1" = "merge" ]; then
-  git "$@"
-  code=$?
-  if [ "$code" -eq 0 ]; then
-    common=$(git rev-parse --git-common-dir)
-    oid=$(git rev-parse refs/heads/main)
-    fanout=$(printf '%s' "$oid" | cut -c 1-2)
-    rest=$(printf '%s' "$oid" | cut -c 3-)
-    rm -f "$common/objects/$fanout/$rest"
-    : > "$dir/object-removed"
-  fi
-  exit "$code"
-fi
-exec git "$@"
-"#,
-        );
-        state.git_bin = wrapper;
-
-        let res = merge_pr(
-            State(state.clone()),
-            Extension(AuthenticatedDid(owner.to_string())),
-            Path((owner.to_string(), repo_name.to_string(), 1)),
-        )
-        .await;
-
-        let err =
-            res.expect_err("a merge commit whose object cannot be read must stay quarantined");
-        assert_eq!(
-            err.into_response().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(
-            bin_dir.path().join("object-removed").exists(),
-            "the fixture must remove the merge commit object, or the recovery assertion is vacuous"
-        );
-        assert_pr_open(&pool, &repo_id).await;
-    }
-
-    /// On a definite publish refusal, the local merge commit must be rewound:
-    /// the client got a 5xx, so the repo cannot show a merge the mirror never
-    /// learned about (same contract create_issue's rollback enforces).
-    #[sqlx::test]
-    async fn merge_pr_rewinds_local_merge_when_publish_refuses(pool: PgPool) {
-        // Endpoint that answers HEAD with an etag but refuses every write.
+    async fn merge_pr_discards_local_merge_when_publish_refuses(pool: PgPool) {
+        // No remote archive yet, and both conditional PUTs are refused.
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = writes.clone();
         let app = axum::Router::new().route(
             "/{*key}",
-            axum::routing::any(|method: axum::http::Method| async move {
-                if method == axum::http::Method::HEAD {
-                    let mut resp = axum::http::StatusCode::OK.into_response();
-                    resp.headers_mut()
-                        .insert("etag", axum::http::HeaderValue::from_static("\"gen-1\""));
-                    resp
-                } else {
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            axum::routing::any(move |method: axum::http::Method| {
+                let observed = observed.clone();
+                async move {
+                    if method == axum::http::Method::HEAD {
+                        axum::http::StatusCode::NOT_FOUND.into_response()
+                    } else {
+                        if method == axum::http::Method::PUT {
+                            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        axum::http::StatusCode::PRECONDITION_FAILED.into_response()
+                    }
                 }
             }),
         );
@@ -1677,8 +1403,10 @@ exec git "$@"
         let repo_name = "rollback-merge";
         let mut state = crate::test_support::test_state(pool.clone()).await;
         let disk = tempfile::TempDir::new().unwrap();
-        let repo_path = disk.path().join("repo.git");
-        let (main_tip, _feature_tip) = seeded_merge_repo(&repo_path);
+        let repo_path =
+            crate::git::repo_store::validated_repo_disk_path(disk.path(), owner, repo_name)
+                .unwrap();
+        seeded_merge_repo(&repo_path);
 
         let mut seeded = crate::db::RepoRecord {
             id: Uuid::new_v4().to_string(),
@@ -1701,7 +1429,7 @@ exec git "$@"
             .db
             .create_pr(&PullRequest {
                 id: Uuid::new_v4().to_string(),
-                repo_id,
+                repo_id: repo_id.clone(),
                 number: 1,
                 title: "rb".to_string(),
                 body: None,
@@ -1724,17 +1452,21 @@ exec git "$@"
         );
 
         let res = merge_pr(
-            State(state),
+            State(state.clone()),
             Extension(AuthenticatedDid(owner.to_string())),
             Path((owner.to_string(), repo_name.to_string(), 1)),
         )
         .await;
-        assert!(res.is_err(), "a refused publish must surface an error");
+        assert!(matches!(res, Err(AppError::RepoWriteFenced)));
 
-        let tip_after = git(&repo_path, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(
+            !repo_path.exists(),
+            "refused publication must invalidate the local tree"
+        );
         assert_eq!(
-            tip_after, main_tip,
-            "a refused publish must rewind the local merge to the pre-merge tip"
+            state.db.get_pr(&repo_id, 1).await.unwrap().unwrap().status,
+            "open"
         );
     }
 
@@ -1919,5 +1651,626 @@ mod lock_pool_shed_tests {
             "with the lock pool free, merge_pr must not be shed as capacity; got {:?}",
             admitted.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod create_pr_concurrency_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::Router;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tower::ServiceExt;
+
+    fn seed_repo(owner_did: &str, name: &str) -> crate::db::RepoRecord {
+        let now = Utc::now();
+        crate::db::RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: format!("/tmp/gitlawb-pr-race/{name}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    #[sqlx::test]
+    async fn create_pr_concurrent_requests_allocate_distinct_numbers(pool: sqlx::PgPool) {
+        let owner = "did:key:zPRRACEOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(owner, "pr-race");
+        let repo_id = repo.id.clone();
+        state.db.create_repo(&repo).await.expect("seed repo");
+
+        let n = 16usize;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let state = state.clone();
+            let barrier = Arc::clone(&barrier);
+            let uri = format!("/api/v1/repos/{owner}/pr-race/pulls");
+            handles.push(tokio::spawn(async move {
+                let router = Router::new()
+                    .route(
+                        "/api/v1/repos/{owner}/{repo}/pulls",
+                        axum::routing::post(create_pr),
+                    )
+                    .with_state(state);
+                let payload = serde_json::json!({
+                    "title": format!("concurrent pr {i}"),
+                    "source_branch": format!("feature-{i}"),
+                })
+                .to_string();
+                let req = crate::test_support::signed_request_as(
+                    owner,
+                    axum::http::Method::POST,
+                    &uri,
+                    Body::from(payload),
+                );
+                barrier.wait().await;
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = crate::test_support::body_json(resp).await;
+                (status, body)
+            }));
+        }
+
+        let mut numbers = BTreeSet::new();
+        let mut failures = Vec::new();
+        for handle in handles {
+            let (status, body) = handle.await.unwrap();
+            if status != StatusCode::CREATED {
+                failures.push((status, body));
+            } else {
+                let num = body["number"].as_i64().expect("numeric PR number");
+                assert!(
+                    numbers.insert(num),
+                    "duplicate PR number {num} returned by concurrent creates"
+                );
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "all {n} concurrent PR creates must return 201 Created, got {} failure(s): {failures:?}",
+            failures.len()
+        );
+        let expected: BTreeSet<i64> = (1..=(n as i64)).collect();
+        assert_eq!(numbers, expected, "PR numbers must be contiguous 1..={n}");
+
+        let stored = state.db.list_prs(&repo_id).await.unwrap();
+        assert_eq!(stored.len(), n);
+    }
+
+    #[sqlx::test]
+    async fn create_pr_allocator_lock_is_per_repo(pool: sqlx::PgPool) {
+        use std::time::Duration;
+
+        let owner = "did:key:zPRLOCKOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let repo_held = seed_repo(owner, "repo-held");
+        let repo_free = seed_repo(owner, "repo-free");
+        state.db.create_repo(&repo_held).await.expect("seed held");
+        state.db.create_repo(&repo_free).await.expect("seed free");
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM repos WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&repo_held.id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let post_pr = |repo_name: &str, branch: &str| {
+            let state = state.clone();
+            let uri = format!("/api/v1/repos/{owner}/{repo_name}/pulls");
+            let payload = serde_json::json!({
+                "title": format!("pr on {repo_name}"),
+                "source_branch": branch,
+            })
+            .to_string();
+            async move {
+                let router = Router::new()
+                    .route(
+                        "/api/v1/repos/{owner}/{repo}/pulls",
+                        axum::routing::post(create_pr),
+                    )
+                    .with_state(state);
+                let req = crate::test_support::signed_request_as(
+                    owner,
+                    axum::http::Method::POST,
+                    &uri,
+                    Body::from(payload),
+                );
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = crate::test_support::body_json(resp).await;
+                (status, body)
+            }
+        };
+
+        // An unrelated repo must not wait on repo-held's allocator lock.
+        let (free_status, free_body) =
+            tokio::time::timeout(Duration::from_secs(10), post_pr("repo-free", "feat-free"))
+                .await
+                .expect("create_pr on unrelated repo must not block on repo-held's lock");
+        assert_eq!(free_status, StatusCode::CREATED);
+        assert_eq!(free_body["number"], 1);
+
+        // Same repo must wait while its repo row lock is held, then succeed once released.
+        let mut held_task = tokio::spawn(post_pr("repo-held", "feat-held"));
+        let still_blocked = tokio::time::timeout(Duration::from_millis(250), &mut held_task).await;
+        assert!(
+            still_blocked.is_err(),
+            "create_pr on repo-held must wait while its row lock is held"
+        );
+
+        holder.commit().await.unwrap();
+
+        let (held_status, held_body) = tokio::time::timeout(Duration::from_secs(10), held_task)
+            .await
+            .expect("create_pr on repo-held must finish once lock is released")
+            .unwrap();
+        assert_eq!(held_status, StatusCode::CREATED);
+        assert_eq!(held_body["number"], 1);
+    }
+
+    #[sqlx::test]
+    async fn create_pr_next_number_returns_none_when_repo_missing(pool: sqlx::PgPool) {
+        let db = crate::db::Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        let now = Utc::now().to_rfc3339();
+        let pr = PullRequest {
+            id: Uuid::new_v4().to_string(),
+            repo_id: "nonexistent-repo-id".to_string(),
+            number: 0,
+            title: "orphan".to_string(),
+            body: None,
+            author_did: "did:key:zORPHANAUTHORAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            source_branch: "feature".to_string(),
+            target_branch: "main".to_string(),
+            status: "open".to_string(),
+            merged_by_did: None,
+            merged_at: None,
+            head_commit: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let allocated = db.create_pr_next_number(&pr).await.unwrap();
+        assert_eq!(allocated, None);
+        assert!(db.list_prs("nonexistent-repo-id").await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod list_prs_pagination_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::get;
+    use axum::Router;
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
+    const OWNER_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+    fn seed_repo(owner_did: &str, name: &str) -> crate::db::RepoRecord {
+        let now = Utc::now();
+        crate::db::RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: format!("/tmp/{name}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    fn list_prs_app(state: AppState) -> Router {
+        Router::new()
+            .route("/api/v1/repos/{owner}/{repo}/pulls", get(list_prs))
+            .with_state(state)
+    }
+
+    async fn seed_n_prs(state: &AppState, repo_id: &str, owner: &str, count: i64) {
+        let now = Utc::now().to_rfc3339();
+        for number in 1..=count {
+            state
+                .db
+                .create_pr(&PullRequest {
+                    id: Uuid::new_v4().to_string(),
+                    repo_id: repo_id.to_string(),
+                    number,
+                    title: format!("PR #{number}"),
+                    body: Some(format!("body for PR #{number}")),
+                    author_did: owner.to_string(),
+                    source_branch: format!("branch-{number}"),
+                    target_branch: "main".to_string(),
+                    status: "open".to_string(),
+                    merged_by_did: None,
+                    merged_at: None,
+                    head_commit: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await
+                .expect("seed PR");
+        }
+    }
+
+    #[sqlx::test]
+    async fn list_prs_without_params_is_byte_identical_to_legacy_shape(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(OWNER_DID, "legacy-shape");
+        state.db.create_repo(&repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 5).await;
+
+        let expected_prs = state.db.list_prs(&repo.id).await.unwrap();
+        let expected_bytes = serde_json::to_vec(&serde_json::json!({
+            "pulls": expected_prs,
+            "count": expected_prs.len(),
+        }))
+        .unwrap();
+
+        let resp = list_prs_app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/v1/repos/{OWNER_DID}/legacy-shape/pulls"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            raw_bytes.as_ref(),
+            expected_bytes.as_slice(),
+            "no-parameter response must be byte-identical to legacy shape"
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_prs_paginates_across_full_set_and_exact_multiple(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(OWNER_DID, "paged-repo");
+        let other_repo = seed_repo(OWNER_DID, "other-repo");
+        state.db.create_repo(&repo).await.unwrap();
+        state.db.create_repo(&other_repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 6).await;
+        seed_n_prs(&state, &other_repo.id, OWNER_DID, 4).await;
+
+        let app = list_prs_app(state.clone());
+
+        // Exact multiple: 6 PRs, limit=2 -> 3 pages; last page has_more=false, next_before=null.
+        let mut collected_numbers = Vec::new();
+        let mut cursor: Option<i64> = None;
+        let mut pages = 0;
+        loop {
+            let uri = match cursor {
+                Some(b) => format!("/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=2&before={b}"),
+                None => format!("/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=2"),
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = crate::test_support::body_json(resp).await;
+            pages += 1;
+            assert_eq!(body["limit"], 2);
+            let pulls = body["pulls"].as_array().unwrap();
+            assert_eq!(body["count"], pulls.len());
+            for pr in pulls {
+                assert_eq!(pr["repo_id"], repo.id);
+                collected_numbers.push(pr["number"].as_i64().unwrap());
+            }
+            if body["has_more"].as_bool().unwrap() {
+                cursor = Some(body["next_before"].as_i64().unwrap());
+            } else {
+                assert!(body["next_before"].is_null());
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(collected_numbers, vec![6, 5, 4, 3, 2, 1]);
+
+        // Non-multiple: 6 PRs, limit=4 -> [6,5,4,3] then [2,1].
+        let p1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=4"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b1 = crate::test_support::body_json(p1).await;
+        assert_eq!(b1["count"], 4);
+        assert_eq!(b1["has_more"], true);
+        assert_eq!(b1["next_before"], 3);
+
+        let p2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=4&before=3"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b2 = crate::test_support::body_json(p2).await;
+        assert_eq!(b2["count"], 2);
+        assert_eq!(b2["has_more"], false);
+        assert!(b2["next_before"].is_null());
+        let p2_nums: Vec<i64> = b2["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["number"].as_i64().unwrap())
+            .collect();
+        assert_eq!(p2_nums, vec![2, 1]);
+    }
+
+    #[sqlx::test]
+    async fn list_prs_paging_edges(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let empty_repo = seed_repo(OWNER_DID, "empty-pr-repo");
+        let small_repo = seed_repo(OWNER_DID, "small-pr-repo");
+        state.db.create_repo(&empty_repo).await.unwrap();
+        state.db.create_repo(&small_repo).await.unwrap();
+        seed_n_prs(&state, &small_repo.id, OWNER_DID, 3).await;
+
+        let app = list_prs_app(state);
+
+        // Empty repo with ?limit=10.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/empty-pr-repo/pulls?limit=10"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["count"], 0);
+        assert_eq!(body["limit"], 10);
+        assert_eq!(body["has_more"], false);
+        assert!(body["next_before"].is_null());
+        assert_eq!(body["pulls"].as_array().unwrap().len(), 0);
+
+        // before=1 (past lowest PR) returns empty page.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?limit=10&before=1"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["count"], 0);
+        assert_eq!(body["has_more"], false);
+        assert!(body["next_before"].is_null());
+
+        // before without limit defaults to DEFAULT_PR_PAGE_LIMIT.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?before=3"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["limit"], DEFAULT_PR_PAGE_LIMIT);
+        assert_eq!(body["count"], 2);
+        assert_eq!(body["has_more"], false);
+        let nums: Vec<i64> = body["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["number"].as_i64().unwrap())
+            .collect();
+        assert_eq!(nums, vec![2, 1]);
+
+        // limit above MAX_PR_PAGE_LIMIT clamps and echoes the applied cap.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?limit=9999"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["limit"], MAX_PR_PAGE_LIMIT);
+        assert_eq!(body["count"], 3);
+        assert_eq!(body["has_more"], false);
+
+        // Invalid limit / before values return 400.
+        for qs in [
+            "limit=0",
+            "limit=-5",
+            "before=0",
+            "before=-1",
+            "limit=abc",
+            "before=abc",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!(
+                            "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?{qs}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for query ?{qs}"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn list_prs_keyset_handles_concurrent_insert_without_duplicates(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(OWNER_DID, "concurrent-pr-repo");
+        state.db.create_repo(&repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 4).await;
+
+        let app = list_prs_app(state.clone());
+
+        let resp1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/concurrent-pr-repo/pulls?limit=2"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b1 = crate::test_support::body_json(resp1).await;
+        assert_eq!(b1["next_before"], 3);
+
+        // Insert PR #5 while the caller is walking older pages.
+        let now = Utc::now().to_rfc3339();
+        state
+            .db
+            .create_pr(&PullRequest {
+                id: Uuid::new_v4().to_string(),
+                repo_id: repo.id.clone(),
+                number: 5,
+                title: "PR #5".to_string(),
+                body: Some("new pr".to_string()),
+                author_did: OWNER_DID.to_string(),
+                source_branch: "branch-5".to_string(),
+                target_branch: "main".to_string(),
+                status: "open".to_string(),
+                merged_by_did: None,
+                merged_at: None,
+                head_commit: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let resp2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/concurrent-pr-repo/pulls?limit=2&before=3"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b2 = crate::test_support::body_json(resp2).await;
+        let nums: Vec<i64> = b2["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["number"].as_i64().unwrap())
+            .collect();
+        assert_eq!(nums, vec![2, 1]);
+        assert_eq!(b2["has_more"], false);
+    }
+
+    #[sqlx::test]
+    async fn list_prs_paged_private_repo_denies_with_404_before_param_validation(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let mut repo = seed_repo(OWNER_DID, "private-paged");
+        repo.is_public = false;
+        state.db.create_repo(&repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 3).await;
+
+        let app = list_prs_app(state);
+
+        // Anonymous caller gets 404 even with invalid limit=0 (no existence oracle).
+        for qs in ["limit=2", "limit=0"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!(
+                            "/api/v1/repos/{OWNER_DID}/private-paged/pulls?{qs}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "anonymous caller must get 404 for private repo with ?{qs}"
+            );
+        }
+
+        // Unauthorized signed caller also gets 404.
+        let mut req = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/repos/{OWNER_DID}/private-paged/pulls?limit=2"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(AuthenticatedDid("did:key:zOTHERCALLER".to_string()));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

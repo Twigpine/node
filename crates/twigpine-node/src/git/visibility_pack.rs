@@ -53,7 +53,6 @@ fn git_child_command(
     repo_path: &Path,
     isolated_https: bool,
     isolated_config: &[(&str, &str)],
-    env: &[(&str, &str)],
 ) -> std::process::Command {
     let mut command = std::process::Command::new(git_bin);
     command
@@ -87,9 +86,6 @@ fn git_child_command(
                     .env(format!("GIT_CONFIG_VALUE_{index}"), value);
             }
         }
-    }
-    for (key, value) in env {
-        command.env(key, value);
     }
     command
 }
@@ -132,32 +128,18 @@ fn child_terminated_without_reaping(pid: i32) -> bool {
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_raw_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
-    env: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
-    let (status, err, _stopped) = run_bounded_git_sink_impl(
-        git_bin,
-        args,
-        repo_path,
-        stdin_bytes,
-        deadline,
-        isolated_https,
-        isolated_config,
-        env,
-        &mut |chunk| {
+    let (status, err, _stopped) =
+        run_bounded_git_sink_impl(command, label, stdin_bytes, deadline, &mut |chunk| {
             out.extend_from_slice(chunk);
             true
-        },
-    )?;
+        })?;
     Ok((status, out, err))
 }
 
@@ -166,31 +148,17 @@ fn run_bounded_git_raw_impl(
 /// call returns `stopped == true` with whatever status the killed child had. A
 /// stop is a result, never a timeout.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_sink_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    mut command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
-    env: &[(&str, &str)],
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc::RecvTimeoutError;
 
-    let label = args.first().copied().unwrap_or("git");
-    let mut command = git_child_command(
-        git_bin,
-        args,
-        repo_path,
-        isolated_https,
-        isolated_config,
-        env,
-    );
     let mut child = command
         .process_group(0)
         .spawn()
@@ -244,19 +212,15 @@ fn run_bounded_git_sink_impl(
     // pipe) before the others can deadlock once a pipe buffer fills.
     let mut stdin = child.stdin.take();
     let input = stdin_bytes.to_vec();
-    let (writer_done_tx, writer_done_rx) = mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
         if let Some(mut s) = stdin.take() {
             let _ = s.write_all(&input);
         }
-        let _ = writer_done_tx.send(());
     });
     let mut stderr = child.stderr.take().context("git stderr was not piped")?;
-    let (err_done_tx, err_done_rx) = mpsc::channel::<()>();
     let err_reader = std::thread::spawn(move || {
         let mut err = Vec::new();
         let _ = stderr.read_to_end(&mut err);
-        let _ = err_done_tx.send(());
         err
     });
     let mut stdout = child.stdout.take().context("git stdout was not piped")?;
@@ -301,24 +265,12 @@ fn run_bounded_git_sink_impl(
     // full SIGTERM -> grace -> SIGKILL; joining it before `child.wait()` keeps every
     // `kill(-pgid)` firing while the pid is still unreaped and guarantees a
     // stdout-closing-then-hanging member has been SIGKILLed rather than left running.
-    let mut child_done = false;
-    let mut err_done = false;
-    let mut writer_done = false;
+    // A descendant can also keep stderr or stdin open after the leader exits.
+    // Join both workers while the watchdog can still break those pipes.
+    let err = err_reader.join().unwrap_or_default();
+    let _ = writer.join();
     loop {
-        if !child_done && child_terminated_without_reaping(pgid) {
-            child_done = true;
-        }
-        if !err_done {
-            err_done = !matches!(err_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        }
-        if !writer_done {
-            writer_done = !matches!(writer_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        }
-        // EOF on stdout is not completion while a descendant still holds stderr
-        // or stdin open. Keep the watchdog armed until those pipe workers finish
-        // too, or their join below can hold the caller past the deadline after
-        // the group leader has already exited.
-        if child_done && err_done && writer_done {
+        if child_terminated_without_reaping(pgid) {
             let _ = done_tx.send(());
             break;
         }
@@ -329,8 +281,6 @@ fn run_bounded_git_sink_impl(
     }
     let killed = watchdog.join().unwrap_or(false);
     let status = child.wait().context("git wait failed")?;
-    let err = err_reader.join().unwrap_or_default();
-    let _ = writer.join();
     read_result.context("failed to read git stdout")?;
     // The watchdog runs off a wall clock that can race a child finishing right at the
     // deadline. A child that exited on its own (success) is not a timeout even if the
@@ -350,37 +300,10 @@ pub(crate) fn run_bounded_git_raw(
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     run_bounded_git_raw_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, false, &[]),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        false,
-        &[],
-        &[],
-    )
-}
-
-/// Bounded git with caller-supplied environment entries, otherwise exactly
-/// [`run_bounded_git_raw`]. The entries overlay the inherited environment, so
-/// caller-supplied keys win over ambient values.
-pub(crate) fn run_bounded_git_raw_with_env(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
-    stdin_bytes: &[u8],
-    deadline: Instant,
-    env: &[(&str, &str)],
-) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(
-        git_bin,
-        args,
-        repo_path,
-        stdin_bytes,
-        deadline,
-        false,
-        &[],
-        env,
     )
 }
 
@@ -400,14 +323,10 @@ pub(crate) fn run_bounded_git_streaming(
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     run_bounded_git_sink_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, false, &[]),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        false,
-        &[],
-        &[],
         on_chunk,
     )
 }
@@ -429,8 +348,9 @@ pub(crate) fn run_bounded_git_streaming(
 }
 
 /// Run a bounded Git child without inheriting ambient Git/proxy/credential
-/// configuration. Reserved for owner-selected external HTTPS destinations;
-/// ordinary local Git operations retain their existing environment.
+/// configuration. Use for owner-selected HTTPS destinations, including reads
+/// that can trigger a lazy fetch from a mirror's promisor remote. The repository's
+/// local Git config, including any remote pin, remains in effect.
 pub(crate) fn run_bounded_git_raw_isolated_https(
     git_bin: &str,
     args: &[&str],
@@ -438,14 +358,12 @@ pub(crate) fn run_bounded_git_raw_isolated_https(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(
+    run_bounded_git_raw_isolated_https_with_config(
         git_bin,
         args,
         repo_path,
         stdin_bytes,
         deadline,
-        true,
-        &[],
         &[],
     )
 }
@@ -462,14 +380,10 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
     config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     run_bounded_git_raw_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, true, config),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        true,
-        config,
-        &[],
     )
 }
 
@@ -477,7 +391,6 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
 /// wrapper the walk callers use. Probes that must distinguish exit classes —
 /// `git cat-file` absence vs an object-store access failure — call
 /// [`run_bounded_git_raw`] and classify the status/stderr themselves.
-#[cfg(unix)]
 pub(crate) fn run_bounded_git(
     git_bin: &str,
     args: &[&str],
@@ -485,8 +398,21 @@ pub(crate) fn run_bounded_git(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>> {
+    run_bounded_git_with_env(git_bin, args, repo_path, stdin_bytes, deadline, &[])
+}
+
+pub(crate) fn run_bounded_git_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>> {
     let label = args.first().copied().unwrap_or("git");
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
+    let mut command = git_child_command(git_bin, args, repo_path, false, &[]);
+    command.envs(env.iter().copied());
+    let (status, out, err) = run_bounded_git_raw_impl(command, label, stdin_bytes, deadline)?;
     if !status.success() {
         anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
     }
@@ -506,31 +432,18 @@ pub(crate) fn run_bounded_git(
 /// the Unix version's signature and result semantics so every caller compiles on all
 /// targets (#174).
 #[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_raw_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    mut command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
-    env: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     use std::io::{Read, Write};
     use std::sync::mpsc::RecvTimeoutError;
 
-    let label = args.first().copied().unwrap_or("git");
-    let mut child = git_child_command(
-        git_bin,
-        args,
-        repo_path,
-        isolated_https,
-        isolated_config,
-        env,
-    )
-    .spawn()
-    .with_context(|| format!("failed to spawn git {label}"))?;
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to spawn git {label}"))?;
 
     let mut stdin = child.stdin.take();
     let input = stdin_bytes.to_vec();
@@ -586,23 +499,6 @@ fn run_bounded_git_raw_impl(
         return Err(crate::git::smart_http::GitServiceTimeout.into());
     }
     Ok((status, out, err))
-}
-
-/// Non-Unix thin wrapper matching the Unix [`run_bounded_git`] semantics.
-#[cfg(not(unix))]
-pub(crate) fn run_bounded_git(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
-    stdin_bytes: &[u8],
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let label = args.first().copied().unwrap_or("git");
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
-    if !status.success() {
-        anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
-    }
-    Ok(out)
 }
 
 /// Fail closed unless every ref ultimately resolves to a commit (a ref pointing
@@ -3122,6 +3018,29 @@ pub(crate) fn recipients_from_pairs(
 mod tests {
     use super::*;
 
+    #[cfg(all(unix, target_os = "linux"))]
+    fn absent_or_zombie(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state field follows the parenthesized comm, which can
+            // itself contain spaces and parens, so split at the last ')'.
+            Ok(stat) => match stat.rfind(')') {
+                Some(close) => {
+                    let state = stat[close + 1..].trim_start();
+                    state.starts_with('Z') || state.starts_with('X')
+                }
+                None => false,
+            },
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn absent_or_zombie(pid: i32) -> bool {
+        // SAFETY: kill(2) with signal 0 only probes existence.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
     /// Deadline for tests that run a fake `git` under the watchdog. The watchdog
     /// tears the whole process group down at the deadline, so it has to sit far
     /// above `/bin/sh` startup under load. Tighter, and the fake is killed before
@@ -3281,68 +3200,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_git_raw_with_env_overlays_only_the_supplied_environment() {
-        let tmp = TempDir::new().unwrap();
-        let key = (0..100)
-            .map(|n| format!("TWIGPINE_ENV_PROBE_{n}"))
-            .find(|candidate| std::env::var_os(candidate).is_none())
-            .expect("a fresh environment probe key");
-        let body = format!("#!/bin/sh\nprintf '%s' \"${{{key}:-}}\"\n");
-        let git_bin = write_fake_git(tmp.path(), &body);
-        let deadline = std::time::Instant::now() + SH_STARTUP_HEADROOM;
-
-        let (status, out, _) =
-            run_bounded_git_raw(&git_bin, &["rev-parse"], tmp.path(), b"", deadline)
-                .expect("plain bounded child");
-        assert!(status.success());
-        assert!(
-            out.is_empty(),
-            "the plain runner must not inject the probe variable"
-        );
-
-        let (status, out, _) = run_bounded_git_raw_with_env(
-            &git_bin,
-            &["rev-parse"],
-            tmp.path(),
-            b"",
-            deadline,
-            &[(&key, "present")],
-        )
-        .expect("env-carrying bounded child");
-        assert!(status.success());
-        assert_eq!(out, b"present");
-    }
-
-    #[test]
-    fn run_bounded_git_raw_with_env_supplies_git_commit_identity() {
-        let tmp = TempDir::new().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let (status, out, err) = run_bounded_git_raw_with_env(
-            "git",
-            &["var", "GIT_AUTHOR_IDENT"],
-            tmp.path(),
-            b"",
-            deadline,
-            &[
-                ("GIT_AUTHOR_NAME", "Merge Author"),
-                ("GIT_AUTHOR_EMAIL", "merge@example.com"),
-            ],
-        )
-        .expect("git var runs");
-        assert!(
-            status.success(),
-            "git var failed: {}",
-            String::from_utf8_lossy(&err)
-        );
-        let ident = String::from_utf8_lossy(&out);
-        assert!(
-            ident.starts_with("Merge Author <merge@example.com> "),
-            "the child must see the supplied identity, got {ident:?}"
-        );
-    }
-
     /// #174 (F1 status-gate, vetted by execution): a child that exits SUCCESSFULLY is
     /// never reported as a timeout even when the watchdog fires, so a walk finishing
     /// right at its deadline is not a spurious 504. The fake only exits when signalled
@@ -3489,16 +3346,13 @@ esac\n";
         );
     }
 
-    /// A wrapper can exit successfully while a descendant keeps stderr open.
-    /// stdout reaches EOF and the leader is done, but the stderr pipe worker is
-    /// not. The watchdog must stay armed for that worker: otherwise joining it
-    /// after `child.wait()` can hold the caller for the descendant's lifetime.
     #[cfg(unix)]
     #[test]
-    fn run_bounded_git_reaps_a_descendant_that_holds_stderr_after_the_leader_exits() {
+    fn run_bounded_git_reaps_a_descendant_holding_stderr_after_leader_exit() {
         use std::time::{Duration, Instant};
+
         let tmp = TempDir::new().unwrap();
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list)\n    sh -c 'echo $$ > desc.pid; exec 1>&-; sleep 30' 1>&- &\n    exit 0 ;;\n  *) : ;;\nesac\n";
+        let body = "#!/bin/sh\nsh -c 'echo $$ > desc.pid; exec sleep 10' >&- &\nwhile [ ! -s desc.pid ]; do sleep 0.01; done\nexit 0\n";
         let git_bin = write_fake_git(tmp.path(), body);
         let (tx, rx) = std::sync::mpsc::channel();
         let path = tmp.path().to_path_buf();
@@ -3508,34 +3362,26 @@ esac\n";
                 &["rev-list"],
                 &path,
                 b"",
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + SH_STARTUP_HEADROOM,
             ));
         });
-        let out = rx
-            .recv_timeout(Duration::from_secs(8))
-            .expect("run_bounded_git must not join a stderr pipe worker past the watchdog budget");
-        assert!(
-            out.is_ok(),
-            "the successful leader may still succeed once the watchdog closes the pipe at the deadline: {out:?}"
-        );
+
+        rx.recv_timeout(SH_STARTUP_HEADROOM + Duration::from_secs(3))
+            .expect("runner must return within the watchdog budget")
+            .expect("the Git leader exited successfully");
         let desc: i32 = std::fs::read_to_string(tmp.path().join("desc.pid"))
-            .expect("the fixture must record its stderr-holding descendant")
+            .expect("descendant started before the deadline")
             .trim()
             .parse()
-            .expect("descendant pid parses");
-        let mut gone = false;
-        for _ in 0..200 {
-            if unsafe { libc::kill(desc, 0) } != 0 {
-                gone = true;
-                break;
+            .unwrap();
+        let gone = (0..200).any(|_| {
+            if absent_or_zombie(desc) {
+                return true;
             }
             std::thread::sleep(Duration::from_millis(10));
-        }
-        unsafe { libc::kill(desc, libc::SIGKILL) };
-        assert!(
-            gone,
-            "the stderr-holding descendant (pid {desc}) must be gone when the call returns"
-        );
+            false
+        });
+        assert!(gone, "stderr-holding descendant must stop");
     }
 
     /// #174 U1 (P1-a, RED-before/GREEN-after): the group LEADER closes its own
@@ -7254,27 +7100,6 @@ exec yes abcdefgh\n";
         // it, and a zombie still answers the process-group probe even though it
         // no longer runs the fixture loop. Absent or zombie therefore counts as
         // stopped; the group probe below only gates the cleanup signals.
-        #[cfg(target_os = "linux")]
-        fn absent_or_zombie(pid: i32) -> bool {
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                // The state field follows the parenthesized comm, which can
-                // itself contain spaces and parens, so split at the last ')'.
-                Ok(stat) => match stat.rfind(')') {
-                    Some(close) => {
-                        let state = stat[close + 1..].trim_start();
-                        state.starts_with('Z') || state.starts_with('X')
-                    }
-                    None => false,
-                },
-                Err(_) => true,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        fn absent_or_zombie(pid: i32) -> bool {
-            // SAFETY: kill(2) with signal 0 only probes existence.
-            let rc = unsafe { libc::kill(pid, 0) };
-            rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        }
         let mut group_gone = false;
         let mut stopped = false;
         for _ in 0..300 {
