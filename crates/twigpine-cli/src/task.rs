@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
-use crate::ucan_cmd::{token_from_envelope, MAX_TOKEN_FILE_BYTES};
+use crate::ucan_cmd::{decode_saved_ucan, MAX_TOKEN_FILE_BYTES};
 
 #[derive(Args)]
 pub struct TaskArgs {
@@ -183,10 +183,12 @@ pub async fn run(args: TaskArgs) -> Result<()> {
 fn read_task_token(path: &std::path::Path) -> Result<String> {
     let contents = crate::secret_file::read(path, MAX_TOKEN_FILE_BYTES)
         .context("cannot read --ucan-token-file")?;
-    let token = token_from_envelope(&contents).unwrap_or(contents);
-    let token = token.trim();
-    anyhow::ensure!(!token.is_empty(), "--ucan-token-file contains no token");
-    Ok(token.to_owned())
+    // Same rules as every other reader of a saved `ucan.json`: an envelope with a
+    // string `ucan`, else a bare token. Anything else is refused here rather than
+    // posted to the node as an opaque `ucan_token` the task can never use.
+    let ucan = decode_saved_ucan(&contents)
+        .context("--ucan-token-file does not contain a UCAN token or a saved ucan.json envelope")?;
+    Ok(ucan.encode()?)
 }
 
 #[allow(clippy::too_many_arguments)]

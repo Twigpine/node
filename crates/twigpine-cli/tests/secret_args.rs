@@ -3,6 +3,7 @@ use std::process::{Command, Output};
 use serde_json::json;
 use tempfile::TempDir;
 use twigpine_core::identity::Keypair;
+use twigpine_core::ucan::{caps, Capability, Ucan};
 
 const BIN: &str = env!("CARGO_BIN_EXE_twigpine");
 
@@ -111,19 +112,38 @@ fn name_registration_reads_keys_from_file_or_environment() {
     }
 }
 
+fn a_token() -> String {
+    let issuer = Keypair::generate();
+    let audience = Keypair::generate();
+    Ucan::issue(
+        &issuer,
+        audience.did(),
+        vec![Capability::new("*", caps::GIT_PUSH)],
+        None,
+    )
+    .unwrap()
+    .encode()
+    .unwrap()
+}
+
 #[tokio::test]
 async fn task_create_only_attaches_an_explicit_token_file() {
     let dir = identity();
     let saved = dir.path().join("ucan.json");
     let raw = dir.path().join("task.ucan");
-    std::fs::write(&saved, json!({"ucan": "saved-token"}).to_string()).unwrap();
-    std::fs::write(&raw, "raw-token\n").unwrap();
+    let (saved_token, raw_token) = (a_token(), a_token());
+    std::fs::write(
+        &saved,
+        json!({"ucan": saved_token, "node": "https://node.example"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(&raw, format!("{raw_token}\n")).unwrap();
 
     let mut server = mockito::Server::new_async().await;
     for (path, token) in [
         (None, None),
-        (Some(raw.as_path()), Some("raw-token")),
-        (Some(saved.as_path()), Some("saved-token")),
+        (Some(raw.as_path()), Some(raw_token.as_str())),
+        (Some(saved.as_path()), Some(saved_token.as_str())),
     ] {
         let request = server
             .mock("POST", "/api/v1/tasks")
@@ -154,4 +174,44 @@ async fn task_create_only_attaches_an_explicit_token_file() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+// A token file is read with the same rules as a saved ucan.json: an envelope
+// whose `ucan` is a string, or a bare token. Anything else fails before a task
+// is posted, instead of reaching the node as an unusable `ucan_token`.
+#[tokio::test]
+async fn task_create_refuses_a_token_file_with_no_token() {
+    let dir = identity();
+    let mut server = mockito::Server::new_async().await;
+    let request = server
+        .mock("POST", "/api/v1/tasks")
+        .expect(0)
+        .create_async()
+        .await;
+    for (name, contents) in [
+        (
+            "missing.json",
+            json!({"node": "https://node.example", "did": "did:key:z6Mk"}).to_string(),
+        ),
+        ("null.json", json!({"ucan": null}).to_string()),
+        ("garbage.ucan", "not-a-token\n".to_owned()),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        let output = tokio::process::Command::new(BIN)
+            .args(["task", "create", "review", "--capability", "repo:review"])
+            .arg("--node")
+            .arg(server.url())
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("--ucan-token-file")
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name} was accepted");
+        assert!(stderr.contains("--ucan-token-file"), "{name}: {stderr}");
+    }
+    request.assert_async().await;
 }

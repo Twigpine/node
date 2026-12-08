@@ -1726,15 +1726,12 @@ mod delegation_store_tests {
 /// The bare-token form is still accepted: a file written by an older `twigpine`, or by
 /// hand, should not stop being readable just because the envelope is now canonical.
 pub(crate) fn decode_saved_ucan(content: &str) -> Result<Ucan> {
-    if let Some(token) = token_from_envelope(content) {
-        return Ucan::decode(&token).map_err(Into::into);
+    if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(content) {
+        if let Some(token) = envelope.get("ucan").and_then(|v| v.as_str()) {
+            return Ucan::decode(token).map_err(Into::into);
+        }
     }
     Ucan::decode(content.trim()).map_err(Into::into)
-}
-
-pub(crate) fn token_from_envelope(content: &str) -> Option<String> {
-    let envelope = serde_json::from_str::<serde_json::Value>(content).ok()?;
-    envelope.get("ucan")?.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]
