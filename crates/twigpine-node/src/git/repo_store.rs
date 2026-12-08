@@ -1020,11 +1020,17 @@ impl RepoStore {
                     // do not know whether the local tree matches it. Proceeding on a
                     // cached copy and publishing fenced on the observed ETag can
                     // overwrite a newer archive with stale-local + this write.
+                    let context = format!(
+                        "tigris download failed during acquire_write for {owner_slug}/{repo_name}"
+                    );
+                    if err.is::<ArchiveTooLarge>() {
+                        return Err(err.context(context));
+                    }
                     warn!(repo = %repo_name, err = %err,
                         "write acquire: tigris download failed under the lock — refusing rather than writing against an unverified local tree");
-                    return Err(anyhow::Error::new(RepoUnavailable).context(format!(
-                        "tigris download failed during acquire_write for {owner_slug}/{repo_name}: {err:#}"
-                    )));
+                    return Err(
+                        anyhow::Error::new(RepoUnavailable).context(format!("{context}: {err:#}"))
+                    );
                 }
                 Some(Err(RefreshFailure::Unknown(e))) => {
                     // The HEAD itself failed, so we do not know whether a newer
@@ -5817,6 +5823,68 @@ pub(crate) mod tests {
             chain.contains("read_snapshot") && chain.contains("did_key_z6MkOverCap/overcaprepo"),
             "the operator-facing chain must still identify the failed snapshot read, got {chain}"
         );
+
+        server.abort();
+    }
+
+    #[sqlx::test]
+    async fn write_and_cold_acquire_preserve_archive_too_large_as_non_retryable(pool: PgPool) {
+        use axum::http::{Method, StatusCode};
+        use axum::response::IntoResponse;
+
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(|method: Method| async move {
+                match method {
+                    Method::HEAD => ([("etag", "\"gen-1\"")], "").into_response(),
+                    Method::GET => "oversized".into_response(),
+                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = tempfile::TempDir::new().unwrap();
+        let cap = 4;
+        let store = RepoStore::for_testing_with_tigris(
+            base.path().to_path_buf(),
+            no_reap_pool(pool.connect_options(), 2).await,
+            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+                .with_max_archive_bytes(cap),
+        );
+        let owner = "did:key:z6MkOverCap";
+        let repo = "overcaprepo";
+
+        let cold_err = store.acquire(owner, repo).await.unwrap_err();
+        let write_err = match store.acquire_write(owner, repo).await {
+            Err(err) => err,
+            Ok(guard) => {
+                let _ = guard.release(false).await;
+                panic!("a write refresh over the archive ceiling must refuse the write");
+            }
+        };
+        for (err, operation) in [(&cold_err, "acquire"), (&write_err, "acquire_write")] {
+            assert_eq!(err.downcast_ref::<ArchiveTooLarge>().unwrap().limit, cap);
+            assert!(!err.is::<RepoUnavailable>(), "{err:#}");
+            assert!(
+                err.to_string().contains(&format!(
+                    "during {operation} for did_key_z6MkOverCap/{repo}"
+                )),
+                "{err:#}"
+            );
+        }
+        assert!(matches!(
+            crate::api::repos::acquire_write_app_error(&write_err, repo),
+            crate::error::AppError::Git(_)
+        ));
+        assert!(matches!(
+            crate::api::repos::acquire_app_error(cold_err),
+            crate::error::AppError::Git(_)
+        ));
 
         server.abort();
     }
