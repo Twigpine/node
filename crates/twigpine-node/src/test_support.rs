@@ -6281,6 +6281,54 @@ mod tests {
         }
     }
 
+    #[sqlx::test]
+    async fn receive_pack_advertisement_returns_retryable_503_on_storage_head_failure(
+        pool: PgPool,
+    ) {
+        use crate::git::repo_store::{tests as rs_tests, RepoStore};
+
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = test_state(pool.clone()).await;
+        state.repo_store = RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool,
+            rs_tests::mock_tigris(&mock),
+        );
+        let owner = Keypair::generate().did().to_string();
+        let repo = "advert-head-fault";
+        let live = crate::git::repo_store::validated_repo_disk_path(repos_dir.path(), &owner, repo)
+            .unwrap();
+        crate::git::store::init_bare(&live).unwrap();
+        let mut record = seed_repo(&owner, repo);
+        record.disk_path = live.to_string_lossy().into_owned();
+        state.db.create_repo(&record).await.unwrap();
+
+        let router = Router::new()
+            .route(
+                "/{owner}/{repo}/info/refs",
+                axum::routing::get(crate::api::repos::git_info_refs),
+            )
+            .with_state(state);
+        let short = crate::db::normalize_owner_key(&owner);
+        let uri = format!("/{short}/{repo}.git/info/refs?service=git-receive-pack");
+
+        mock.fail_next_head_for(&rs_tests::owner_slug_of(&owner), repo);
+        let response = router.clone().oneshot(anon_get(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({
+                "error": "repo_unavailable",
+                "message": "repository is temporarily unavailable, retry",
+            })
+        );
+
+        let retry = router.oneshot(anon_get(&uri)).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+    }
+
     /// Push is signature-gated, not merely owner-gated: an UNSIGNED
     /// git-receive-pack POST is rejected by `require_signature` (401) before
     /// reaching `git_receive_pack`. 401 (not the handler's 404/500) is the
@@ -21306,6 +21354,149 @@ mod tests {
 
     // ── #477: bounty stats aggregates ignore repo visibility ──────────────────
 
+    #[test]
+    fn bounty_stats_handlers_do_not_load_the_repo_inventory() {
+        let src = include_str!("api/bounties.rs");
+        for forbidden in ["list_all_repos_deduped", "list_visibility_rules_for_repos"] {
+            assert!(
+                !src.contains(forbidden),
+                "bounty stats must not call {forbidden}: it loads the whole inventory per request"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn bounty_stats_visibility_matches_inventory_gate(pool: PgPool) {
+        use crate::db::{normalize_owner_key, VisibilityMode};
+        use std::collections::HashSet;
+
+        let state = test_state(pool).await;
+        let db = &state.db;
+        let owner = "did:key:zParityOwner";
+        let bare = "zParityOwner";
+        let other_method = "did:gitlawb:zParityOwner";
+
+        let origin = seed_private_repo(owner, "shared");
+        let mut fork = seed_repo(other_method, "shared");
+        fork.disk_path = "/tmp/parity-fork".into();
+        fork.forked_from = Some(origin.id.clone());
+        let restricted = seed_repo(owner, "restricted");
+        let subtree = seed_repo(owner, "subtree");
+        let unrelated = seed_repo(owner, "no-bounties");
+        for repo in [&origin, &fork, &restricted, &subtree, &unrelated] {
+            db.create_repo(repo).await.unwrap();
+        }
+        for (repo, glob) in [
+            (&restricted, "///****"),
+            (&subtree, "/private/**"),
+            (&unrelated, "/"),
+        ] {
+            db.set_visibility_rule(&repo.id, glob, VisibilityMode::A, &[owner.into()], owner)
+                .await
+                .unwrap();
+        }
+        for (name, quarantined) in [
+            ("shared", false),
+            ("restricted", false),
+            ("mirror-only", false),
+            ("quarantined", true),
+        ] {
+            db.upsert_mirror_repo(
+                bare,
+                name,
+                &format!("/tmp/parity-mirror-{name}"),
+                None,
+                quarantined,
+            )
+            .await
+            .unwrap();
+        }
+
+        let repos = db.list_all_repos_deduped().await.unwrap();
+        let ids: Vec<_> = repos.iter().map(|r| r.id.clone()).collect();
+        let rules = db.list_visibility_rules_for_repos(&ids).await.unwrap();
+        let visible: HashSet<_> = repos
+            .iter()
+            .filter(|r| {
+                crate::visibility::listable_at_root(
+                    rules.get(&r.id).map(Vec::as_slice).unwrap_or_default(),
+                    r.is_public,
+                    &r.owner_did,
+                    None,
+                )
+            })
+            .map(|r| (normalize_owner_key(&r.owner_did), r.name.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            HashSet::from([
+                (other_method, "shared"),
+                (bare, "subtree"),
+                (bare, "mirror-only"),
+            ])
+        );
+
+        let mut expected_leaders = Vec::new();
+        let mut agent_cases = Vec::new();
+        for (i, (bounty_owner, name)) in [
+            (bare, "shared"),
+            (other_method, "shared"),
+            (bare, "restricted"),
+            (owner, "subtree"),
+            (owner, "mirror-only"),
+            (bare, "quarantined"),
+            (owner, "missing"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let agent = format!("zParityAgent{i}");
+            let amount = (i as i64 + 1) * 10;
+            let allowed = visible.contains(&(normalize_owner_key(bounty_owner), name));
+            for status in ["open", "claimed", "completed", "submitted"] {
+                let id = format!("{i}-{status}");
+                let mut bounty = open_bounty_on(&id, bounty_owner, name, amount);
+                bounty.status = status.into();
+                db.create_bounty(&bounty).await.unwrap();
+                if status == "completed" {
+                    sqlx::query("UPDATE bounties SET claimant_did = $1 WHERE id = $2")
+                        .bind(&agent)
+                        .bind(&id)
+                        .execute(db.pool())
+                        .await
+                        .unwrap();
+                }
+            }
+            if allowed {
+                expected_leaders.push(serde_json::json!({
+                    "did": agent, "completed": 1, "total_earned": amount,
+                }));
+            }
+            agent_cases.push((agent, i64::from(allowed), if allowed { amount } else { 0 }));
+        }
+
+        let router = crate::server::build_router(state);
+        for (agent, count, total) in agent_cases {
+            let uri = format!("/api/v1/agents/did:key:{agent}/bounties");
+            let resp = router.clone().oneshot(anon_get(&uri)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let body = json_body(resp).await;
+            assert_eq!(body["completed_bounties"], count, "{uri}");
+            assert_eq!(body["total_earned"], total, "{uri}");
+        }
+        let resp = router
+            .oneshot(anon_get("/api/v1/bounties/stats"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        for status in ["open", "claimed", "completed"] {
+            assert_eq!(body[status], expected_leaders.len() as i64, "{status}");
+        }
+        expected_leaders.reverse();
+        assert_eq!(body["leaderboard"], serde_json::json!(expected_leaders));
+    }
+
     #[sqlx::test]
     async fn bounty_stats_filters_private_repos_for_anon(pool: PgPool) {
         let state = test_state(pool).await;
@@ -23936,7 +24127,9 @@ mod tests {
                 .expect("consume");
             assert_eq!(
                 outcome,
-                crate::db::ConsumeSignature::IdentityLedgerFull,
+                crate::db::ConsumeSignature::IdentityLedgerFull {
+                    oldest_expires_at: 9_000_000_000,
+                },
                 "a full fingerprint must refuse a fresh signature, whichever spelling carried it"
             );
             // A genuinely different key's fingerprint is unaffected.
