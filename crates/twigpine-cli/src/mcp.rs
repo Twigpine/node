@@ -1467,9 +1467,7 @@ async fn json_ok(what: &str, resp: reqwest::Response) -> Result<Value> {
             crate::http::sanitize_node_msg(&msg)
         );
     }
-    resp.json::<Value>()
-        .await
-        .with_context(|| format!("{what} failed ({status}): response was not JSON"))
+    crate::http::decode_success_json(resp, what, crate::http::API_JSON_BODY_CAP).await
 }
 
 /// Get the owner short-DID from args or default to the node's own DID.
@@ -3559,6 +3557,28 @@ mod tests {
         .await
         .expect_err("oversized denial must fail the tool call");
         assert!(err.to_string().contains("429"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn success_json_rejects_oversized_chunked_mcp_response() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("GET", "/api/v1/repos")
+            .with_status(200)
+            .with_chunked_body(|writer| {
+                writer.write_all(b"[]")?;
+                for _ in 0..1024 {
+                    writer.write_all(&[b' '; 8192])?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+
+        let err = call_tool("repo_list", json!({}), &server.url(), None)
+            .await
+            .expect_err("oversized JSON must not be accepted");
+        assert_eq!(err.to_string(), "repo_list response exceeds 8388608 bytes");
     }
 
     #[tokio::test]

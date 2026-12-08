@@ -25,6 +25,11 @@ use twigpine_core::identity::Keypair;
 use crate::config::Config;
 use crate::db::Db;
 use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
+use crate::resolver_policy::Denial;
+
+const MAX_WITHHELD_PATHS_JSON_BYTES: usize = 1024 * 1024;
+const MAX_ICAPTCHA_PROOF_JSON_BYTES: usize = 16 * 1024;
+const MAX_REPLICATION_LIST_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,10 +527,15 @@ impl NetworkGit {
             }
             None
         } else {
-            let addrs = resolver
-                .resolve_host(&host)
-                .await
-                .map_err(|d| anyhow::anyhow!("peer host {host} refused: {d}"))?;
+            let addrs = resolver.resolve_host(&host).await.map_err(|denial| {
+                let message = format!("peer host {host} refused: {denial}");
+                match denial {
+                    Denial::Deadline | Denial::LookupError => SyncDeferred(message).into(),
+                    Denial::NonPublic | Denial::Empty | Denial::TooMany => {
+                        anyhow::Error::msg(message)
+                    }
+                }
+            })?;
             Some(resolve_pin(&host, port, addrs))
         };
 
@@ -1249,9 +1259,35 @@ async fn process_batch(
     }
 }
 
+async fn read_peer_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= max_bytes as u64),
+        "peer JSON exceeds the {max_bytes} byte ceiling"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= max_bytes - body.len(),
+            "peer JSON exceeds the {max_bytes} byte ceiling"
+        );
+        let needed = body.len() + chunk.len();
+        if needed > body.capacity() {
+            let capacity = body.capacity().saturating_mul(2).max(needed).min(max_bytes);
+            body.reserve_exact(capacity - body.len());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
 /// Query the origin's anonymous `withheld-paths` endpoint. Returns the withheld
-/// glob list on a 2xx, or `None` on any non-success / network / parse error
-/// (treated as "unknown" by `resolve_mirror_mode`).
+/// glob list on a valid, in-budget 2xx response, or `None` (treated as "unknown"
+/// by `resolve_mirror_mode`).
 async fn fetch_withheld(
     client: &reqwest::Client,
     origin_url: &str,
@@ -1263,7 +1299,9 @@ async fn fetch_withheld(
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = read_peer_json(resp, MAX_WITHHELD_PATHS_JSON_BYTES)
+        .await
+        .ok()?;
     let globs = body
         .get("withheld")?
         .as_array()?
@@ -1274,8 +1312,8 @@ async fn fetch_withheld(
 }
 
 /// Fetch the iCaptcha proof token the origin recorded for this repo, used by the
-/// mirror-admission gate. Returns `None` on any non-success / network / parse
-/// error, or when the origin has no proof for the repo (treated as "no proof" by
+/// mirror-admission gate. Returns `None` on any failed or oversized response,
+/// or when the origin has no proof for the repo (treated as "no proof" by
 /// `icaptcha::admit_mirror`, which quarantines in enforce mode).
 async fn fetch_icaptcha_proof(
     client: &reqwest::Client,
@@ -1288,7 +1326,9 @@ async fn fetch_icaptcha_proof(
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = read_peer_json(resp, MAX_ICAPTCHA_PROOF_JSON_BYTES)
+        .await
+        .ok()?;
     body.get("proof")?.as_str().map(str::to_string)
 }
 
@@ -1395,10 +1435,12 @@ async fn replicate_encrypted_blobs(
             return;
         }
     };
-    let parsed: ReplicateResponse = match resp.json().await {
+    let parsed: ReplicateResponse = match read_peer_json(resp, MAX_REPLICATION_LIST_JSON_BYTES)
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
-            warn!(repo = %repo, err = %e, "failed to parse encrypted-blobs/replicate response");
+            warn!(repo = %repo, err = %e, "failed to decode encrypted-blobs/replicate response");
             return;
         }
     };
@@ -1921,7 +1963,7 @@ impl std::fmt::Display for PruneFailed {
 impl std::error::Error for PruneFailed {}
 
 /// Marker for a failure a retry can clear that is not a prune: a transient
-/// `git --version` read, or a local config write around a peer transfer.
+/// DNS lookup, `git --version` read, or local config write around a peer transfer.
 /// Handled like [`PruneFailed`]: the row stays `pending`.
 #[derive(Debug)]
 struct SyncDeferred(String);
@@ -1988,8 +2030,8 @@ fn classify_sync_error(err: &anyhow::Error) -> SyncErrorDisposition {
 /// Classify a mirror sync failure for a coalesced target. Transient prune
 /// failures ([`PruneFailed`]) and [`SyncDeferred`] defer every row in the
 /// target (`pending` for retry on the next tick). Deterministic refusals
-/// ([`PruneInvalid`]) and everything else fail every stamped row in the target
-/// terminally in bounded chunks.
+/// ([`PruneInvalid`]) and errors not marked [`SyncDeferred`] fail every stamped
+/// row in the target terminally in bounded chunks.
 async fn handle_sync_target_error(
     db: &Db,
     group: &CoalescedSyncGroup,
@@ -2240,6 +2282,90 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn peer_metadata_withheld_rejects_oversize_but_accepts_at_limit() {
+        let client = reqwest::Client::new();
+        let mut peer = mockito::Server::new_async().await;
+        for (len, expected) in [
+            (1024 * 1024, Some(vec!["/secret/**".to_string()])),
+            (1024 * 1024 + 1, None),
+        ] {
+            let mut body = br#"{"withheld":["/secret/**"]}"#.to_vec();
+            body.resize(len, b' ');
+            let mock = peer
+                .mock("GET", "/api/v1/repos/o/r/withheld-paths")
+                .with_status(200)
+                .with_body(body)
+                .create_async()
+                .await;
+            assert_eq!(
+                fetch_withheld(&client, &peer.url(), "o", "r").await,
+                expected,
+                "withheld-paths response of {len} bytes"
+            );
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_metadata_proof_rejects_oversize_chunked_body() {
+        let mut peer = mockito::Server::new_async().await;
+        let mock = peer
+            .mock("GET", "/api/v1/repos/o/r/icaptcha-proof")
+            .with_status(200)
+            .with_chunked_body(|w| {
+                w.write_all(br#"{"proof":"token"}"#)?;
+                for _ in 0..4 {
+                    w.write_all(&[b' '; 4096])?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let result = fetch_icaptcha_proof(&reqwest::Client::new(), &peer.url(), "o", "r").await;
+        mock.assert_async().await;
+        assert!(result.is_none(), "oversized proof response was accepted");
+    }
+
+    #[sqlx::test]
+    async fn peer_metadata_replication_rejects_oversize_listing(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let mut peer = mockito::Server::new_async().await;
+        let mut body = serde_json::json!({
+            "blobs": [{
+                "oid": "blob",
+                "cid": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        body.resize(16 * 1024 * 1024 + 1, b' ');
+        let advert = peer
+            .mock("GET", "/api/v1/repos/o/r/encrypted-blobs/replicate")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let cat = peer
+            .mock("POST", mockito::Matcher::Regex("^/api/v0/cat".to_string()))
+            .with_status(500)
+            .expect(0)
+            .create_async()
+            .await;
+        replicate_encrypted_blobs(
+            &reqwest::Client::new(),
+            &peer.url(),
+            "o",
+            "r",
+            &state.db,
+            "unused-repo-id",
+            &peer.url(),
+        )
+        .await;
+        advert.assert_async().await;
+        cat.assert_async().await;
+    }
 
     #[test]
     fn resolve_promisor_when_withheld_nonempty() {
@@ -6117,6 +6243,102 @@ git "$@"
 
         assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "pending");
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    }
+
+    async fn process_resolver_failure(
+        pool: PgPool,
+        resolver: crate::resolver_policy::ResolverPolicy,
+        expected_status: &str,
+    ) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, "http://origin.example").await;
+        enqueue(&state.db, repo, did).await;
+
+        let (fixture, _) = bare_remote(&[("hello.txt", b"hello\n")]);
+        let bin = home.path().join("git-under-test");
+        let clone_attempted = home.path().join("clone-attempted");
+        write_fake_git(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "git version 2.40.0"; exit 0; fi
+if [ "$1" = "clone" ]; then
+    touch '{}'
+    for last; do :; done
+    exec git -c protocol.file.allow=always clone --mirror -- '{}' "$last"
+fi
+exec git "$@"
+"#,
+                clone_attempted.display(),
+                fixture.path().join("bare.git").display(),
+            ),
+        );
+        let git_bin = bin.to_str().unwrap().to_string();
+        let (http_resolver, http_lookups) = loopback_resolver();
+        let client = build_sync_http_client_with(http_resolver);
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &client,
+            &GitSource::Hardened {
+                resolver,
+                git_bin: git_bin.clone(),
+            },
+        )
+        .await;
+        assert_eq!(http_lookups.load(Ordering::SeqCst), 0);
+        assert!(!clone_attempted.exists());
+        assert_eq!(sync_status(&pool, repo).await, expected_status);
+
+        let (resolver, recovery_lookups) = answering(&["93.184.216.34"]);
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &client,
+            &GitSource::Hardened { resolver, git_bin },
+        )
+        .await;
+        if expected_status == "pending" {
+            assert_eq!(recovery_lookups.load(Ordering::SeqCst), 1);
+            assert!(clone_attempted.exists());
+            assert_eq!(sync_status(&pool, repo).await, "done");
+        } else {
+            assert_eq!(recovery_lookups.load(Ordering::SeqCst), 0);
+            assert!(!clone_attempted.exists());
+            assert_eq!(sync_status(&pool, repo).await, "failed");
+        }
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_deadline_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(std::future::pending()),
+            Duration::from_millis(1),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_lookup_error_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(async { Err(std::io::Error::other("lookup unavailable")) }),
+            Duration::from_secs(5),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_non_public_is_terminal(pool: PgPool) {
+        let (resolver, lookups) = loopback_resolver();
+        process_resolver_failure(pool, resolver, "failed").await;
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
     }
 
     /// The HTTP client dials an IP literal without the resolver policy, so a

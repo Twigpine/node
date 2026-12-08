@@ -13,6 +13,7 @@ use twigpine_core::did::Did;
 use twigpine_core::node_denial::NodeDenial;
 use twigpine_core::ucan::Ucan;
 
+use crate::error::{AppError, LedgerRejection};
 use crate::state::AppState;
 
 /// The authenticated agent's DID, injected into request extensions by `require_signature`.
@@ -729,16 +730,7 @@ fn ledger_key(identity: &SignatureIdentity) -> String {
 /// exhaustively, so the two halves cannot drift: adding a variant there is a
 /// compile error in the client until it handles it.
 fn ledger_rejection(denial: NodeDenial, message: &str) -> Response {
-    let code = denial.as_str();
-    (
-        // Infallible: every `NodeDenial::status` is a real HTTP status,
-        // which `denial_statuses_are_valid_http_codes` proves over every
-        // variant.
-        StatusCode::from_u16(denial.status()).expect("NodeDenial status is a valid HTTP code"),
-        [("X-Twigpine-Error", code)],
-        Json(json!({ "error": code, "message": message })),
-    )
-        .into_response()
+    AppError::from(LedgerRejection::new(denial, message)).into_response()
 }
 
 /// Marks a route group whose handler owns a replay defense at least as strong as
@@ -792,13 +784,13 @@ impl LedgerTicket {
 
     /// Spend the signature. A replay, a full identity ledger and a ledger fault
     /// each refuse with the same wire code the layer would have used.
-    pub async fn spend(self, state: &AppState) -> std::result::Result<(), crate::error::AppError> {
+    pub async fn spend(self, state: &AppState) -> std::result::Result<(), AppError> {
         let Some(identity) = self.0 else {
             return Ok(());
         };
         spend_signature(state, &identity)
             .await
-            .map_err(|(denial, message)| crate::error::AppError::LedgerDenial { denial, message })
+            .map_err(AppError::from)
     }
 }
 
@@ -889,7 +881,7 @@ pub async fn consume_signature(
 
     match spend_signature(&state, &identity).await {
         Ok(()) => next.run(request).await,
-        Err((denial, message)) => ledger_rejection(denial, &message),
+        Err(rejection) => AppError::from(rejection).into_response(),
     }
 }
 
@@ -899,7 +891,7 @@ pub async fn consume_signature(
 pub(crate) async fn spend_signature(
     state: &AppState,
     identity: &SignatureIdentity,
-) -> std::result::Result<(), (NodeDenial, String)> {
+) -> std::result::Result<(), LedgerRejection> {
     // Staged rollout of R6: once every client signs a nonce, an operator closes
     // the signing-string fallback here. This runs before the ledger is charged,
     // so a refused request spends nothing.
@@ -912,10 +904,9 @@ pub(crate) async fn spend_signature(
             None => {
                 crate::metrics::record_signature_ledger("nonce_required");
                 tracing::warn!(did = %identity.keyid, "rejected a nonce-less signature: a nonce is required");
-                (
+                LedgerRejection::new(
                     NodeDenial::NonceRequired,
-                    "this node requires a `nonce` parameter in Signature-Input — upgrade your client"
-                        .to_string(),
+                    "this node requires a `nonce` parameter in Signature-Input — upgrade your client",
                 )
             }
             Some(nonce) => {
@@ -925,7 +916,7 @@ pub(crate) async fn spend_signature(
                     len = nonce.chars().count(),
                     "rejected a signature whose nonce is too short to be unique",
                 );
-                (
+                LedgerRejection::new(
                     NodeDenial::NonceTooShort,
                     format!(
                         "the `nonce` parameter in Signature-Input must be at least \
@@ -962,20 +953,24 @@ pub(crate) async fn spend_signature(
         Ok(crate::db::ConsumeSignature::Replayed) => {
             crate::metrics::record_signature_ledger("replayed");
             tracing::warn!(did = %identity.keyid, "rejected a replayed HTTP signature");
-            Err((
+            Err(LedgerRejection::new(
                 NodeDenial::Replayed,
-                "this signature has already been used — sign a fresh request".to_string(),
+                "this signature has already been used — sign a fresh request",
             ))
         }
-        Ok(crate::db::ConsumeSignature::IdentityLedgerFull) => {
+        Ok(crate::db::ConsumeSignature::IdentityLedgerFull { oldest_expires_at }) => {
             // A rate condition, not a permanent rejection: the caller's live
             // rows drain as they expire, so this is retryable.
             crate::metrics::record_signature_ledger("identity_ledger_full");
             tracing::warn!(did = %identity.keyid, "signature ledger full for this identity");
-            Err((
+            // Rows count through their expiry second, inclusive.
+            let retry_after_secs = (oldest_expires_at - chrono::Utc::now().timestamp() + 1).max(1);
+            let mut rejection = LedgerRejection::new(
                 NodeDenial::LedgerFull,
-                "too many unexpired signatures for this identity — retry shortly".to_string(),
-            ))
+                "too many unexpired signatures for this identity — retry shortly",
+            );
+            rejection.retry_after_secs = Some(retry_after_secs);
+            Err(rejection)
         }
         Err(e) => {
             // Fail closed (KTD5). An outage is exactly when a holder of a
@@ -983,9 +978,9 @@ pub(crate) async fn spend_signature(
             // the same database anyway.
             crate::metrics::record_signature_ledger("unavailable");
             tracing::error!(did = %identity.keyid, err = %e, "signature ledger unavailable");
-            Err((
+            Err(LedgerRejection::new(
                 NodeDenial::LedgerUnavailable,
-                "the signature ledger is unavailable — retry shortly".to_string(),
+                "the signature ledger is unavailable — retry shortly",
             ))
         }
     }
@@ -1541,6 +1536,98 @@ mod tests {
         let status = ledger_status(state, ledger_request(Some(identity))).await;
         assert_eq!(status, StatusCode::CONFLICT, "the same signature replays");
         assert!(ledger_metric("replayed") > before_replayed);
+    }
+
+    #[sqlx::test]
+    async fn nonce_ledger_rejects_reuse_under_another_keyid_for_the_same_resolved_key(
+        pool: sqlx::PgPool,
+    ) {
+        let state = crate::test_support::test_state(pool).await;
+        let nonce = Some("0123456789abcdef");
+        let first = ledger_identity("first", nonce);
+        let mut alias = ledger_identity("alias", nonce);
+        let other = alias.clone();
+        // Only canonical did:key spellings verify on the wire, so exercise
+        // aliases at the boundary where the verified identity enters the ledger.
+        alias.key_fingerprint.clone_from(&first.key_fingerprint);
+        let app = ledger_app(state);
+
+        for (identity, expected) in [
+            (first, StatusCode::OK),
+            (alias, StatusCode::CONFLICT),
+            (other, StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(ledger_request(Some(identity)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(!response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER));
+        }
+    }
+
+    #[sqlx::test]
+    async fn nonce_ledger_full_retries_after_the_oldest_live_row(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let identity = ledger_identity("retry-after", Some("0123456789abcdef"));
+        let oldest = chrono::Utc::now().timestamp() + 90;
+        sqlx::query(
+            "INSERT INTO consumed_signatures (sig_hash, keyid, expires_at)
+             SELECT md5(i::text) || md5((i + 1)::text), $1,
+                    CASE i WHEN 0 THEN $2::bigint - 120 WHEN 1 THEN $2 ELSE $2 + 200 END
+             FROM generate_series(0::bigint, $3) AS i",
+        )
+        .bind(&identity.key_fingerprint)
+        .bind(oldest)
+        .bind(crate::db::MAX_LIVE_SIGNATURES_PER_KEYID)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let deferred = Router::new()
+            .route(
+                "/probe",
+                axum::routing::post(
+                    |State(state): State<AppState>, ticket: LedgerTicket| async move {
+                        ticket.spend(&state).await.map(|()| StatusCode::OK)
+                    },
+                ),
+            )
+            .with_state(state.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                consume_signature,
+            ))
+            .layer(axum::Extension(SpendsSignatureInHandler));
+        let before = chrono::Utc::now().timestamp();
+        let mut delays = Vec::new();
+        for app in [ledger_app(state), deferred] {
+            let response = app
+                .oneshot(ledger_request(Some(identity.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.headers()["x-twigpine-error"],
+                "signature_ledger_full"
+            );
+            delays.push(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<i64>().ok()),
+            );
+        }
+        let after = chrono::Utc::now().timestamp();
+        let expected = (oldest - after + 1)..=(oldest - before + 1);
+        assert!(
+            delays.iter().all(|delay| delay.is_some_and(|delay| expected.contains(&delay))),
+            "middleware and deferred handler must both advertise {expected:?} seconds, got {delays:?}"
+        );
     }
 
     #[sqlx::test]
