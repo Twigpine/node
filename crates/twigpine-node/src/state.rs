@@ -999,6 +999,19 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: std::time::Duration,
     ) -> Option<RepoWriteLease> {
+        self.acquire_inner(repo_id, Some(steal_after)).await
+    }
+
+    /// Take the same lease without parking or stealing.
+    pub(crate) async fn try_acquire(&self, repo_id: &str) -> Option<RepoWriteLease> {
+        self.acquire_inner(repo_id, None).await
+    }
+
+    async fn acquire_inner(
+        &self,
+        repo_id: &str,
+        steal_after: Option<std::time::Duration>,
+    ) -> Option<RepoWriteLease> {
         // Take the entry refcount BEFORE the await, so the entry cannot be GC'd out from
         // under a waiter (a fresh entry for a new acquirer would split serialization).
         let sem = {
@@ -1030,6 +1043,7 @@ impl RepoWriteLeases {
         let permit = match Arc::clone(&sem).try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
+                let steal_after = steal_after?;
                 // Contended: park, holding a waiter slot for exactly the cancellable wait.
                 // Claimed in ONE critical section (check and increment together), so a
                 // burst of concurrent acquirers cannot all read an under-cap count and

@@ -29,10 +29,16 @@ pub fn init_bare(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn init_bare_with_git(git_bin: &str, path: &Path) -> Result<()> {
-    if path.exists() {
-        bail!("repository already exists at {}", path.display());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    std::fs::create_dir_all(path)?;
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("repository already exists at {}", path.display());
+        }
+        Err(e) => return Err(e.into()),
+    }
 
     let output = Command::new(git_bin)
         .args(["init", "--bare", "--object-format=sha1"])
@@ -1350,6 +1356,69 @@ pub fn resolve_head_id_bounded(
     bail!("git log failed for HEAD: ref is present but unreadable")
 }
 
+/// Resolve an exact local branch to one commit id under the read deadline.
+pub(crate) fn resolve_branch_id_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    branch: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<String>> {
+    use crate::git::visibility_pack::run_bounded_git_raw;
+
+    let full_ref = checked_local_branch_ref(branch)?;
+    let (status, _, err) = run_bounded_git_raw(
+        git_bin,
+        &["check-ref-format", &full_ref],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+    match status.code() {
+        Some(0) => {}
+        Some(1) => return Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()).into()),
+        _ => bail!(
+            "git check-ref-format failed: {}",
+            String::from_utf8_lossy(&err).trim()
+        ),
+    }
+
+    let (status, listed, err) = run_bounded_git_raw(
+        git_bin,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname) %(objectname)",
+            &full_ref,
+        ],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+    if !status.success() || err.iter().any(|b| !b.is_ascii_whitespace()) {
+        bail!(
+            "git for-each-ref failed for {full_ref}: {}",
+            String::from_utf8_lossy(&err).trim()
+        );
+    }
+    // A literal pattern can also match descendants. The exact name, when
+    // present, sorts first in the default refname order.
+    let Some(id) = listed
+        .strip_suffix(b"\n")
+        .and_then(|line| line.strip_prefix(full_ref.as_bytes()))
+        .and_then(|rest| rest.strip_prefix(b" "))
+    else {
+        return Ok(None);
+    };
+    if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
+        bail!("git for-each-ref printed an unexpected object id for {full_ref}");
+    }
+    let id = std::str::from_utf8(id).expect("a validated object id is ASCII hex");
+    match rev_parse_commit_bounded(git_bin, repo_path, id, deadline)? {
+        Some(commit) => Ok(Some(commit)),
+        None => bail!("{full_ref} is present but does not resolve to a commit"),
+    }
+}
+
 /// Longest line a `rev-list` of object ids can have (a SHA-256 id is 64 hex
 /// digits). Anything longer without a line break is not rev-list output.
 const MAX_REV_LIST_LINE: usize = 128;
@@ -1489,8 +1558,8 @@ pub fn log_after_bounded(
 }
 
 /// First page of up to `limit` commits reachable from `head_id`.
-/// `head_id` is an id from [`resolve_head_id_bounded`], so a failing `git log` is a
-/// read failure and never an empty page; the absent-ref case was settled there.
+/// `head_id` is a resolved commit id, so a failing `git log` is a read failure
+/// and never an empty page; the absent-ref case was settled during resolution.
 pub fn log_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -1822,7 +1891,7 @@ pub fn ls_tree_bounded(
     };
 
     // Use -l to include blob sizes; standard output: "<mode> <type> <hash> <size>\t<name>"
-    let (status, out, _) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, out, _) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["ls-tree", "-l", &tree_spec],
         repo_path,
@@ -1869,7 +1938,7 @@ pub fn read_file_bounded(
     deadline: std::time::Instant,
 ) -> Result<Option<Vec<u8>>> {
     let spec = format!("{commit_id}:{file_path}");
-    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["show", &spec],
         repo_path,
@@ -2043,7 +2112,7 @@ fn batch_check_probe(
     deadline: std::time::Instant,
 ) -> std::result::Result<BatchProbe, ProbeError> {
     let stdin = format!("{sha256_hex}\n");
-    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["cat-file", "--batch-check"],
         repo_path,
@@ -2268,9 +2337,8 @@ pub(crate) fn object_store_readable_store_wide(repo_path: &Path) -> bool {
 
 /// Bounded `git cat-file -s` size read for the `GET /ipfs/{cid}` serve path (#173
 /// round-10, R1/KTD2): reads the object size WITHOUT its content (so an oversized object
-/// is rejected before it is buffered, #173 F6), under
-/// [`run_bounded_git`](crate::git::visibility_pack::run_bounded_git) so a wedged size
-/// read is reaped at `deadline` instead of pinning the held /ipfs walk admission.
+/// is rejected before it is buffered, #173 F6). The bounded Git runner reaps a wedged
+/// size read at `deadline` instead of pinning the held /ipfs walk admission.
 /// `Ok(n)` on success, and otherwise a [`ProbeError`] in the same vocabulary the type and
 /// content stages use: a reaped child is `Transient` (retryable), and every other failure
 /// goes through [`classify_store_fault`], so it is `Transient` when the object store is
@@ -2294,13 +2362,20 @@ pub fn object_size_bounded(
     sha256_hex: &str,
     deadline: std::time::Instant,
 ) -> std::result::Result<u64, ProbeError> {
-    match crate::git::visibility_pack::run_bounded_git(
+    let output = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["cat-file", "-s", sha256_hex],
         repo_path,
         b"",
         deadline,
-    ) {
+    )
+    .and_then(|(status, out, err)| {
+        if !status.success() {
+            bail!("git cat-file failed: {}", String::from_utf8_lossy(&err));
+        }
+        Ok(out)
+    });
+    match output {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out);
             text.trim().parse::<u64>().map_err(|e| {
@@ -2332,7 +2407,7 @@ pub fn read_object_content_bounded(
     obj_type: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>> {
-    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["cat-file", obj_type, sha256_hex],
         repo_path,
@@ -2429,6 +2504,10 @@ impl std::fmt::Display for GitRefValidationError {
     }
 }
 
+impl std::error::Error for GitRefValidationError {}
+
+const INVALID_BRANCH_FORMAT: &str = "branch ref is not a valid Git branch name";
+
 /// Reject revision shorthands and pseudoref names that are reserved as short names.
 fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
     if name == "@" {
@@ -2476,6 +2555,26 @@ pub(crate) fn validate_git_ref_with_git(
     git_bin: &str,
     name: &str,
 ) -> std::result::Result<(), GitRefValidationError> {
+    let full_ref = checked_local_branch_ref(name)?;
+    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
+    let output = Command::new(git_bin)
+        .args(["check-ref-format", &full_ref])
+        .output()
+        .map_err(|e| {
+            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
+            GitRefValidationError::GitUnavailable(format!(
+                "failed to run git check-ref-format: {e}"
+            ))
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()))
+    }
+}
+
+fn checked_local_branch_ref(name: &str) -> std::result::Result<String, GitRefValidationError> {
     if name.is_empty() {
         return Err(GitRefValidationError::Invalid(
             "branch ref must not be empty".into(),
@@ -2499,25 +2598,10 @@ pub(crate) fn validate_git_ref_with_git(
     if let Some(reason) = reject_revision_shorthand(name) {
         return Err(GitRefValidationError::Invalid(reason.into()));
     }
-    let full_ref = local_branch_ref(name);
-    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
-    let output = Command::new(git_bin)
-        .args(["check-ref-format", &full_ref])
-        .output()
-        .map_err(|e| {
-            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
-            GitRefValidationError::GitUnavailable(format!(
-                "failed to run git check-ref-format: {e}"
-            ))
-        })?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(GitRefValidationError::Invalid(
-            "branch ref is not a valid Git branch name".into(),
-        ))
+    if name.contains('\0') {
+        return Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()));
     }
+    Ok(local_branch_ref(name))
 }
 
 /// Reject both refs at the sink, so an option-shaped ref can never reach a git
@@ -4648,6 +4732,131 @@ mod tests {
             matches!(res, Err(super::ProbeError::Transient(_))),
             "an unaffordable disambiguation is NOT an absence verdict: it must taint to \
              a retryable Transient, never a false Ok(None) 404; got {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn with_promisor_read_fixture(test_name: &str, read: impl FnOnce(&Path, &str)) {
+        use crate::isolated_child::{in_child, run_isolated};
+
+        let td = tempfile::TempDir::new().unwrap();
+        if !in_child() {
+            let config = td.path().join("operator.gitconfig");
+            // Only fetch parses this value, so an already-local object would
+            // not exercise the ambient config in the lazy fetch child.
+            std::fs::write(&config, "[fetch]\n\tunpackLimit = invalid\n").unwrap();
+            run_isolated(
+                test_name,
+                &[
+                    ("GIT_CONFIG_GLOBAL", config.to_str().unwrap()),
+                    ("GIT_CONFIG_SYSTEM", config.to_str().unwrap()),
+                    ("GIT_CONFIG_NOSYSTEM", "0"),
+                ],
+            );
+            return;
+        }
+
+        let upstream = td.path().join("upstream");
+        std::fs::create_dir(&upstream).unwrap();
+        let git = |dir: &Path, args: &[&str]| git_at(dir, args, 1_700_000_000);
+        git(&upstream, &["init", "-q", "--object-format=sha256", "."]);
+        git(&upstream, &["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(upstream.join("file.txt"), b"promisor blob\n").unwrap();
+        git(&upstream, &["add", "file.txt"]);
+        git(&upstream, &["commit", "-qm", "seed"]);
+        let blob = git(&upstream, &["rev-parse", "HEAD:file.txt"]);
+
+        git(
+            td.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-local",
+                "--filter=blob:none",
+                upstream.to_str().unwrap(),
+                "mirror.git",
+            ],
+        );
+        let mirror = td.path().join("mirror.git");
+        git(&mirror, &["config", "protocol.file.allow", "always"]);
+        let objects = git(
+            &mirror,
+            &["rev-list", "--objects", "--missing=print", "HEAD"],
+        );
+        assert!(objects
+            .lines()
+            .any(|line| line.strip_prefix('?') == Some(&blob)));
+        read(&mirror, &blob);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_type_probe_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_type_probe_config",
+            |mirror, blob| {
+                let kind = super::object_type_bounded("git", mirror, blob, far_deadline())
+                    .expect("type probe must ignore the operator config");
+                assert_eq!(kind.as_deref(), Some("blob"));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_size_probe_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_size_probe_config",
+            |mirror, blob| {
+                let size = super::object_size_bounded("git", mirror, blob, far_deadline())
+                    .expect("size probe must ignore the operator config");
+                assert_eq!(size, b"promisor blob\n".len() as u64);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_content_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_content_config",
+            |mirror, blob| {
+                let bytes =
+                    super::read_object_content_bounded("git", mirror, blob, "blob", far_deadline())
+                        .expect("object read must ignore the operator config");
+                assert_eq!(bytes, b"promisor blob\n");
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_file_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_file_config",
+            |mirror, _| {
+                let bytes =
+                    super::read_file_bounded("git", mirror, "HEAD", "file.txt", far_deadline())
+                        .expect("file read must ignore the operator config")
+                        .expect("file must be fetched");
+                assert_eq!(bytes, b"promisor blob\n");
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_tree_size_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_tree_size_config",
+            |mirror, blob| {
+                let entries =
+                    super::ls_tree_bounded("git", mirror, "HEAD", "", far_deadline()).unwrap();
+                assert_eq!(entries.len(), 1, "tree listing must fetch the blob size");
+                assert_eq!(entries[0].hash, blob);
+                assert_eq!(entries[0].size, Some(b"promisor blob\n".len() as u64));
+            },
         );
     }
 

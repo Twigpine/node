@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use twigpine_core::node_denial::NodeDenial;
 use uuid::Uuid;
 
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::{smart_http, store, visibility_pack};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
@@ -342,16 +342,16 @@ pub async fn create_repo(
     // Request is admissible — spend the proof now, immediately before the write.
     let verified_proof = proof.consume(&state.db).await?;
 
-    let (disk_path, create_upload) = state
+    let initialized = state
         .repo_store
-        .init_handle(&state.git_bin, &owner_did, &req.name)
-        .await
+        .init_local(&state.git_bin, &owner_did, &req.name)
         .map_err(|e| {
             // `{:#}` walks the anyhow chain to the leaf cause; the other git
             // handlers log their failures, this one didn't.
             tracing::error!(owner = %owner_did, repo = %req.name, err = %format!("{e:#}"), "repo create failed");
             AppError::Git(e.to_string())
         })?;
+    let disk_path = initialized.path().to_path_buf();
 
     let now = Utc::now();
     let record = crate::db::RepoRecord {
@@ -368,7 +368,31 @@ pub async fn create_repo(
         machine_id: state.machine_id.clone(),
     };
 
-    state.db.create_repo(&record).await?;
+    if let Err(e) = state.db.create_repo(&record).await {
+        // An absent row does not resolve a lost INSERT response: that statement
+        // may still be in flight. Only compensate a known rejection, and only
+        // if no row claims the namespace or directory.
+        if rejected_repo_insert(&e) {
+            match state.db.repo_create_has_owner(&record).await {
+                Ok(false) => {
+                    if let Err(cleanup_err) = initialized.remove_if_ours() {
+                        tracing::warn!(repo = %req.name, err = %cleanup_err,
+                            "could not remove unowned repo after row insert failed");
+                    }
+                }
+                Ok(true) => {}
+                Err(lookup_err) => {
+                    tracing::warn!(repo = %req.name, err = %lookup_err,
+                        "leaving initialized repo in place because ownership could not be checked");
+                }
+            }
+        } else {
+            tracing::warn!(repo = %req.name, err = %e,
+                "leaving initialized repo in place because the row insert outcome is unknown");
+        }
+        repo_lock.release().await;
+        return Err(e.into());
+    }
 
     // Keep the initial archive upload inside the creation lock: a purge or
     // retry that acquires the key after release must not find the row and dir
@@ -376,7 +400,11 @@ pub async fn create_repo(
     // 201: a failed or fenced upload leaves the row's storage inconsistent, so
     // roll the create back (row + dir) and surface the error instead of
     // reporting success.
-    if let Some(upload) = create_upload {
+    if let Some(upload) =
+        state
+            .repo_store
+            .spawn_initial_archive_upload(&owner_did, &req.name, initialized)
+    {
         let landed = match upload.await {
             Ok(inner) => inner,
             Err(e) => Err(anyhow::anyhow!("empty-repo upload task failed: {e}")),
@@ -427,6 +455,23 @@ pub async fn create_repo(
 
     let resp = to_response(&record, &state, 0);
     Ok((StatusCode::CREATED, Json(resp)))
+}
+
+fn rejected_repo_insert(err: &anyhow::Error) -> bool {
+    use sqlx::postgres::{PgDatabaseError, PgSeverity};
+
+    match err.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(err)) => {
+            err.try_downcast_ref::<PgDatabaseError>()
+                .is_some_and(|err| {
+                    err.severity() == PgSeverity::Error
+                        && !err.code().starts_with("08")
+                        && err.code() != "40003"
+                })
+        }
+        Some(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -643,10 +688,11 @@ const MAX_GIT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// How long the post-read repo row re-check may run past the read deadline.
 const POST_READ_RECHECK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Query of `GET /api/v1/repos/:owner/:repo/commits`. Unknown keys are ignored on
-/// purpose: `gl repo commits` sends `branch`, which the server has never honored.
+/// Query of `GET /api/v1/repos/:owner/:repo/commits`.
 #[derive(Debug, Deserialize)]
 pub struct CommitsQuery {
+    #[serde(default)]
+    branch: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
     #[serde(default)]
@@ -820,7 +866,8 @@ where
 
 /// GET /api/v1/repos/:owner/:repo/commits
 ///
-/// `limit` (default 30, clamped into 1..=100) and `before=<commit id>`. `before`
+/// `branch` selects an exact local branch by short name. Omit it to use the
+/// existing served head. `limit` defaults to 30 and is clamped into 1..=100. `before`
 /// is a position in the served head's own history order: the page is what follows
 /// that commit in the order an unpaged listing prints. Within one head the walk
 /// visits every commit once, including history reachable only through a merge's
@@ -862,12 +909,24 @@ pub async fn list_commits(
         move |git_bin, path, deadline| {
             let fail = |e: anyhow::Error| git_read_app_error(&e, &repo);
             let bad_before = || AppError::BadRequest(BAD_BEFORE_MESSAGE.into());
-            // A read failure is not an empty history (#400): only an unborn head
-            // is empty, and it has no commit a `before` could name.
-            let Some(head) =
+            let head = if let Some(branch) = &query.branch {
+                Some(
+                    store::resolve_branch_id_bounded(git_bin, path, branch, deadline)
+                        .map_err(|e| match e.downcast_ref::<store::GitRefValidationError>() {
+                            Some(store::GitRefValidationError::Invalid(msg)) => {
+                                AppError::BadRequest(msg.clone())
+                            }
+                            _ => fail(e),
+                        })?
+                        .ok_or_else(|| AppError::NotFound(format!("branch not found: {branch}")))?,
+                )
+            } else {
                 store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
                     .map_err(fail)?
-            else {
+            };
+            // A read failure is not an empty history (#400): only an unborn head
+            // is empty, and it has no commit a `before` could name.
+            let Some(head) = head else {
                 return match before {
                     Some(_) => Err(bad_before()),
                     None => Ok(Vec::new()),
@@ -1292,23 +1351,7 @@ pub async fn git_info_refs(
                 .await
                 .map(|p| (p, None))
         };
-        res.map_err(|e| {
-            if is_expected_transient_acquire_failure(&e) {
-                tracing::warn!(repo = %name, service = %service, err = %e, "repo acquire failed");
-            } else {
-                tracing::error!(repo = %name, service = %service, err = %e, "repo acquire failed");
-            }
-            // This closure bypasses the `From<anyhow::Error>` chain, so a typed
-            // refusal would otherwise be stringified into a 500 `git_error`. Route
-            // just that one case through `From` and leave every other failure on
-            // exactly today's behavior: this call site also serves the read path via
-            // `acquire`, whose error vocabulary is out of scope here.
-            if e.is::<crate::git::repo_store::RepoUnavailable>() {
-                AppError::from(e)
-            } else {
-                AppError::Git(e.to_string())
-            }
-        })
+        res.map_err(|e| git_info_refs_acquire_app_error(e, name, &service))
     };
     // The snapshot (if any) is kept alive for the whole handler scope below: its
     // Drop removes the temp dir it was unpacked into, so dropping it here would
@@ -1336,17 +1379,31 @@ pub async fn git_info_refs(
     )
         .await
         .map_err(|e| {
-            let app = git_service_app_error(&e);
+            let app = git_service_app_error(e, name, &format!("{service} advertisement"));
             match &app {
                 AppError::Timeout(_) => {
                     tracing::warn!(repo = %name, service = %service, "info/refs advertisement timed out")
                 }
-                _ => {
-                    tracing::error!(repo = %name, service = %service, err = %e, "info_refs git failed")
+                AppError::BadRequest(msg) => {
+                    tracing::error!(repo = %name, service = %service, err = %msg, "info_refs git failed")
                 }
+                _ => {}
             }
             app
         })
+}
+
+fn git_info_refs_acquire_app_error(err: anyhow::Error, repo: &str, service: &str) -> AppError {
+    if is_expected_transient_acquire_failure(&err) {
+        tracing::warn!(repo = %repo, service = %service, err = %format!("{err:#}"), "repo acquire failed");
+        if err.is::<crate::git::repo_store::RepoUnavailable>() {
+            AppError::from(err)
+        } else {
+            AppError::Git(GIT_SERVICE_FAILED_MESSAGE.into())
+        }
+    } else {
+        AppError::SmartHttpGit(err.context(format!("{service} acquire failed for {repo}")))
+    }
 }
 
 /// Acquire a permit from the served-git concurrency semaphore, or shed the
@@ -2234,35 +2291,39 @@ async fn pin_and_encrypt_objects(
 /// under-lock refresh are transient and map to fixed-body 503s via [`RepoBusy`] and
 /// [`RepoUnavailable`]; only genuine untyped git failures stay on the 500 path.
 ///
-/// Shared with every `acquire_write` caller (`receive-pack`, `api/issues.rs`,
-/// `api/pulls.rs`) so the write-acquisition contract cannot drift between routes.
+/// Issue and pull handlers use this mapper. Receive-pack shares its retry
+/// classifier so write-acquisition retry behavior stays aligned across routes.
 pub(crate) fn acquire_write_app_error(err: &anyhow::Error, repo: &str) -> AppError {
+    acquire_write_retry_error(err, repo).unwrap_or_else(|| {
+        tracing::error!(repo = %repo, err = %err, "acquire_write failed");
+        AppError::Git(err.to_string())
+    })
+}
+
+fn acquire_write_retry_error(err: &anyhow::Error, repo: &str) -> Option<AppError> {
     if err
         .downcast_ref::<crate::git::repo_store::LockPoolBusy>()
         .is_some()
     {
         tracing::warn!(repo = %repo, err = %err, "write-lock pool exhausted; shedding with 503");
-        AppError::Overloaded("git write locks at capacity, retry shortly".into())
+        Some(AppError::Overloaded(
+            "git write locks at capacity, retry shortly".into(),
+        ))
     } else if is_expected_transient_acquire_failure(err) {
         tracing::warn!(repo = %repo, err = %err, "acquire_write failed");
         if err
             .downcast_ref::<crate::git::repo_store::RepoBusy>()
             .is_some()
         {
-            AppError::RepoBusy
+            Some(AppError::RepoBusy)
         } else {
-            AppError::RepoUnavailable
+            Some(AppError::RepoUnavailable)
         }
     } else {
-        tracing::error!(repo = %repo, err = %err, "acquire_write failed");
-        AppError::Git(err.to_string())
+        None
     }
 }
 
-/// Map an error from a `smart_http` git service call to the right `AppError`:
-/// [`smart_http::GitServiceTimeout`] to 504, a malformed client request to 400,
-/// anything else to a 500 git error. Pure (no logging) so it is unit-testable;
-/// callers add their own tracing.
 /// Acquire failures that are ordinary and transient: lock contention
 /// ([`RepoBusy`]) and an under-lock refresh that could not reach object storage
 /// ([`RepoUnavailable`]). Both already log at their raise site and both map to a
@@ -2280,7 +2341,9 @@ fn is_expected_transient_acquire_failure(err: &anyhow::Error) -> bool {
             .is_some()
 }
 
-fn git_service_app_error(err: &anyhow::Error) -> AppError {
+/// Map a `smart_http` service error to a 504 timeout, a 400 protocol error, or
+/// an opaque 500 with the cause retained for the server log.
+fn git_service_app_error(err: anyhow::Error, repo: &str, operation: &str) -> AppError {
     if err
         .downcast_ref::<smart_http::GitServiceTimeout>()
         .is_some()
@@ -2291,7 +2354,7 @@ fn git_service_app_error(err: &anyhow::Error) -> AppError {
         if msg.contains("bad line length") || msg.contains("protocol error") {
             AppError::BadRequest(msg)
         } else {
-            AppError::Git(msg)
+            AppError::SmartHttpGit(err.context(format!("{operation} failed for {repo}")))
         }
     }
 }
@@ -2365,7 +2428,9 @@ pub async fn git_upload_pack(
         tracing::warn!(repo = %name, "repo acquire timed out; shedding with 503");
         AppError::Overloaded("git service acquisition timed out, retry shortly".into())
     })?
-    .map_err(|e| AppError::Git(e.to_string()))?;
+    .map_err(|e| {
+        AppError::SmartHttpGit(e.context(format!("git-upload-pack acquire failed for {name}")))
+    })?;
     let body_len = body.len();
     // Whether this POST finalized negotiation (carries `done`), computed before
     // `body` is moved into upload_pack. Gates the completed-fetch metric below.
@@ -2436,11 +2501,15 @@ pub async fn git_upload_pack(
                 (withheld, _permit, _caller_permit)
             })
             .await
-            .map_err(|e| AppError::Git(e.to_string()))?
+            .map_err(|e| {
+                AppError::SmartHttpGit(
+                    anyhow::Error::new(e).context(format!("git-upload-pack walk failed for {name}")),
+                )
+            })?
         };
         // A walk that hit its deadline carries GitServiceTimeout; map it to 504 like
         // the smart_http paths, not a generic 500 (#174 U3).
-        let withheld = withheld.map_err(|e| git_service_app_error(&e))?;
+        let withheld = withheld.map_err(|e| git_service_app_error(e, name, "git-upload-pack walk"))?;
 
         // Move the permits returned by the walk into the guard, ONE construction
         // site for both serve arms below, so admission tracks the served git group's
@@ -2482,13 +2551,13 @@ pub async fn git_upload_pack(
         }
     }
     .map_err(|e| {
-        let app = git_service_app_error(&e);
+        let app = git_service_app_error(e, name, "git-upload-pack");
         match &app {
             AppError::Timeout(_) => tracing::warn!(repo = %name, "git-upload-pack timed out"),
             AppError::BadRequest(msg) => {
                 tracing::warn!(repo = %name, err = %msg, "git-upload-pack: bad client request")
             }
-            _ => tracing::error!(repo = %name, err = %e, "git-upload-pack failed"),
+            _ => {}
         }
         app
     })?;
@@ -3459,7 +3528,11 @@ pub async fn git_receive_pack(
             {
                 tracing::warn!(err = %ce, request_id = %request_id, "pre-git refusal cleanup failed");
             }
-            return Err(acquire_write_app_error(&e, name));
+            return Err(acquire_write_retry_error(&e, name).unwrap_or_else(|| {
+                AppError::SmartHttpGit(
+                    e.context(format!("git receive-pack acquire failed for {name}")),
+                )
+            }));
         }
         Ok(Ok(g)) => g,
     };
@@ -3709,13 +3782,13 @@ pub async fn git_receive_pack(
                     "failed to mark pending ref transitions uncertain after receive-pack error"
                 );
             }
-            let app = git_service_app_error(&e);
+            let app = git_service_app_error(e, name, "git receive-pack");
             match &app {
                 AppError::Timeout(_) => tracing::warn!(repo = %name, "git receive-pack timed out"),
                 AppError::BadRequest(msg) => {
                     tracing::warn!(repo = %name, err = %msg, "git receive-pack: bad client request")
                 }
-                _ => tracing::error!(repo = %name, err = %e, "git receive-pack failed"),
+                _ => {}
             }
             return Err(app);
         }
@@ -7931,25 +8004,28 @@ mod tests {
         // GitServiceTimeout carried through anyhow -> 504 Timeout.
         let timeout_err: anyhow::Error = smart_http::GitServiceTimeout.into();
         assert!(matches!(
-            git_service_app_error(&timeout_err),
+            git_service_app_error(timeout_err, "demo", "git-upload-pack"),
             AppError::Timeout(_)
         ));
         // A malformed client request -> 400.
         let bad = anyhow::anyhow!("fatal: bad line length character: 0000");
         assert!(matches!(
-            git_service_app_error(&bad),
+            git_service_app_error(bad, "demo", "git-upload-pack"),
             AppError::BadRequest(_)
         ));
         // The `protocol error` marker (with no "bad line length" substring) also
         // -> 400, exercising the second arm of the classifier independently.
         let proto = anyhow::anyhow!("fatal: protocol error: unexpected flush packet");
         assert!(matches!(
-            git_service_app_error(&proto),
+            git_service_app_error(proto, "demo", "git-upload-pack"),
             AppError::BadRequest(_)
         ));
         // Anything else -> 500 git error.
         let other = anyhow::anyhow!("some other git failure");
-        assert!(matches!(git_service_app_error(&other), AppError::Git(_)));
+        assert!(matches!(
+            git_service_app_error(other, "demo", "git-upload-pack"),
+            AppError::SmartHttpGit(_)
+        ));
     }
 
     #[test]
@@ -7981,6 +8057,21 @@ mod tests {
         // Anything the classifier cannot recognize keeps paging at error level.
         let other = anyhow::anyhow!("disk on fire");
         assert!(!is_expected_transient_acquire_failure(&other));
+    }
+
+    #[test]
+    fn git_info_refs_acquire_uses_non_error_logging_responses_for_transient_failures() {
+        use crate::git::repo_store::{RepoBusy, RepoUnavailable};
+
+        let map = |err| git_info_refs_acquire_app_error(err, "demo", "git-receive-pack");
+        let busy = anyhow::Error::new(RepoBusy).context("path /srv/repos/demo.git");
+        assert!(matches!(map(busy), AppError::Git(msg) if msg == "git service failed"));
+        let unavailable = anyhow::Error::new(RepoUnavailable).context("path /srv/repos/demo.git");
+        assert!(matches!(map(unavailable), AppError::RepoUnavailable));
+        assert!(matches!(
+            map(anyhow::anyhow!("unexpected disk failure")),
+            AppError::SmartHttpGit(_)
+        ));
     }
 
     #[test]
@@ -8344,6 +8435,108 @@ mod tests {
             text.contains("U6-FAKE-ADVERTISEMENT"),
             "info/refs must run state.git_bin, not a hardcoded \"git\"; body was: {text:?}"
         );
+    }
+
+    #[sqlx::test]
+    async fn smart_http_missing_disk_repo_has_opaque_500s(pool: sqlx::PgPool) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(tmp.path().to_path_buf(), pool);
+        seed_canonical_repo(&state.db, "z6opaque", "missing", "/unused").await;
+        let router = Router::new()
+            .route("/{owner}/{repo}/info/refs", get(git_info_refs))
+            .route("/{owner}/{repo}/git-upload-pack", post(git_upload_pack))
+            .with_state(state);
+
+        for (method, uri) in [
+            (
+                "GET",
+                "/z6opaque/missing.git/info/refs?service=git-upload-pack",
+            ),
+            (
+                "GET",
+                "/z6opaque/missing.git/info/refs?service=git-receive-pack",
+            ),
+            ("POST", "/z6opaque/missing.git/git-upload-pack"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::from("0000"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{uri}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error": "git_error", "message": "git service failed"}),
+                "{uri}",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn smart_http_receive_pack_spawn_failure_has_opaque_500(pool: sqlx::PgPool) {
+        use axum::body::Body;
+        use axum::http::Method;
+        use axum::routing::post;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(tmp.path().to_path_buf(), pool);
+        let repo = seed_canonical_repo(&state.db, "z6opaque", "push", "/unused").await;
+        state
+            .repo_store
+            .init(&repo.owner_did, &repo.name)
+            .await
+            .unwrap();
+        state.git_bin = tmp.path().join("missing-git").to_str().unwrap().to_owned();
+        let db = state.db.clone();
+
+        let response = Router::new()
+            .route("/{owner}/{repo}/git-receive-pack", post(git_receive_pack))
+            .with_state(state)
+            .oneshot(crate::test_support::signed_request_as(
+                &repo.owner_did,
+                Method::POST,
+                "/z6opaque/push.git/git-receive-pack",
+                Body::from(ref_update_body("1111111111111111111111111111111111111111")),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            crate::test_support::body_json(response).await,
+            serde_json::json!({"error": "git_error", "message": "git service failed"}),
+        );
+        let rows = db
+            .list_pending_ref_transitions_prepared_or_uncertain(2)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, crate::db::pending_state::UNCERTAIN);
     }
 
     /// #174 U4: `withheld_recipients_gated` must hold its encrypt-scan permit INSIDE
@@ -12934,8 +13127,12 @@ mod tests {
             )
             .await
             .expect("the push must return");
-            let exec_race =
-                matches!(&outcome, Err(AppError::Git(m)) if m.contains("Text file busy"));
+            let exec_race = matches!(
+                &outcome,
+                Err(AppError::SmartHttpGit(e))
+                    if e.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error)
+                        == Some(libc::ETXTBSY)
+            );
             if exec_race && attempt < SPAWN_ATTEMPTS {
                 tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
                 continue;
@@ -19694,6 +19891,132 @@ exit 0
         }
     }
 
+    async fn call_create(state: &AppState, owner: &str, name: &str) -> Result<StatusCode> {
+        super::create_repo(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: name.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await
+        .map(|(status, _)| status)
+    }
+
+    #[sqlx::test]
+    async fn create_repo_row_insert_failure_cleans_disk_and_allows_retry(pool: sqlx::PgPool) {
+        exercise_create_repo_insert_failure(pool, None).await;
+    }
+
+    #[sqlx::test]
+    async fn create_repo_row_insert_failure_does_not_publish_archive(pool: sqlx::PgPool) {
+        let mock = crate::git::repo_store::tests::S3Mock::start().await;
+        exercise_create_repo_insert_failure(pool, Some(&mock)).await;
+        mock.shutdown();
+    }
+
+    async fn exercise_create_repo_insert_failure(
+        pool: sqlx::PgPool,
+        mock: Option<&crate::git::repo_store::tests::S3Mock>,
+    ) {
+        use crate::git::repo_store::{tests as rs_tests, RepoStore};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = match mock {
+            Some(mock) => RepoStore::for_testing_with_tigris(
+                dir.path().to_path_buf(),
+                pool.clone(),
+                rs_tests::mock_tigris(mock),
+            ),
+            None => RepoStore::for_testing(dir.path().to_path_buf(), pool.clone()),
+        };
+        let owner = "did:key:z6MkCreateInsertFail";
+        let name = "insert-fails";
+        let path = store::repo_disk_path(dir.path(), owner, name);
+
+        sqlx::query(
+            "ALTER TABLE repos ADD CONSTRAINT reject_create CHECK (name <> 'insert-fails')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = call_create(&state, owner, name).await.unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Db(sqlx::Error::Database(ref db_err))
+                if db_err.constraint() == Some("reject_create")
+        ));
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
+        assert!(!path.exists(), "failed row insert left a bare repo on disk");
+        if let Some(mock) = mock {
+            assert!(mock
+                .object_for(&rs_tests::owner_slug_of(owner), name)
+                .is_none());
+        }
+
+        sqlx::query("ALTER TABLE repos DROP CONSTRAINT reject_create")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            call_create(&state, owner, name).await.unwrap(),
+            StatusCode::CREATED
+        );
+        assert!(path.join("HEAD").is_file());
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_some());
+        if let Some(mock) = mock {
+            assert!(mock
+                .object_for(&rs_tests::owner_slug_of(owner), name)
+                .is_some());
+        }
+    }
+
+    #[sqlx::test]
+    async fn create_repo_row_insert_failure_preserves_a_directory_claimed_by_another_row(
+        pool: sqlx::PgPool,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
+        let owner = "did:key:z6MkCreateInsertFail";
+        let name = "already-claimed";
+        let path = store::repo_disk_path(dir.path(), owner, name);
+        let existing = RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            owner_did: "did:key:z6MkOtherOwner".to_string(),
+            name: "other-repo".to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            disk_path: path.to_string_lossy().into_owned(),
+            forked_from: None,
+            machine_id: None,
+        };
+        state.db.create_repo(&existing).await.unwrap();
+
+        let err = call_create(&state, owner, name).await.unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Db(sqlx::Error::Database(ref db_err)) if db_err.is_unique_violation()
+        ));
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
+        assert!(state
+            .db
+            .get_repo_by_id(&existing.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(path.join("HEAD").is_file(), "another row claims this path");
+    }
+
     // ── U3/R2/R4: fork tail, guarded span, publish only after durability ─────
 
     const FORK_SRC_OWNER: &str = "z6forksrcowner";
@@ -20253,6 +20576,7 @@ exit 0
                     axum::extract::State(state),
                     axum::extract::Path((owner.to_string(), name)),
                     axum::extract::Query(super::CommitsQuery {
+                        branch: None,
                         limit: None,
                         before: None,
                     }),
@@ -21547,10 +21871,56 @@ mod commits_tags_tests {
     }
 
     #[sqlx::test]
+    async fn commits_select_an_exact_local_branch(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("branched", true).await;
+        let base = commit_at(&dir, "base", T0);
+        let main = commit_at(&dir, "main-only", T0 + 100);
+        git_at(&dir, &["checkout", "-qb", "feature/topic", &base], T0 + 200);
+        let feature = commit_at(&dir, "feature-only", T0 + 300);
+        git_at(&dir, &["checkout", "-q", "main"], T0 + 400);
+        git_at(&dir, &["tag", "tag-only", &feature], T0 + 400);
+        git_at(&dir, &["tag", "refs/heads/tag-only", &feature], T0 + 400);
+
+        let (status, _, body) = commits(&fx, "branched", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hashes(&body), [main.as_str(), base.as_str()]);
+
+        let (status, _, body) = commits(&fx, "branched", "branch=feature%2Ftopic&limit=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hashes(&body), [feature.as_str()], "selected branch tip");
+
+        let query = format!("branch=feature%2Ftopic&before={feature}&limit=1");
+        let (status, _, body) = commits(&fx, "branched", &query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(hashes(&body), [base]);
+
+        let query = format!("branch=feature%2Ftopic&before={main}");
+        let (status, _, body) = commits(&fx, "branched", &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        for query in [
+            "branch=",
+            "branch=main~1",
+            "branch=refs%2Fheads%2Fmain",
+            "branch=main%00",
+        ] {
+            let (status, _, body) = commits(&fx, "branched", query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+
+        for branch in ["missing", "feature", "tag-only", &feature] {
+            let (status, _, body) = commits(&fx, "branched", &format!("branch={branch}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{branch}: {body}");
+        }
+    }
+
+    #[sqlx::test]
     async fn commits_limit_is_clamped_into_one_to_one_hundred(pool: sqlx::PgPool) {
         let fx = Fx::new(pool).await;
         let dir = fx.repo("many", true).await;
         fast_import_linear(&dir, 150);
+        git_at(&dir, &["branch", "dev", "main"], T0);
         for (query, want) in [
             ("limit=10", 10),
             ("limit=1", 1),
