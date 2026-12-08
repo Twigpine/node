@@ -131,7 +131,8 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     println!();
     for pin in &pins {
         for line in render_pin(pin) {
-            println!("{line}");
+            // The CIDs, hash and timestamp in a pin row are node-supplied.
+            println!("{}", sanitize_node_msg(&line));
         }
         println!();
     }

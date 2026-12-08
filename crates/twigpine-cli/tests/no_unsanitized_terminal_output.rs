@@ -37,6 +37,25 @@ const SANITIZERS: &[&str] = &[
     "remote_announce_failure",
 ];
 
+/// Free functions of one file that return a `String`-bearing type.
+#[derive(Default)]
+struct Fns {
+    /// Every such function.
+    local: HashSet<String>,
+    /// The ones that put unsanitized wire data of their own in what they return.
+    leak: HashSet<String>,
+    /// The ones that return a parameter's value unsanitized. Such a call is wire
+    /// only when an argument is; the ordinary taint rules decide that.
+    passthrough: HashSet<String>,
+}
+
+impl Fns {
+    /// Local functions that sanitize whatever they are handed.
+    fn is_clean(&self, name: &str) -> bool {
+        self.local.contains(name) && !self.leak.contains(name) && !self.passthrough.contains(name)
+    }
+}
+
 /// Terminal output macros scanned across `crates/twigpine-cli/src/*.rs`.
 const OUTPUT_MACROS: &[&str] = &["println", "eprintln", "print", "eprint", "bail", "writeln"];
 
@@ -50,6 +69,11 @@ struct AllowEntry {
 /// matching the syntactic rules. Every entry must match at least once (stale
 /// entries fail the test).
 const ALLOWLIST: &[AllowEntry] = &[
+    AllowEntry {
+        file: "ucan_cmd.rs",
+        snippet: "\"capability\": { \"with\": cap, \"can\": can }",
+        _reason: "`ucan issue --json` echoes the token this process just minted from its own keypair and the operator's CLI arguments; serde_json escapes control characters and no node supplied any of it",
+    },
     AllowEntry {
         file: "identity.rs",
         snippet: "serde_json::to_string_pretty(&doc)",
@@ -81,13 +105,74 @@ impl std::fmt::Display for Finding {
     }
 }
 
-/// Strip everything from `#[cfg(test)]` onward so test fixtures/assertions are
-/// not scanned as production output.
-fn production_slice(text: &str) -> &str {
-    match text.find("#[cfg(test)]") {
-        Some(idx) => &text[..idx],
-        None => text,
+/// Blank every `#[cfg(test)]` item (module, fn, impl, use, statement) with
+/// spaces, keeping newlines so line numbers stay exact. Only the item the
+/// attribute is attached to goes: the first `#[cfg(test)]` in a file is often a
+/// test-only helper in the middle of production code (`clone.rs`, `ipfs_cmd.rs`,
+/// `ucan_cmd.rs`), so cutting the file there would hide everything after it.
+/// Runs on comment-stripped text, so a `#[cfg(test)]` in a comment or a string
+/// never matches.
+fn blank_cfg_test_items(src: &str) -> String {
+    const ATTR: &str = "#[cfg(test)]";
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = src.as_bytes().to_vec();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(after) = skip_literal_at(src, i) {
+            i = after;
+            continue;
+        }
+        if !src[i..].starts_with(ATTR) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut k = skip_ws(src, i + ATTR.len());
+        // Further attributes on the same item (`#[allow(..)]`, `#[tokio::test]`).
+        while k < n && bytes[k] == b'#' {
+            let open = skip_ws(src, k + 1);
+            if open < n && bytes[open] == b'[' {
+                match find_matching_delim(src, open, b'[', b']') {
+                    Some(close) => k = skip_ws(src, close + 1),
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        // The item ends at a top-level `;`, or at the `}` matching its first `{`.
+        let mut depth = 0usize;
+        let mut end = n;
+        let mut m = k;
+        while m < n {
+            if let Some(after) = skip_literal_at(src, m) {
+                m = after;
+                continue;
+            }
+            match bytes[m] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => {
+                    end = m + 1;
+                    break;
+                }
+                b'{' if depth == 0 => {
+                    end = find_matching_delim(src, m, b'{', b'}').map_or(n, |c| c + 1);
+                    break;
+                }
+                _ => {}
+            }
+            m += 1;
+        }
+        for b in &mut out[start..end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        i = end;
     }
+    String::from_utf8(out).expect("blanking ASCII spans keeps the text valid UTF-8")
 }
 
 /// Replace `//` and `/* ... */` comments with spaces (preserving `\n` so line
@@ -330,7 +415,10 @@ fn contains_sanitizer(expr: &str) -> bool {
 
 /// True if `expr` looks like a direct extraction of a string from JSON or an
 /// HTTP response body.
-fn is_wire_string_source(expr: &str) -> bool {
+fn is_wire_string_source(expr: &str, fns: &Fns) -> bool {
+    if fns.leak.iter().any(|f| contains_call(expr, f)) {
+        return true;
+    }
     if expr.contains("read_body_capped") || expr.contains(".text().await") {
         return true;
     }
@@ -376,8 +464,11 @@ fn is_non_string_projection(expr: &str) -> bool {
 /// True if `rhs` is a `match <scrutinee> { ... }` whose arm result expressions
 /// do not reference any variable in `tainted` (e.g. mapping status strings to
 /// fixed icon literals `"○"`, `"✗"`, `"?"`).
-fn is_clean_match_expr(rhs: &str, tainted: &HashSet<String>) -> bool {
+fn is_clean_match_expr(rhs: &str, tainted: &HashSet<String>, fns: &Fns) -> bool {
     let trimmed = rhs.trim_start();
+    if trimmed.starts_with("if ") {
+        return is_clean_if_expr(trimmed, tainted, fns);
+    }
     if !trimmed.starts_with("match ") && !trimmed.starts_with("match(") {
         return false;
     }
@@ -393,7 +484,7 @@ fn is_clean_match_expr(rhs: &str, tainted: &HashSet<String>) -> bool {
     let mut parts = body.split("=>");
     let _first_pat = parts.next();
     for arm_rhs in parts {
-        if is_wire_string_source(arm_rhs) && !contains_sanitizer(arm_rhs) {
+        if is_wire_string_source(arm_rhs, fns) && !contains_sanitizer(arm_rhs) {
             return false;
         }
         let cleaned = strip_sanitized_calls(arm_rhs);
@@ -404,6 +495,18 @@ fn is_clean_match_expr(rhs: &str, tainted: &HashSet<String>) -> bool {
         }
     }
     true
+}
+
+/// An `if <cond> { a } else { b }` whose branches reference no tainted variable
+/// and hold no wire source. The condition may read tainted data: it picks a
+/// branch and is never printed.
+fn is_clean_if_expr(rhs: &str, tainted: &HashSet<String>, fns: &Fns) -> bool {
+    let Some(open) = find_first_char_outside_strings(rhs, b'{') else {
+        return false;
+    };
+    let branches = &rhs[open..];
+    let cleaned = strip_sanitized_calls(branches);
+    !is_wire_string_source(&cleaned, fns) && !tainted.iter().any(|tv| references_var(&cleaned, tv))
 }
 
 fn find_first_char_outside_strings(s: &str, target: u8) -> Option<usize> {
@@ -480,6 +583,42 @@ fn contains_ident_outside_strings(expr: &str, ident: &str) -> bool {
             let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
             let right_ok = i + ident.len() == n || !is_ident_char(bytes[i + ident.len()]);
             if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True if `expr` begins with a call to a local function that was found to
+/// sanitize what it returns, so the call is clean whatever its arguments are.
+fn is_clean_local_call(expr: &str, fns: &Fns) -> bool {
+    let t = expr.trim_start().trim_start_matches('&').trim_start();
+    fns.local.iter().filter(|f| fns.is_clean(f)).any(|f| {
+        t.strip_prefix(f.as_str())
+            .is_some_and(|rest| rest.trim_start().starts_with('('))
+    })
+}
+
+/// True if `expr` calls the free function `name` (`name(..)`, not `.name(..)`).
+fn contains_call(expr: &str, name: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i + name.len() <= n {
+        if let Some(after) = skip_literal_at(expr, i) {
+            i = after;
+            continue;
+        }
+        if expr[i..].starts_with(name) {
+            let left_ok = i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.');
+            let after_idx = skip_ws(expr, i + name.len());
+            if left_ok
+                && !(i + name.len() < n && is_ident_char(bytes[i + name.len()]))
+                && after_idx < n
+                && bytes[after_idx] == b'('
+            {
                 return true;
             }
         }
@@ -665,19 +804,223 @@ fn active_tainted(scopes: &[Scope]) -> HashSet<String> {
     out
 }
 
+/// Scan one source file's production code. Free functions that return a
+/// `String`-bearing type are classified first: one that puts unsanitized wire
+/// data in its result (a `format!` argument or its tail expression) leaks, and a
+/// call to it counts as a wire expression at the call site; one that does not is
+/// trusted to sanitize, so its result is clean whatever it was handed.
 fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
-    let prod = production_slice(raw_text);
-    let src = strip_comments_preserve_lines(prod);
+    let src = blank_cfg_test_items(&strip_comments_preserve_lines(raw_text));
+    let candidates = string_returning_fns(&src);
+    let mut fns = Fns {
+        local: candidates.iter().map(|c| c.name.clone()).collect(),
+        leak: HashSet::new(),
+        passthrough: HashSet::new(),
+    };
+    // A returning fn can build on another, so iterate to a fixed point.
+    for _ in 0..3 {
+        let before = (fns.leak.len(), fns.passthrough.len());
+        for c in &candidates {
+            if !fns.leak.contains(&c.name) {
+                let mut leaks = !scan_range(
+                    file_name,
+                    &c.body,
+                    0,
+                    c.body.len(),
+                    &["format"],
+                    &fns,
+                    vec![Scope::new(false)],
+                )
+                .is_empty();
+                if let Some(tail) = tail_expression(&c.body) {
+                    let tail = strip_sanitized_calls(tail);
+                    let t = tail.trim_start();
+                    if !t.starts_with("match ")
+                        && !t.starts_with("if ")
+                        && is_wire_string_source(&tail, &fns)
+                    {
+                        leaks = true;
+                    }
+                }
+                if leaks {
+                    fns.leak.insert(c.name.clone());
+                    continue;
+                }
+            }
+            if fns.leak.contains(&c.name) || fns.passthrough.contains(&c.name) {
+                continue;
+            }
+            // Judged again with every parameter treated as wire data: a function
+            // that hands its argument back unsanitized passes it through.
+            let mut root = Scope::new(false);
+            root.tainted.extend(c.params.iter().cloned());
+            let passes = !scan_range(
+                file_name,
+                &c.body,
+                0,
+                c.body.len(),
+                &["format"],
+                &fns,
+                vec![root],
+            )
+            .is_empty();
+            if passes {
+                fns.passthrough.insert(c.name.clone());
+            }
+        }
+        if (fns.leak.len(), fns.passthrough.len()) == before {
+            break;
+        }
+    }
+    scan_impl(file_name, &src, OUTPUT_MACROS, &fns)
+}
+
+struct StringFn {
+    name: String,
+    body: String,
+    /// Parameter names: the caller can hand any of them a wire value.
+    params: Vec<String>,
+}
+
+/// The text after the last top-level `;` of a `{ ... }` block body.
+fn tail_expression(body: &str) -> Option<&str> {
+    let inner = body.strip_prefix('{')?.strip_suffix('}')?;
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after) = skip_literal_at(inner, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => last = i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = inner[last..].trim();
+    (!tail.is_empty()).then_some(tail)
+}
+
+/// Names bound by the parameter list in a signature (`self` excluded).
+fn param_names(sig: &str) -> Vec<String> {
+    let Some(open) = sig.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = find_matching_delim(sig, open, b'(', b')') else {
+        return Vec::new();
+    };
+    split_top_level_commas(&sig[open + 1..close])
+        .into_iter()
+        .filter_map(|part| {
+            let name = part.split(':').next()?.trim();
+            let name = name.strip_prefix("mut ").unwrap_or(name).trim();
+            (!name.is_empty() && name != "self" && name.bytes().all(is_ident_char))
+                .then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Each `fn` whose return type mentions `String`.
+fn string_returning_fns(src: &str) -> Vec<StringFn> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(after) = skip_literal_at(src, i) {
+            i = after;
+            continue;
+        }
+        if is_ident_start(bytes[i]) && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            let (ident, after) = parse_ident(src, i).unwrap();
+            if ident == "fn" {
+                let p = skip_ws(src, after);
+                if let Some((name, name_end)) = parse_ident(src, p) {
+                    // Signature runs to the body `{` or a `;` (trait method, no body).
+                    let mut depth = 0usize;
+                    let mut m = name_end;
+                    let mut body_open = None;
+                    while m < n {
+                        if let Some(a) = skip_literal_at(src, m) {
+                            m = a;
+                            continue;
+                        }
+                        match bytes[m] {
+                            b'(' | b'[' => depth += 1,
+                            b')' | b']' => depth = depth.saturating_sub(1),
+                            b'{' if depth == 0 => {
+                                body_open = Some(m);
+                                break;
+                            }
+                            b';' if depth == 0 => break,
+                            _ => {}
+                        }
+                        m += 1;
+                    }
+                    if let Some(open) = body_open {
+                        let sig = &src[name_end..open];
+                        let returns_string = sig
+                            .find("->")
+                            .is_some_and(|arrow| sig[arrow..].contains("String"));
+                        if returns_string {
+                            if let Some(close) = find_matching_delim(src, open, b'{', b'}') {
+                                out.push(StringFn {
+                                    name: name.to_string(),
+                                    body: src[open..=close].to_string(),
+                                    params: param_names(sig),
+                                });
+                            }
+                        }
+                    }
+                    i = name_end;
+                    continue;
+                }
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn scan_impl(file_name: &str, src: &str, macros: &[&str], fns: &Fns) -> Vec<Finding> {
+    scan_range(
+        file_name,
+        src,
+        0,
+        src.len(),
+        macros,
+        fns,
+        vec![Scope::new(false)],
+    )
+}
+
+/// Scan `src[from..to]` with the taint state `scopes` already in force.
+fn scan_range(
+    file_name: &str,
+    src: &str,
+    from: usize,
+    to: usize,
+    macros: &[&str],
+    fns: &Fns,
+    mut scopes: Vec<Scope>,
+) -> Vec<Finding> {
+    let src = src.to_string();
     let bytes = src.as_bytes();
     let n = bytes.len();
 
     let mut findings = Vec::new();
-    let mut scopes = vec![Scope::new(false)];
-    let mut pending_taint: Option<String> = None;
+    let mut pending_taint: Vec<String> = Vec::new();
     let mut pending_wire_match = false;
-    let mut i = 0usize;
+    let mut i = from;
 
-    while i < n {
+    while i < to {
         if let Some(after) = skip_literal_at(&src, i) {
             i = after;
             continue;
@@ -686,7 +1029,7 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
         let b = bytes[i];
         if b == b'{' {
             let mut next = Scope::new(pending_wire_match);
-            if let Some(v) = pending_taint.take() {
+            for v in pending_taint.drain(..) {
                 next.tainted.insert(v);
             }
             pending_wire_match = false;
@@ -698,7 +1041,7 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
             if scopes.len() > 1 {
                 scopes.pop();
             }
-            pending_taint = None;
+            pending_taint.clear();
             pending_wire_match = false;
             i += 1;
             continue;
@@ -741,14 +1084,27 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
                             let rhs = src[eq_pos + 1..stmt_end].trim();
                             let currently_tainted = active_tainted(&scopes);
                             let rhs_clean = contains_sanitizer(rhs)
-                                || is_clean_match_expr(rhs, &currently_tainted);
+                                || is_clean_local_call(rhs, fns)
+                                || is_clean_match_expr(rhs, &currently_tainted, fns);
                             let rhs_tainted = !rhs_clean
-                                && (is_wire_string_source(rhs)
+                                && (is_wire_string_source(rhs, fns)
                                     || (!is_non_string_projection(rhs)
                                         && currently_tainted
                                             .iter()
                                             .any(|tv| references_var(rhs, tv))));
 
+                            // The right-hand side can hold blocks of its own
+                            // (`let x = match y { .. => bail!(..) }`), so scan it
+                            // under the taint in force before `var` is bound.
+                            findings.extend(scan_range(
+                                file_name,
+                                &src,
+                                eq_pos + 1,
+                                stmt_end,
+                                macros,
+                                fns,
+                                scopes.clone(),
+                            ));
                             let cur = scopes.last_mut().unwrap();
                             if var != "_" && !var.starts_with('_') {
                                 if rhs_tainted {
@@ -794,13 +1150,13 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
                                         let rhs = src[eq + 1..eq + 1 + brace].trim();
                                         let currently_tainted = active_tainted(&scopes);
                                         if !contains_sanitizer(rhs)
-                                            && (is_wire_string_source(rhs)
+                                            && (is_wire_string_source(rhs, fns)
                                                 || (!is_non_string_projection(rhs)
                                                     && currently_tainted
                                                         .iter()
                                                         .any(|tv| references_var(rhs, tv))))
                                         {
-                                            pending_taint = Some(var.to_string());
+                                            pending_taint.push(var.to_string());
                                         }
                                         i = eq + 1 + brace;
                                         continue;
@@ -812,13 +1168,63 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
                 }
             }
 
+            // 2b. `for <pattern> in <iter> {`: every binding in the pattern is
+            //     tainted when the iterator is a wire source, a call to a
+            //     wire-building function, or built from a tainted variable.
+            if ident == "for" {
+                let p1 = skip_ws(&src, after_ident);
+                if let Some(in_rel) = src[p1..].find(" in ") {
+                    let pat = &src[p1..p1 + in_rel];
+                    if !pat.contains('{') && !pat.contains(';') {
+                        if let Some(brace) =
+                            find_first_char_outside_strings(&src[p1 + in_rel + 4..], b'{')
+                        {
+                            let iter = src[p1 + in_rel + 4..p1 + in_rel + 4 + brace].trim();
+                            let currently_tainted = active_tainted(&scopes);
+                            if !contains_sanitizer(iter)
+                                && !is_clean_local_call(iter, fns)
+                                && (is_wire_string_source(iter, fns)
+                                    || iter.contains(".as_array()")
+                                    || iter.contains(".as_object()")
+                                    || (!is_non_string_projection(iter)
+                                        && currently_tainted
+                                            .iter()
+                                            .any(|tv| references_var(iter, tv))))
+                            {
+                                let mut k = 0usize;
+                                let pb = pat.as_bytes();
+                                while k < pb.len() {
+                                    if is_ident_start(pb[k])
+                                        && (k == 0 || !is_ident_char(pb[k - 1]))
+                                    {
+                                        let (id, end) = parse_ident(pat, k).unwrap();
+                                        if !matches!(
+                                            id,
+                                            "mut" | "ref" | "_" | "Some" | "Ok" | "Err"
+                                        ) && !id.starts_with('_')
+                                        {
+                                            pending_taint.push(id.to_string());
+                                        }
+                                        k = end;
+                                    } else {
+                                        k += 1;
+                                    }
+                                }
+                            }
+                            i = p1 + in_rel + 4 + brace;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // 3. Check for `match <wire_source> {`
             if ident == "match" {
                 if let Some(brace) = find_first_char_outside_strings(&src[after_ident..], b'{') {
                     let scrutinee = src[after_ident..after_ident + brace].trim();
                     let currently_tainted = active_tainted(&scopes);
                     if !contains_sanitizer(scrutinee)
-                        && (is_wire_string_source(scrutinee)
+                        && (is_wire_string_source(scrutinee, fns)
                             || currently_tainted
                                 .iter()
                                 .any(|tv| references_var(scrutinee, tv)))
@@ -838,14 +1244,14 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
             {
                 let p1 = skip_ws(&src, after_ident);
                 if p1 + 1 < n && bytes[p1] == b'=' && bytes[p1 + 1] == b'>' {
-                    pending_taint = Some(ident.to_string());
+                    pending_taint.push(ident.to_string());
                     i = p1 + 2;
                     continue;
                 }
             }
 
             // 5. Check for terminal output macro: `println!(...)`, `bail!(...)`, etc.
-            if OUTPUT_MACROS.contains(&ident) {
+            if macros.contains(&ident) {
                 let bang = skip_ws(&src, after_ident);
                 if bang < n && bytes[bang] == b'!' {
                     let open = skip_ws(&src, bang + 1);
@@ -858,15 +1264,14 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             let tainted = active_tainted(&scopes);
-                            check_macro_call(
-                                file_name,
-                                lineno,
-                                ident,
-                                inner,
-                                &snippet,
-                                &tainted,
-                                &mut findings,
-                            );
+                            let at = Finding {
+                                file: file_name.to_string(),
+                                line: lineno,
+                                macro_name: ident.to_string(),
+                                detail: String::new(),
+                                snippet,
+                            };
+                            check_macro_call(&at, inner, &tainted, fns, &mut findings);
                             i = close + 1;
                             continue;
                         }
@@ -885,14 +1290,13 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
 }
 
 fn check_macro_call(
-    file_name: &str,
-    line: usize,
-    macro_name: &str,
+    at: &Finding,
     inner: &str,
-    snippet: &str,
     tainted: &HashSet<String>,
+    fns: &Fns,
     findings: &mut Vec<Finding>,
 ) {
+    let macro_name = at.macro_name.as_str();
     let mut parts = split_top_level_commas(inner);
     if macro_name == "writeln" && !parts.is_empty() {
         parts.remove(0);
@@ -908,11 +1312,8 @@ fn check_macro_call(
     for var in extract_format_vars(fmt) {
         if tainted.contains(&var) {
             findings.push(Finding {
-                file: file_name.to_string(),
-                line,
-                macro_name: macro_name.to_string(),
                 detail: format!("interpolates unsanitized wire variable `{var}`"),
-                snippet: snippet.to_string(),
+                ..at.clone()
             });
         }
     }
@@ -924,22 +1325,16 @@ fn check_macro_call(
             || cleaned.contains("serde_json::to_string(")
         {
             findings.push(Finding {
-                file: file_name.to_string(),
-                line,
-                macro_name: macro_name.to_string(),
                 detail: "prints raw serde_json output instead of crate::http::terminal_json"
                     .to_string(),
-                snippet: snippet.to_string(),
+                ..at.clone()
             });
             continue;
         }
-        if is_wire_string_source(&cleaned) {
+        if is_wire_string_source(&cleaned, fns) {
             findings.push(Finding {
-                file: file_name.to_string(),
-                line,
-                macro_name: macro_name.to_string(),
                 detail: format!("prints unsanitized wire expression `{}`", arg.trim()),
-                snippet: snippet.to_string(),
+                ..at.clone()
             });
             continue;
         }
@@ -951,25 +1346,38 @@ fn check_macro_call(
             matched.sort();
             for tv in matched {
                 findings.push(Finding {
-                    file: file_name.to_string(),
-                    line,
-                    macro_name: macro_name.to_string(),
                     detail: format!("passes unsanitized wire variable `{tv}`"),
-                    snippet: snippet.to_string(),
+                    ..at.clone()
                 });
             }
         }
     }
 }
 
+/// Every production `.rs` file under `crates/twigpine-cli/src`, nested modules
+/// included. Files that only exist for `#[cfg(test)]` (`tests.rs`, `tests/`)
+/// are left out; `#[cfg(test)]` items inside the other files are blanked by
+/// [`blank_cfg_test_items`].
+fn collect_production_sources(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read src dir") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "tests" {
+                collect_production_sources(root, &path, out);
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") && name != "tests.rs" {
+            out.push(path);
+        }
+    }
+    let _ = root;
+}
+
 #[test]
 fn cli_output_sites_sanitize_wire_strings() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut entries: Vec<_> = std::fs::read_dir(&src)
-        .expect("read src dir")
-        .map(|e| e.expect("dir entry").path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect();
+    let mut entries = Vec::new();
+    collect_production_sources(&src, &src, &mut entries);
     entries.sort();
 
     assert!(
@@ -983,10 +1391,11 @@ fn cli_output_sites_sanitize_wire_strings() {
 
     for path in entries {
         let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .expect("utf-8 filename")
-            .to_string();
+            .strip_prefix(&src)
+            .expect("under src")
+            .to_str()
+            .expect("utf-8 path")
+            .replace('\\', "/");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         for finding in scan_source(&file_name, &text) {
@@ -1162,4 +1571,246 @@ fn reverting_sanitization_fixes_trips_the_gate() {
             "reverting agent.rs caps sanitizer was not caught: {hits:?}"
         );
     }
+}
+
+/// Reverting a sanitizer in the modules the old first-`#[cfg(test)]` cut hid
+/// (`clone.rs`, `ipfs_cmd.rs`, `ucan_cmd.rs`) must fail the scan too, and the
+/// text after that cut must be inside what the scan reads.
+#[test]
+fn reverting_sanitization_in_formerly_truncated_modules_trips_the_gate() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let read =
+        |rel: &str| std::fs::read_to_string(src.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+
+    // clone.rs: its first `#[cfg(test)]` is the warning sink near the top, so this
+    // `bail!` sits ~280 lines past the old cut.
+    {
+        let text = read("clone.rs");
+        let needle = "sanitize_node_msg(&body.text)";
+        assert!(text.contains(needle), "clone.rs anchor drifted");
+        let cut = text
+            .find("#[cfg(test)]")
+            .expect("clone.rs has a cfg(test) item");
+        assert!(
+            text.find(needle).unwrap() > cut,
+            "clone.rs anchor must sit past its first #[cfg(test)]"
+        );
+        assert!(
+            scan_source("clone.rs", &text).is_empty(),
+            "clone.rs must scan clean as shipped"
+        );
+        let hits = scan_source("clone.rs[mutant]", &text.replacen(needle, "&body.text", 1));
+        assert!(
+            hits.iter()
+                .any(|f| f.macro_name == "bail" && f.detail.contains("`body`")),
+            "reverting the clone.rs withheld-404 sanitizer was not caught: {hits:?}"
+        );
+    }
+
+    // ipfs_cmd.rs: the `node_tail` sanitizer feeds the `bail!`s in the scan ladder,
+    // and `cmd_list` prints `render_pin` rows through a `for` binding.
+    {
+        let text = read("ipfs_cmd.rs");
+        let tail_needle = "let msg = sanitize_node_msg(node_msg);";
+        let list_needle = "println!(\"{}\", sanitize_node_msg(&line));";
+        assert!(
+            text.contains(tail_needle) && text.contains(list_needle),
+            "ipfs_cmd.rs anchor drifted"
+        );
+        let cut = text
+            .find("#[cfg(test)]")
+            .expect("ipfs_cmd.rs has a cfg(test) item");
+        assert!(text.find(tail_needle).unwrap() > cut);
+        assert!(
+            scan_source("ipfs_cmd.rs", &text).is_empty(),
+            "ipfs_cmd.rs must scan clean as shipped"
+        );
+        let tail = scan_source(
+            "ipfs_cmd.rs[mutant]",
+            &text.replacen(tail_needle, "let msg = node_msg.to_string();", 1),
+        );
+        assert!(
+            tail.iter()
+                .any(|f| f.macro_name == "bail" && f.detail.contains("`msg`")),
+            "reverting the node_tail sanitizer was not caught: {tail:?}"
+        );
+        let list = scan_source(
+            "ipfs_cmd.rs[mutant]",
+            &text.replacen(list_needle, "println!(\"{line}\");", 1),
+        );
+        assert!(
+            list.iter().any(|f| f.detail.contains("`line`")),
+            "an unsanitized render_pin row in cmd_list was not caught: {list:?}"
+        );
+    }
+
+    // ucan_cmd.rs: no production site there reads a wire string, so prove the region
+    // past its `mod fault` cut is read by adding one in memory.
+    {
+        let text = read("ucan_cmd.rs");
+        let needle = "println!(\"Version:  {}\", shown(&ucan.payload.ucan));";
+        assert!(text.contains(needle), "ucan_cmd.rs anchor drifted");
+        let cut = text
+            .find("#[cfg(test)]")
+            .expect("ucan_cmd.rs has a cfg(test) item");
+        assert!(text.find(needle).unwrap() > cut);
+        assert!(
+            scan_source("ucan_cmd.rs", &text).iter().all(|f| ALLOWLIST
+                .iter()
+                .any(|e| e.file == f.file && f.snippet.contains(e.snippet))),
+            "ucan_cmd.rs must scan clean as shipped"
+        );
+        let mutant = text.replacen(
+            needle,
+            "let v = node_json[\"version\"].as_str().unwrap_or(\"?\");\n    println!(\"Version:  {v}\");",
+            1,
+        );
+        let hits = scan_source("ucan_cmd.rs[mutant]", &mutant);
+        assert!(
+            hits.iter().any(|f| f.detail.contains("`v`")),
+            "a wire string printed past ucan_cmd.rs's first #[cfg(test)] was not caught: {hits:?}"
+        );
+    }
+}
+
+fn detail_names(hits: &[Finding], var: &str) -> bool {
+    hits.iter().any(|f| f.detail.contains(&format!("`{var}`")))
+}
+
+/// The scanner's own rules, one in-memory source per pattern.
+#[test]
+fn scanner_taint_rules_cover_loops_callees_and_test_items() {
+    // `for` binding over a wire array.
+    let src = r#"
+fn run(resp: &Value) {
+    for pin in resp["pins"].as_array().unwrap() {
+        println!("{}", pin["id"].as_str().unwrap());
+    }
+    for name in resp["names"].as_array().unwrap() {
+        let shown_name = name.as_str().unwrap_or("?");
+        println!("{shown_name}");
+    }
+}
+"#;
+    let hits = scan_source("loop.rs", src);
+    assert!(
+        hits.iter().any(|f| f.detail.contains("wire expression")),
+        "{hits:?}"
+    );
+    assert!(detail_names(&hits, "shown_name"), "{hits:?}");
+
+    // A callee that returns wire-built lines taints the loop binding that prints them.
+    let leaky = r#"
+fn render(pin: &Value) -> Vec<String> {
+    let cid = pin["cid"].as_str().unwrap_or("?");
+    vec![format!("  {cid}")]
+}
+fn list(pins: &[Value]) {
+    for pin in pins {
+        for line in render(pin) {
+            println!("{line}");
+        }
+    }
+    let one = render(&pins[0]);
+    println!("{}", one[0]);
+}
+"#;
+    let hits = scan_source("callee.rs", leaky);
+    assert!(detail_names(&hits, "line"), "{hits:?}");
+    assert!(detail_names(&hits, "one"), "{hits:?}");
+
+    // The same shape with the sanitizer inside the callee is clean, even though
+    // the caller hands it a wire value.
+    let clean = r#"
+fn render(pin: &Value) -> Vec<String> {
+    let cid = sanitize_node_msg(pin["cid"].as_str().unwrap_or("?"));
+    vec![format!("  {cid}")]
+}
+fn list(resp: &Value) {
+    let pin = resp["pin"].as_str().unwrap_or("?");
+    for line in render(pin) {
+        println!("{line}");
+    }
+}
+"#;
+    assert!(scan_source("callee_clean.rs", clean).is_empty());
+
+    // A block on the right-hand side of a `let` is scanned, not skipped.
+    let nested = r#"
+fn run(resp: &Value) -> Result<()> {
+    let n = match resp["n"].as_u64() {
+        Some(n) => n,
+        None => {
+            let why = resp["why"].as_str().unwrap_or("?");
+            bail!("bad reply: {why}");
+        }
+    };
+    println!("{n}");
+    Ok(())
+}
+"#;
+    assert!(detail_names(&scan_source("nested.rs", nested), "why"));
+
+    // A helper that hands its argument back unsanitized is wire only when the
+    // argument is; one that sanitizes is clean for any argument.
+    let pass = r#"
+fn tail(msg: &str, failed: bool) -> String {
+    let m = msg.to_string();
+    format!("{m} {failed}")
+}
+fn run(resp: &Value, local: &str) {
+    let wire = resp["m"].as_str().unwrap_or("?");
+    println!("{}", tail(wire, false));
+    println!("{}", tail(local, false));
+}
+"#;
+    let hits = scan_source("pass.rs", pass);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].line, 8, "{hits:?}");
+
+    // A callee whose tail expression is a bare wire string leaks too.
+    let tail = r#"
+fn label(v: &Value) -> String {
+    v["name"].as_str().unwrap_or("?").to_string()
+}
+fn show(v: &Value) {
+    let l = label(v);
+    println!("{l}");
+}
+"#;
+    assert!(detail_names(&scan_source("tail.rs", tail), "l"));
+
+    // `if` branches that hold only literals are clean, whatever the condition read.
+    let cond = r#"
+fn show(v: &Value) {
+    let why = if v["x"].as_str().is_some() { "set" } else { "unset" };
+    println!("{why}");
+}
+"#;
+    assert!(scan_source("cond.rs", cond).is_empty());
+
+    // A `#[cfg(test)]` helper in the middle of a file hides nothing after it.
+    let mid = r#"
+#[cfg(test)]
+fn helper() -> usize {
+    1
+}
+fn show(v: &Value) {
+    let name = v["name"].as_str().unwrap_or("?");
+    println!("{name}");
+}
+#[cfg(test)]
+mod tests {
+    fn t(v: &Value) {
+        let ignored = v["n"].as_str().unwrap();
+        println!("{ignored}");
+    }
+}
+"#;
+    let hits = scan_source("mid.rs", mid);
+    assert!(detail_names(&hits, "name"), "{hits:?}");
+    assert!(
+        !detail_names(&hits, "ignored"),
+        "test modules stay out: {hits:?}"
+    );
 }
