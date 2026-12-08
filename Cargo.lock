@@ -7375,6 +7375,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml_edit",
  "tower",
  "tower-http",
  "tracing",
