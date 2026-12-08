@@ -78,6 +78,9 @@ const OUTPUT_MACROS: &[&str] = &["println", "eprintln", "print", "eprint", "bail
 struct AllowEntry {
     file: &'static str,
     snippet: &'static str,
+    /// Text in the finding's detail: an entry exempts one kind of finding at
+    /// its site, not every finding that shares the snippet.
+    detail: &'static str,
     _reason: &'static str,
 }
 
@@ -88,16 +91,19 @@ const ALLOWLIST: &[AllowEntry] = &[
     AllowEntry {
         file: "ucan_cmd.rs",
         snippet: "\"capability\": { \"with\": cap, \"can\": can }",
+        detail: "prints raw serde_json output",
         _reason: "`ucan issue --json` echoes the token this process just minted from its own keypair and the operator's CLI arguments; serde_json escapes control characters and no node supplied any of it",
     },
     AllowEntry {
         file: "identity.rs",
         snippet: "serde_json::to_string_pretty(&doc)",
+        detail: "prints raw serde_json output",
         _reason: "local DidDocument constructed from the user's own keypair; no wire data",
     },
     AllowEntry {
         file: "whoami.rs",
         snippet: "serde_json::to_string_pretty(&out)",
+        detail: "prints raw serde_json output",
         _reason: "local JSON summary; its only node-supplied string field (capabilities) is sanitized via sanitize_node_msg before insertion",
     },
 ];
@@ -139,7 +145,7 @@ fn blank_cfg_test_items(src: &str) -> String {
             i = after;
             continue;
         }
-        if !src[i..].starts_with(ATTR) {
+        if !bytes[i..].starts_with(ATTR.as_bytes()) {
             i += 1;
             continue;
         }
@@ -429,6 +435,32 @@ fn contains_sanitizer(expr: &str) -> bool {
         .any(|s| contains_ident_outside_strings(expr, s))
 }
 
+/// True if a sanitizer in `expr` makes its value clean. A `format!` is clean
+/// only when every value it formats is: one sanitized argument does not cover
+/// an unsanitized one next to it. Anything else that calls a sanitizer
+/// (`.map(|b| sanitize_node_msg(b))`) is taken to be clean.
+fn sanitizer_clears(expr: &str, tainted: &HashSet<String>, fns: &Fns) -> bool {
+    if !contains_sanitizer(expr) {
+        return false;
+    }
+    let Some(inner) = format_call_args(expr) else {
+        return true;
+    };
+    let parts = split_top_level_commas(inner);
+    let Some((fmt, args)) = parts.split_first() else {
+        return true;
+    };
+    extract_format_vars(fmt)
+        .iter()
+        .all(|v| !tainted.contains(v))
+        && args.iter().all(|arg| {
+            let rest = strip_sanitized_calls(arg);
+            contains_sanitizer(&rest)
+                || (!is_wire_string_source(&rest, fns)
+                    && !tainted.iter().any(|tv| references_var(&rest, tv)))
+        })
+}
+
 /// True if `expr` looks like a direct extraction of a string from JSON or an
 /// HTTP response body.
 fn is_wire_string_source(expr: &str, fns: &Fns) -> bool {
@@ -462,6 +494,11 @@ fn is_wire_string_source(expr: &str, fns: &Fns) -> bool {
 fn is_non_string_projection(expr: &str) -> bool {
     let trimmed = expr.trim();
     if trimmed.contains(".as_str()") {
+        return false;
+    }
+    // An `if`/`match` returns what its branches return; a `.len()` in the
+    // condition says nothing about that.
+    if trimmed.starts_with("if ") || trimmed.starts_with("match ") {
         return false;
     }
     for tok in [
@@ -559,7 +596,7 @@ fn strip_sanitized_calls(expr: &str) -> String {
                     i = after;
                     continue;
                 }
-                if cur[i..].starts_with(san)
+                if bytes[i..].starts_with(san.as_bytes())
                     && (i == 0 || !is_ident_char(bytes[i - 1]))
                     && !is_ident_char(bytes[i + san.len()])
                 {
@@ -599,7 +636,7 @@ fn contains_ident_outside_strings(expr: &str, ident: &str) -> bool {
             i = after;
             continue;
         }
-        if expr[i..].starts_with(ident) {
+        if bytes[i..].starts_with(ident.as_bytes()) {
             let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
             let right_ok = i + ident.len() == n || !is_ident_char(bytes[i + ident.len()]);
             if left_ok && right_ok {
@@ -631,7 +668,7 @@ fn contains_call(expr: &str, name: &str) -> bool {
             i = after;
             continue;
         }
-        if expr[i..].starts_with(name) {
+        if bytes[i..].starts_with(name.as_bytes()) {
             let left_ok = i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.');
             let after_idx = skip_ws(expr, i + name.len());
             if left_ok
@@ -658,7 +695,7 @@ fn references_var(expr: &str, var: &str) -> bool {
             i = after;
             continue;
         }
-        if expr[i..].starts_with(var) {
+        if bytes[i..].starts_with(var.as_bytes()) {
             let left_ok = i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.');
             let after_idx = i + var.len();
             let right_ok = after_idx == n || !is_ident_char(bytes[after_idx]);
@@ -793,6 +830,29 @@ fn find_stmt_end(src: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// End of the unbraced match arm expression starting at `start`: the `,` that
+/// closes it, or the `}` of the match body when it is the last arm.
+fn arm_end(src: &str, start: usize, to: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < to {
+        if let Some(after) = skip_literal_at(src, i) {
+            i = after;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return i,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    to
+}
+
 #[derive(Debug, Clone)]
 struct Scope {
     tainted: HashSet<String>,
@@ -844,8 +904,9 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
         all_fns,
         wrappers: std::collections::HashMap::new(),
     };
-    // A returning fn can build on another, so iterate to a fixed point.
-    for _ in 0..3 {
+    // A returning fn can build on another, so iterate to a fixed point. The
+    // sets only grow, so this ends.
+    loop {
         let before = (fns.leak.len(), fns.passthrough.len());
         for c in &candidates {
             if !fns.leak.contains(&c.name) {
@@ -879,8 +940,10 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
             }
             // Judged again with every parameter treated as wire data: a function
             // that hands its argument back unsanitized passes it through.
+            let params: HashSet<String> =
+                c.params.iter().filter(|p| !p.is_empty()).cloned().collect();
             let mut root = Scope::new(false);
-            root.tainted.extend(c.params.iter().cloned());
+            root.tainted.extend(params.iter().cloned());
             let passes = !scan_range(
                 file_name,
                 &c.body,
@@ -890,7 +953,19 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
                 &fns,
                 vec![root],
             )
-            .is_empty();
+            .is_empty()
+                || tail_expression(&c.body).is_some_and(|tail| {
+                    // `s.to_owned()` hands the parameter straight back.
+                    // `match`/`if` tails are left to the `format` scan above,
+                    // as in the leak check.
+                    let tail = strip_sanitized_calls(tail);
+                    let t = tail.trim_start();
+                    !t.starts_with("match ")
+                        && !t.starts_with("if ")
+                        && !is_non_string_projection(&tail)
+                        && !is_clean_local_call(&tail, &fns)
+                        && params.iter().any(|p| references_var(&tail, p))
+                });
             if passes {
                 fns.passthrough.insert(c.name.clone());
             }
@@ -909,7 +984,7 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
             continue;
         }
         let mut forwarded = Vec::new();
-        for param in &f.params {
+        for param in f.params.iter().filter(|p| !p.is_empty()) {
             let mut root = Scope::new(false);
             root.tainted.insert(param.clone());
             let hits = scan_range(
@@ -966,7 +1041,10 @@ fn tail_expression(body: &str) -> Option<&str> {
     (!tail.is_empty()).then_some(tail)
 }
 
-/// Names bound by the parameter list in a signature (`self` excluded).
+/// Names bound by the parameter list in a signature, one per position (`self`
+/// excluded). A pattern the scanner cannot read (`(a, b): (&str, &str)`) keeps
+/// its slot as an empty name so later positions still line up with call
+/// arguments.
 fn param_names(sig: &str) -> Vec<String> {
     let Some(open) = sig.find('(') else {
         return Vec::new();
@@ -976,11 +1054,18 @@ fn param_names(sig: &str) -> Vec<String> {
     };
     split_top_level_commas(&sig[open + 1..close])
         .into_iter()
-        .filter_map(|part| {
-            let name = part.split(':').next()?.trim();
+        .filter(|part| {
+            let name = part.split(':').next().unwrap_or("").trim();
+            !matches!(name, "self" | "mut self" | "&self" | "&mut self" | "")
+        })
+        .map(|part| {
+            let name = part.split(':').next().unwrap_or("").trim();
             let name = name.strip_prefix("mut ").unwrap_or(name).trim();
-            (!name.is_empty() && name != "self" && name.bytes().all(is_ident_char))
-                .then(|| name.to_string())
+            if name.bytes().all(is_ident_char) {
+                name.to_string()
+            } else {
+                String::new()
+            }
         })
         .collect()
 }
@@ -1142,7 +1227,7 @@ fn scan_range(
                         if let Some(stmt_end) = find_stmt_end(&src, eq_pos + 1) {
                             let rhs = src[eq_pos + 1..stmt_end].trim();
                             let currently_tainted = active_tainted(&scopes);
-                            let rhs_clean = contains_sanitizer(rhs)
+                            let rhs_clean = sanitizer_clears(rhs, &currently_tainted, fns)
                                 || is_clean_local_call(rhs, fns)
                                 || is_clean_match_expr(rhs, &currently_tainted, fns);
                             let rhs_tainted = !rhs_clean
@@ -1208,7 +1293,7 @@ fn scan_range(
                                     {
                                         let rhs = src[eq + 1..eq + 1 + brace].trim();
                                         let currently_tainted = active_tainted(&scopes);
-                                        if !contains_sanitizer(rhs)
+                                        if !sanitizer_clears(rhs, &currently_tainted, fns)
                                             && (is_wire_string_source(rhs, fns)
                                                 || (!is_non_string_projection(rhs)
                                                     && currently_tainted
@@ -1240,7 +1325,7 @@ fn scan_range(
                         {
                             let iter = src[p1 + in_rel + 4..p1 + in_rel + 4 + brace].trim();
                             let currently_tainted = active_tainted(&scopes);
-                            if !contains_sanitizer(iter)
+                            if !sanitizer_clears(iter, &currently_tainted, fns)
                                 && !is_clean_local_call(iter, fns)
                                 && (is_wire_string_source(iter, fns)
                                     || iter.contains(".as_array()")
@@ -1282,7 +1367,7 @@ fn scan_range(
                 if let Some(brace) = find_first_char_outside_strings(&src[after_ident..], b'{') {
                     let scrutinee = src[after_ident..after_ident + brace].trim();
                     let currently_tainted = active_tainted(&scopes);
-                    if !contains_sanitizer(scrutinee)
+                    if !sanitizer_clears(scrutinee, &currently_tainted, fns)
                         && (is_wire_string_source(scrutinee, fns)
                             || currently_tainted
                                 .iter()
@@ -1303,8 +1388,21 @@ fn scan_range(
             {
                 let p1 = skip_ws(&src, after_ident);
                 if p1 + 1 < n && bytes[p1] == b'=' && bytes[p1 + 1] == b'>' {
-                    pending_taint.push(ident.to_string());
-                    i = p1 + 2;
+                    let body = skip_ws(&src, p1 + 2);
+                    if body < n && bytes[body] == b'{' {
+                        pending_taint.push(ident.to_string());
+                        i = p1 + 2;
+                        continue;
+                    }
+                    // An arm without braces (`other => println!("{other}"),`):
+                    // the binding is tainted for that expression only.
+                    let end = arm_end(&src, body, to);
+                    let mut arm = scopes.clone();
+                    let mut bound = Scope::new(false);
+                    bound.tainted.insert(ident.to_string());
+                    arm.push(bound);
+                    findings.extend(scan_range(file_name, &src, body, end, macros, fns, arm));
+                    i = end;
                     continue;
                 }
             }
@@ -1314,8 +1412,16 @@ fn scan_range(
                 let bang = skip_ws(&src, after_ident);
                 if bang < n && bytes[bang] == b'!' {
                     let open = skip_ws(&src, bang + 1);
-                    if open < n && bytes[open] == b'(' {
-                        if let Some(close) = find_matching_delim(&src, open, b'(', b')') {
+                    let close_delim = match bytes.get(open) {
+                        Some(b'(') => Some(b')'),
+                        Some(b'[') => Some(b']'),
+                        Some(b'{') => Some(b'}'),
+                        _ => None,
+                    };
+                    if let Some(close_delim) = close_delim {
+                        if let Some(close) =
+                            find_matching_delim(&src, open, bytes[open], close_delim)
+                        {
                             let lineno = line_number_at(&src, i);
                             let inner = &src[open + 1..close];
                             let snippet = src[i..=close]
@@ -1397,18 +1503,23 @@ fn check_printed_expr(
     fns: &Fns,
     findings: &mut Vec<Finding>,
 ) {
-    let t = expr.trim().trim_start_matches('&').trim_start();
-    if let Some(rest) = t.strip_prefix("format!") {
-        let rest = rest.trim_start();
-        if rest.starts_with('(') {
-            if let Some(close) = find_matching_delim(rest, 0, b'(', b')') {
-                check_macro_call(at, &rest[1..close], tainted, fns, findings);
-                return;
-            }
-        }
+    if let Some(inner) = format_call_args(expr) {
+        check_format_args(at, &split_top_level_commas(inner), tainted, fns, findings);
+        return;
     }
     // Treat `expr` as the lone positional argument of a print.
-    check_macro_call(at, &format!("\"\", {expr}"), tainted, fns, findings);
+    check_format_args(at, &["\"\"", expr], tainted, fns, findings);
+}
+
+/// The argument list of `expr` when it is a `format!(..)` call (`&` allowed).
+fn format_call_args(expr: &str) -> Option<&str> {
+    let t = expr.trim().trim_start_matches('&').trim_start();
+    let rest = t.strip_prefix("format!")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = find_matching_delim(rest, 0, b'(', b')')?;
+    Some(&rest[1..close])
 }
 
 /// True if the identifier at `i` is the name in a `fn <name>` definition.
@@ -1434,11 +1545,21 @@ fn check_macro_call(
     fns: &Fns,
     findings: &mut Vec<Finding>,
 ) {
-    let macro_name = at.macro_name.as_str();
     let mut parts = split_top_level_commas(inner);
-    if macro_name == "writeln" && !parts.is_empty() {
+    if at.macro_name == "writeln" && !parts.is_empty() {
         parts.remove(0);
     }
+    check_format_args(at, &parts, tainted, fns, findings);
+}
+
+/// Check a format string and its arguments (`parts[0]` is the format string).
+fn check_format_args(
+    at: &Finding,
+    parts: &[&str],
+    tainted: &HashSet<String>,
+    fns: &Fns,
+    findings: &mut Vec<Finding>,
+) {
     if parts.is_empty() {
         return;
     }
@@ -1458,6 +1579,12 @@ fn check_macro_call(
 
     // Check 2: positional arguments (outside sanitizer calls)
     for arg in args {
+        // `println!("{}", format!("{wire}"))`: the inner format string's
+        // captures reach the terminal too.
+        if let Some(inner) = format_call_args(arg) {
+            check_format_args(at, &split_top_level_commas(inner), tainted, fns, findings);
+            continue;
+        }
         let cleaned = strip_sanitized_calls(arg);
         if cleaned.contains("serde_json::to_string_pretty(")
             || cleaned.contains("serde_json::to_string(")
@@ -1511,6 +1638,32 @@ fn collect_production_sources(root: &Path, dir: &Path, out: &mut Vec<std::path::
     let _ = root;
 }
 
+/// Names of the out-of-line modules (`mod name;`) a file declares under
+/// `#[cfg(test)]`. Their files are test-only, and the walk can skip them only
+/// by name.
+fn cfg_test_file_modules(raw_text: &str) -> Vec<String> {
+    const ATTR: &str = "#[cfg(test)]";
+    let src = strip_comments_preserve_lines(raw_text);
+    let mut out = Vec::new();
+    for (at, _) in src.match_indices(ATTR) {
+        let rest = src[at + ATTR.len()..].trim_start();
+        let rest = rest
+            .strip_prefix("pub(crate)")
+            .or_else(|| rest.strip_prefix("pub"))
+            .unwrap_or(rest)
+            .trim_start();
+        let Some(rest) = rest.strip_prefix("mod ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let name_len = rest.bytes().take_while(|&b| is_ident_char(b)).count();
+        if name_len > 0 && rest[name_len..].trim_start().starts_with(';') {
+            out.push(rest[..name_len].to_string());
+        }
+    }
+    out
+}
+
 #[test]
 fn cli_output_sites_sanitize_wire_strings() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1536,9 +1689,19 @@ fn cli_output_sites_sanitize_wire_strings() {
             .replace('\\', "/");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for module in cfg_test_file_modules(&text) {
+            assert_eq!(
+                module, "tests",
+                "{file_name} declares `#[cfg(test)] mod {module};`, but the file walk only \
+                 skips `tests.rs` and `tests/`; name it `tests` or skip it in \
+                 collect_production_sources"
+            );
+        }
         for finding in scan_source(&file_name, &text) {
             let allowed_idx = ALLOWLIST.iter().position(|entry| {
-                entry.file == finding.file && finding.snippet.contains(entry.snippet)
+                entry.file == finding.file
+                    && finding.snippet.contains(entry.snippet)
+                    && finding.detail.contains(entry.detail)
             });
             if let Some(idx) = allowed_idx {
                 allowlist_hits[idx] = true;
@@ -1750,7 +1913,7 @@ fn reverting_sanitization_in_formerly_truncated_modules_trips_the_gate() {
     {
         let text = read("ipfs_cmd.rs");
         let tail_needle = "let msg = sanitize_node_msg(node_msg);";
-        let list_needle = "println!(\"{}\", sanitize_node_msg(&line));";
+        let list_needle = "twigpine_core::sanitize::strip_terminal_controls(&line)";
         assert!(
             text.contains(tail_needle) && text.contains(list_needle),
             "ipfs_cmd.rs anchor drifted"
@@ -1774,7 +1937,7 @@ fn reverting_sanitization_in_formerly_truncated_modules_trips_the_gate() {
         );
         let list = scan_source(
             "ipfs_cmd.rs[mutant]",
-            &text.replacen(list_needle, "println!(\"{line}\");", 1),
+            &text.replacen(list_needle, "line", 1),
         );
         assert!(
             list.iter().any(|f| f.detail.contains("`line`")),
@@ -2006,4 +2169,118 @@ fn show(resp: &Response) {
     let hits = scan_source("header.rs", header);
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(detail_names(&hits, "git_hash"), "{hits:?}");
+}
+
+/// Edge cases from review: each fixture hides a wire print the scan must find.
+#[test]
+fn scanner_rules_cover_branches_helpers_and_macro_forms() {
+    // A non-ASCII identifier does not panic the `#[cfg(test)]` blanking.
+    let utf8 = "const CAFÉ: u8 = 1;\n#[cfg(test)]\nfn t() {}\nfn show(v: &Value) {\n    \
+                let n = v[\"n\"].as_str().unwrap();\n    println!(\"{n}\");\n}\n";
+    assert!(detail_names(&scan_source("utf8.rs", utf8), "n"));
+
+    // An `if` on `.len()` still returns wire text from both branches.
+    let branch = r#"
+fn show(v: &Value) {
+    let at = v["at"].as_str().unwrap_or("?");
+    let ts = if at.len() >= 19 { truncate(at, 19) } else { at };
+    println!("{ts}");
+}
+"#;
+    assert!(detail_names(&scan_source("branch.rs", branch), "ts"));
+
+    // Helpers declared caller-first still resolve to a leak, however deep.
+    let chain = r#"
+fn a(v: &Value) -> String {
+    b(v)
+}
+fn b(v: &Value) -> String {
+    c(v)
+}
+fn c(v: &Value) -> String {
+    d(v)
+}
+fn d(v: &Value) -> String {
+    v["x"].as_str().unwrap_or("?").to_string()
+}
+fn show(v: &Value) {
+    let s = a(v);
+    println!("{s}");
+}
+"#;
+    assert!(detail_names(&scan_source("chain.rs", chain), "s"));
+
+    // A helper that returns its parameter unchanged is not a sanitizer.
+    let copy = r#"
+fn copy_text(s: &str) -> String {
+    s.to_owned()
+}
+fn show(v: &Value) {
+    let wire = v["x"].as_str().unwrap_or("?");
+    let text = copy_text(wire);
+    println!("{text}");
+}
+"#;
+    assert!(detail_names(&scan_source("copy.rs", copy), "text"));
+
+    // A wrapper's printed parameter keeps its position behind a tuple pattern.
+    let tuple = r#"
+fn wrap((a, b): (&str, &str), s: &str) {
+    eprintln!("{s}");
+}
+fn show(v: &Value) {
+    wrap(("x", "y"), v["x"].as_str().unwrap_or("?"));
+}
+"#;
+    let hits = scan_source("tuple.rs", tuple);
+    assert!(
+        hits.iter().any(|f| f.snippet.starts_with("wrap(")),
+        "{hits:?}"
+    );
+
+    // One sanitized `format!` argument does not clean the one next to it.
+    let mixed = r#"
+fn show(v: &Value) {
+    let wire = v["x"].as_str().unwrap_or("?");
+    let both = format!("{} {}", sanitize_node_msg(wire), wire);
+    println!("{both}");
+}
+"#;
+    assert!(detail_names(&scan_source("mixed.rs", mixed), "both"));
+
+    // An unbraced catch-all arm prints its binding.
+    let arm = r#"
+fn show(v: &Value) {
+    match v["kind"].as_str().unwrap_or("?") {
+        "a" => println!("a"),
+        other => println!("{other}"),
+    }
+}
+"#;
+    assert!(detail_names(&scan_source("arm.rs", arm), "other"));
+
+    // Bracket and brace macro delimiters are scanned like parentheses.
+    let delims = r#"
+fn show(v: &Value) {
+    let wire = v["x"].as_str().unwrap_or("?");
+    println!["{wire}"];
+    eprintln! {"{wire}"};
+}
+"#;
+    assert_eq!(scan_source("delims.rs", delims).len(), 2);
+
+    // Captures inside a nested `format!` argument reach the terminal.
+    let nested = r#"
+fn show(v: &Value) {
+    let wire = v["x"].as_str().unwrap_or("?");
+    println!("{}", format!("{wire}"));
+}
+"#;
+    assert!(detail_names(&scan_source("nested_fmt.rs", nested), "wire"));
+
+    // Out-of-line test modules are found so the walk can refuse unknown ones.
+    assert_eq!(
+        cfg_test_file_modules("#[cfg(test)]\nmod tests;\n#[cfg(test)]\npub(crate) mod fixture;\n"),
+        ["tests", "fixture"]
+    );
 }
