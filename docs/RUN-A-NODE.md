@@ -388,6 +388,7 @@ bill forever.
 | Monitoring | Watch `lastHeartbeat` on-chain; alert if > 22h since last beat |
 | Public URL | Must resolve and serve `/health` for liveness and DB-aware `/ready` for peer readiness |
 | Rolling upgrade (advisory-lock algorithm) | The SHA-256 advisory-lock key swap (replacing `DefaultHasher`) re-keys every repo in the first release that carries it. During a shared-Postgres rolling upgrade, old nodes compute a different `i64` key than new nodes for the same repo, so PostgreSQL treats them as independent locks and cross-machine write-exclusion is lost. **Drain in-flight writes** or cut over through a **single node** before bringing new-binary nodes online. |
+| Rolling upgrade (pusher evidence) | Pushes from the new `git-remote-twigpine` carry a detached `Twigpine-Push-Evidence` signature that the node stores and attaches to the ref certificate. A node on the older binary ignores it, so if one that shares the database finishes a request another node deferred (a certificate write that failed and is waiting to retry), that certificate is issued without evidence and reads as `node_only`. It is still node-signed and no weaker than a push from a client that sends no evidence. The same cutover as the advisory-lock row avoids it: drain in-flight and retrying pushes, or run a single node, until every node shares the new binary. |
 
 ---
 

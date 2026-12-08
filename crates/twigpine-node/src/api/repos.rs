@@ -14695,18 +14695,42 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
+        // The handler's own attempt hit the constraint: it must have recorded a
+        // retry, not completed, and issued no certificate.
+        let failed = state
+            .db
+            .get_receive_pack_request(&request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.state, crate::db::request_state::EFFECTS_PENDING);
+        assert_eq!(failed.attempt_count, 1, "one failed attempt is recorded");
+        let certs: i64 = sqlx::query_scalar("SELECT count(*) FROM ref_certificates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(certs, 0, "the failed attempt must not leave a certificate");
         sqlx::query("ALTER TABLE ref_certificates DROP CONSTRAINT test_retry")
             .execute(&pool)
             .await
             .unwrap();
-        let outcome = crate::durable_outbox::apply_request_effects(&state, &request_id)
+        sqlx::query("UPDATE receive_pack_requests SET next_attempt_at = $2 WHERE id = $1")
+            .bind(&request_id)
+            .bind((Utc::now() - chrono::Duration::hours(1)).to_rfc3339())
+            .execute(&pool)
             .await
             .unwrap();
-        assert!(matches!(
-            outcome,
-            crate::durable_outbox::EffectsOutcome::Done
-        ));
-        state.db.mark_request_complete(&request_id).await.unwrap();
+        let (_, processed) = crate::durable_outbox::drain_receive_pack_requests(state.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(processed, 1, "the due retry completes on the drain");
+        let done = state
+            .db
+            .get_receive_pack_request(&request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, crate::db::request_state::COMPLETE);
 
         let certs_path = format!("/api/v1/repos/{owner}/{repo}/certs");
         let get_json = |path: String| {
