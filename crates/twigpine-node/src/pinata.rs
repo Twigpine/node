@@ -6,8 +6,10 @@
 //! Set `TWIGPINE_PINATA_JWT` to enable. Leave empty and every call is a
 //! no-op, so nodes without Pinata backing work fine.
 
+use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend};
 use anyhow::Result;
-use std::time::{Duration, Instant};
+use std::borrow::Cow;
+use std::time::Instant;
 
 /// Pin a single git object's raw bytes on Pinata (v3 API).
 ///
@@ -140,9 +142,7 @@ async fn upload(
 ///   cannot multiply one remainder, and the durability writes (the post-upload
 ///   `record_pinata_cid` and source record, the skip branch's source record, and both
 ///   incomplete markers) take the floored remainder `max(remaining, DB_RECORD_GRACE)`
-///   so a spent budget delays the permit release rather than dropping a write. That
-///   floor matters more here than on the twin: `pinned.push` is unconditional, so a
-///   dropped record would leave `api::repos` advertising a CID the resolver 404s. A
+///   so a spent budget delays the permit release rather than dropping a write. A
 ///   bound is not a rollback, and what an elapsed bound MEANS is a property of the
 ///   operation, so each site maps that arm from the shape of the call it wrapped. Both
 ///   source-record sites wrap `record_pin_source`, an explicit transaction whose
@@ -176,12 +176,9 @@ async fn upload(
 /// skip-if-pinned check, the provenance and source recording, the fault arms, and the
 /// budget handling.
 ///
-/// The RETURNED PAIRS are the one deliberate divergence, and it is not drift. This side
-/// pushes a pin whose DB record exhausted its retries, because this return is a real
-/// input: `api::repos` builds the sha-to-cid `cid_map` from it, which drives
-/// `upsert_branch_cid` and the p2p `publish_ref_update` gossip CID. The twin's return is
-/// log-only, so it omits a record-failed pin rather than logging a pin the resolver
-/// cannot serve. Moving this side to match would need that consumer moved first.
+/// Only confirmed records are returned. The push worker uses these to set
+/// branch CIDs, and reconciliation counts them toward gaps filled.
+///
 /// Whether the committed `pinned_cids` row already names `repo_id` as
 /// first pinner, making a failed redundant `record_pin_source` insert
 /// irrelevant to resolvability (`pin_sources_for_oid` unions the
@@ -202,32 +199,56 @@ async fn primary_covers_repo(
     )
 }
 
-// Ten arguments, over clippy's threshold: the three the budget and the git seam add
-// (`git_bin`, `git_timeout`, `batch_budget`) plus #173's `repo_id` are what put the read
-// under test injection and under a deadline, and grouping them into a struct would only
-// move the same values behind a name the twin in `ipfs_pin.rs` does not use. Same allow
-// as the sibling call sites in `api::repos`.
-#[allow(clippy::too_many_arguments)]
-pub async fn pin_new_objects(
+pub(crate) struct PinataBackend<'a> {
+    client: &'a reqwest::Client,
+    upload_url: Cow<'a, str>,
+    jwt: Cow<'a, str>,
+}
+
+impl<'a> PinataBackend<'a> {
+    pub(crate) fn new(
+        client: &'a reqwest::Client,
+        upload_url: impl Into<Cow<'a, str>>,
+        jwt: impl Into<Cow<'a, str>>,
+    ) -> Self {
+        Self {
+            client,
+            upload_url: upload_url.into(),
+            jwt: jwt.into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PinningBackend for PinataBackend<'_> {
+    fn is_enabled(&self) -> bool {
+        !self.jwt.is_empty()
+    }
+
+    async fn pin_batch(&self, batch: PinBatch<'_>) -> PinBatchOutcome {
+        if !self.is_enabled() {
+            return PinBatchOutcome::default();
+        }
+        pin_batch(self.client, &self.upload_url, &self.jwt, batch).await
+    }
+}
+
+async fn pin_batch(
     client: &reqwest::Client,
     upload_url: &str,
     jwt: &str,
-    repo_path: &std::path::Path,
-    git_bin: &str,
-    git_timeout: Duration,
-    object_list: Vec<String>,
-    db: &crate::db::Db,
-    repo_id: &str,
-    batch_budget: Duration,
-    fence: Option<&crate::ipfs_pin::PolicyFence>,
-) -> crate::ipfs_pin::PinBatchOutcome {
-    if jwt.is_empty() {
-        return crate::ipfs_pin::PinBatchOutcome {
-            confirmed: Vec::new(),
-            last_attempted: None,
-        };
-    }
-
+    batch: PinBatch<'_>,
+) -> PinBatchOutcome {
+    let PinBatch {
+        repo_path,
+        git_bin,
+        git_timeout,
+        object_list,
+        db,
+        repo_id,
+        batch_budget,
+        fence,
+    } = batch;
     let deadline = Instant::now() + batch_budget;
     let total = object_list.len();
     let mut pinned = Vec::new();
@@ -670,7 +691,7 @@ pub async fn pin_new_objects(
         }
     }
 
-    crate::ipfs_pin::PinBatchOutcome {
+    PinBatchOutcome {
         confirmed: pinned,
         last_attempted,
     }
@@ -681,6 +702,7 @@ pub async fn pin_new_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// Write `n` loose blobs into a fresh bare repo and return their oids. The read
     /// path shells to `git cat-file`, so the objects must genuinely exist on disk: a
@@ -864,19 +886,16 @@ mod tests {
         let client = reqwest::Client::new();
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(60),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_millis(5500),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(60),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_millis(5500),
+                fence: None,
+            }),
         )
         .await
         .expect("wedge guard: a 5.5s budget cannot take 30s");
@@ -956,19 +975,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(25),
-            pin_new_objects(
-                &client,
-                "http://127.0.0.1:9",
-                "test-jwt",
-                &repo_path,
-                fake.to_str().unwrap(),
-                Duration::from_secs(60),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(2),
-                None,
-            ),
+            PinataBackend::new(&client, "http://127.0.0.1:9", "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: fake.to_str().unwrap(),
+                git_timeout: Duration::from_secs(60),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(2),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -1044,21 +1060,18 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(20),
-            pin_new_objects(
-                &client,
-                "http://127.0.0.1:9",
-                "test-jwt",
-                &repo_path,
-                fake.to_str().unwrap(),
+            PinataBackend::new(&client, "http://127.0.0.1:9", "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: fake.to_str().unwrap(),
                 // The bound under test.
-                Duration::from_secs(1),
-                oids,
-                &db,
-                "repo-git-timeout",
+                git_timeout: Duration::from_secs(1),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-git-timeout",
                 // Generous, so a call that ends on time ended on `git_timeout`.
-                Duration::from_secs(60),
-                None,
-            ),
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -1149,19 +1162,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                &git_bin,
-                Duration::from_secs(60),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: &git_bin,
+                git_timeout: Duration::from_secs(60),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an immediately-faulting store cannot take 30s");
@@ -1224,19 +1234,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                &git_bin,
-                Duration::from_secs(60),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: &git_bin,
+                git_timeout: Duration::from_secs(60),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an immediate endpoint and four healthy objects cannot take 30s");
@@ -1276,19 +1283,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(60),
-                oids.clone(),
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(60),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an immediate endpoint and three healthy objects cannot take 30s");
@@ -1310,19 +1314,16 @@ mod tests {
 
         let again = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(60),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(60),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("a fully deduped batch cannot take 30s");
@@ -1361,19 +1362,16 @@ mod tests {
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(60),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(60),
-                oids.clone(),
-                &db,
-                "repo-attempted",
-                Duration::from_secs(2),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(60),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-attempted",
+                batch_budget: Duration::from_secs(2),
+                fence: None,
+            }),
         )
         .await
         .expect("one 6s upload plus bounded gates cannot take 60s");
@@ -1424,19 +1422,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "",
-                &repo_path,
-                fake.to_str().unwrap(),
-                Duration::from_secs(60),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: fake.to_str().unwrap(),
+                git_timeout: Duration::from_secs(60),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an unconfigured sink returns immediately");
@@ -1530,19 +1525,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(10),
-            pin_new_objects(
-                &client,
-                &server.url(),
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-pinata-stalled",
-                Duration::from_millis(1500),
-                None,
-            ),
+            PinataBackend::new(&client, server.url(), "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-pinata-stalled",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -1627,19 +1619,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(15),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-pinata-skip-stalled",
-                Duration::from_millis(1500),
-                None,
-            ),
+            PinataBackend::new(&client, &endpoint, "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-pinata-skip-stalled",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -1726,21 +1715,19 @@ mod tests {
         };
 
         let client = reqwest::Client::new();
+        let backend = PinataBackend::new(&client, &endpoint, "test-jwt");
         let pin = tokio::time::timeout(
             Duration::from_secs(20),
-            pin_new_objects(
-                &client,
-                &endpoint,
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids.clone(),
-                &db,
-                "repo-pinata-spent-budget",
-                Duration::from_millis(2000),
-                None,
-            ),
+            backend.pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-pinata-spent-budget",
+                batch_budget: Duration::from_millis(2000),
+                fence: None,
+            }),
         );
         let (pinned, ()) = tokio::join!(pin, locker);
         let pinned = pinned.expect("the floored record must land well inside this wrap");
@@ -1814,19 +1801,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(20),
-            pin_new_objects(
-                &client,
-                &server.url(),
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-pinata-post-upload",
-                Duration::from_millis(1500),
-                None,
-            ),
+            PinataBackend::new(&client, server.url(), "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-pinata-post-upload",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -1913,19 +1897,16 @@ mod tests {
         let client = reqwest::Client::new();
         let pinned = tokio::time::timeout(
             Duration::from_secs(20),
-            pin_new_objects(
-                &client,
-                &server.url(),
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-second",
-                Duration::from_millis(1500),
-                None,
-            ),
+            PinataBackend::new(&client, server.url(), "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-second",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect("record + coverage ladders are each floored");
@@ -2039,19 +2020,16 @@ mod tests {
         let client = reqwest::Client::new();
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &client,
-                &server.url(),
-                "test-jwt",
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
+            PinataBackend::new(&client, server.url(), "test-jwt").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
                 repo_id,
-                Duration::from_millis(3500),
-                Some(&fence),
-            ),
+                batch_budget: Duration::from_millis(3500),
+                fence: Some(&fence),
+            }),
         )
         .await
         .expect(
