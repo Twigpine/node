@@ -23960,3 +23960,78 @@ mod did_point_read_tests {
             .is_none());
     }
 }
+
+#[cfg(test)]
+mod webhook_claim_tests {
+    use super::{Db, WebhookClaim};
+    use sqlx::PgPool;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    async fn age_claim(db: &Db, id: &str, minutes: i32) -> String {
+        sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC'
+                                        - make_interval(mins => $2),
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 RETURNING created_at"#,
+        )
+        .bind(id)
+        .bind(minutes)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The stale window only lets another claimant take the row over. The worker
+    /// that holds the claim keeps it, and renews it for the HTTP attempt, however
+    /// long it waited in admission, as long as nobody reclaimed the row.
+    #[sqlx::test]
+    async fn an_old_unreclaimed_claim_still_starts_its_delivery(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let renewed = db
+            .start_webhook_delivery("d", WebhookClaim(aged.clone()))
+            .await
+            .unwrap()
+            .expect("an unreclaimed claim starts regardless of its age");
+        assert_ne!(renewed.0, aged);
+        assert!(db.mark_webhook_sent("d", renewed).await.unwrap() == 1);
+    }
+
+    /// A takeover after the stale window is what invalidates the old claimant.
+    #[sqlx::test]
+    async fn a_reclaimed_row_rejects_the_old_claimant_and_serves_the_new_one(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let takeover = db
+            .claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("a stale pending row can be taken over");
+        assert!(db
+            .start_webhook_delivery("d", WebhookClaim(aged))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .start_webhook_delivery("d", takeover)
+            .await
+            .unwrap()
+            .is_some());
+    }
+}
