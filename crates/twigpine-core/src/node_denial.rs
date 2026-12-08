@@ -58,8 +58,7 @@ pub enum NodeDenial {
     /// 400 — the node requires a `nonce` in `Signature-Input` and the request
     /// carried none. A pre-nonce client; the caller must upgrade.
     NonceRequired,
-    /// 400 — the request carried a `nonce`, but too short to be unique. The
-    /// client already emits the parameter, it just does not fill it properly.
+    /// 400 — the request carried a `nonce` shorter than the required minimum.
     NonceTooShort,
     /// 409 — the node already admitted a request bearing this signature.
     Replayed,

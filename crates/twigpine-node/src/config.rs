@@ -128,10 +128,10 @@ pub struct Config {
     )]
     pub require_signed_peer_writes: bool,
 
-    /// Require an RFC 9421 `nonce` parameter on signatures that authorize a
-    /// mutation. Keep false until every client signs one: nodes fall back to
-    /// keying the replay ledger on the signing-string hash without it, which
-    /// rejects a byte-identical mutation repeated inside the same second.
+    /// Require an RFC 9421 `nonce` of at least 16 characters on signatures
+    /// that authorize a mutation. This checks length, not entropy or uniqueness.
+    /// Keep false until every client signs a nonce that meets the floor. Until
+    /// then, absent and short nonces fall back to the signing-string hash.
     /// Enforced on write routes only, so signed reads are never affected.
     #[arg(
         long,
