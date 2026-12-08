@@ -1307,8 +1307,15 @@ async fn git_run(args: &[&str]) -> anyhow::Result<()> {
 }
 
 async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
-    let out = net
-        .command()
+    git_run_net_command(net.command(), net.remote(), args).await
+}
+
+async fn git_run_net_command(
+    mut command: tokio::process::Command,
+    remote: &str,
+    args: &[&str],
+) -> anyhow::Result<()> {
+    let out = command
         .env("LC_ALL", "C")
         .env("GIT_HTTP_MAX_RETRIES", "0")
         .args(args)
@@ -1336,7 +1343,7 @@ async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     let message = format!("git {args:?} failed: {stderr}");
-    if retryable_origin_diagnostic(net.remote(), &stderr) {
+    if retryable_origin_diagnostic(remote, &stderr) {
         return Err(SyncDeferred(message).into());
     }
     Err(anyhow::Error::msg(message))
@@ -1486,6 +1493,20 @@ async fn mirror_ref_tip(repo: &std::path::Path, ref_name: &str) -> TipProbe {
 /// `config --unset`, which exits non-zero when the key is already absent.
 async fn git_run_lenient(args: &[&str]) {
     let _ = local_git().args(args).output().await;
+}
+
+async fn unset_mirror_config(repo: &str, key: &str) -> anyhow::Result<()> {
+    let output = local_git()
+        .args(["-C", repo, "config", "--unset-all", key])
+        .output()
+        .await?;
+    if output.status.success() || output.status.code() == Some(5) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "git config could not unset {key}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Read a single git config value; `None` if unset or on error.
@@ -1926,8 +1947,8 @@ async fn clone_repo(net: &NetworkGit, local_path: &Path, mode: MirrorMode) -> an
 ///
 /// `Promisor` applies the promisor config first (covers a repo that became
 /// mode-B after a plain initial mirror). `Plain` on a mirror that was previously
-/// a promisor (the repo went private -> public) clears the partial-clone config
-/// and `--refetch`es, so the once-withheld, now-public blobs are backfilled
+/// a promisor (the repo went private -> public) refetches without a filter
+/// before clearing the partial-clone config, so once-withheld blobs are backfilled
 /// rather than left permanently missing.
 async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> anyhow::Result<()> {
     let local_str = local_path.to_str().unwrap_or(".");
@@ -1999,58 +2020,30 @@ async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> an
                 .as_deref()
                 == Some("true");
             if was_promisor {
-                let filter = git_config_get(local_str, "remote.origin.partialclonefilter").await;
-                git_run_lenient(&[
-                    "-C",
-                    local_str,
-                    "config",
-                    "--unset",
-                    "remote.origin.promisor",
-                ])
-                .await;
-                git_run_lenient(&[
-                    "-C",
-                    local_str,
-                    "config",
-                    "--unset",
-                    "remote.origin.partialclonefilter",
-                ])
-                .await;
-                let result = git_run_net(
-                    net,
+                let mut command = net.command();
+                command.env("GIT_NO_LAZY_FETCH", "1");
+                git_run_net_command(
+                    command,
+                    net.remote(),
                     &[
                         "-C",
                         local_str,
                         "fetch",
                         "--refetch",
+                        "--no-filter",
                         "--no-auto-maintenance",
                         "--prune",
                         "origin",
                     ],
                 )
-                .await;
-                // A retry must still know to backfill the withheld blobs.
-                if result.as_ref().is_err_and(|err| err.is::<SyncDeferred>()) {
-                    let restore = async {
-                        git_run(&["-C", local_str, "config", "remote.origin.promisor", "true"])
-                            .await?;
-                        if let Some(filter) = filter.as_deref() {
-                            git_run(&[
-                                "-C",
-                                local_str,
-                                "config",
-                                "remote.origin.partialclonefilter",
-                                filter,
-                            ])
-                            .await?;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    };
-                    if let Err(err) = restore.await {
-                        warn!(path = %local_path.display(), %err, "failed to restore promisor config after deferred fetch");
-                    }
+                .await?;
+                // Keep the retry marker until the backfill and filter cleanup succeed.
+                for key in ["remote.origin.partialclonefilter", "remote.origin.promisor"] {
+                    unset_mirror_config(local_str, key)
+                        .await
+                        .map_err(defer_config_write)?;
                 }
-                result
+                Ok(())
             } else {
                 git_run_net(
                     net,
@@ -3432,17 +3425,22 @@ mod tests {
 
     #[sqlx::test]
     async fn process_batch_origin_clone_retries_after_503(pool: PgPool) {
-        process_batch_origin_http_failure(pool, false, 503, "pending").await;
+        process_batch_origin_http_failure(pool, false, 503, "pending", false).await;
     }
 
     #[sqlx::test]
     async fn process_batch_origin_fetch_retries_after_429(pool: PgPool) {
-        process_batch_origin_http_failure(pool, true, 429, "pending").await;
+        process_batch_origin_http_failure(pool, true, 429, "pending", false).await;
     }
 
     #[sqlx::test]
     async fn process_batch_origin_missing_repo_stays_failed(pool: PgPool) {
-        process_batch_origin_http_failure(pool, false, 404, "failed").await;
+        process_batch_origin_http_failure(pool, false, 404, "failed", false).await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_origin_refetch_backfills_after_defer_with_config_locked(pool: PgPool) {
+        process_batch_origin_http_failure(pool, true, 503, "pending", true).await;
     }
 
     #[test]
@@ -3521,6 +3519,7 @@ mod tests {
         fetch: bool,
         status: u16,
         expected: &str,
+        backfill: bool,
     ) {
         use axum::http::StatusCode;
 
@@ -3531,8 +3530,10 @@ mod tests {
         let repo = "z6Mkfoo/hello";
         let did = "did:key:z6MkOrigin";
         let (origin, _) = rooted_remote(&[repo]);
-        let bare = origin.path().join("r1/r2/root").join(repo);
-        g(&["update-server-info"], &bare);
+        let origin_root = origin.path().join("r1/r2/root");
+        let bare = origin_root.join(repo);
+        let mirror = repos_dir.join("z6Mkfoo/hello.git");
+        let config_lock = mirror.join("config.lock");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_url = format!("http://{}", listener.local_addr().unwrap());
@@ -3545,25 +3546,30 @@ mod tests {
             )
             .route(
                 "/z6Mkfoo/hello/{*path}",
-                axum::routing::get({
+                axum::routing::any({
                     let response = response.clone();
                     let hits = hits.clone();
-                    let bare = bare.clone();
-                    move |axum::extract::Path(path): axum::extract::Path<PathBuf>| async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let status = response.load(Ordering::SeqCst) as u16;
-                        if status != 200 {
-                            return (StatusCode::from_u16(status).unwrap(), Vec::new());
-                        }
-                        if path
-                            .components()
-                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-                        {
-                            return (StatusCode::BAD_REQUEST, Vec::new());
-                        }
-                        match tokio::fs::read(bare.join(path)).await {
-                            Ok(body) => (StatusCode::OK, body),
-                            Err(_) => (StatusCode::NOT_FOUND, Vec::new()),
+                    let config_lock = config_lock.clone();
+                    move |request| {
+                        let origin_root = origin_root.clone();
+                        let config_lock = config_lock.clone();
+                        let response = response.clone();
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let status = response.load(Ordering::SeqCst) as u16;
+                            if status != 200 {
+                                if backfill {
+                                    std::fs::write(&config_lock, b"locked during the outage")
+                                        .unwrap();
+                                }
+                                return (
+                                    StatusCode::from_u16(status).unwrap(),
+                                    [(axum::http::header::CONTENT_TYPE, "text/plain".to_string())],
+                                    Vec::new(),
+                                );
+                            }
+                            serve_sync_test_git(origin_root, request).await
                         }
                     }
                 }),
@@ -3572,10 +3578,32 @@ mod tests {
 
         seed_local_peer(&pool, did, &peer_url).await;
         enqueue(&state.db, repo, did).await;
-        let mirror = repos_dir.join("z6Mkfoo/hello.git");
         if fetch {
             run_batch(&state, &repos_dir).await;
             assert_eq!(sync_status(&pool, repo).await, "done");
+            if backfill {
+                g(&["config", "uploadpack.allowFilter", "true"], &bare);
+                let partial = home.path().join("partial.git");
+                g(
+                    &[
+                        "clone",
+                        "--mirror",
+                        "--filter=blob:none",
+                        &format!("file://{}", bare.display()),
+                        partial.to_str().unwrap(),
+                    ],
+                    home.path(),
+                );
+                std::fs::remove_dir_all(mirror.join("objects")).unwrap();
+                std::fs::rename(partial.join("objects"), mirror.join("objects")).unwrap();
+                assert!(!Command::new("git")
+                    .current_dir(&mirror)
+                    .args(["cat-file", "-e", "HEAD:a.txt"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
             g(&["config", "remote.origin.promisor", "true"], &mirror);
             g(
                 &[
@@ -3585,12 +3613,13 @@ mod tests {
                 ],
                 &mirror,
             );
-            let worktree = origin.path().join("origin");
-            std::fs::write(worktree.join("b.txt"), b"second\n").unwrap();
-            g(&["add", "."], &worktree);
-            g(&["commit", "-qm", "second"], &worktree);
-            g(&["push", "-q", bare.to_str().unwrap(), "HEAD"], &worktree);
-            g(&["update-server-info"], &bare);
+            if !backfill {
+                let worktree = origin.path().join("origin");
+                std::fs::write(worktree.join("b.txt"), b"second\n").unwrap();
+                g(&["add", "."], &worktree);
+                g(&["commit", "-qm", "second"], &worktree);
+                g(&["push", "-q", bare.to_str().unwrap(), "HEAD"], &worktree);
+            }
             requeue(&pool, repo).await;
         }
 
@@ -3600,6 +3629,9 @@ mod tests {
         let after = hits.load(Ordering::SeqCst);
         assert!(after > before, "git did not contact the origin");
         assert_eq!(sync_status(&pool, repo).await, expected);
+        if backfill {
+            std::fs::remove_file(config_lock).unwrap();
+        }
         if fetch {
             assert_eq!(git_config(&mirror, "remote.origin.promisor"), "true");
             assert_eq!(
@@ -3617,6 +3649,10 @@ mod tests {
             assert_eq!(mirror_ref_tip(&mirror, "HEAD").await, upstream);
             if fetch {
                 assert_eq!(git_config(&mirror, "remote.origin.promisor"), "");
+                assert_eq!(git_config(&mirror, "remote.origin.partialclonefilter"), "");
+            }
+            if backfill {
+                g(&["cat-file", "-e", "HEAD:a.txt"], &mirror);
             }
         } else {
             assert_eq!(sync_status(&pool, repo).await, "failed");
@@ -3624,6 +3660,56 @@ mod tests {
             assert!(!mirror.exists());
         }
         server.abort();
+    }
+
+    async fn serve_sync_test_git(
+        origin_root: PathBuf,
+        request: axum::extract::Request,
+    ) -> (
+        axum::http::StatusCode,
+        [(axum::http::HeaderName, String); 1],
+        Vec<u8>,
+    ) {
+        use axum::http::{header::CONTENT_TYPE, StatusCode};
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+        let mut child = tokio::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", origin_root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", parts.uri.path())
+            .env("QUERY_STRING", parts.uri.query().unwrap_or_default())
+            .env("REQUEST_METHOD", parts.method.as_str())
+            .env(
+                "CONTENT_TYPE",
+                parts
+                    .headers
+                    .get(CONTENT_TYPE)
+                    .map_or("", |v| v.to_str().unwrap()),
+            )
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&body).await.unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        let boundary = out
+            .stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let headers = std::str::from_utf8(&out.stdout[..boundary]).unwrap();
+        let content_type = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Type: "))
+            .unwrap_or_default();
+        (
+            StatusCode::OK,
+            [(CONTENT_TYPE, content_type.to_string())],
+            out.stdout[boundary + 4..].to_vec(),
+        )
     }
 
     #[sqlx::test]
