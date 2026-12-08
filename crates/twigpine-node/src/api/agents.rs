@@ -30,22 +30,26 @@ fn caller_matches_did(caller: &str, target: &str) -> bool {
 }
 
 async fn resolve_agent_did(state: &AppState, did: &str) -> Result<String> {
+    const MIN_KEY_PREFIX_LEN: usize = "z6Mk".len() + 1;
+
     let normalized_did = normalize_agent_did(did);
-    if state.db.get_agent(&normalized_did).await?.is_some() {
+    if did.starts_with("did:") || state.db.get_agent(&normalized_did).await?.is_some() {
         return Ok(normalized_did);
     }
 
-    let requested_key = agent_key_segment(&normalized_did);
-    let matching_agent = state
-        .db
-        .list_agents(None)
-        .await?
-        .into_iter()
-        .find(|agent| agent_key_segment(&agent.did).starts_with(requested_key));
+    if did.len() < MIN_KEY_PREFIX_LEN {
+        return Err(AppError::NotFound(
+            "agent DID prefix is too short; use the full DID".into(),
+        ));
+    }
 
-    Ok(matching_agent
-        .map(|agent| agent.did)
-        .unwrap_or(normalized_did))
+    let mut matches = state.db.find_active_agent_dids(&normalized_did).await?;
+    if matches.len() > 1 {
+        return Err(AppError::NotFound(
+            "ambiguous agent DID prefix; use the full DID".into(),
+        ));
+    }
+    Ok(matches.pop().unwrap_or(normalized_did))
 }
 
 #[derive(Debug, Serialize)]
@@ -176,7 +180,108 @@ pub async fn deregister_agent(
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
     use super::{agent_key_segment, caller_matches_did, normalize_agent_did, AgentResponse};
+    use crate::test_support::{body_json, test_state};
+
+    async fn lookup(
+        router: &axum::Router,
+        did: &str,
+        suffix: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::get(format!("/api/v1/agents/{did}{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    #[sqlx::test]
+    async fn did_lookup_rejects_ambiguous_prefix_on_both_reads(pool: PgPool) {
+        let state = test_state(pool).await;
+        let preferred = "did:key:z6MkCollisionHigh";
+        state.db.register_agent(preferred, &[]).await.unwrap();
+        state.db.update_trust_score(preferred, 0.9).await.unwrap();
+        state
+            .db
+            .register_agent("did:key:z6MkCollisionLow", &[])
+            .await
+            .unwrap();
+        let router = crate::server::build_router(state);
+
+        for suffix in ["", "/trust"] {
+            let (status, body) = lookup(&router, "z6MkCollision", suffix).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+            assert_eq!(body["error"], "not_found");
+            assert_eq!(
+                body["message"],
+                "ambiguous agent DID prefix; use the full DID"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn did_lookup_does_not_fall_back_from_full_did(pool: PgPool) {
+        let state = test_state(pool).await;
+        let registered = "did:key:z6MkUnregisteredLonger";
+        state.db.register_agent(registered, &[]).await.unwrap();
+        state.db.update_trust_score(registered, 0.9).await.unwrap();
+        let router = crate::server::build_router(state);
+        let unknown = "did:key:z6MkUnregistered";
+
+        let (status, body) = lookup(&router, unknown, "/trust").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["did"], unknown);
+        assert_eq!(body["trust_score"], 0.0);
+        assert_eq!(lookup(&router, unknown, "").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[sqlx::test]
+    async fn did_lookup_keeps_exact_and_unique_short_matches(pool: PgPool) {
+        let state = test_state(pool).await;
+        let exact = "did:key:z6MkExact";
+        let longer = "did:key:z6MkExactLonger";
+        state.db.register_agent(exact, &[]).await.unwrap();
+        state.db.register_agent(longer, &[]).await.unwrap();
+        state.db.update_trust_score(longer, 0.9).await.unwrap();
+        assert!(state.db.revoke_agent(exact).await.unwrap());
+        let router = crate::server::build_router(state);
+
+        for (input, expected, trust) in [
+            (exact, exact, 0.0),
+            ("z6MkExact", exact, 0.0),
+            ("z6MkExactL", longer, 0.9),
+        ] {
+            for suffix in ["", "/trust"] {
+                let (status, body) = lookup(&router, input, suffix).await;
+                assert_eq!(status, StatusCode::OK, "{input}{suffix}: {body}");
+                assert_eq!(body["did"], expected);
+                assert_eq!(body["trust_score"], trust);
+            }
+        }
+    }
+
+    #[sqlx::test]
+    async fn did_lookup_rejects_shared_key_header_even_with_one_agent(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .register_agent("did:key:z6MkSingleton", &[])
+            .await
+            .unwrap();
+        let router = crate::server::build_router(state);
+
+        for suffix in ["", "/trust"] {
+            let (status, body) = lookup(&router, "z6Mk", suffix).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{suffix}: {body}");
+            assert_eq!(body["error"], "not_found");
+        }
+    }
 
     #[test]
     fn caller_matches_own_did_full_form() {

@@ -93,6 +93,22 @@ impl Run {
     fn divergence_line(&self) -> Option<&str> {
         self.stdout.lines().find(|l| l.contains(DIVERGENCE))
     }
+
+    /// All rendered check rows with the exact given label (excluding fix lines).
+    fn check_rows(&self, label: &str) -> Vec<&str> {
+        let padded = format!("{label:<24}  ");
+        self.stdout
+            .lines()
+            .filter(|l| {
+                let trimmed = l.trim_start();
+                trimmed
+                    .strip_prefix('\u{2713}')
+                    .or_else(|| trimmed.strip_prefix('\u{26a0}'))
+                    .or_else(|| trimmed.strip_prefix('\u{2717}'))
+                    .is_some_and(|rest| rest.trim_start().starts_with(&padded))
+            })
+            .collect()
+    }
 }
 
 fn doctor(env_node: Option<&str>, gl_node: &str) -> Run {
@@ -274,11 +290,6 @@ fn a_non_gitlawb_200_is_not_a_healthy_transport() {
 
 /// Control characters from an attacker-influenceable node URL must not reach the
 /// terminal raw, including inside the paste-ready remedy line.
-///
-/// Scoped to the rows this check owns. The unchanged `node` row at doctor.rs:180,
-/// :199 and :206 still interpolates the raw URL and is a separate pre-existing
-/// leak, so asserting over the whole of stdout would fail for a reason this
-/// change did not introduce and cannot fix without touching adjacent code.
 #[test]
 fn control_characters_in_the_node_url_are_stripped() {
     let r = doctor(None, "http://127.0.0.1:1/\u{1b}[31m\u{7}\u{202e}");
@@ -297,6 +308,84 @@ fn control_characters_in_the_node_url_are_stripped() {
         !owned.contains('\u{1b}') && !owned.contains('\u{7}') && !owned.contains('\u{202e}'),
         "raw control characters reached stdout:\n{owned:?}"
     );
+}
+
+fn assert_connectivity_row(run: &Run, icon: &str, detail: &str) {
+    let row = run
+        .stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix(icon))
+        .find_map(|line| line.trim_start().strip_prefix("node "))
+        .expect("missing connectivity row");
+    assert!(
+        row.trim_start().starts_with(detail),
+        "unexpected connectivity row: {row:?}"
+    );
+    assert!(
+        !row.contains(['\u{7}', '\u{202e}']),
+        "raw terminal controls in connectivity row: {row:?}"
+    );
+}
+
+#[test]
+fn connectivity_row_sanitizes_success_without_changing_the_probe() {
+    let (port, _) = serve(|_, head| {
+        if head.starts_with("GET /%07%E2%80%AE HTTP/1.1\r\n") {
+            did_ok()
+        } else {
+            http("404 Not Found", "", b"")
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}/");
+    let raw = format!("{base}\u{7}\u{202e}");
+    let run = doctor(Some(&raw), &raw);
+    assert_connectivity_row(&run, "✓", &format!("{base} \u{2014} v0.0.0"));
+}
+
+#[test]
+fn connectivity_row_sanitizes_node_version_and_did() {
+    let (port, _) = serve(|_, head| {
+        if head.starts_with("GET / HTTP/1.1\r\n") {
+            http(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                br#"{"version":"999.0.0\u0007\u202e\u001b\nforged-version","did":"did:key:\u0007\u202e\u001b\n12345678901234567890123tail"}"#,
+            )
+        } else {
+            http("404 Not Found", "", b"")
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let run = doctor(Some(&url), &url);
+    assert_connectivity_row(
+        &run,
+        "✓",
+        &format!("{url} \u{2014} v999.0.0forged-version (did:key:1234567890123456789012…)"),
+    );
+    assert!(
+        !run.stdout.contains(['\u{7}', '\u{202e}', '\u{1b}']),
+        "raw terminal controls in doctor output: {:?}",
+        run.stdout
+    );
+}
+
+#[test]
+fn connectivity_row_sanitizes_http_failure() {
+    let (port, _) = serve(|_, _| http("503 Service Unavailable", "", b""));
+    let prefix = format!("http://127.0.0.1:{port}/");
+    let capped = format!("{prefix}{}", "x".repeat(200 - prefix.len()));
+    let raw = format!("{capped}extra");
+    let run = doctor(Some(&raw), &raw);
+    assert_connectivity_row(&run, "✗", &format!("{capped} returned HTTP 503"));
+}
+
+#[test]
+fn connectivity_row_sanitizes_request_failure() {
+    let (port, _) = serve(|_, _| Vec::new());
+    let base = format!("http://127.0.0.1:{port}/");
+    let raw = format!("{base}\u{7}\u{202e}");
+    let run = doctor(Some(&raw), &raw);
+    assert_connectivity_row(&run, "✗", &format!("{base} unreachable:"));
 }
 
 /// #357's tiering: an unset variable is advisory (twigpine still works), a variable the
@@ -902,4 +991,265 @@ fn no_public_read_row_when_unset() {
     let url = format!("http://127.0.0.1:{port}");
     let r = doctor_with(Some(&url), None, &[]);
     assert!(public_read_row(&r).is_none(), "{}", r.stdout);
+}
+
+/// #601: when TWIGPINE_NODE is set without --node (so CLI and transport agree),
+/// a plaintext remote http:// URL must be refused on both the env and node rows
+/// without sending any request, matching git-remote-gitlawb's transport policy.
+#[test]
+fn agreeing_plaintext_remote_env_is_refused_and_never_probed() {
+    let (proxy, proxy_hits) = counting_proxy("node.invalid".to_string());
+    let proxy_env = format!("http://127.0.0.1:{proxy}");
+    let r = doctor_with(
+        Some("http://node.invalid:7545"),
+        None,
+        &[("HTTP_PROXY", &proxy_env)],
+    );
+    assert!(
+        r.divergence_line().is_none(),
+        "agreeing env-only config must not emit a divergence row:\n{}",
+        r.stdout
+    );
+    let env_rows = r.check_rows("TWIGPINE_NODE");
+    assert_eq!(
+        env_rows.len(),
+        1,
+        "expected 1 TWIGPINE_NODE row:\n{}",
+        r.stdout
+    );
+    assert!(
+        env_rows[0].trim_start().starts_with('\u{2717}'),
+        "refused plaintext remote must fail TWIGPINE_NODE row, got: {}",
+        env_rows[0]
+    );
+    assert!(env_rows[0].contains("plaintext"), "got: {}", env_rows[0]);
+
+    let node_rows = r.check_rows("node");
+    assert_eq!(node_rows.len(), 1, "expected 1 node row:\n{}", r.stdout);
+    assert!(
+        node_rows[0].trim_start().starts_with('\u{2717}'),
+        "refused plaintext remote must fail node row, got: {}",
+        node_rows[0]
+    );
+    assert!(node_rows[0].contains("plaintext"), "got: {}", node_rows[0]);
+
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "a refused plaintext remote must never be contacted"
+    );
+}
+
+/// #601: opting in with a truthy TWIGPINE_ALLOW_INSECURE_HTTP lifts the refusal
+/// on the agreeing path and probes the remote once; non-truthy values keep it refused.
+#[test]
+fn agreeing_plaintext_remote_follows_opt_in_parsing() {
+    for (val, allowed) in [
+        ("1", true),
+        (" TRUE ", true),
+        ("0", false),
+        ("false", false),
+        ("", false),
+        ("yes", false),
+    ] {
+        let (proxy, proxy_hits) = counting_proxy("node.invalid".to_string());
+        let proxy_env = format!("http://127.0.0.1:{proxy}");
+        let r = doctor_with(
+            Some("http://node.invalid:7545"),
+            None,
+            &[
+                ("HTTP_PROXY", &proxy_env),
+                ("TWIGPINE_ALLOW_INSECURE_HTTP", val),
+            ],
+        );
+        assert!(r.divergence_line().is_none(), "val {val:?}:\n{}", r.stdout);
+        let env_rows = r.check_rows("TWIGPINE_NODE");
+        let node_rows = r.check_rows("node");
+        assert_eq!(env_rows.len(), 1, "val {val:?}:\n{}", r.stdout);
+        assert_eq!(node_rows.len(), 1, "val {val:?}:\n{}", r.stdout);
+        let expected_icon = if allowed { '\u{2713}' } else { '\u{2717}' };
+        assert!(
+            env_rows[0].trim_start().starts_with(expected_icon),
+            "val {val:?} env row: {}",
+            env_rows[0]
+        );
+        assert!(
+            node_rows[0].trim_start().starts_with(expected_icon),
+            "val {val:?} node row: {}",
+            node_rows[0]
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            usize::from(allowed),
+            "val {val:?} unexpected probe count"
+        );
+    }
+}
+
+/// #601: on the agreeing path, an HTTP 200 serving HTML is not a Twigpine node
+/// and must fail the node check instead of passing with `v? (?…)`.
+#[test]
+fn agreeing_env_pointing_at_html_200_fails_node_identity() {
+    let (port, hits) = serve(|_, _| {
+        http(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            b"<html>not a node</html>",
+        )
+    });
+    let r = doctor_with(Some(&format!("http://127.0.0.1:{port}")), None, &[]);
+    assert!(r.divergence_line().is_none(), "got:\n{}", r.stdout);
+    let node_rows = r.check_rows("node");
+    assert_eq!(node_rows.len(), 1, "expected 1 node row:\n{}", r.stdout);
+    assert!(
+        node_rows[0].trim_start().starts_with('\u{2717}'),
+        "HTML 200 must fail the node row, got: {}",
+        node_rows[0]
+    );
+    assert!(
+        node_rows[0].contains("not a Twigpine node"),
+        "got: {}",
+        node_rows[0]
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "agreeing path must probe the node exactly once"
+    );
+}
+
+/// #601: empty JSON or a malformed DID on 200 OK must also fail the node row on
+/// the agreeing path, matching the divergence probe's DID gate.
+#[test]
+fn agreeing_env_with_missing_or_malformed_did_fails_node_identity() {
+    for body in [
+        r#"{}"#,
+        r#"{"did":""}"#,
+        r#"{"did":"not-a-did"}"#,
+        r#"{"did":"did:unknown:abc"}"#,
+    ] {
+        let (port, hits) = serve(move |_, _| {
+            http(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                body.as_bytes(),
+            )
+        });
+        let r = doctor_with(Some(&format!("http://127.0.0.1:{port}")), None, &[]);
+        assert!(r.divergence_line().is_none(), "body {body}:\n{}", r.stdout);
+        let node_rows = r.check_rows("node");
+        assert_eq!(node_rows.len(), 1, "body {body}:\n{}", r.stdout);
+        assert!(
+            node_rows[0].trim_start().starts_with('\u{2717}'),
+            "body {body} must fail node row, got: {}",
+            node_rows[0]
+        );
+        assert!(
+            node_rows[0].contains("not a Twigpine node"),
+            "body {body}: {}",
+            node_rows[0]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "body {body} probe count");
+    }
+}
+
+/// #601: a valid agreeing node passes with one env row, one node row, and one probe.
+#[test]
+fn agreeing_env_with_valid_node_probes_once_without_duplicating_rows() {
+    let (port, hits) = serve(|_, _| did_ok());
+    let r = doctor_with(Some(&format!("http://127.0.0.1:{port}")), None, &[]);
+    assert!(r.divergence_line().is_none(), "got:\n{}", r.stdout);
+    let env_rows = r.check_rows("TWIGPINE_NODE");
+    let node_rows = r.check_rows("node");
+    assert_eq!(env_rows.len(), 1, "got:\n{}", r.stdout);
+    assert_eq!(node_rows.len(), 1, "got:\n{}", r.stdout);
+    assert!(
+        env_rows[0].trim_start().starts_with('\u{2713}'),
+        "{}",
+        env_rows[0]
+    );
+    assert!(
+        node_rows[0].trim_start().starts_with('\u{2713}'),
+        "{}",
+        node_rows[0]
+    );
+    assert!(node_rows[0].contains("v0.0.0"), "{}", node_rows[0]);
+    assert!(
+        node_rows[0].contains("did:key:z6MkTestNode"),
+        "{}",
+        node_rows[0]
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "agreeing path must not duplicate the probe"
+    );
+}
+
+/// #601: agreeing path rejects oversized responses and invalid UTF-8 JSON just
+/// like the divergence probe.
+#[test]
+fn agreeing_env_rejects_oversized_and_invalid_utf8_responses() {
+    let mut oversized = String::from(r#"{"did":"did:key:z6MkTestNode","pad":""#);
+    oversized.push_str(&"A".repeat(2 * 1024 * 1024));
+    oversized.push_str("\"}");
+    let (port, hits) = serve(move |_, _| {
+        http(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            oversized.as_bytes(),
+        )
+    });
+    let r = doctor_with(Some(&format!("http://127.0.0.1:{port}")), None, &[]);
+    let node_rows = r.check_rows("node");
+    assert_eq!(node_rows.len(), 1, "got:\n{}", r.stdout);
+    assert!(
+        node_rows[0].trim_start().starts_with('\u{2717}'),
+        "{}",
+        node_rows[0]
+    );
+    assert!(node_rows[0].contains("too large"), "{}", node_rows[0]);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let bad_utf8 = b"{\"did\":\"did:key:z6MkTestNode\",\"pad\":\"\xff\"}".to_vec();
+    let (port, hits) =
+        serve(move |_, _| http("200 OK", "Content-Type: application/json\r\n", &bad_utf8));
+    let r = doctor_with(Some(&format!("http://127.0.0.1:{port}")), None, &[]);
+    let node_rows = r.check_rows("node");
+    assert_eq!(node_rows.len(), 1, "got:\n{}", r.stdout);
+    assert!(
+        node_rows[0].trim_start().starts_with('\u{2717}'),
+        "{}",
+        node_rows[0]
+    );
+    assert!(
+        node_rows[0].contains("not a Twigpine node"),
+        "{}",
+        node_rows[0]
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// #601: a path-prefixed agreeing node is probed at its exact configured base,
+/// matching git-remote-gitlawb and the divergence probe.
+#[test]
+fn agreeing_path_prefixed_node_is_probed_at_its_exact_base() {
+    let (port, hits) = serve(|_, head| {
+        if head.starts_with("GET /mount HTTP/1.1") {
+            did_ok()
+        } else {
+            http("404 Not Found", "", b"{}")
+        }
+    });
+    let r = doctor_with(Some(&format!("http://127.0.0.1:{port}/mount")), None, &[]);
+    assert!(r.divergence_line().is_none(), "got:\n{}", r.stdout);
+    let node_rows = r.check_rows("node");
+    assert_eq!(node_rows.len(), 1, "got:\n{}", r.stdout);
+    assert!(
+        node_rows[0].trim_start().starts_with('\u{2713}'),
+        "{}",
+        node_rows[0]
+    );
+    assert!(node_rows[0].contains("v0.0.0"), "{}", node_rows[0]);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
