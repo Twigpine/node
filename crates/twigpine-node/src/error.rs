@@ -3,6 +3,25 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use thiserror::Error;
+use twigpine_core::node_denial::NodeDenial;
+
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct LedgerRejection {
+    pub(crate) denial: NodeDenial,
+    pub(crate) message: String,
+    pub(crate) retry_after_secs: Option<i64>,
+}
+
+impl LedgerRejection {
+    pub(crate) fn new(denial: NodeDenial, message: impl Into<String>) -> Self {
+        Self {
+            denial,
+            message: message.into(),
+            retry_after_secs: None,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -57,16 +76,9 @@ pub enum AppError {
     #[error("too many requests: retry in {}s", .0.as_secs())]
     RateLimited(std::time::Duration),
 
-    /// The signature replay ledger refused a write whose handler spends the
-    /// signature itself (see `auth::LedgerTicket`). Carries the shared
-    /// [`NodeDenial`](twigpine_core::node_denial::NodeDenial) so the status, the
-    /// `X-Twigpine-Error` header and the body code are exactly what the
-    /// `consume_signature` layer answers on every other route.
-    #[error("signature ledger refused: {message}")]
-    LedgerDenial {
-        denial: twigpine_core::node_denial::NodeDenial,
-        message: String,
-    },
+    /// A signature ledger refusal, shared by the middleware and handler spends.
+    #[error("signature ledger refused: {0}")]
+    LedgerDenial(#[from] LedgerRejection),
 
     #[error("incomplete: {0}")]
     Incomplete(String),
@@ -245,7 +257,9 @@ impl IntoResponse for AppError {
                 twigpine_core::node_denial::NodeDenial::RateLimited.as_str(),
                 crate::rate_limit::RATE_LIMIT_MESSAGE.to_string(),
             ),
-            AppError::LedgerDenial { denial, message } => (
+            AppError::LedgerDenial(LedgerRejection {
+                denial, message, ..
+            }) => (
                 StatusCode::from_u16(denial.status())
                     .expect("NodeDenial status is a valid HTTP code"),
                 denial.as_str(),
@@ -370,10 +384,17 @@ impl IntoResponse for AppError {
                 resp.headers_mut().insert("X-Twigpine-Error", v);
             }
         }
-        if let AppError::LedgerDenial { denial, .. } = &self {
-            use axum::http::HeaderValue;
-            if let Ok(v) = HeaderValue::from_str(denial.as_str()) {
-                resp.headers_mut().insert("X-Twigpine-Error", v);
+        if let AppError::LedgerDenial(rejection) = &self {
+            let headers = resp.headers_mut();
+            headers.insert(
+                "X-Twigpine-Error",
+                axum::http::HeaderValue::from_static(code),
+            );
+            if let Some(seconds) = rejection.retry_after_secs {
+                headers.insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(seconds),
+                );
             }
         }
         // Both retryable 503s advertise when to retry: Overloaded (capacity shed) and

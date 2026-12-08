@@ -3296,8 +3296,8 @@ pub enum ConsumeSignature {
     /// The signature was already spent. Reject as a replay.
     Replayed,
     /// This identity already holds `MAX_LIVE_SIGNATURES_PER_KEYID` live rows.
-    /// The signature was NOT recorded.
-    IdentityLedgerFull,
+    /// The signature was NOT recorded. The oldest live row's expiry is inclusive.
+    IdentityLedgerFull { oldest_expires_at: i64 },
 }
 
 /// Cap on live (unexpired) ledger rows a single `keyid` may hold.
@@ -4831,9 +4831,11 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        let (inserted, live, already_spent): (i64, i64, bool) = sqlx::query_as(
-            r#"WITH live AS (
-                   SELECT COUNT(*) AS n FROM consumed_signatures
+        let (inserted, oldest_expires_at, already_spent): (i64, Option<i64>, bool) =
+            sqlx::query_as(
+                r#"WITH live AS (
+                   SELECT COUNT(*) AS n, MIN(expires_at) AS oldest_expires_at
+                   FROM consumed_signatures
                    WHERE keyid = $2 AND expires_at >= $4
                ), ins AS (
                    INSERT INTO consumed_signatures (sig_hash, keyid, expires_at)
@@ -4842,18 +4844,18 @@ impl Db {
                    RETURNING 1
                )
                SELECT (SELECT COUNT(*) FROM ins) AS inserted,
-                      (SELECT n FROM live)       AS live_count,
+                      (SELECT oldest_expires_at FROM live WHERE n >= $5) AS oldest_expires_at,
                       EXISTS(
                           SELECT 1 FROM consumed_signatures WHERE sig_hash = $1
                       )                          AS already_spent"#,
-        )
-        .bind(sig_hash)
-        .bind(identity)
-        .bind(expires_at)
-        .bind(now)
-        .bind(MAX_LIVE_SIGNATURES_PER_KEYID)
-        .fetch_one(&mut *tx)
-        .await?;
+            )
+            .bind(sig_hash)
+            .bind(identity)
+            .bind(expires_at)
+            .bind(now)
+            .bind(MAX_LIVE_SIGNATURES_PER_KEYID)
+            .fetch_one(&mut *tx)
+            .await?;
 
         tx.commit().await?;
 
@@ -4861,8 +4863,8 @@ impl Db {
             Ok(ConsumeSignature::Inserted)
         } else if already_spent {
             Ok(ConsumeSignature::Replayed)
-        } else if live >= MAX_LIVE_SIGNATURES_PER_KEYID {
-            Ok(ConsumeSignature::IdentityLedgerFull)
+        } else if let Some(oldest_expires_at) = oldest_expires_at {
+            Ok(ConsumeSignature::IdentityLedgerFull { oldest_expires_at })
         } else {
             Ok(ConsumeSignature::Replayed)
         }
@@ -19323,7 +19325,9 @@ mod signature_ledger_tests {
                 db.consume_signature(&key(&format!("flood-{i}")), flooder, now, exp)
                     .await
                     .unwrap(),
-                ConsumeSignature::IdentityLedgerFull,
+                ConsumeSignature::IdentityLedgerFull {
+                    oldest_expires_at: exp,
+                },
                 "signature {i} is over the cap and must be refused distinctly"
             );
         }

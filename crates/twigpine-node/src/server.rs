@@ -76,8 +76,8 @@ async fn graphql_handler(
         if let Some(axum::Extension(identity)) = signature_identity {
             // Spend before resolver validation, as REST does: a signed mutation
             // refused for ownership or input is still single-use.
-            if let Err((denial, message)) = auth::spend_signature(&state, &identity).await {
-                return graphql_ledger_denial(denial, message);
+            if let Err(rejection) = auth::spend_signature(&state, &identity).await {
+                return graphql_ledger_denial(rejection.denial, rejection.message);
             }
         } else if has_authenticated_did {
             return graphql_ledger_denial(

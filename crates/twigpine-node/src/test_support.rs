@@ -24079,7 +24079,9 @@ mod tests {
                 .expect("consume");
             assert_eq!(
                 outcome,
-                crate::db::ConsumeSignature::IdentityLedgerFull,
+                crate::db::ConsumeSignature::IdentityLedgerFull {
+                    oldest_expires_at: 9_000_000_000,
+                },
                 "a full fingerprint must refuse a fresh signature, whichever spelling carried it"
             );
             // A genuinely different key's fingerprint is unaffected.
