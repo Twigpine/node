@@ -5728,7 +5728,8 @@ async fn confirm_fork_repo_row(
     fork_name: &str,
 ) -> anyhow::Result<ForkRowConfirmation> {
     let mut delay = std::time::Duration::from_millis(25);
-    for attempt in 0..FORK_CREATE_CONFIRM_ATTEMPTS {
+    let mut attempt = 0;
+    loop {
         let looked_up = async {
             if let Some(ours) = db.get_repo_by_id(record_id).await? {
                 return Ok::<_, anyhow::Error>(ForkRowConfirmation::Ours(Box::new(ours)));
@@ -5752,11 +5753,11 @@ async fn confirm_fork_repo_row(
                 delay = delay
                     .saturating_mul(2)
                     .min(std::time::Duration::from_secs(1));
+                attempt += 1;
             }
             Err(e) => return Err(e),
         }
     }
-    unreachable!("loop returns on every attempt")
 }
 
 /// When the confirmation lookup stays unavailable after bounded retries, keep
