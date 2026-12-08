@@ -541,6 +541,8 @@ pub struct RefCertificate {
     /// invalidate the signature. Clients refuse to verify versions
     /// they cannot represent rather than guessing.
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pusher_evidence: Option<twigpine_core::push_evidence::TransitionEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,6 +577,8 @@ pub struct RequestProof {
     pub content_digest: String,
     pub created_at: String,
     pub acked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_evidence: Option<twigpine_core::push_evidence::PushEvidence>,
 }
 
 /// One landed ref occurrence, retained beyond child cleanup so later
@@ -3268,6 +3272,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 56,
         name: "repos_homepage",
         stmts: &["ALTER TABLE repos ADD COLUMN IF NOT EXISTS homepage TEXT"],
+    },
+    Migration {
+        version: 57,
+        name: "ref_certificate_pusher_evidence",
+        stmts: &[
+            "ALTER TABLE request_proofs ADD COLUMN IF NOT EXISTS push_evidence JSONB",
+            "ALTER TABLE ref_certificates ADD COLUMN IF NOT EXISTS pusher_evidence JSONB",
+        ],
     },
 ];
 
@@ -6404,8 +6416,8 @@ impl Db {
     pub async fn insert_ref_certificate(&self, cert: &RefCertificate) -> Result<RefCertificate> {
         let row = sqlx::query(
             "INSERT INTO ref_certificates
-             (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (repo_id, ref_name) DO UPDATE SET
                 old_sha   = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
                                  THEN EXCLUDED.old_sha   ELSE ref_certificates.old_sha   END,
@@ -6420,8 +6432,10 @@ impl Db {
                 issued_at = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
                                  THEN EXCLUDED.issued_at ELSE ref_certificates.issued_at END,
                 version   = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
-                                 THEN EXCLUDED.version   ELSE ref_certificates.version   END
-             RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version",
+                                 THEN EXCLUDED.version   ELSE ref_certificates.version   END,
+                pusher_evidence = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
+                                      THEN EXCLUDED.pusher_evidence ELSE ref_certificates.pusher_evidence END
+             RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence",
         )
         .bind(&cert.id)
         .bind(&cert.repo_id)
@@ -6433,6 +6447,7 @@ impl Db {
         .bind(&cert.signature)
         .bind(&cert.issued_at)
         .bind(cert.version as i32)
+        .bind(cert.pusher_evidence.as_ref().map(sqlx::types::Json))
         .fetch_one(&self.pool)
         .await?;
         Ok(row_to_cert(row))
@@ -6579,6 +6594,7 @@ impl Db {
         signature_header: &str,
         signature_input: &str,
         content_digest: &str,
+        push_evidence: Option<&twigpine_core::push_evidence::PushEvidence>,
     ) -> Result<Vec<PendingRefTransition>> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -6614,8 +6630,8 @@ impl Db {
         sqlx::query(
             r#"INSERT INTO request_proofs
                (request_id, repo_id, pusher_did, body_digest, signature_header,
-                signature_input, content_digest, created_at, acked_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)
+                signature_input, content_digest, created_at, acked_at, push_evidence)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9)
                ON CONFLICT (request_id) DO NOTHING"#,
         )
         .bind(&req.id)
@@ -6626,6 +6642,7 @@ impl Db {
         .bind(req.signature_input.as_deref().unwrap_or(""))
         .bind(req.content_digest.as_deref().unwrap_or(""))
         .bind(&req.created_at)
+        .bind(push_evidence.map(sqlx::types::Json))
         .execute(&mut *tx)
         .await?;
         let now = req.created_at.clone();
@@ -7968,10 +7985,10 @@ impl Db {
     ) -> Result<Option<RefCertificate>> {
         let res = sqlx::query(
             r#"INSERT INTO ref_certificates
-               (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+               (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, pusher_evidence)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                ON CONFLICT (repo_id, ref_name) DO NOTHING
-               RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version"#,
+               RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence"#,
         )
         .bind(&cert.id)
         .bind(&cert.repo_id)
@@ -7982,6 +7999,7 @@ impl Db {
         .bind(&cert.node_did)
         .bind(&cert.signature)
         .bind(&cert.issued_at)
+        .bind(cert.pusher_evidence.as_ref().map(sqlx::types::Json))
         .fetch_optional(&self.pool)
         .await?;
         Ok(res.map(row_to_cert))
@@ -8024,8 +8042,8 @@ impl Db {
         let res = sqlx::query(
             r#"INSERT INTO request_proofs
                (request_id, repo_id, pusher_did, body_digest, signature_header,
-                signature_input, content_digest, created_at, acked_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                signature_input, content_digest, created_at, acked_at, push_evidence)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
                ON CONFLICT (request_id) DO NOTHING"#,
         )
         .bind(&proof.request_id)
@@ -8037,6 +8055,7 @@ impl Db {
         .bind(&proof.content_digest)
         .bind(&proof.created_at)
         .bind(proof.acked_at.as_deref())
+        .bind(proof.push_evidence.as_ref().map(sqlx::types::Json))
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -8045,7 +8064,7 @@ impl Db {
     pub async fn get_request_proof(&self, request_id: &str) -> Result<Option<RequestProof>> {
         let row = sqlx::query(
             r#"SELECT request_id, repo_id, pusher_did, body_digest, signature_header,
-                      signature_input, content_digest, created_at, acked_at
+                      signature_input, content_digest, created_at, acked_at, push_evidence
                FROM request_proofs WHERE request_id = $1"#,
         )
         .bind(request_id)
@@ -8061,6 +8080,9 @@ impl Db {
             content_digest: r.get("content_digest"),
             created_at: r.get("created_at"),
             acked_at: r.get("acked_at"),
+            push_evidence: r
+                .get::<Option<sqlx::types::Json<_>>, _>("push_evidence")
+                .map(|v| v.0),
         }))
     }
 
@@ -8435,6 +8457,10 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         let children_deleted = cres.rows_affected();
+        sqlx::query("UPDATE request_proofs SET push_evidence = NULL WHERE request_id = ANY($1) AND push_evidence IS NOT NULL")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(r#"DELETE FROM receive_pack_requests WHERE id = ANY($1)"#)
             .bind(&ids)
             .execute(&mut *tx)
@@ -8508,7 +8534,7 @@ impl Db {
         // bounded even if a raw/negative value slips through the handler layer.
         let limit = limit.max(1);
         let rows = sqlx::query(
-            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
              FROM ref_certificates WHERE repo_id = $1 ORDER BY issued_at DESC LIMIT $2",
         )
         .bind(repo_id)
@@ -8547,7 +8573,7 @@ impl Db {
         let pattern = format!("{}%", escaped_prefix);
 
         let rows = sqlx::query(
-            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
              FROM ref_certificates WHERE repo_id = $1 AND id LIKE $2 ESCAPE '!' ORDER BY issued_at DESC LIMIT $3",
         )
         .bind(repo_id)
@@ -8560,7 +8586,7 @@ impl Db {
 
     pub async fn get_ref_certificate(&self, id: &str) -> Result<Option<RefCertificate>> {
         let row = sqlx::query(
-            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
              FROM ref_certificates WHERE id = $1",
         )
         .bind(id)
@@ -11809,6 +11835,9 @@ fn row_to_cert(r: sqlx::postgres::PgRow) -> RefCertificate {
         signature: r.get("signature"),
         issued_at: r.get("issued_at"),
         version: r.get::<i32, _>("version") as u32,
+        pusher_evidence: r
+            .get::<Option<sqlx::types::Json<_>>, _>("pusher_evidence")
+            .map(|v| v.0),
     }
 }
 
@@ -12989,6 +13018,10 @@ mod migration_tests {
         (
             56,
             "9d8cd60ec26a939c028e5794255e269ec9244f649316469972ead28aceaab4ce",
+        ),
+        (
+            57,
+            "edf2637a9a535e1075488b748172d72078e7e02f7664d4f40b040393515a5cf7",
         ),
     ];
 
@@ -16239,7 +16272,7 @@ mod migration_tests {
             .execute(&db.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= $1")
             .bind(V56)
             .execute(&db.pool)
             .await
@@ -20306,6 +20339,7 @@ mod ref_certificate_tests {
             signature: "sig".to_string(),
             issued_at: issued_at.to_string(),
             version: 1,
+            pusher_evidence: None,
         }
     }
 
@@ -20504,7 +20538,7 @@ mod ref_certificate_tests {
         .unwrap();
 
         // Sleep 1ms so the second push's `issued_at` is strictly
-        // greater than the first. `build_ref_certificate` stamps
+        // greater than the first. The issuer stamps
         // `issued_at = Utc::now()`, and the upsert's per-column
         // guard `EXCLUDED.issued_at > ref_certificates.issued_at`
         // only updates on strictly-newer timestamps.

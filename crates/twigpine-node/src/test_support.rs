@@ -5749,6 +5749,7 @@ mod tests {
                 signature: "sig".to_string(),
                 issued_at: Utc::now().to_rfc3339(),
                 version: 1,
+                pusher_evidence: None,
             })
             .await
             .expect("seed private cert");
@@ -19087,6 +19088,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: "2026-01-01T00:00:00Z".into(),
             version: 1,
+            pusher_evidence: None,
         };
         state.db.insert_ref_certificate(&cert).await.unwrap();
 
@@ -19123,6 +19125,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: "2026-01-01T00:00:00Z".into(),
             version: 1,
+            pusher_evidence: None,
         };
         state.db.insert_ref_certificate(&cert).await.unwrap();
 
@@ -20444,6 +20447,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: "2026-01-01T00:00:00Z".into(),
             version: 1,
+            pusher_evidence: None,
         };
         state.db.insert_ref_certificate(&cert).await.unwrap();
 
@@ -22622,6 +22626,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: issued_at.to_string(),
             version: 1,
+            pusher_evidence: None,
         }
     }
 
