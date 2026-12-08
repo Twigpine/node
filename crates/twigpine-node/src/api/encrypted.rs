@@ -249,9 +249,10 @@ mod tests {
             machine_id: None,
         };
         state.db.create_repo(&repo).await.unwrap();
+        let cid = twigpine_core::cid::Cid::from_git_object_bytes(b"ENVELOPE-BYTES");
         state
             .db
-            .record_encrypted_blob(&repo.id, OID, "bafkreiservecid", "")
+            .record_encrypted_blob(&repo.id, OID, cid.as_str(), "")
             .await
             .unwrap();
         let short = OWNER.split(':').next_back().unwrap();

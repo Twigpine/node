@@ -1175,6 +1175,13 @@ pub struct BountyRecord {
     pub tx_hash: Option<String>,
 }
 
+pub(crate) struct AnonymousBountyStats {
+    pub open: i64,
+    pub claimed: i64,
+    pub completed: i64,
+    pub leaders: Vec<(String, i64, i64)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTask {
     pub id: String,
@@ -5481,6 +5488,51 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(row_to_pr).collect())
+    }
+
+    pub async fn list_prs_page(
+        &self,
+        repo_id: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<PullRequest>, bool)> {
+        if limit <= 0 {
+            return Ok((Vec::new(), false));
+        }
+        let fetch_limit = limit.saturating_add(1);
+        let mut rows =
+            match before {
+                Some(cursor) => sqlx::query(
+                    "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
+                            status,merged_by_did,merged_at,head_commit,created_at,updated_at
+                     FROM pull_requests
+                     WHERE repo_id=$1 AND number<$2
+                     ORDER BY number DESC
+                     LIMIT $3",
+                )
+                .bind(repo_id)
+                .bind(cursor)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?,
+                None => sqlx::query(
+                    "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
+                            status,merged_by_did,merged_at,head_commit,created_at,updated_at
+                     FROM pull_requests
+                     WHERE repo_id=$1
+                     ORDER BY number DESC
+                     LIMIT $2",
+                )
+                .bind(repo_id)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?,
+            };
+        let has_more = rows.len() > limit as usize;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        Ok((rows.into_iter().map(row_to_pr).collect(), has_more))
     }
 
     pub async fn get_pr(&self, repo_id: &str, number: i64) -> Result<Option<PullRequest>> {
@@ -12622,48 +12674,86 @@ impl Db {
 
     // ── Visibility-filtered bounty aggregates (#477) ─────────────────────
 
-    /// Count bounties by status, restricted to repos whose `(owner_did, name)`
-    /// pairs are in `visible`.  Owner keys are normalized on both sides so
-    /// `did:key:` and bare-key forms match.  An empty set returns 0.
-    pub async fn count_bounties_by_status_visible(
-        &self,
-        status: &str,
-        visible: &[(String, String)],
-    ) -> Result<i64> {
-        if visible.is_empty() {
-            return Ok(0);
-        }
-        let owners: Vec<String> = visible.iter().map(|(o, _)| o.clone()).collect();
-        let names: Vec<String> = visible.iter().map(|(_, n)| n.clone()).collect();
-        let sql = format!(
-            "SELECT COUNT(*) as c FROM bounties b \
-             WHERE b.status = $1 \
-             AND EXISTS ( \
-                 SELECT 1 FROM unnest($2::text[], $3::text[]) AS v(o, n) \
-                 WHERE ({bounty_owner}) = v.o AND b.repo_name = v.n \
+    /// Resolve only the logical repos referenced by candidate bounties.
+    /// The indexed owner-key/name lookup must select the same survivor as
+    /// `dedup_cte` before testing visibility, so a public mirror cannot make
+    /// a private or root-restricted canonical twin listable.
+    fn anonymous_bounty_cte(candidate_filter: &str) -> String {
+        format!(
+            "WITH candidate_bounties AS (
+                 SELECT {bounty_owner} AS owner_key, repo_name, status, claimant_did, amount
+                 FROM bounties WHERE {candidate_filter}
+             ),
+             bounty_repos AS (
+                 SELECT DISTINCT owner_key, repo_name FROM candidate_bounties
+             ),
+             visible_repos AS MATERIALIZED (
+                 SELECT owner_key, repo_name FROM bounty_repos br
+                 WHERE (
+                     SELECT r.is_public AND NOT EXISTS (
+                         SELECT 1 FROM visibility_rules v
+                         WHERE v.repo_id = r.id AND v.path_glob ~ $1
+                     )
+                     FROM (
+                         SELECT id, is_public FROM repos
+                         WHERE ({repo_owner}) = br.owner_key AND name = br.repo_name
+                           AND quarantined = FALSE
+                         ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
+                             created_at ASC, id ASC
+                         LIMIT 1
+                     ) r
+                 )
+             ),
+             visible_bounties AS (
+                 SELECT status, claimant_did, amount
+                 FROM candidate_bounties JOIN visible_repos USING (owner_key, repo_name)
              )",
             bounty_owner = BOUNTY_OWNER_CASE_SQL,
-        );
-        let row = sqlx::query(&sql)
-            .bind(status)
-            .bind(&owners)
-            .bind(&names)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("c"))
+            repo_owner = OWNER_KEY_CASE_SQL,
+        )
     }
 
-    /// Per-agent bounty stats restricted to visible repos.  `b.repo_owner` is
-    /// normalized and `b.claimant_did` is matched against both spellings of the
-    /// agent key, so `did:key:` and bare-key forms match.
-    pub async fn agent_bounty_stats_visible(
-        &self,
-        agent_did: &str,
-        visible: &[(String, String)],
-    ) -> Result<(i64, i64)> {
-        if visible.is_empty() {
-            return Ok((0, 0));
-        }
+    pub(crate) async fn anonymous_bounty_stats(&self, limit: i64) -> Result<AnonymousBountyStats> {
+        let sql = format!(
+            "{},
+             counts AS (
+                 SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
+                        COUNT(*) FILTER (WHERE status = 'claimed') AS claimed,
+                        COUNT(*) FILTER (WHERE status = 'completed') AS completed
+                 FROM visible_bounties
+             ),
+             leaders AS (
+                 SELECT MIN(claimant_did) AS did, COUNT(*) AS cnt, SUM(amount)::BIGINT AS total
+                 FROM visible_bounties
+                 WHERE status = 'completed' AND claimant_did IS NOT NULL
+                 GROUP BY ({claimant_case}) ORDER BY total DESC LIMIT $2
+             )
+             SELECT open, claimed, completed, did, cnt, total
+             FROM counts LEFT JOIN leaders ON TRUE ORDER BY total DESC",
+            Self::anonymous_bounty_cte("status IN ('open', 'claimed', 'completed')"),
+            claimant_case = BOUNTY_CLAIMANT_CASE_SQL,
+        );
+        let rows = sqlx::query(&sql)
+            .bind(ROOT_GLOB_SQL_REGEX)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        let counts = &rows[0];
+        Ok(AnonymousBountyStats {
+            open: counts.get("open"),
+            claimed: counts.get("claimed"),
+            completed: counts.get("completed"),
+            leaders: rows
+                .iter()
+                .filter_map(|row| {
+                    let did = row.get::<Option<String>, _>("did")?;
+                    Some((did, row.get("cnt"), row.get("total")))
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) async fn anonymous_agent_bounty_stats(&self, agent_did: &str) -> Result<(i64, i64)> {
         // Index-friendly form of `normalize(claimant_did) = N`: a claimant
         // normalizes to N only when stored as N or as `did:key:N` (the latter
         // only when N has no ':', else the prefix is not stripped). Matching
@@ -12673,67 +12763,18 @@ impl Db {
         if !normalized_agent.contains(':') {
             claimants.push(format!("did:key:{normalized_agent}"));
         }
-        let owners: Vec<String> = visible.iter().map(|(o, _)| o.clone()).collect();
-        let names: Vec<String> = visible.iter().map(|(_, n)| n.clone()).collect();
         let sql = format!(
-            "SELECT COUNT(*) as cnt, COALESCE(SUM(amount), 0)::BIGINT as total FROM bounties b \
-             WHERE b.claimant_did = ANY($1::text[]) \
-             AND b.status = 'completed' \
-             AND EXISTS ( \
-                 SELECT 1 FROM unnest($2::text[], $3::text[]) AS v(o, n) \
-                 WHERE ({bounty_owner}) = v.o AND b.repo_name = v.n \
-             )",
-            bounty_owner = BOUNTY_OWNER_CASE_SQL,
+            "{}
+             SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0)::BIGINT AS total
+             FROM visible_bounties",
+            Self::anonymous_bounty_cte("status = 'completed' AND claimant_did = ANY($2::text[])"),
         );
         let row = sqlx::query(&sql)
+            .bind(ROOT_GLOB_SQL_REGEX)
             .bind(&claimants)
-            .bind(&owners)
-            .bind(&names)
             .fetch_one(&self.pool)
             .await?;
         Ok((row.get::<i64, _>("cnt"), row.get::<i64, _>("total")))
-    }
-
-    /// Leaderboard restricted to visible repos.  Owner and claimant keys are
-    /// normalized so `did:key:` and bare-key forms match and group together.
-    pub async fn bounty_leaderboard_visible(
-        &self,
-        limit: i64,
-        visible: &[(String, String)],
-    ) -> Result<Vec<(String, i64, i64)>> {
-        if visible.is_empty() {
-            return Ok(Vec::new());
-        }
-        let owners: Vec<String> = visible.iter().map(|(o, _)| o.clone()).collect();
-        let names: Vec<String> = visible.iter().map(|(_, n)| n.clone()).collect();
-        let sql = format!(
-            "SELECT MIN(claimant_did) as claimant_did, COUNT(*) as cnt, COALESCE(SUM(amount), 0)::BIGINT as total \
-             FROM bounties b \
-             WHERE b.status = 'completed' AND b.claimant_did IS NOT NULL \
-             AND EXISTS ( \
-                 SELECT 1 FROM unnest($1::text[], $2::text[]) AS v(o, n) \
-                 WHERE ({bounty_owner}) = v.o AND b.repo_name = v.n \
-             ) \
-             GROUP BY ({claimant_case}) ORDER BY total DESC LIMIT $3",
-            claimant_case = BOUNTY_CLAIMANT_CASE_SQL,
-            bounty_owner = BOUNTY_OWNER_CASE_SQL,
-        );
-        let rows = sqlx::query(&sql)
-            .bind(&owners)
-            .bind(&names)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .iter()
-            .map(|r| {
-                (
-                    r.get::<String, _>("claimant_did"),
-                    r.get::<i64, _>("cnt"),
-                    r.get::<i64, _>("total"),
-                )
-            })
-            .collect())
     }
 
     fn bounty_from_row(&self, r: &sqlx::postgres::PgRow) -> BountyRecord {
