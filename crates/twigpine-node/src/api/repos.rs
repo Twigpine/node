@@ -1802,11 +1802,10 @@ async fn commit_request_outcomes_seamed(
 
 /// Attempts allowed for the drain re-read before the lap gives up. The coalesced
 /// push's work is already out of the pending slot (`finish_or_take_pending` took it
-/// in the same critical section that kept the key), and there is no reconciliation
-/// sweep to re-derive it: a transient read error must be RETRIED here or that push's
-/// pin/encrypt pass is gone. The bound keeps a sustained outage from spinning
-/// forever; on exhaustion the work is still lost (the pre-existing residual), but
-/// the give-up is logged at ERROR so it is observable instead of silent.
+/// in the same critical section that kept the key), so retry transient read errors.
+/// The bound keeps a sustained outage from spinning forever; on exhaustion the lap
+/// is dropped and logged at ERROR. See [`crate::state::EncryptInflight`] for what
+/// a sweep visit or a later admitted push can repair.
 const DRAIN_REREAD_MAX_ATTEMPTS: usize = 3;
 
 /// Backoff before the next re-read attempt. Doubles per attempt.
@@ -1872,8 +1871,11 @@ async fn drain_refresh_state(ctx: &EncryptTaskCtx) -> DrainRefresh {
     tracing::error!(
         repo = %ctx.repo_id,
         attempts = DRAIN_REREAD_MAX_ATTEMPTS,
-        "coalesced drain: re-read failed on every attempt; the coalesced push's \
-         pin/encrypt pass is dropped (no reconciliation sweep re-derives it)"
+        "coalesced drain: re-read failed on every attempt; dropping pin/encrypt work. \
+         If enabled, reconciliation may repair eligible work on a pass that visits this repo \
+         (mirror rows are skipped; public pins need IPFS or Pinata, encrypted copies need local IPFS). \
+         A later admitted push can seal missing encrypted copies with local IPFS even without the sweep, \
+         but its public pin delta may not include the dropped objects"
     );
     #[cfg(test)]
     drain_faults::mark_reread_exhausted(&ctx.repo_id);
@@ -1902,8 +1904,8 @@ async fn resolve_drain_object_list(
 )> {
     // Both re-reads are bounded-retried: a transient blip must not discard the
     // coalesced push's work (`finish_or_take_pending` already took it out of the
-    // pending slot and no sweep re-derives it). The rules come back from the same
-    // refresh, read against the FRESH record.id, never the spawn-time ctx.repo_id.
+    // pending slot). The rules come back from the same refresh, read against the
+    // FRESH record.id, never the spawn-time ctx.repo_id.
     let (record, rules_opt) = match drain_refresh_state(ctx).await {
         // A mirror row's rules were never synced, so its empty snapshot means
         // "undetermined", not "nothing withheld": the drain fails closed the
@@ -1927,7 +1929,9 @@ async fn resolve_drain_object_list(
         DrainRefresh::Failed => {
             tracing::warn!(
                 repo = %ctx.repo_id,
-                "coalesced drain: repo re-fetch failed; pinning nothing (fail closed)"
+                "coalesced drain: repo state re-read exhausted retries; pinning and sealing nothing \
+                 on this lap (fail closed); eligible repairs depend on a sweep visit or a later \
+                 admitted push, which may miss dropped public pins"
             );
             return None;
         }
@@ -15071,16 +15075,14 @@ mod tests {
     // unbounded outstanding set. U4 bounds it by coalescing per repo: before spawning,
     // if a task for the repo is in flight, skip the duplicate. Crucially this DEFERS a
     // duplicate walk (the newer push's objects are covered by the pending one) and does
-    // NOT shed — there is no reconciliation sweep, so a dropped job would permanently
-    // lose the withheld-blob recovery copy (`2a54c15`'s fail-closed durability stance).
+    // NOT shed: dropping the job would leave any missing recovery copy to an eligible
+    // sweep visit or a later admitted push's withheld-blob walk with local IPFS.
     //
     // These drive the coalescing seam (`EncryptInflight`) that the detached spawn at
     // `repos.rs` consults directly (the try_begin gate on the in-flight set, guarded by
     // `withheld.is_some()`). Observing `encrypt_and_pin`'s IPFS effect end-to-end needs a live IPFS node
-    // (`pin_git_object` hits the API), so the durability property is proven at this
-    // layer: a coalesced repo's key is released when its task ends, so a later push for
-    // that repo is processed once — NOT permanently skipped, which is exactly what a
-    // coalesce->shed mutation would break by dropping the job with no sweep to recover it.
+    // (`pin_git_object` hits the API), so these tests check admission: a coalesced repo's
+    // key is released when its task ends, so a later push for that repo can be admitted.
 
     /// Bounded outstanding set under saturation (R4). Simulate K rapid path-scoped
     /// pushes to the SAME repo while the encrypt pool is saturated (every spawned task
@@ -15156,13 +15158,10 @@ mod tests {
         assert_eq!(inflight.len(), 3, "one in-flight entry per distinct repo");
     }
 
-    /// NO LOST RECOVERY COPY — the security guard (R4/R6). Coalescing must DELAY a
-    /// duplicate walk, never permanently drop a repo's recovery copy. Observable
-    /// property: once an in-flight task ENDS (its guard drops — completion, error, or
-    /// panic-unwind) the repo key is released, so the NEXT push for that repo is admitted
-    /// and processed again. A coalesce->shed mutation would drop the job AND never
-    /// re-admit — with no reconciliation sweep the copy is lost forever. Here re-admission
-    /// survives normal completion AND a panic, so no permanent skip / no leaked key.
+    /// Once an in-flight task ends (completion, error, or panic-unwind), the repo key
+    /// is released so a later push can be admitted. Its withheld-blob walk can seal
+    /// missing recovery copies with local IPFS, even without a sweep. This test checks
+    /// re-admission, not pin or recovery-copy repair.
     #[test]
     fn u4_coalesced_repo_is_reprocessed_after_task_ends_not_permanently_skipped() {
         use crate::state::{BeginOutcome, FinishOutcome};
@@ -15189,9 +15188,7 @@ mod tests {
             "when the in-flight task ends its repo key is released — the set does not leak"
         );
 
-        // A LATER push for the SAME repo is admitted again (processed, not skipped
-        // forever). This is what coalesce->shed breaks: shed drops the job and no sweep
-        // re-derives the missing copy, so the recovery copy is permanently lost.
+        // A later push for the same repo is admitted again, not permanently skipped.
         let guard2 = admit(&inflight, repo);
         // An errored task (guard dropped without finishing) still releases the key.
         drop(guard2);
