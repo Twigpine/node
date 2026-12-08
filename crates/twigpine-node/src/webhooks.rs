@@ -166,19 +166,30 @@ fn signing_decision(
 }
 
 /// Fire webhooks for `event` on `repo_id`, without waiting for queue space.
-pub fn fire_event(state: &AppState, repo_id: &str, event: &str, payload: serde_json::Value) {
+/// `payload` runs only once the event is admitted, so a shed event builds nothing.
+pub fn fire_event(
+    state: &AppState,
+    repo_id: &str,
+    event: &str,
+    payload: impl FnOnce() -> serde_json::Value,
+) {
     if let Some(admission) = state.webhook_dispatch.admit(repo_id) {
-        fire_event_occurrence(state, admission, event, payload, None);
+        fire_event_occurrence(state, admission, event, payload(), None);
     }
 }
 
-pub(crate) fn fire_tracked_pr_merge(state: &AppState, repo_id: &str, payload: serde_json::Value) {
+/// `payload` runs only once the event is admitted, as in [`fire_event`].
+pub(crate) fn fire_tracked_pr_merge(
+    state: &AppState,
+    repo_id: &str,
+    payload: impl FnOnce() -> serde_json::Value,
+) {
     if let Some(admission) = state.webhook_dispatch.admit(repo_id) {
         state.pr_merge_tasks.spawn(deliver_admitted(
             state.clone(),
             admission,
             "pull_request.merged".into(),
-            payload,
+            payload(),
             None,
             None,
         ));
@@ -535,6 +546,26 @@ mod tests {
         assert!(dispatch.admit("busy-repo").is_none());
     }
 
+    #[tokio::test]
+    async fn webhook_payload_is_built_only_after_admission() {
+        let state = crate::test_support::test_state_lazy();
+        let held: Vec<_> = (0..MAX_ADMITTED_EVENTS_PER_REPO)
+            .map(|_| state.webhook_dispatch.admit("busy-repo").unwrap())
+            .collect();
+        let built = std::cell::Cell::new(0);
+        let payload = || {
+            built.set(built.get() + 1);
+            serde_json::json!({})
+        };
+        fire_event(&state, "busy-repo", "pull_request.opened", payload);
+        fire_tracked_pr_merge(&state, "busy-repo", payload);
+        assert_eq!(built.get(), 0, "a shed event must not build its payload");
+
+        drop(held);
+        fire_event(&state, "busy-repo", "pull_request.opened", payload);
+        assert_eq!(built.get(), 1);
+    }
+
     async fn test_receiver(pool: sqlx::PgPool) -> (AppState, tokio::net::TcpListener) {
         let mut state = crate::test_support::test_state(pool).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -671,7 +702,7 @@ mod tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        fire_tracked_pr_merge(&state, "repo", serde_json::json!({}));
+        fire_tracked_pr_merge(&state, "repo", || serde_json::json!({}));
         tokio::time::timeout(Duration::from_secs(8), async {
             let drain = crate::drain_pr_merges(&state.pr_merge_tasks, Duration::ZERO);
             tokio::pin!(drain);
@@ -741,7 +772,7 @@ mod tests {
         // No yield between submissions: the current-thread test runtime cannot
         // start the workers (or free queue slots) until all are submitted.
         for _ in 0..16 {
-            fire_tracked_pr_merge(&state, "burst-repo", serde_json::json!({}));
+            fire_tracked_pr_merge(&state, "burst-repo", || serde_json::json!({}));
         }
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -755,7 +786,7 @@ mod tests {
             "burst exceeded repository admission"
         );
 
-        fire_tracked_pr_merge(&state, "burst-repo", serde_json::json!({}));
+        fire_tracked_pr_merge(&state, "burst-repo", || serde_json::json!({}));
         tokio::time::timeout(
             Duration::from_secs(10),
             crate::drain_pr_merges(&state.pr_merge_tasks, Duration::ZERO),

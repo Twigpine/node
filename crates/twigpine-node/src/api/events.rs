@@ -2698,7 +2698,7 @@ mod push_events_tests {
             &state,
             "r-ae6",
             "push",
-            serde_json::json!({ "ref": "refs/heads/main", "after": SHA_A }),
+            || serde_json::json!({ "ref": "refs/heads/main", "after": SHA_A }),
         );
 
         // The target really is unreachable: same client, same URL, transport error.
