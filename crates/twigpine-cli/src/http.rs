@@ -49,21 +49,31 @@ fn with_signature(req: reqwest::RequestBuilder, signed: SignedHeaders) -> reqwes
 }
 
 /// `resp`, or `None` when it is a node refusing the `@authority` binding
-/// ([`refuses_authority_binding`]). The body is read only for a status that can
-/// mean that and only up to [`DENIAL_BODY_CAP`]; a body that was read goes back
-/// into the returned response with the status and headers, so the caller parses
-/// the answer as the node sent it.
+/// ([`refuses_authority_binding`]). The body is read for any status that can mean
+/// that, whatever it declares for `Content-Length` (a chunked refusal has none),
+/// and only up to [`DENIAL_BODY_CAP`] off the stream. A body that was read goes
+/// back into the returned response with the status and headers, so the caller
+/// parses the answer as the node sent it. A body that hit the cap is not a
+/// refusal, and the caller's own capped read sees the same cut prefix.
 async fn unless_authority_refused(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
 ) -> reqwest::Result<Option<reqwest::Response>> {
     let status = resp.status();
-    let small_body = matches!(resp.content_length(), Some(n) if n <= DENIAL_BODY_CAP as u64);
-    if !may_refuse_authority_binding(status.as_u16()) || !small_body {
+    if !may_refuse_authority_binding(status.as_u16()) {
         return Ok(Some(resp));
     }
     let (version, headers) = (resp.version(), resp.headers().clone());
-    let body = resp.bytes().await?;
-    if refuses_authority_binding(status.as_u16(), &body) {
+    let mut body: Vec<u8> = Vec::new();
+    let mut capped = false;
+    while let Some(chunk) = resp.chunk().await? {
+        let room = DENIAL_BODY_CAP - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() >= DENIAL_BODY_CAP {
+            capped = true;
+            break;
+        }
+    }
+    if !capped && refuses_authority_binding(status.as_u16(), &body) {
         return Ok(None);
     }
     let mut rebuilt = http::Response::new(body);
@@ -1387,6 +1397,64 @@ mod tests {
             bound.assert_async().await;
             unbound.assert_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_content_length_still_gets_one_unbound_resend() {
+        let refusal = r#"{"error":"signature_authority_unconfigured","message":"no authority"}"#;
+        let mut server = Server::new_async().await;
+        let bound = server
+            .mock("POST", "/api/v1/repos")
+            .match_header("signature-input", signature_input(BOUND))
+            .with_status(500)
+            .with_chunked_body(move |w| {
+                w.write_all(&refusal.as_bytes()[..20])?;
+                w.write_all(&refusal.as_bytes()[20..])
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let unbound = server
+            .mock("POST", "/api/v1/repos")
+            .match_header("signature-input", signature_input(UNBOUND))
+            .with_status(201)
+            .with_body("{}")
+            .expect(2)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(test_keypair()));
+        for _ in 0..2 {
+            let resp = client.post("/api/v1/repos", b"{}").await.unwrap();
+            assert_eq!(resp.status(), 201);
+        }
+        bound.assert_async().await;
+        unbound.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_streamed_error_is_read_only_to_the_cap_and_never_resent() {
+        let mut server = Server::new_async().await;
+        let bound = server
+            .mock("POST", "/api/v1/repos")
+            .match_header("signature-input", signature_input(BOUND))
+            .with_status(500)
+            .with_chunked_body(|w| {
+                let line = [b'x'; 1024];
+                for _ in 0..(DENIAL_BODY_CAP / 1024 + 8) {
+                    w.write_all(&line)?;
+                }
+                Ok(())
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(test_keypair()));
+        let resp = client.post("/api/v1/repos", b"{}").await.unwrap();
+        assert_eq!(resp.status(), 500);
+        let capped = read_body_capped_bytes(resp, DENIAL_BODY_CAP).await;
+        assert_eq!(capped.bytes.len(), DENIAL_BODY_CAP);
+        assert!(capped.truncated);
+        bound.assert_async().await;
     }
 
     #[tokio::test]
