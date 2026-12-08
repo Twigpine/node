@@ -3113,16 +3113,7 @@ async fn notify_peer_of_refs(
     }
 }
 
-/// The `git-receive-pack` route: [`git_receive_pack`] under
-/// [`keep_receive_pack_alive`].
-pub fn receive_pack_route(state: AppState) -> axum::routing::MethodRouter<AppState> {
-    axum::routing::post(git_receive_pack).layer(axum::middleware::from_fn_with_state(
-        state,
-        keep_receive_pack_alive,
-    ))
-}
-
-/// A push answers only once its lock wait, refresh, git run and publish have
+/// Layer on the `git-receive-pack` mount in `server.rs`. A push answers only once its lock wait, refresh, git run and publish have
 /// all finished, and a proxy that closes idle connections (Fly's
 /// `idle_timeout`) cuts it off long before those budgets run out (#299). So
 /// when the client negotiated a side band, a push still running after
@@ -13790,14 +13781,14 @@ mod tests {
         assert_eq!(body_bytes(response).await, expected);
     }
 
-    /// #299 through the production route: a push stuck behind another holder's
-    /// write lock answers 200 once a keepalive is due and keeps sending them,
-    /// then git's report once the lock frees. Before, the push stayed silent for
-    /// the whole wait, which is what an edge proxy's idle timer closes.
+    /// #299 through the route as `server.rs` mounts it: a push stuck behind
+    /// another holder's write lock answers 200 once a keepalive is due and keeps
+    /// sending them, then git's report once the lock frees. Before, the push
+    /// stayed silent for the whole wait, which is what an edge proxy's idle
+    /// timer closes.
     ///
-    /// MUTATION (RED): route `post(git_receive_pack)` without the layer in
-    /// `receive_pack_route` and nothing answers while the lock is held, so the
-    /// bound below fails.
+    /// MUTATION (RED): drop the `keep_receive_pack_alive` layer and nothing
+    /// answers while the lock is held, so the bound below fails.
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_streams_keepalives_while_waiting_on_the_write_lock(pool: sqlx::PgPool) {
@@ -13852,10 +13843,24 @@ mod tests {
             .upsert_mirror_repo(owner, name, "/tmp/z6keepalive-ka1", None, false)
             .await
             .unwrap();
+        let server = include_str!("../server.rs");
+        let mount = server
+            .find("\"/{owner}/{repo}/git-receive-pack\"")
+            .map(|at| &server[at..])
+            .and_then(|tail| tail.find(".layer(DefaultBodyLimit").map(|end| &tail[..end]))
+            .expect("server.rs mounts git-receive-pack");
+        assert!(
+            mount.contains("post(repos::git_receive_pack)")
+                && mount.contains("repos::keep_receive_pack_alive"),
+            "the push mount must keep the keepalive layer:\n{mount}"
+        );
         let app = axum::Router::new()
             .route(
                 "/{owner}/{repo}/git-receive-pack",
-                receive_pack_route(state.clone()),
+                axum::routing::post(git_receive_pack).layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    keep_receive_pack_alive,
+                )),
             )
             .with_state(state.clone());
 
