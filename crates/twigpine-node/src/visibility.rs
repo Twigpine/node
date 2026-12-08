@@ -203,6 +203,14 @@ pub(crate) fn ref_update_slug_name(slug: &str) -> Option<&str> {
     slug.rsplit_once('/').map(|(_, name)| name)
 }
 
+/// DID Core `method-name`: lowercase `a`–`z` and digits only.
+fn ref_update_valid_did_method(method: &str) -> bool {
+    !method.is_empty()
+        && method
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
+}
+
 /// `did:<method>:<id>` with both parts nonempty. `did:alice` and `did:key:`
 /// are not complete, so they stay on the trailing-segment fallback. For
 /// `did:key`, the id must be a single key segment (`ref_update_did_key_material`);
@@ -220,7 +228,7 @@ fn ref_update_complete_did(owner: &str) -> bool {
     if method == "key" {
         return ref_update_did_key_material(owner).is_some();
     }
-    true
+    ref_update_valid_did_method(method)
 }
 
 /// `did:key` id, or a bare key with no colon. Other methods are `None`.
@@ -935,6 +943,32 @@ mod tests {
             !ref_update_row_visible(&web, &rules, None, "did:web:host:alice:/widget"),
             "trailing-colon malformed DID uses the conservative fallback"
         );
+    }
+
+    #[test]
+    fn feed_invalid_did_method_slug_fail_closes() {
+        // `did:WEB:alice` passes validate_repo_slug but is not a valid DID
+        // method name. It must use the trailing-segment fallback, not skip as an
+        // unrelated complete owner.
+        let rules = HashMap::new();
+        let web = [rec("w", "did:web:host:alice", "widget", false)];
+        assert!(
+            !ref_update_row_visible(&web, &rules, None, "did:WEB:host:alice/widget"),
+            "uppercase method still fail-closes on the private did:web repo"
+        );
+        assert!(
+            !ref_update_row_visible(&web, &rules, None, "did:web!:host:alice/widget"),
+            "punctuation in the method still fail-closes"
+        );
+        assert!(ref_update_row_visible(
+            &web,
+            &rules,
+            None,
+            "did:gitlawb:alice/widget"
+        ));
+        let quarantined = [rec("q", "did:web:host:alice", "widget", false)];
+        let index = RefUpdateRepoIndex::new(&[], &quarantined);
+        assert!(!index.row_visible(&rules, None, "did:WEB:host:alice/widget"));
     }
 
     #[test]
