@@ -5852,7 +5852,7 @@ pub(crate) mod tests {
         let cap = 4;
         let store = RepoStore::for_testing_with_tigris(
             base.path().to_path_buf(),
-            no_reap_pool(pool.connect_options(), 2).await,
+            no_reap_pool(&pool.connect_options(), 2).await,
             TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
                 .with_max_archive_bytes(cap),
         );
