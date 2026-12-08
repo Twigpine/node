@@ -6108,7 +6108,7 @@ pub async fn fork_repo(
     let clone_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
     let output = match tokio::time::timeout(
         clone_timeout,
-        tokio::process::Command::new("git")
+        tokio::process::Command::new(&state.git_bin)
             .args(fork_clone_args(
                 source_path.to_str().unwrap_or(""),
                 disk_path.to_str().unwrap_or(""),
@@ -6123,10 +6123,8 @@ pub async fn fork_repo(
             return Err(AppError::Git(format!("git clone --mirror failed: {e}")));
         }
         Err(_elapsed) => {
-            return Err(AppError::Git(format!(
-                "git clone --mirror timed out after {}s for {fork_name}",
-                clone_timeout.as_secs()
-            )));
+            tracing::warn!(fork = %fork_name, timeout_secs = clone_timeout.as_secs(), "git clone --mirror timed out");
+            return Err(AppError::Timeout("git service timed out".into()));
         }
     };
 
@@ -20652,6 +20650,47 @@ exit 0
         );
         let clone_dir = store::repo_disk_path(&state.config.repos_dir, forker, fork_name);
         assert!(clone_dir.exists(), "cloned mirror present after the fork");
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fork_clone_timeout_returns_504_and_allows_retry(pool: sqlx::PgPool) {
+        use axum::response::IntoResponse;
+
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let repo_store = crate::git::repo_store::RepoStore::for_testing(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+        );
+        let mut state = fork_test_state(repos_dir.path(), repo_store, pool).await;
+        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 2;
+        let shim = repos_dir.path().join("git-shim");
+        crate::test_support::write_fake_git(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = clone ]; then mkdir -p \"$5\" && touch \"${0%/*}/clone-started\" && exec sleep 30; fi\nexec git \"$@\"\n",
+        );
+        state.git_bin = shim.to_str().unwrap().to_owned();
+        let forker = "did:key:z6MkForkTimeoutAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let fork_name = "slowfork";
+
+        let response = call_fork(&state, forker, fork_name)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(repos_dir.path().join("clone-started").is_file());
+        let clone_dir = store::repo_disk_path(&state.config.repos_dir, forker, fork_name);
+        assert!(!clone_dir.exists(), "partial clone must be removed");
+        assert!(state
+            .db
+            .get_repo(forker, fork_name)
+            .await
+            .unwrap()
+            .is_none());
+
+        state.git_bin = "git".into();
+        let retry = call_fork(&state, forker, fork_name).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::CREATED);
+        assert!(clone_dir.join("HEAD").is_file());
     }
 
     // R2: a target lock held past the fork's bounded wait must surface as the
