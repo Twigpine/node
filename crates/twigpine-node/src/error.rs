@@ -87,6 +87,9 @@ pub enum AppError {
     #[error("git error: {0}")]
     Git(String),
 
+    #[error("git service failed: {0}")]
+    SmartHttpGit(anyhow::Error),
+
     #[error("git service timed out: {0}")]
     Timeout(String),
 
@@ -118,6 +121,8 @@ pub const DB_UNAVAILABLE_MESSAGE: &str = "database is temporarily unavailable";
 /// Generic client-facing message for `AppError::Internal`. The real error is
 /// logged server-side; never put sqlx/anyhow detail in the HTTP body (#226).
 pub const INTERNAL_ERROR_MESSAGE: &str = "an internal error occurred";
+
+pub(crate) const GIT_SERVICE_FAILED_MESSAGE: &str = "git service failed";
 
 /// Generic client-facing message for non-unavailable `AppError::Db`. Query /
 /// schema errors stay in logs; the HTTP body must not leak them (#226).
@@ -259,6 +264,14 @@ impl IntoResponse for AppError {
                 format!("pull request diff exceeds the {limit}-byte limit"),
             ),
             AppError::Git(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error", msg.clone()),
+            AppError::SmartHttpGit(e) => {
+                tracing::error!(error = %format!("{e:#}"), "smart HTTP git failure");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_error",
+                    GIT_SERVICE_FAILED_MESSAGE.into(),
+                )
+            }
             // 504, distinct from the 500 git_error and from the read-gate's 404 /
             // the auth 401, so the client can tell a deadline from a failure.
             AppError::Timeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "git_timeout", msg.clone()),

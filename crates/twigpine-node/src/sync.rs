@@ -25,6 +25,7 @@ use twigpine_core::identity::Keypair;
 use crate::config::Config;
 use crate::db::Db;
 use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
+use crate::resolver_policy::Denial;
 
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,10 +523,15 @@ impl NetworkGit {
             }
             None
         } else {
-            let addrs = resolver
-                .resolve_host(&host)
-                .await
-                .map_err(|d| anyhow::anyhow!("peer host {host} refused: {d}"))?;
+            let addrs = resolver.resolve_host(&host).await.map_err(|denial| {
+                let message = format!("peer host {host} refused: {denial}");
+                match denial {
+                    Denial::Deadline | Denial::LookupError => SyncDeferred(message).into(),
+                    Denial::NonPublic | Denial::Empty | Denial::TooMany => {
+                        anyhow::Error::msg(message)
+                    }
+                }
+            })?;
             Some(resolve_pin(&host, port, addrs))
         };
 
@@ -1688,7 +1694,7 @@ impl std::fmt::Display for PruneFailed {
 impl std::error::Error for PruneFailed {}
 
 /// Marker for a failure a retry can clear that is not a prune: a transient
-/// `git --version` read, or a local config write around a peer transfer.
+/// DNS lookup, `git --version` read, or local config write around a peer transfer.
 /// Handled like [`PruneFailed`]: the row stays `pending`.
 #[derive(Debug)]
 struct SyncDeferred(String);
@@ -1741,7 +1747,7 @@ impl std::error::Error for PruneInvalid {}
 /// carry a non-exempt refs/gitlawb ref, a transient local-git condition a
 /// retry can clear — failing the row would leave it unretried until the
 /// next peer announcement, wedging serving in the meantime. Deterministic
-/// refusals ([`PruneInvalid`]) and everything else fail the row terminally:
+/// refusals ([`PruneInvalid`]) and errors not marked [`SyncDeferred`] fail terminally:
 /// retrying a permanently bad path every tick would spin forever instead of
 /// surfacing. Extracted so the deferral (not just the prune itself) is
 /// unit-testable.
@@ -5837,6 +5843,102 @@ git "$@"
 
         assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "pending");
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    }
+
+    async fn process_resolver_failure(
+        pool: PgPool,
+        resolver: crate::resolver_policy::ResolverPolicy,
+        expected_status: &str,
+    ) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, "http://origin.example").await;
+        enqueue(&state.db, repo, did).await;
+
+        let (fixture, _) = bare_remote(&[("hello.txt", b"hello\n")]);
+        let bin = home.path().join("git-under-test");
+        let clone_attempted = home.path().join("clone-attempted");
+        write_fake_git(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "git version 2.40.0"; exit 0; fi
+if [ "$1" = "clone" ]; then
+    touch '{}'
+    for last; do :; done
+    exec git -c protocol.file.allow=always clone --mirror -- '{}' "$last"
+fi
+exec git "$@"
+"#,
+                clone_attempted.display(),
+                fixture.path().join("bare.git").display(),
+            ),
+        );
+        let git_bin = bin.to_str().unwrap().to_string();
+        let (http_resolver, http_lookups) = loopback_resolver();
+        let client = build_sync_http_client_with(http_resolver);
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &client,
+            &GitSource::Hardened {
+                resolver,
+                git_bin: git_bin.clone(),
+            },
+        )
+        .await;
+        assert_eq!(http_lookups.load(Ordering::SeqCst), 0);
+        assert!(!clone_attempted.exists());
+        assert_eq!(sync_status(&pool, repo).await, expected_status);
+
+        let (resolver, recovery_lookups) = answering(&["93.184.216.34"]);
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &client,
+            &GitSource::Hardened { resolver, git_bin },
+        )
+        .await;
+        if expected_status == "pending" {
+            assert_eq!(recovery_lookups.load(Ordering::SeqCst), 1);
+            assert!(clone_attempted.exists());
+            assert_eq!(sync_status(&pool, repo).await, "done");
+        } else {
+            assert_eq!(recovery_lookups.load(Ordering::SeqCst), 0);
+            assert!(!clone_attempted.exists());
+            assert_eq!(sync_status(&pool, repo).await, "failed");
+        }
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_deadline_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(std::future::pending()),
+            Duration::from_millis(1),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_lookup_error_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(async { Err(std::io::Error::other("lookup unavailable")) }),
+            Duration::from_secs(5),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_non_public_is_terminal(pool: PgPool) {
+        let (resolver, lookups) = loopback_resolver();
+        process_resolver_failure(pool, resolver, "failed").await;
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
     }
 
     /// The HTTP client dials an IP literal without the resolver policy, so a
