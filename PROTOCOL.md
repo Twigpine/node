@@ -14,6 +14,21 @@ with **today**. Anything the node does not ship yet is explicitly marked
 - *Planned:* `did:web` and `did:gitlawb` resolution. Clients MUST NOT assume
   either is accepted anywhere yet.
 
+### Kademlia DID advertisements
+
+- The record key remains `/gitlawb/did/<did>`. A v1 value is a JSON object
+  with `version: 1`, `sig`, and the five DID record fields.
+- Sign the ASCII bytes `twigpine/dht-did-record/v1` followed by one NUL byte
+  and the compact UTF-8 JSON object with fields in this order:
+  `did`, `http_url`, `peer_id`, `p2p_port` (integer), `timestamp` (RFC 3339).
+  Encode the Ed25519 signature as unpadded base64url in `sig`.
+- Replicas and resolvers derive the verifying key from the `did:key` named
+  by the Kademlia key. Replicas don't replace a verified value with an older
+  one. A lookup returns the newest verified value it received. The HTTP
+  resolve route only serves DHT URLs that pass its public HTTP URL check.
+- Legacy unsigned values aren't accepted. Legacy publishers must upgrade and
+  republish for DHT resolution; local peers-table resolution is unchanged.
+
 ## 2. Authentication (RFC 9421)
 
 - **Transport:** production deployments should run the node behind TLS

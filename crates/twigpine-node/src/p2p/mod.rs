@@ -20,7 +20,7 @@ use libp2p_core::{muxing::StreamMuxerBox, Multiaddr, PeerId, Transport};
 use libp2p_gossipsub as gossipsub;
 use libp2p_identify as identify;
 use libp2p_identity as identity;
-use libp2p_kad as kad;
+use libp2p_kad::{self as kad, store::RecordStore as _};
 use libp2p_swarm::{NetworkBehaviour, Swarm, SwarmEvent};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{debug, info, warn};
@@ -36,6 +36,7 @@ use self::did_lookups::{
 use crate::db::{Db, PeerWriteDenied, ReceivedRefUpdate};
 
 pub mod did_lookups;
+mod did_records;
 
 /// Topic for ref-update notifications published after every push.
 // Kept from before the rename on purpose: see docs/LEGACY-NAMES.md.
@@ -4239,7 +4240,12 @@ pub async fn start(
     };
 
     let kad_store = kad::store::MemoryStore::new(local_peer_id);
-    let mut kademlia = kad::Behaviour::new(local_peer_id, kad_store);
+    let mut kad_config = kad::Config::new(kad::PROTOCOL_NAME);
+    // Leave time to return the best verified record before the caller times out.
+    kad_config
+        .set_query_timeout(Duration::from_secs(8))
+        .set_record_filtering(kad::StoreInserts::FilterBoth);
+    let mut kademlia = kad::Behaviour::with_config(local_peer_id, kad_store, kad_config);
     kademlia.set_mode(Some(kad::Mode::Server));
 
     let gossipsub_config = gossipsub::ConfigBuilder::default()
@@ -4455,25 +4461,37 @@ pub async fn start(
                         }
                         // ── Kademlia results ──────────────────────────
                         SwarmEvent::Behaviour(TwigpineBehaviourEvent::Kademlia(
+                            kad::Event::InboundRequest {
+                                request: kad::InboundRequest::PutRecord { record: Some(record), .. },
+                            }
+                        )) => {
+                            let store = swarm.behaviour_mut().kademlia.store_mut();
+                            if let Err(err) = did_records::store_inbound(store, record) {
+                                debug!(?err, "DHT DID record could not be stored");
+                            }
+                        }
+                        SwarmEvent::Behaviour(TwigpineBehaviourEvent::Kademlia(
+                            kad::Event::InboundRequest {
+                                request: kad::InboundRequest::AddProvider { record: Some(record) },
+                            }
+                        )) => {
+                            if let Err(err) = swarm.behaviour_mut().kademlia.store_mut().add_provider(record) {
+                                debug!(?err, "DHT provider record could not be stored");
+                            }
+                        }
+                        SwarmEvent::Behaviour(TwigpineBehaviourEvent::Kademlia(
                             kad::Event::OutboundQueryProgressed { id, result, stats, step, .. }
                         )) => {
                             let terminal = step.last;
                             match result {
                                 kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(pr))) => {
-                                    let outcome = match serde_json::from_slice::<DidRecord>(
-                                        &pr.record.value
-                                    ) {
-                                        Ok(record) => DidOutcome::Found(record),
-                                        Err(_) => DidOutcome::Failed,
-                                    };
-                                    pending_get_did.answer(&id, outcome);
+                                    let _accepted = pending_get_did.observe_record(&id, &pr.record);
                                     #[cfg(test)]
-                                    if let Some((answered, resume)) = take_did_found_record_gate() {
+                                    if let Some((answered, resume)) =
+                                        _accepted.then(take_did_found_record_gate).flatten()
+                                    {
                                         let _ = answered.send(());
                                         let _ = resume.await;
-                                    }
-                                    if let Some(mut query) = swarm.behaviour_mut().kademlia.query_mut(&id) {
-                                        query.finish();
                                     }
                                 }
                                 kad::QueryResult::GetRecord(Ok(
@@ -4574,25 +4592,21 @@ pub async fn start(
                         }
 
                         P2pCommand::PutDid(record) => {
-                            if let Ok(bytes) = serde_json::to_vec(&record) {
-                                let kad_record = kad::Record {
-                                    key: did_to_kad_key(&record.did),
-                                    value: bytes,
-                                    publisher: None,
-                                    expires: None,
-                                };
+                            if let Some(kad_record) = did_records::sign(record, &keypair) {
                                 match swarm.behaviour_mut().kademlia
                                     .put_record(kad_record, kad::Quorum::One)
                                 {
-                                    Ok(qid) => debug!(query = ?qid, did = %record.did, "DID record put queued"),
+                                    Ok(qid) => debug!(query = ?qid, "DID record put queued"),
                                     Err(e) => warn!(err = ?e, "kademlia put_record error"),
                                 }
+                            } else {
+                                warn!("refusing to publish an invalid local DID record");
                             }
                         }
 
                         P2pCommand::GetDid { did, reply, permit } => {
                             let key = did_to_kad_key(&did);
-                            pending_get_did.admit_live(reply, permit, || {
+                            pending_get_did.admit_live(key, reply, permit, |key| {
                                 swarm.behaviour_mut().kademlia.get_record(key)
                             });
                         }
@@ -12224,6 +12238,14 @@ mod tests {
         pool: &PgPool,
         bootstrap: Vec<Multiaddr>,
     ) -> (P2pHandle, tokio::sync::watch::Sender<bool>) {
+        did_test_swarm_with_key(pool, bootstrap, Keypair::generate()).await
+    }
+
+    async fn did_test_swarm_with_key(
+        pool: &PgPool,
+        bootstrap: Vec<Multiaddr>,
+        keypair: Keypair,
+    ) -> (P2pHandle, tokio::sync::watch::Sender<bool>) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let handle = start(
             identity::Keypair::generate_ed25519(),
@@ -12232,7 +12254,7 @@ mod tests {
             Arc::new(Db::for_testing(pool.clone())),
             false,
             shutdown_rx,
-            Arc::new(Keypair::generate()),
+            Arc::new(keypair),
             true,
         )
         .await
@@ -12246,6 +12268,26 @@ mod tests {
             .await
             .expect("the swarm must answer status")
             .pending_did_lookups
+    }
+
+    #[sqlx::test]
+    async fn local_dht_publish_rejects_a_did_not_owned_by_the_node(pool: PgPool) {
+        let (handle, _shutdown) = did_test_swarm(&pool, vec![]).await;
+        let did = Keypair::generate().did().to_string();
+        handle
+            .put_did(DidRecord {
+                did: did.clone(),
+                http_url: "https://node.example.com".into(),
+                peer_id: handle.local_peer_id.to_string(),
+                p2p_port: 9000,
+                timestamp: Utc::now().to_rfc3339(),
+            })
+            .await;
+
+        let result = handle
+            .get_did_with_timeout(did, Duration::from_secs(3))
+            .await;
+        assert!(matches!(result, DidLookup::NotFound), "{result:?}");
     }
 
     #[sqlx::test]
@@ -12356,7 +12398,10 @@ mod tests {
 
     #[sqlx::test]
     async fn live_swarm_found_record_keeps_the_permit_until_the_terminal_event(pool: PgPool) {
-        let (storing, _storing_shutdown) = did_test_swarm(&pool, vec![]).await;
+        let storing_key = Keypair::generate();
+        let did = storing_key.did().to_string();
+        let (storing, _storing_shutdown) =
+            did_test_swarm_with_key(&pool, vec![], storing_key).await;
         let mut storing_addr = None;
         for _ in 0..100 {
             if let Some(status) = storing.status().await {
@@ -12389,7 +12434,6 @@ mod tests {
         }
         assert!(connected, "the two swarms must connect");
 
-        let did = "did:key:zLiveFound".to_string();
         let record = DidRecord {
             did: did.clone(),
             http_url: "https://storing.example.com".into(),
