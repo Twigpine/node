@@ -192,7 +192,7 @@ pub async fn get_issue(
         .repo_store
         .acquire(&record.owner_did, &record.name)
         .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
+        .map_err(crate::api::repos::acquire_app_error)?;
 
     let raw = git_issues::get_issue(&disk_path, &issue_id)
         .map_err(|e| AppError::Git(e.to_string()))?
@@ -293,7 +293,7 @@ pub async fn list_issue_comments(
         .repo_store
         .acquire(&record.owner_did, &record.name)
         .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
+        .map_err(crate::api::repos::acquire_app_error)?;
     // Resolve the full issue ID (accepts 8-char prefix) so the DB fetch
     // below uses the same canonical id as the git ref.
     let full_id = match git_issues::resolve_issue_id(&disk_path, &issue_id)
