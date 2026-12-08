@@ -767,10 +767,15 @@ const SIGNATURE_LEDGER_TTL_SECS: i64 =
 /// Clock disagreement between two instances that the ledger TTL must absorb.
 const CROSS_INSTANCE_SKEW_MARGIN_SECS: i64 = 60;
 
-/// Minimum character count for using a nonce as part of a replay ledger key.
+/// Minimum nonce length, in characters. The floor has two separate jobs:
+///   * whatever `TWIGPINE_REQUIRE_SIGNATURE_NONCE` is set to, it picks the
+///     ledger arm: a nonce this long or longer keys on
+///     `(key_fingerprint, nonce)`, and anything shorter falls back to the
+///     signing-string hash (see [`ledger_key`]);
+///   * with the nonce requirement enabled, it also rejects empty and short
+///     nonces before the ledger is charged.
 ///
-/// With the nonce requirement enabled, this floor rejects empty and short
-/// nonces. Length alone proves neither entropy nor uniqueness. Clients should
+/// Length alone proves neither entropy nor uniqueness. Clients should
 /// generate a fresh nonce with a CSPRNG for each request.
 ///
 /// Set below the 32 hex characters (128 bits) our own `sign_request` emits so
