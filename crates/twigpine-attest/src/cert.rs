@@ -92,7 +92,7 @@ impl AttestedRefUpdateCert {
     }
 
     /// Verify every attached attestation against this envelope's cert hash,
-    /// applying the registry's policy. Equivalent to
+    /// applying the registry's trusted-signer allowlist and policy. Equivalent to
     /// `registry.verify_all(&self.attestations, self.cert_hash()?)` but
     /// reads as one operation at call sites.
     pub fn verify_attestations(&self, registry: &Registry) -> Result<Vec<VerifiedAttestation>> {
