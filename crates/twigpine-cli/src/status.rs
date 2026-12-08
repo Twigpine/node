@@ -5,7 +5,7 @@ use clap::Args;
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{decode_success_json, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -66,7 +66,9 @@ pub async fn run(args: StatusArgs) -> Result<()> {
     // ── Node ──────────────────────────────────────────────────────────────
     match client.get("/").await {
         Ok(resp) if resp.status().is_success() => {
-            let info = resp.json::<Value>().await.unwrap_or_default();
+            let info: Value = decode_success_json(resp, "node info", API_JSON_BODY_CAP)
+                .await
+                .unwrap_or_default();
             let version = sanitize_node_msg(info["version"].as_str().unwrap_or("?"));
             println!("  node      {} (v{version})", args.node);
         }
@@ -162,7 +164,9 @@ fn section_unavailable_line(label: &str, resp: &Result<reqwest::Response>) -> Op
 async fn trust_line(resp: Result<reqwest::Response>) -> Option<String> {
     match resp {
         Ok(r) if r.status().is_success() => {
-            let body = r.json::<Value>().await.ok()?;
+            let body: Value = decode_success_json(r, "agent info", API_JSON_BODY_CAP)
+                .await
+                .ok()?;
             let score = body["trust_score"].as_f64().unwrap_or(0.0);
             Some(format!("  trust     {score:.2}  {}", trust_bar(score)))
         }

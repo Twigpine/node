@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, read_body_capped, read_json, sanitize_node_msg, NodeClient,
+    API_JSON_BODY_CAP, DENIAL_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 
 const PUBLIC_NODE: &str = "https://node.twigpine.com";
@@ -107,7 +110,9 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
 
         match client.post("/api/register", &body).await {
             Ok(resp) if resp.status().is_success() => {
-                let payload: Value = resp.json().await.unwrap_or_default();
+                let payload: Value = decode_success_json(resp, "registration", API_JSON_BODY_CAP)
+                    .await
+                    .unwrap_or_default();
                 let ucan = payload["ucan"].as_str().unwrap_or("");
                 // The messaging below derives from what was actually persisted, not
                 // from the 2xx: a success response carrying no `ucan` skips the write,
@@ -148,7 +153,8 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
             }
             Ok(resp) => {
                 let status = resp.status();
-                let body: Value = resp.json().await.unwrap_or_default();
+                let raw = read_body_capped(resp, DENIAL_BODY_CAP).await;
+                let body: Value = serde_json::from_str(&raw.text).unwrap_or_default();
                 let msg = body["message"].as_str().unwrap_or("unknown");
                 println!(
                     "  ✗  Registration failed ({status}): {}",
@@ -205,7 +211,7 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
             // Fetch node DID to build gitlawb:// URL
             let info_client = NodeClient::new(&args.node, None);
             let node_info: Value = match info_client.get("/").await {
-                Ok(r) => r.json().await.unwrap_or_default(),
+                Ok(r) => read_json(r, "node info").await.unwrap_or_default(),
                 Err(_) => Value::Null,
             };
             let node_did_str = sanitize_node_msg(node_info["did"].as_str().unwrap_or(&did));
@@ -240,7 +246,8 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
         }
         Ok(resp) => {
             let status = resp.status();
-            let payload: Value = resp.json().await.unwrap_or_default();
+            let raw = read_body_capped(resp, DENIAL_BODY_CAP).await;
+            let payload: Value = serde_json::from_str(&raw.text).unwrap_or_default();
             let msg = payload["message"].as_str().unwrap_or("unknown");
             println!(
                 "  ✗  Repo creation failed ({status}): {}",

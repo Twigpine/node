@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use twigpine_core::resolve_transport_node;
 use twigpine_core::transport_policy;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{decode_success_json, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP};
 
 const PUBLIC_NODE: &str = "https://node.twigpine.com";
 const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -783,10 +783,11 @@ async fn check_version(current: &'static str, github_api_base: &str) -> Check {
         );
     }
 
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Check::pass("version", format!("v{current} (invalid response)")),
-    };
+    let body: serde_json::Value =
+        match decode_success_json(resp, "latest release", API_JSON_BODY_CAP).await {
+            Ok(v) => v,
+            Err(_) => return Check::pass("version", format!("v{current} (invalid response)")),
+        };
 
     let tag = match body["tag_name"].as_str() {
         Some(t) => t.trim_start_matches('v'),

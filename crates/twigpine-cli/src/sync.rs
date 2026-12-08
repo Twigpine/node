@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::{read_body_capped, sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, read_body_capped, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -65,7 +67,8 @@ pub async fn run(args: SyncArgs) -> Result<()> {
                     sanitize_node_msg(&msg)
                 );
             }
-            let resp: serde_json::Value = resp.json().await?;
+            let resp: serde_json::Value =
+                decode_success_json(resp, "sync trigger", API_JSON_BODY_CAP).await?;
             let (peers, enqueued) = trigger_counts(&resp);
             println!("✓ sync triggered");
             println!("  peers reached:   {peers}");
