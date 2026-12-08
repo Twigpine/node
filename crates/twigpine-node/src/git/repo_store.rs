@@ -1867,6 +1867,90 @@ fn invalidate_local_write_cache(local_path: &Path, repo_name: &str, reason: &str
 }
 
 impl RepoStore {
+    pub(crate) async fn recover_quarantined_repo(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+    ) -> Result<()> {
+        let (owner_slug, live) = self.local_path(owner_did, repo_name)?;
+        let tigris = self.tigris.as_ref().context("no object store configured")?;
+        let guard = self
+            .try_lock_repo(owner_did, repo_name)
+            .await?
+            .context("repository is locked; retry after the active writer exits")?;
+        anyhow::ensure!(
+            matches!(
+                read_quarantine(&live),
+                Some(Quarantine::Marker(QuarantineMarker { attempt: None, .. }))
+            ),
+            "repository does not have a no-attempt quarantine marker"
+        );
+        let exists = tokio::time::timeout(
+            self.lock_held_transfer_timeout,
+            tigris.exists(&owner_slug, repo_name),
+        )
+        .await
+        .context("timed out checking for a stored archive")??;
+        anyhow::ensure!(!exists, "a stored archive exists; use the normal refresh");
+
+        let repo_name = repo_name.to_owned();
+        let (guard, result) = tokio::task::spawn_blocking(move || {
+            // Keep the advisory lock even if the caller drops the future.
+            let result = Self::install_recovery_tree(&live, &repo_name);
+            (guard, result)
+        })
+        .await
+        .context("repository recovery worker failed")?;
+        guard.release().await;
+        result
+    }
+
+    fn install_recovery_tree(live: &ValidatedRepoDiskPath, repo_name: &str) -> Result<()> {
+        let parent = live
+            .parent()
+            .context("repository has no parent directory")?;
+        let staged = parent.join(format!(".{repo_name}.git.recovery"));
+        anyhow::ensure!(
+            staged
+                .symlink_metadata()
+                .with_context(|| format!("opening staged recovery backup {}", staged.display()))?
+                .is_dir(),
+            "stage an operator-verified bare backup in {}",
+            staged.display()
+        );
+        let (status, stdout, _) = super::visibility_pack::run_bounded_git_raw(
+            "git",
+            &["--git-dir=.", "rev-parse", "--is-bare-repository"],
+            &staged,
+            b"",
+            std::time::Instant::now() + Duration::from_secs(5),
+        )?;
+        anyhow::ensure!(
+            status.success() && stdout == b"true\n",
+            "recovery backup is not a bare repository: {}",
+            staged.display()
+        );
+        let lock = super::tigris::publish_lock(live);
+        let _publish = lock.lock().expect("publish lock poisoned");
+        if live.try_exists()? {
+            let saved = parent.join(format!(
+                ".{repo_name}.git.quarantined-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir(&saved).context("creating quarantine backup directory")?;
+            let saved_path = saved.join("repo.git");
+            std::fs::rename(live, &saved_path).context("preserving quarantined repository")?;
+            info!(path = %saved_path.display(), "preserved quarantined repository");
+        }
+        std::fs::rename(&staged, live).context("installing verified recovery backup")?;
+        clear_quarantine(live, repo_name);
+        anyhow::ensure!(
+            !live_tree_publish_unresolved(live),
+            "backup installed but quarantine marker could not be cleared"
+        );
+        Ok(())
+    }
+
     /// Refresh the local copy from the authoritative object-store archive so an
     /// emptiness recheck reflects remote state (used by purge-spam on a Tigris
     /// deployment, where the admin node's local disk can be stale). Downloads
@@ -9253,6 +9337,13 @@ pub(crate) mod tests {
         let repos = TempDir::new().unwrap();
         let owner = "did:key:z6MkDropCompressBareAAAAAAAAAAAAAAAAAAA";
         let repo = "drop-compress-bare-repo";
+        let local_path = validated_repo_disk_path(repos.path(), owner, repo).unwrap();
+        store::init_bare(&local_path).expect("seed pre-Tigris repo");
+        std::fs::write(local_path.join("MARKER"), "last durable copy").unwrap();
+        let parent = local_path.parent().unwrap();
+        let staged = parent.join(format!(".{repo}.git.recovery"));
+        store::init_bare(&staged).expect("stage known-good backup");
+        std::fs::copy(local_path.join("MARKER"), staged.join("MARKER")).unwrap();
 
         let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
         let store = compression_gated_store(
@@ -9265,8 +9356,7 @@ pub(crate) mod tests {
         .await;
 
         let guard = store.acquire_write(owner, repo).await.expect("acquire");
-        marked_repo(&guard.local_path, "abandoned");
-        let local_path = guard.local_path.clone();
+        std::fs::write(guard.path().join("MARKER"), "abandoned").unwrap();
         let stage = guard.publish_stage();
 
         let mut fut = Box::pin(guard.release(true));
@@ -9302,6 +9392,46 @@ pub(crate) mod tests {
             "abandoned"
         );
         assert!(live_tree_publish_unresolved(&local_path));
+        assert!(mock.put_attempts().is_empty());
+
+        let lock = store.try_lock_repo(owner, repo).await.unwrap().unwrap();
+        let err = store
+            .recover_quarantined_repo(owner, repo)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("repository is locked"));
+        assert!(staged.exists());
+        assert!(live_tree_publish_unresolved(&local_path));
+        lock.release().await;
+
+        store.recover_quarantined_repo(owner, repo).await.unwrap();
+        assert!(!staged.exists());
+        assert!(!live_tree_publish_unresolved(&local_path));
+        let saved = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!(".{repo}.git.quarantined-"))
+            })
+            .expect("preserved quarantined tree");
+        assert_eq!(
+            std::fs::read_to_string(saved.join("repo.git/MARKER")).unwrap(),
+            "abandoned"
+        );
+        let snapshot = store.read_snapshot(owner, repo).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(snapshot.path().join("MARKER")).unwrap(),
+            "last durable copy"
+        );
+        let successor = store.acquire_write(owner, repo).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(successor.path().join("MARKER")).unwrap(),
+            "last durable copy"
+        );
+        successor.release(false).await.into_result().unwrap();
         assert!(mock.put_attempts().is_empty());
 
         mock.shutdown();

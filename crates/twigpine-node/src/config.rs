@@ -32,6 +32,11 @@ pub const GIT_SERVICE_TIMEOUT_SECS_MAX: u64 = 100 * 365 * 24 * 60 * 60;
 /// daemon as before — the default (no-subcommand) startup path is unchanged.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Restore an operator-verified bare backup for a quarantined repo with no stored archive.
+    RecoverQuarantinedRepo {
+        owner_did: String,
+        repo_name: String,
+    },
     /// Dry-run (default) or, with --execute, delete empty spam-burst repos owned
     /// by the known burst DID. Never touches the hard-excluded DIDs, and verifies
     /// each repo is empty (zero git refs) per repo before selecting it.
