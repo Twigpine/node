@@ -25,7 +25,7 @@
 //! reader) still authenticates when the node demands it.
 
 use anyhow::{bail, Context, Result};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use twigpine_core::http_sig::sign_request;
 use twigpine_core::identity::Keypair;
 use twigpine_core::transport_policy::{allow_insecure_http_value, is_http, is_insecure_remote};
@@ -358,7 +358,8 @@ fn handle_connect<R: Read>(
         );
     }
 
-    let refs_bytes = refs_resp.bytes().context("reading info/refs body")?;
+    let mut refs_bytes = Vec::new();
+    copy_success_body(refs_resp, GIT_REFS_BODY_CAP, "info/refs", &mut refs_bytes)?;
     tracing::debug!("ref advertisement: {} bytes (raw)", refs_bytes.len());
 
     // The HTTP smart protocol wraps the ref advertisement in:
@@ -747,7 +748,12 @@ fn delegation_header(
         .header("User-Agent", USER_AGENT)
         .send()
         .ok()
-        .and_then(|r| r.json::<serde_json::Value>().ok())
+        .filter(|r| r.status().is_success())
+        .and_then(|r| {
+            let mut bytes = Vec::new();
+            copy_success_body(r, NODE_INFO_BODY_CAP, "node info", &mut bytes).ok()?;
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+        })
         .and_then(|v| v.get("did")?.as_str().map(str::to_owned))
         .or_else(|| {
             tracing::warn!("could not read the node DID from {origin}; pushing without X-Ucan");
@@ -1049,9 +1055,8 @@ fn post_pack_round(
         );
     }
 
-    let bytes = resp.bytes().context("reading pack response")?;
-    tracing::debug!("pack response: {} bytes from node", bytes.len());
-    stdout.write_all(&bytes)?;
+    let bytes = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", stdout)?;
+    tracing::debug!("pack response: {bytes} bytes from node");
     stdout.flush()?;
     Ok(())
 }
@@ -1194,6 +1199,58 @@ fn url_path(url: &str) -> String {
 
 const MAX_ERROR_BODY_BYTES: u64 = 4096;
 const MAX_ERROR_BODY_CHARS: usize = 2000;
+const GIT_REFS_BODY_CAP: u64 = 256 * 1024;
+const NODE_INFO_BODY_CAP: u64 = 64 * 1024;
+// Independent client ceiling; the node's 2 GiB default bounds incoming requests.
+const GIT_PACK_BODY_CAP: u64 = 2 * 1024 * 1024 * 1024;
+
+fn copy_success_body(
+    mut resp: reqwest::blocking::Response,
+    cap: u64,
+    what: &str,
+    out: &mut impl Write,
+) -> Result<u64> {
+    anyhow::ensure!(
+        !resp.content_length().is_some_and(|len| len > cap),
+        "{what} response exceeds {cap} bytes"
+    );
+    let copied = io::copy(&mut (&mut resp).take(cap), out)
+        .with_context(|| format!("reading {what} response"))?;
+    let mut extra = [0];
+    anyhow::ensure!(
+        copied < cap
+            || resp
+                .read(&mut extra)
+                .with_context(|| format!("reading {what} response"))?
+                == 0,
+        "{what} response exceeds {cap} bytes"
+    );
+    Ok(copied)
+}
+
+/// Largest response kept in memory by [`forward_success_body`] before it spills
+/// to an anonymous temp file.
+const SPOOL_IN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// [`copy_success_body`] into a spool, forwarded to `out` only once the whole body
+/// has arrived within `cap`. An over-cap or broken response then sends git nothing,
+/// and git is never handed a partial pack ahead of the error. Small responses
+/// (ACK/NAK rounds) stay in memory; a large pack spills to an unnamed temp file
+/// that is gone when it closes.
+fn forward_success_body(
+    resp: reqwest::blocking::Response,
+    cap: u64,
+    what: &str,
+    out: &mut impl Write,
+) -> Result<u64> {
+    let mut spool = tempfile::SpooledTempFile::new(SPOOL_IN_MEMORY_BYTES);
+    let copied = copy_success_body(resp, cap, what, &mut spool)?;
+    spool
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("reading {what} response"))?;
+    io::copy(&mut spool, out)?;
+    Ok(copied)
+}
 
 fn read_error_body(mut response: reqwest::blocking::Response) -> String {
     let mut body = Vec::new();
@@ -1573,6 +1630,125 @@ mod tests {
         });
 
         (base_url, handle)
+    }
+
+    #[test]
+    fn bounded_success_body_rejects_oversized_advertisement() {
+        rejects_oversized_git_response(true, "info/refs response exceeds 262144 bytes");
+    }
+
+    #[test]
+    fn bounded_success_body_rejects_oversized_pack() {
+        rejects_oversized_git_response(false, "pack response exceeds 2147483648 bytes");
+    }
+
+    fn rejects_oversized_git_response(oversized_refs: bool, expected: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let repo_base = format!("http://{}/repo", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_http_request(&mut stream).starts_with("GET /repo/info/refs?"));
+            if oversized_refs {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 262145\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000",
+                    )
+                    .unwrap();
+                drop(stream);
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(read_http_request(&mut stream).starts_with("POST /repo/git-upload-pack "));
+                stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2147483649\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+            }
+        });
+
+        let mut stdin = io::Cursor::new(b"0009done\n");
+        let err = handle_connect(&repo_base, "git-upload-pack", None, &mut stdin).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.to_string(), expected);
+    }
+
+    #[test]
+    fn bounded_success_body_checks_chunked_response_at_the_limit() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/")
+            .with_chunked_body(|w| w.write_all(b"PACK"))
+            .expect(2)
+            .create();
+        let client = build_http_client(true).unwrap();
+        for cap in [4, 3] {
+            let resp = client.get(server.url()).send().unwrap();
+            assert_eq!(resp.content_length(), None);
+            let mut sink = Vec::new();
+            let result = copy_success_body(resp, cap, "pack", &mut sink);
+            if cap == 4 {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(sink, b"PACK");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "pack response exceeds 3 bytes"
+                );
+                assert_eq!(sink, b"PAC");
+            }
+        }
+        mock.assert();
+    }
+
+    #[test]
+    fn forwarded_pack_body_sends_git_nothing_when_it_exceeds_the_cap() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/")
+            .with_chunked_body(|w| w.write_all(b"PACK"))
+            .expect(2)
+            .create();
+        let client = build_http_client(true).unwrap();
+        for cap in [4, 3] {
+            let resp = client.get(server.url()).send().unwrap();
+            assert_eq!(resp.content_length(), None);
+            let mut out = Vec::new();
+            let result = forward_success_body(resp, cap, "pack", &mut out);
+            if cap == 4 {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(out, b"PACK");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "pack response exceeds 3 bytes"
+                );
+                assert!(
+                    out.is_empty(),
+                    "no pack bytes may reach git before the error"
+                );
+            }
+        }
+        mock.assert();
+    }
+
+    #[test]
+    fn forwarded_pack_body_survives_a_spill_to_disk_intact() {
+        let payload: Vec<u8> = (0..(SPOOL_IN_MEMORY_BYTES + 1024 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut server = mockito::Server::new();
+        let body = payload.clone();
+        let mock = server.mock("GET", "/").with_body(body).create();
+        let client = build_http_client(true).unwrap();
+        let resp = client.get(server.url()).send().unwrap();
+        let mut out = Vec::new();
+        let copied = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", &mut out).unwrap();
+        assert_eq!(copied as usize, payload.len());
+        assert!(out == payload, "a spilled body must arrive unaltered");
+        mock.assert();
     }
 
     fn read_http_request(stream: &mut TcpStream) -> String {
