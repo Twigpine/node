@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use twigpine_core::node_denial::NodeDenial;
 use twigpine_core::push_evidence::{PushEvidence, HEADER as PUSH_EVIDENCE_HEADER};
 pub use twigpine_core::receive_pack::RefUpdate;
+use twigpine_core::receive_pack::RefUpdateParseError;
 #[cfg(test)]
 use twigpine_core::receive_pack::MAX_REF_UPDATES;
 use uuid::Uuid;
@@ -3184,7 +3185,7 @@ pub async fn git_receive_pack(
         return Err(invalid_push_evidence());
     }
     let ref_updates = if proof_header.is_some() {
-        twigpine_core::receive_pack::parse_ref_updates(&body, true).map_err(AppError::BadRequest)?
+        parse_push_ref_updates(&body, true)?
     } else {
         parse_ref_updates(&body)?
     };
@@ -6710,7 +6711,16 @@ pub(crate) fn is_hex_sha(s: &str) -> bool {
 }
 
 fn parse_ref_updates(body: &[u8]) -> Result<Vec<RefUpdate>> {
-    twigpine_core::receive_pack::parse_ref_updates(body, false).map_err(AppError::BadRequest)
+    parse_push_ref_updates(body, false)
+}
+
+fn parse_push_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>> {
+    twigpine_core::receive_pack::parse_ref_updates(body, strict).map_err(|err| match err {
+        RefUpdateParseError::NonUtf8 => {
+            AppError::BadRequest("ref-update line is not valid UTF-8; push refused".into())
+        }
+        RefUpdateParseError::Invalid(message) => AppError::BadRequest(message),
+    })
 }
 
 fn invalid_push_evidence() -> AppError {
@@ -19511,6 +19521,13 @@ exit 0
             matches!(err, AppError::BadRequest(_)),
             "undecodable ref-update line is a client error (400), got {err:?}"
         );
+        for result in [Err(err), parse_push_ref_updates(&body, true)] {
+            assert!(matches!(
+                result,
+                Err(AppError::BadRequest(message))
+                    if message == "ref-update line is not valid UTF-8; push refused"
+            ));
+        }
     }
 
     /// The spawned guard cleanup commits stashed fates instead of a blanket

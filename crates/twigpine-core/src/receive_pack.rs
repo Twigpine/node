@@ -10,6 +10,14 @@ pub struct RefUpdate {
     pub ref_name: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RefUpdateParseError {
+    #[error("ref-update line is not valid UTF-8")]
+    NonUtf8,
+    #[error("{0}")]
+    Invalid(String),
+}
+
 /// Git's two object formats. A push negotiates one with the `object-format`
 /// capability; when the capability is absent the protocol assumes sha1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +92,9 @@ impl ObjectFormat {
 /// `receive_pack_dedupes_identical_ref_commands_before_intent`.
 /// Strict mode admits only the ordinary command-list protocol (including its
 /// shallow prefix) for detached proofs, and requires the command flush.
-pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, String> {
+pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, RefUpdateParseError> {
+    use RefUpdateParseError::{Invalid, NonUtf8};
+
     let mut updates = Vec::new();
     let mut commands = 0usize;
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
@@ -118,13 +128,10 @@ pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, St
 
         // Non-UTF-8 ref-update lines must be refused, not skipped. Git accepts
         // refnames with bytes ≥ 0x80 (e.g. \xff-prefixed), so a skipped line
-        // bypasses the refs/gitlawb namespace gate below and lands a blob ref
+        // bypasses the node's refs/gitlawb namespace gate and lands a blob ref
         // that is invisible to parse_ref_updates yet still served by
         // visibility_pack. Reject the entire push so no such ref reaches git.
-        let line = match std::str::from_utf8(data) {
-            Ok(s) => s,
-            Err(_) => return Err("ref-update line is not valid UTF-8; push refused".into()),
-        };
+        let line = std::str::from_utf8(data).map_err(|_| NonUtf8)?;
 
         // Split off capabilities (after NUL) and the trailing newline
         let (line, capabilities) = match line.split_once('\0') {
@@ -134,7 +141,9 @@ pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, St
         if let Some(caps) = capabilities {
             let negotiated = negotiated_object_format(caps)?;
             if *object_format.get_or_insert(negotiated) != negotiated {
-                return Err("push declares conflicting object formats; push refused".into());
+                return Err(Invalid(
+                    "push declares conflicting object formats; push refused".into(),
+                ));
             }
         }
 
@@ -149,7 +158,9 @@ pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, St
         let parts: Vec<&str> = line.splitn(3, ' ').collect();
         if parts.len() != 3 {
             if strict {
-                return Err("invalid receive-pack command; cannot verify pusher evidence".into());
+                return Err(Invalid(
+                    "invalid receive-pack command; cannot verify pusher evidence".into(),
+                ));
             }
             continue;
         }
@@ -158,22 +169,24 @@ pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, St
             ObjectFormat::of_hex_oid(parts[1]),
         ) else {
             if strict {
-                return Err("invalid receive-pack command; cannot verify pusher evidence".into());
+                return Err(Invalid(
+                    "invalid receive-pack command; cannot verify pusher evidence".into(),
+                ));
             }
             continue;
         };
         let negotiated = *object_format.get_or_insert(ObjectFormat::Sha1);
         if old_format != negotiated || new_format != negotiated {
-            return Err(format!(
+            return Err(Invalid(format!(
                 "ref update object ids do not match the push's {} object format; push refused",
                 negotiated.name()
-            ));
+            )));
         }
         commands += 1;
         if commands > MAX_REF_UPDATES {
-            return Err(format!(
+            return Err(Invalid(format!(
                 "too many ref updates in one push: more than {MAX_REF_UPDATES}"
-            ));
+            )));
         }
         let candidate = RefUpdate {
             old_sha: parts[0].to_ascii_lowercase(),
@@ -187,31 +200,34 @@ pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, St
         )) {
             // Git reports status by ref name, not by command occurrence.
             if strict && !seen_refs.insert(candidate.ref_name.clone()) {
-                return Err(
+                return Err(Invalid(
                     "conflicting commands for the same ref; cannot verify pusher evidence".into(),
-                );
+                ));
             }
             updates.push(candidate);
         }
     }
 
     if strict && !flushed {
-        return Err("missing receive-pack command flush; cannot verify pusher evidence".into());
+        return Err(Invalid(
+            "missing receive-pack command flush; cannot verify pusher evidence".into(),
+        ));
     }
     Ok(updates)
 }
 
 /// The object format a receive-pack capability list negotiates: its
 /// `object-format` value, or sha1 when the list names none.
-fn negotiated_object_format(capabilities: &str) -> Result<ObjectFormat, String> {
+fn negotiated_object_format(capabilities: &str) -> Result<ObjectFormat, RefUpdateParseError> {
     let Some(name) = capabilities
         .split(' ')
         .find_map(|cap| cap.strip_prefix("object-format="))
     else {
         return Ok(ObjectFormat::Sha1);
     };
-    ObjectFormat::from_name(name)
-        .ok_or_else(|| format!("unsupported object format '{name}'; push refused"))
+    ObjectFormat::from_name(name).ok_or_else(|| {
+        RefUpdateParseError::Invalid(format!("unsupported object format '{name}'; push refused"))
+    })
 }
 
 #[cfg(test)]
