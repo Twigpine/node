@@ -1801,7 +1801,10 @@ mod tests {
         let router = Router::new()
             .route("/", axum::routing::post(|| async { "ran" }))
             .layer(middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(65536),
+                crate::auth::SignatureBodyLimit::new(
+                    65536,
+                    crate::server::SIGNED_BODY_READ_TIMEOUT,
+                ),
                 require_signature,
             ));
         let kp = Keypair::generate();

@@ -112,15 +112,15 @@ The sync worker writes the same hardening into each peer mirror's own git config
 
 ### Public URL and signature binding
 
-A client can bind its request signature to the node it is calling by covering `@authority`, the host (and non-default port) of the URL it dialed. The node checks that value against its own configuration, never against the request's `Host` header, so a signature made for another node is refused here. Set `TWIGPINE_PUBLIC_URL` to the URL clients actually use. A node with no usable public URL refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning.
+A client can bind a request signature to the authority it is calling by covering `@authority`, the lowercase host and non-default port of the URL it dialed (HTTP defaults to port 80, HTTPS to 443). The node checks that value against its configured authorities, never against the request's `Host` header. A node refuses a signature whose signed authority is not in its accepted set. Nodes sharing an accepted authority can still replay signatures across nodes, even if they sit under different path prefixes.
 
-If clients reach the node under more than one name (a custom domain and a `fly.dev` name, say), list the others:
+Set `TWIGPINE_PUBLIC_URL`, `TWIGPINE_SIGNATURE_AUTHORITIES`, or both to the `http://` or `https://` URLs clients actually use. If clients reach the node under more than one name (a custom domain and a `fly.dev` name, say), list additional URLs as comma-separated aliases. An alias list also works without a usable public URL:
 
 ```bash
 TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
 ```
 
-List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities.
+List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities. If neither setting supplies a usable authority, the node refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning when it starts.
 
 `TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because current clients and nodes do not bind their signatures yet. Peer nodes are refused as well: with the flag on, announce and notify from a peer that does not cover `@authority` fail, so turning it on now cuts this node off from federation. With it on and no public URL or alias, the node refuses to start.
 

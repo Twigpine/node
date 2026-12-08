@@ -310,18 +310,18 @@ pub async fn run() -> Result<()> {
 
     if let Some(public_url) = config.public_url.as_deref() {
         if let Err(e) = twigpine_core::http_sig::authority_from_url(public_url) {
-            warn!(public_url, err = %e, "TWIGPINE_PUBLIC_URL does not name an http(s) authority; it is not used to check signatures bound to this node");
+            warn!(err = %e, "ignoring TWIGPINE_PUBLIC_URL for signature authority checks; valid TWIGPINE_SIGNATURE_AUTHORITIES still apply");
         }
     }
     if config.accepted_signature_authorities().is_empty() {
-        warn!("no signature authority configured: requests signed for a specific node will be refused until TWIGPINE_PUBLIC_URL is set to the URL clients use");
+        warn!("no signature authority configured: bound signatures will be refused until TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES names a URL clients use");
     }
 
     // Prune peer rows that point back at this node (stale self-loop entries)
     if let Some(public_url) = config.public_url.as_deref() {
         match db.prune_self_peers(public_url).await {
             Ok(0) => {}
-            Ok(n) => info!(removed = n, public_url, "pruned self-loop peer rows"),
+            Ok(n) => info!(removed = n, "pruned self-loop peer rows"),
             Err(e) => warn!(err = %e, "prune_self_peers failed (non-fatal)"),
         }
     }

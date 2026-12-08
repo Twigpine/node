@@ -135,10 +135,11 @@ pub struct Config {
     )]
     pub require_signature_nonce: bool,
 
-    /// Extra hostnames this node answers to, as comma-separated `https://`
-    /// URLs, accepted alongside `TWIGPINE_PUBLIC_URL` when a signature covers
-    /// `@authority`. List only names that reach this node: a name another node
-    /// serves lets that node's operator replay its clients' signatures here.
+    /// Comma-separated `http://` or `https://` URLs clients use to reach this
+    /// node. Accepted alongside or instead of `TWIGPINE_PUBLIC_URL` for
+    /// `@authority`. Default ports (80 for HTTP, 443 for HTTPS) are omitted.
+    /// List only names that reach this node: a name another node serves lets
+    /// that node's operator replay its clients' signatures here.
     #[arg(long, env = "TWIGPINE_SIGNATURE_AUTHORITIES", value_delimiter = ',')]
     pub signature_authorities: Vec<String>,
 
@@ -1292,7 +1293,8 @@ impl Config {
         if self.require_signature_authority && accepted.is_empty() {
             return Err(
                 "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY is on but the node has no authority to \
-                 check signatures against: set TWIGPINE_PUBLIC_URL to the URL clients use"
+                 check signatures against: set TWIGPINE_PUBLIC_URL or \
+                 TWIGPINE_SIGNATURE_AUTHORITIES to a URL clients use"
                     .to_string(),
             );
         }
@@ -1889,7 +1891,11 @@ mod tests {
     #[test]
     fn requiring_authority_with_no_accepted_authority_refuses_start() {
         let mut none = authority_config(None, &[], true);
-        assert!(none.validate().is_err());
+        let err = none.validate().unwrap_err();
+        assert!(
+            err.contains("set TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES"),
+            "{err}"
+        );
         let mut garbage = authority_config(Some("not a url"), &[], true);
         assert!(garbage.validate().is_err());
         let mut alias_only = authority_config(None, &["https://node.example"], true);
@@ -1913,10 +1919,29 @@ mod tests {
 
     #[test]
     fn an_alias_that_is_not_an_http_url_refuses_start() {
-        for alias in ["not a url", "node.example", "https://u@node.example"] {
+        for alias in [
+            "not a url",
+            "node.example",
+            "https://u@node.example",
+            "https://[not-an-ip]",
+        ] {
             let mut c = authority_config(Some("https://node.example"), &[alias], false);
             assert!(c.validate().is_err(), "{alias:?}");
         }
+    }
+
+    #[test]
+    fn invalid_authority_alias_diagnostic_does_not_echo_credentials() {
+        let mut c = authority_config(
+            None,
+            &["https://example-user:example-pass@node.example"],
+            true,
+        );
+        let err = c.validate().unwrap_err();
+        assert!(err.starts_with("TWIGPINE_SIGNATURE_AUTHORITIES:"), "{err}");
+        assert!(err.contains("userinfo is not allowed"), "{err}");
+        assert!(!err.contains("example-user"), "{err}");
+        assert!(!err.contains("example-pass"), "{err}");
     }
 
     /// `TWIGPINE_SIGNATURE_AUTHORITIES=` (set but empty) means no aliases, not

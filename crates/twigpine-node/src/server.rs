@@ -1718,18 +1718,9 @@ mod tests {
     #[sqlx::test]
     async fn a_signature_for_one_node_is_refused_by_another(pool: PgPool) {
         let (admin, pool_b, db_b) = second_node_pool().await;
-        let node_a = build_router(
-            crate::test_support::test_state_with(pool.clone(), |c| {
-                c.public_url = Some("https://node-a.example".into())
-            })
-            .await,
-        );
-        let node_b = build_router(
-            crate::test_support::test_state_with(pool_b.clone(), |c| {
-                c.public_url = Some("https://node-b.example".into())
-            })
-            .await,
-        );
+        let node_a = authority_node(pool.clone(), Some("https://node-a.example"), &[], false).await;
+        let node_b =
+            authority_node(pool_b.clone(), Some("https://node-b.example"), &[], false).await;
         let keypair = twigpine_core::identity::Keypair::generate();
         let delegator_did = keypair.did().to_string();
         let body =
@@ -1769,6 +1760,24 @@ mod tests {
             "a signature the client made for node A must not execute on node B"
         );
         assert_eq!(status_at_b, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn two_node_fixture_ignores_inherited_authority_aliases() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::a_signature_for_one_node_is_refused_by_another",
+            ])
+            .env("TWIGPINE_SIGNATURE_AUTHORITIES", "https://node-a.example")
+            .output()
+            .expect("run the two-node test with an inherited alias");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
     }
 
     /// A router for one node whose authority configuration the test states.

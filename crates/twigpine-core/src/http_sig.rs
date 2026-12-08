@@ -6,8 +6,9 @@
 //!   - `@path`           — request path and query
 //!   - `content-digest`  — SHA-256 of the request body (structured-field byte sequence)
 //!
-//! [`sign_request_for`] also covers `@authority`, the node the request is for,
-//! so the signature is refused by every other node.
+//! [`sign_request_for`] also covers `@authority`. A node refuses a bound
+//! signature if it does not accept the signed authority. Nodes sharing an
+//! authority are not isolated by this check, even under different path prefixes.
 //!
 //! RFC 9421 headers produced by `sign_request`:
 //!   Content-Digest:   sha-256=:base64hash:
@@ -23,6 +24,7 @@ use chrono::Utc;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv6Addr;
 
 use crate::did::Did;
 use crate::identity::Keypair;
@@ -31,7 +33,7 @@ use crate::{Error, Result};
 /// The component identifiers covered by every Twigpine signature.
 pub const COVERED_COMPONENTS: &[&str] = &["@method", "@path", "content-digest"];
 
-/// The optional component that binds a signature to one node. Not in
+/// The optional component that binds a signature to a target authority. Not in
 /// [`COVERED_COMPONENTS`]: a signature may omit it, and a node decides from
 /// its own configuration whether to require it. When covered, its value is
 /// [`authority_from_url`] of the node's URL.
@@ -46,8 +48,7 @@ pub const AUTHORITY_COMPONENT: &str = "@authority";
 /// Userinfo is refused rather than stripped, since a URL carrying credentials
 /// is not one a node should advertise or a client should sign for.
 pub fn authority_from_url(url: &str) -> Result<String> {
-    let bad =
-        |why: &str| Error::HttpSignature(format!("cannot derive @authority from {url:?}: {why}"));
+    let bad = |why: &str| Error::HttpSignature(format!("cannot derive @authority: {why}"));
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| bad("expected http:// or https://"))?;
@@ -64,6 +65,8 @@ pub fn authority_from_url(url: &str) -> Result<String> {
         let (addr, after) = v6
             .split_once(']')
             .ok_or_else(|| bad("unterminated IPv6 literal"))?;
+        addr.parse::<Ipv6Addr>()
+            .map_err(|_| bad("invalid IPv6 literal"))?;
         let port = match after {
             "" => None,
             p => Some(
@@ -81,7 +84,7 @@ pub fn authority_from_url(url: &str) -> Result<String> {
             None => (authority.to_string(), None),
         }
     };
-    if host.is_empty() || host == "[]" {
+    if host.is_empty() {
         return Err(bad("empty host"));
     }
     if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -357,7 +360,7 @@ pub fn sign_request(
 }
 
 /// Sign an HTTP request per RFC 9421, also covering `@authority`, so the
-/// signature verifies only on the node `target_url` names.
+/// signature can only verify on a node that accepts the authority of `target_url`.
 ///
 /// The authority is derived here with [`authority_from_url`], the same
 /// function a node uses on its own configured URLs, so the signer cannot
@@ -1096,6 +1099,7 @@ mod tests {
             ("https://h:8443", "h:8443"),
             ("http://[::1]:7545", "[::1]:7545"),
             ("https://[::1]", "[::1]"),
+            ("https://[2001:0DB8::1]:0443", "[2001:0db8::1]"),
             ("https://node.example#frag", "node.example"),
             ("https://h:0443", "h"),
             ("http://h:080", "h"),
@@ -1120,12 +1124,38 @@ mod tests {
             "https://h:notaport",
             "https://h:99999",
             "https://[::1",
+            "https://[not-an-ip]",
+            "https://[192.0.2.1]:443",
+            "https://[]",
             "https://bad host",
             "https://h:+443",
             "https://::1",
             "https://a:b:1",
         ] {
             assert!(authority_from_url(url).is_err(), "{url:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejected_authority_urls_do_not_echo_input() {
+        for (url, reason) in [
+            (
+                "https://example-user:example-pass@node.example",
+                "userinfo is not allowed",
+            ),
+            (
+                "ftp://example-user:example-pass@node.example",
+                "expected http:// or https://",
+            ),
+            (
+                "example-user:example-pass@node.example",
+                "expected http:// or https://",
+            ),
+        ] {
+            let error = authority_from_url(url).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("example-user"), "{error}");
+            assert!(!error.contains("example-pass"), "{error}");
         }
     }
 
