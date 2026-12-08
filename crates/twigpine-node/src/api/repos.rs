@@ -18621,13 +18621,15 @@ mod tests {
             marker.exists(),
             "a push cancelled before its PUT was dispatched must leave a marker beside the live tree"
         );
-        // The read resolves the marker: a definite non-publication, so the tree
-        // is dropped and the stored generation (there is none here) is what
-        // would serve.
-        let _ = state.repo_store.acquire(&rec.owner_did, "c1").await;
+        let err = state
+            .repo_store
+            .acquire(&rec.owner_did, "c1")
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::git::repo_store::RepoUnavailable>());
         assert!(
-            !live.exists(),
-            "a push cancelled before its PUT was dispatched left its refs servable on the live path"
+            live.exists() && marker.exists(),
+            "a cancelled push with no stored replacement must preserve its only copy under quarantine"
         );
 
         server.abort();
@@ -18718,10 +18720,15 @@ exit 0
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        let _ = state.repo_store.acquire(&rec.owner_did, "c1").await;
+        let err = state
+            .repo_store
+            .acquire(&rec.owner_did, "c1")
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::git::repo_store::RepoUnavailable>());
         assert!(
-            !ref_path.exists(),
-            "refs applied by a disconnected push must not be served"
+            ref_path.exists() && marker.exists(),
+            "a disconnected push with no stored replacement must preserve its only copy under quarantine"
         );
 
         server.abort();
@@ -18832,7 +18839,6 @@ exit 0
         let marker_before = marker.exists();
         let served = state.repo_store.acquire(&rec.owner_did, "c1").await;
         let refs_after = ref_path.exists();
-        let served_ok = served.is_ok();
 
         assert!(
             locks_held.0 >= 1,
@@ -18849,14 +18855,10 @@ exit 0
             "the settlement must land at the disconnect, not at reaper exit: no quarantine \
              marker existed when the probe read inside the reap window (acquire={served:?})"
         );
-        // Unconditional on the refs, not `!(served_ok && refs_after)`. That form
-        // also passed when `acquire` failed for a reason unrelated to the
-        // withholding while the abandoned refs were still sitting on the live
-        // tree, which is a pass for the wrong reason.
+        assert!(served.is_err_and(|err| err.is::<crate::git::repo_store::RepoUnavailable>()));
         assert!(
-            !refs_after,
-            "a read inside the reap window left the abandoned refs on the live tree: \
-             marker_before={marker_before}, acquire={served:?}, served_ok={served_ok}"
+            refs_after && marker.exists(),
+            "a read inside the reap window must refuse the tree without deleting it"
         );
 
         server.abort();

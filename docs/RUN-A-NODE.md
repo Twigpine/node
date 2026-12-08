@@ -313,6 +313,36 @@ short lifetimes reissued often are safer than one long-lived grant.
 
 ---
 
+## Recover a local repository with no stored archive
+
+A disconnected first write after enabling Tigris can leave a local repository
+quarantined before any archive was uploaded. If there is no stored archive,
+the node refuses to serve or publish the quarantined tree.
+
+1. Stop the node and any other daemon using the same repository directory.
+   Locate a trusted, self-contained bare backup of the last good generation.
+   Verify its refs and objects before using it. Do not use the quarantined tree
+   as the backup.
+2. In the live repository's parent directory, stage a **copy** of the backup
+   as `.<repo>.git.recovery`. For example, for
+   `<repos-dir>/did_key_<key>/project.git`, stage `.project.git.recovery`
+   in that same `did_key_<key>` directory.
+3. With the node's normal database and Tigris settings, run:
+
+   ```sh
+   twigpine-node recover-quarantined-repo '<owner DID>' '<repo>' --repos-dir '<repos-dir>'
+   ```
+
+   The command takes the repository advisory lock and requires a no-attempt
+   quarantine and no stored archive. It moves the quarantined tree to
+   `.<repo>.git.quarantined-*/repo.git`, installs the staged copy, and clears
+   the marker. It does not upload anything. Restart the node after it succeeds.
+
+If there is no trusted backup, leave the tree quarantined. If installing the
+staged copy fails after the old tree has been moved, the preserved copy stays
+in the quarantine directory and the marker stays in place. Fix the staging
+problem and retry the command before restarting the node.
+
 ## Model hosting
 
 A node can host open-weight models: a model is a fully public repo whose

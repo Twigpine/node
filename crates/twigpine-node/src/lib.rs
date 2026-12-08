@@ -1089,6 +1089,36 @@ fn build_ip_limiter(var: &str, default: usize, label: &str) -> rate_limit::RateL
 /// p2p, no metrics) and runs the requested tool to completion, then exits.
 async fn run_admin_command(command: config::Command, config: &Config) -> Result<()> {
     match command {
+        config::Command::RecoverQuarantinedRepo {
+            owner_did,
+            repo_name,
+        } => {
+            anyhow::ensure!(
+                !config.tigris_bucket.is_empty(),
+                "recover-quarantined-repo requires the node's configured Tigris bucket"
+            );
+            let tigris = git::tigris::TigrisClient::new(
+                &config.tigris_bucket,
+                config.max_tigris_archive_bytes,
+                std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+            )
+            .await
+            .context("connecting to Tigris for repository recovery")?;
+            let lock_pool = Db::lock_pool(
+                &config.database_url,
+                config.db_lock_pool_max_connections,
+                std::time::Duration::from_secs(config.db_acquire_timeout_secs),
+            )?;
+            let repo_store = git::repo_store::RepoStore::new(
+                config.repos_dir.clone(),
+                Some(tigris),
+                lock_pool,
+                std::time::Duration::from_secs(config.lock_held_transfer_timeout_secs),
+            );
+            repo_store
+                .recover_quarantined_repo(&owner_did, &repo_name)
+                .await
+        }
         config::Command::PurgeSpam { execute } => {
             let acquire_timeout = std::time::Duration::from_secs(config.db_acquire_timeout_secs);
             let db = Db::connect(
