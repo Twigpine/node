@@ -1370,10 +1370,13 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
         match v["state"].as_str() {
             Some("published") => {
                 println!("published release {release_id}");
-                println!("  commit:   {}", v["commit"].as_str().unwrap_or(&commit));
+                println!(
+                    "  commit:   {}",
+                    sanitize_node_msg(v["commit"].as_str().unwrap_or(&commit))
+                );
                 println!(
                     "  manifest: {}",
-                    v["manifest_sha256"].as_str().unwrap_or("?")
+                    sanitize_node_msg(v["manifest_sha256"].as_str().unwrap_or("?"))
                 );
                 let _ = std::fs::remove_file(&state_path);
                 return Ok(());
@@ -1381,7 +1384,7 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
             Some("rejected") => {
                 bail!(
                     "release {release_id} rejected: {}",
-                    v["failure_reason"].as_str().unwrap_or("unknown reason")
+                    sanitize_node_msg(v["failure_reason"].as_str().unwrap_or("unknown reason"))
                 );
             }
             _ => {

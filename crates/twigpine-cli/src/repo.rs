@@ -428,7 +428,7 @@ async fn cmd_create(
         .context("failed to connect to node")?;
     let payload: Value = json_or_denial("create", resp).await?;
 
-    let clone_url = payload["clone_url"].as_str().unwrap_or("");
+    let clone_url = sanitize_node_msg(payload["clone_url"].as_str().unwrap_or(""));
     let gitlawb_url = format!("gitlawb://{owner_did}/{name}");
 
     println!("✓ Created repository: {name}");
@@ -440,7 +440,7 @@ async fn cmd_create(
         println!("  View:  {web_url}/{owner_short}/{name}");
     }
     if let Some(desc) = payload["description"].as_str().filter(|s| !s.is_empty()) {
-        println!("  Desc:  {desc}");
+        println!("  Desc:  {}", sanitize_node_msg(desc));
     }
     Ok(())
 }
@@ -463,13 +463,11 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     println!("Repositories ({owner}...)");
     println!();
     for r in repos {
-        let name = r["name"].as_str().unwrap_or("?");
-        let desc = r["description"].as_str().unwrap_or("");
+        let name = sanitize_node_msg(r["name"].as_str().unwrap_or("?"));
+        let desc = sanitize_node_msg(r["description"].as_str().unwrap_or(""));
         let public = r["is_public"].as_bool().unwrap_or(true);
-        let updated = r["updated_at"]
-            .as_str()
-            .map(|s| crate::text::truncate(s, 10))
-            .unwrap_or("?");
+        let updated = sanitize_node_msg(r["updated_at"].as_str().unwrap_or("?"));
+        let updated = crate::text::truncate(&updated, 10);
         let vis = if public { "public" } else { "private" };
         println!("  {name:<24}  {vis:<8}  {updated}  {desc}");
     }
@@ -534,23 +532,29 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     // the error read is bounded rather than buffering the whole hostile body.
     let r = crate::http::read_json(resp, "repo info").await?;
 
-    let owner_did = r["owner_did"].as_str().unwrap_or(&owner);
+    let owner_did = sanitize_node_msg(r["owner_did"].as_str().unwrap_or(&owner));
     let gitlawb_url = format!("gitlawb://{owner_did}/{name}");
-    let http_url = r["clone_url"].as_str().unwrap_or("?");
+    let http_url = sanitize_node_msg(r["clone_url"].as_str().unwrap_or("?"));
 
     println!("Repository: {owner}/{name}");
-    println!("  ID:         {}", r["id"].as_str().unwrap_or("?"));
+    println!(
+        "  ID:         {}",
+        sanitize_node_msg(r["id"].as_str().unwrap_or("?"))
+    );
     println!("  Owner DID:  {owner_did}");
     println!("  Public:     {}", r["is_public"].as_bool().unwrap_or(true));
     println!(
         "  Branch:     {}",
-        r["default_branch"].as_str().unwrap_or("main")
+        sanitize_node_msg(r["default_branch"].as_str().unwrap_or("main"))
     );
     println!("  Clone:      git clone {gitlawb_url}");
     println!("  HTTP URL:   {http_url}");
-    println!("  Updated:    {}", r["updated_at"].as_str().unwrap_or("?"));
+    println!(
+        "  Updated:    {}",
+        sanitize_node_msg(r["updated_at"].as_str().unwrap_or("?"))
+    );
     if let Some(desc) = r["description"].as_str().filter(|s| !s.is_empty()) {
-        println!("  Desc:       {desc}");
+        println!("  Desc:       {}", sanitize_node_msg(desc));
     }
 
     // Replica count — failure to fetch is non-fatal (older nodes don't expose this).
@@ -644,12 +648,10 @@ async fn cmd_replicas(repo: String, node: String, dir: Option<PathBuf>) -> Resul
     println!("{owner}/{name}: {count} replicas");
     if let Some(arr) = body["replicas"].as_array() {
         for r in arr {
-            let did = r["replica_did"].as_str().unwrap_or("?");
-            let url = r["replica_url"].as_str().unwrap_or("?");
-            let registered = r["registered_at"]
-                .as_str()
-                .map(|s| crate::text::truncate(s, 10))
-                .unwrap_or("?");
+            let did = sanitize_node_msg(r["replica_did"].as_str().unwrap_or("?"));
+            let url = sanitize_node_msg(r["replica_url"].as_str().unwrap_or("?"));
+            let registered = sanitize_node_msg(r["registered_at"].as_str().unwrap_or("?"));
+            let registered = crate::text::truncate(&registered, 10);
             println!("  {registered}  {did}  →  {url}");
         }
     }
@@ -711,19 +713,25 @@ pub(crate) async fn cmd_commits(
             .or_else(|| c["sha"].as_str())
             .or_else(|| c["oid"].as_str())
             .unwrap_or("?");
-        let short_sha = crate::text::truncate(sha, 10);
+        let sha = sanitize_node_msg(sha);
+        let short_sha = crate::text::truncate(&sha, 10);
         let msg = c["message"].as_str().unwrap_or("(no message)");
-        let first_line = msg.lines().next().unwrap_or(msg);
+        let first_line = sanitize_node_msg(msg.lines().next().unwrap_or(msg));
         let author = c["author_name"]
             .as_str()
             .or_else(|| c["author"].as_str())
             .unwrap_or("?");
-        let date = c["date"]
-            .as_str()
-            .or_else(|| c["committer_date"].as_str())
-            .map(|s| crate::text::truncate(s, 10))
-            .unwrap_or("?");
-        println!("  {short_sha}  {date}  {first_line}  ({author})");
+        let date = sanitize_node_msg(
+            c["date"]
+                .as_str()
+                .or_else(|| c["committer_date"].as_str())
+                .unwrap_or("?"),
+        );
+        let date = crate::text::truncate(&date, 10);
+        println!(
+            "  {short_sha}  {date}  {first_line}  ({})",
+            sanitize_node_msg(author)
+        );
     }
     Ok(())
 }
@@ -752,8 +760,8 @@ async fn cmd_fork(
     // read as the denial, not as "invalid JSON response".
     let result: Value = json_or_denial("fork", resp).await?;
 
-    let fork_name = result["name"].as_str().unwrap_or(&repo_name);
-    let owner_did = result["owner_did"].as_str().unwrap_or("?");
+    let fork_name = sanitize_node_msg(result["name"].as_str().unwrap_or(&repo_name));
+    let owner_did = sanitize_node_msg(result["owner_did"].as_str().unwrap_or("?"));
     println!("⑂  Forked {owner}/{repo_name} → {fork_name}");
     println!("   Clone: git clone gitlawb://{owner_did}/{fork_name}");
     Ok(())
@@ -851,7 +859,7 @@ async fn cmd_label_list(repo: String, node: String, dir: Option<PathBuf>) -> Res
     } else {
         println!("Labels on {owner}/{name}:");
         for l in &labels {
-            println!("  · {}", l.as_str().unwrap_or("?"));
+            println!("  · {}", sanitize_node_msg(l.as_str().unwrap_or("?")));
         }
     }
     Ok(())
@@ -925,17 +933,21 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
             "protected_branches": protected,
             "can_push_protected": is_owner,
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", crate::http::terminal_json(&out)?);
     } else {
-        println!("Repo:       {owner_short}/{name}");
-        println!("Owner:      {owner_did}");
+        println!("Repo:       {}/{name}", sanitize_node_msg(&owner_short));
+        println!("Owner:      {}", sanitize_node_msg(&owner_did));
         println!("You:        {my_did}");
         println!("Is owner:   {}", if is_owner { "yes" } else { "no" });
         if protected.is_empty() {
             println!("Protected:  (none)");
         } else {
-            println!("Protected:  {}", protected.join(", "));
-            for branch in &protected {
+            let shown: Vec<_> = protected
+                .iter()
+                .map(|branch| sanitize_node_msg(branch))
+                .collect();
+            println!("Protected:  {}", shown.join(", "));
+            for branch in &shown {
                 let can = if is_owner { "yes" } else { "no (not owner)" };
                 println!("Can push:   {branch} → {can}");
             }

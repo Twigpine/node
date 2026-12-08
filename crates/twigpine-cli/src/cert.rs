@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
@@ -124,13 +124,11 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     println!("Ref certificates for {owner}/{name}");
     println!();
     for cert in &certs {
-        let id = cert["id"].as_str().unwrap_or("?");
-        let ref_name = cert["ref_name"].as_str().unwrap_or("?");
-        let new_sha = cert["new_sha"].as_str().unwrap_or("?");
-        let issued_at = cert["issued_at"]
-            .as_str()
-            .map(|s| crate::text::truncate(s, 19))
-            .unwrap_or("?");
+        let id = sanitize_node_msg(cert["id"].as_str().unwrap_or("?"));
+        let ref_name = sanitize_node_msg(cert["ref_name"].as_str().unwrap_or("?"));
+        let new_sha = sanitize_node_msg(cert["new_sha"].as_str().unwrap_or("?"));
+        let issued_at = sanitize_node_msg(cert["issued_at"].as_str().unwrap_or("?"));
+        let issued_at = crate::text::truncate(&issued_at, 19);
         println!("  {id:.8}  {issued_at}  {ref_name}  {new_sha:.12}");
     }
     Ok(())
@@ -181,15 +179,15 @@ async fn cmd_show(
         Err(reason) => format!("unsupported ({reason})"),
     };
 
-    println!("Ref Certificate: {cert_id}");
-    println!("  Ref:       {ref_name}");
-    println!("  Old SHA:   {old_sha}");
-    println!("  New SHA:   {new_sha}");
-    println!("  Pusher:    {pusher}");
-    println!("  Node DID:  {node_did}");
-    println!("  Issued at: {issued_at}");
-    println!("  Version:   {version_display}");
-    println!("  Signature: {signature}");
+    println!("Ref Certificate: {}", sanitize_node_msg(cert_id));
+    println!("  Ref:       {}", sanitize_node_msg(ref_name));
+    println!("  Old SHA:   {}", sanitize_node_msg(old_sha));
+    println!("  New SHA:   {}", sanitize_node_msg(new_sha));
+    println!("  Pusher:    {}", sanitize_node_msg(pusher));
+    println!("  Node DID:  {}", sanitize_node_msg(node_did));
+    println!("  Issued at: {}", sanitize_node_msg(issued_at));
+    println!("  Version:   {}", sanitize_node_msg(&version_display));
+    println!("  Signature: {}", sanitize_node_msg(signature));
     println!();
 
     // Verify the Ed25519 signature: rebuild the exact canonical payload the
@@ -228,7 +226,8 @@ async fn cmd_show(
     match &verdict {
         Ok(()) => {
             println!(
-                "  VALID — Ed25519 signature verified against the key the certificate names ({node_did})"
+                "  VALID \u{2014} Ed25519 signature verified against the key the certificate names ({})",
+                sanitize_node_msg(node_did)
             );
         }
         Err(reason) => {
@@ -236,7 +235,11 @@ async fn cmd_show(
             // not print as an INVALID signature: operators and log scrapers
             // would read that as a failed Ed25519 verification. INVALID is
             // reserved for failures out of verify_signature itself.
-            println!("  {} — {reason}", signature_verdict_label(&parsed_version));
+            println!(
+                "  {} \u{2014} {}",
+                signature_verdict_label(&parsed_version),
+                sanitize_node_msg(reason)
+            );
         }
     }
 
@@ -262,7 +265,10 @@ async fn cmd_show(
             // Round 3: do not claim the signature failed when it was
             // never checked. A version refusal means the payload
             // shape is unknown, so no signature verification ran.
-            anyhow::bail!("certificate could not be verified: {reason}");
+            anyhow::bail!(
+                "certificate could not be verified: {}",
+                sanitize_node_msg(&reason)
+            );
         }
         // A valid signature proves internal consistency only: the payload was
         // signed by whatever key the certificate itself names. A hostile
@@ -278,14 +284,16 @@ async fn cmd_show(
         match expect_node.as_deref() {
             Some(expected) if expected == node_did => {}
             Some(expected) => anyhow::bail!(
-                "certificate is signed by {node_did}, but the expected issuer is {expected} — \
-                 a valid signature alone proves internal consistency, not a trusted issuer"
+                "certificate is signed by {}, but the expected issuer is {expected} \u{2014} \
+                 a valid signature alone proves internal consistency, not a trusted issuer",
+                sanitize_node_msg(node_did)
             ),
             None => anyhow::bail!(
                 "--verify needs --expect-node <did> to anchor the issuer: the signature is \
                  valid, but it only proves the cert is self-consistent with the DID it \
-                 names ({node_did}); the queried node's self-reported DID is not a trust \
-                 anchor"
+                 names ({}); the queried node's self-reported DID is not a trust \
+                 anchor",
+                sanitize_node_msg(node_did)
             ),
         }
     }
@@ -320,15 +328,24 @@ fn did_check_report(current: &std::result::Result<String, String>, node_did: &st
             vec!["  Issuing node DID matches the node being queried.".to_string()]
         }
         Ok(current) => vec![
-            format!("  WARNING: Certificate node DID ({node_did}) does not match"),
-            format!("           current node DID ({current})."),
+            format!(
+                "  WARNING: Certificate node DID ({}) does not match",
+                sanitize_node_msg(node_did)
+            ),
+            format!(
+                "           current node DID ({}).",
+                sanitize_node_msg(current)
+            ),
             "           This certificate was issued by a different node.".to_string(),
         ],
         Err(reason) => vec![
-            format!("  Could not fetch the current node's DID ({reason}), so the comparison"),
+            format!(
+                "  Could not fetch the current node's DID ({}), so the comparison",
+                sanitize_node_msg(reason)
+            ),
             "  with the certificate's node DID is unavailable.".to_string(),
             "  To verify offline, use the node's Ed25519 public key derived from:".to_string(),
-            format!("    did:key → {node_did}"),
+            format!("    did:key → {}", sanitize_node_msg(node_did)),
         ],
     }
 }

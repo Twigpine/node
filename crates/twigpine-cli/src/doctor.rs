@@ -176,7 +176,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             {
                 Some(v) => {
-                    let node = v["node"].as_str().unwrap_or("unknown");
+                    let node = sanitize_node_msg(v["node"].as_str().unwrap_or("unknown"));
                     checks.push(Check::pass(
                         "registration",
                         format!("registered with {node}"),

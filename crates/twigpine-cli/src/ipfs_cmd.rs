@@ -111,7 +111,10 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("node returned {status} for pins listing: {body}");
+        anyhow::bail!(
+            "node returned {status} for pins listing: {}",
+            sanitize_node_msg(&body)
+        );
     }
     let resp: Value = resp.json().await.context("failed to parse pins response")?;
 

@@ -745,6 +745,23 @@ pub(crate) fn sanitize_node_msg(s: &str) -> String {
         .collect()
 }
 
+/// Render JSON without terminal controls while preserving its decoded values.
+pub(crate) fn terminal_json(value: &Value) -> serde_json::Result<String> {
+    use std::fmt::Write;
+    use twigpine_core::sanitize::is_bidi_format;
+
+    let json = serde_json::to_string_pretty(value)?;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if (c.is_control() && c != '\n') || is_bidi_format(c) {
+            write!(out, "\\u{:04x}", u32::from(c)).expect("writing to a String cannot fail");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// Read a JSON response, surfacing a node denial/error instead of parsing it as
 /// the requested resource. On a non-2xx status it returns an `Err` carrying the
 /// node's sanitized `message` plus the status; on success it parses the
