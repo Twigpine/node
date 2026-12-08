@@ -24,7 +24,9 @@ with **today**. Anything the node does not ship yet is explicitly marked
   Encode the Ed25519 signature as unpadded base64url in `sig`.
 - Replicas and resolvers derive the verifying key from the `did:key` named
   by the Kademlia key. Replicas don't replace a verified value with an older
-  one. A lookup returns the newest verified value it received. The HTTP
+  one, and a node's own publish follows the same rule: if its store already
+  holds a newer verified value for the key, that value is published instead.
+  A lookup returns the newest verified value it received. The HTTP
   resolve route only serves DHT URLs that pass its public HTTP URL check.
 - Legacy unsigned values aren't accepted. Legacy publishers must upgrade and
   republish for DHT resolution; local peers-table resolution is unchanged.

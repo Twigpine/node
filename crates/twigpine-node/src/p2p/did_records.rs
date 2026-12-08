@@ -86,18 +86,28 @@ pub(super) fn verify_record(
     })
 }
 
-pub(super) fn store_inbound(
-    store: &mut kad::store::MemoryStore,
-    incoming: kad::Record,
-) -> Result<(), kad::store::Error> {
+/// What the store should do with a signed DID record offered to it.
+enum Merge {
+    /// Not a valid signed record for its key; the store is left alone.
+    Reject,
+    /// A verified record the store already holds wins; it stays as is.
+    Keep(kad::Record),
+    /// Store this record (the offered one, or the held one with a later expiry).
+    Store(kad::Record),
+}
+
+/// The one merge policy for a DID record, shared by inbound replicas and this
+/// node's own publishes: the signature must verify, a strictly newer timestamp
+/// replaces the held record, and the same value may only extend its TTL.
+fn merge(store: &mut kad::store::MemoryStore, incoming: kad::Record) -> Merge {
     let now = Instant::now();
     let Some(candidate) = verify_record(&incoming, &incoming.key, now) else {
-        return Ok(());
+        return Merge::Reject;
     };
     if let Some(current) = store.get(&incoming.key) {
         if let Some(verified) = verify_record(&current, &incoming.key, now) {
             if candidate.newer_than(&verified) {
-                return store.put(incoming);
+                return Merge::Store(incoming);
             }
             // A republication can refresh the same value's TTL, but can't
             // change the publisher or replace a different value at the same time.
@@ -108,12 +118,38 @@ pub(super) fn store_inbound(
             {
                 let mut refreshed = current.into_owned();
                 refreshed.expires = incoming.expires;
-                return store.put(refreshed);
+                return Merge::Store(refreshed);
             }
-            return Ok(());
+            return Merge::Keep(current.into_owned());
         }
     }
-    store.put(incoming)
+    Merge::Store(incoming)
+}
+
+pub(super) fn store_inbound(
+    store: &mut kad::store::MemoryStore,
+    incoming: kad::Record,
+) -> Result<(), kad::store::Error> {
+    match merge(store, incoming) {
+        Merge::Store(record) => store.put(record),
+        Merge::Reject | Merge::Keep(_) => Ok(()),
+    }
+}
+
+/// The record this node should hand to `put_record` for a locally signed one.
+/// `put_record` writes to the local store unconditionally, so a stale local
+/// record (a startup publish that lost a race with a newer replica) would
+/// replace a newer verified entry. When the store already holds a newer record
+/// for the key, that record is the one to publish. `None` means the record
+/// failed verification and must not be published.
+pub(super) fn for_local_publish(
+    store: &mut kad::store::MemoryStore,
+    local: kad::Record,
+) -> Option<kad::Record> {
+    match merge(store, local) {
+        Merge::Store(record) | Merge::Keep(record) => Some(record),
+        Merge::Reject => None,
+    }
 }
 
 #[cfg(test)]
@@ -169,5 +205,43 @@ mod tests {
         store_inbound(&mut store, newer.clone()).unwrap();
         store_inbound(&mut store, first).unwrap();
         assert_eq!(store.get(&newer.key).unwrap().as_ref(), &newer);
+    }
+
+    #[test]
+    fn local_publish_cannot_downgrade_a_newer_verified_entry() {
+        let owner = Keypair::generate();
+        let did = owner.did().to_string();
+        let mut store = kad::store::MemoryStore::new(libp2p_identity::PeerId::random());
+        let newer = fixture(&did, "2026-01-02T00:00:00Z", Some(&owner));
+        store_inbound(&mut store, newer.clone()).unwrap();
+
+        // An older local record hands back the newer one to publish.
+        let older = fixture(&did, "2026-01-01T00:00:00Z", Some(&owner));
+        let publish = for_local_publish(&mut store, older).unwrap();
+        assert_eq!(publish.value, newer.value);
+        assert_eq!(store.get(&newer.key).unwrap().as_ref(), &newer);
+
+        // A newer local record is published as is.
+        let latest = fixture(&did, "2026-01-03T00:00:00Z", Some(&owner));
+        assert_eq!(
+            for_local_publish(&mut store, latest.clone()).unwrap().value,
+            latest.value
+        );
+
+        // An unsigned or foreign-signed record is refused.
+        assert!(
+            for_local_publish(&mut store, fixture(&did, "2026-01-04T00:00:00Z", None)).is_none()
+        );
+        let other = Keypair::generate();
+        assert!(for_local_publish(
+            &mut store,
+            fixture(&did, "2026-01-04T00:00:00Z", Some(&other))
+        )
+        .is_none());
+
+        // With nothing stored the record is published as is.
+        let mut empty = kad::store::MemoryStore::new(libp2p_identity::PeerId::random());
+        let first = fixture(&did, "2026-01-01T00:00:00Z", Some(&owner));
+        assert_eq!(for_local_publish(&mut empty, first.clone()), Some(first));
     }
 }

@@ -4592,7 +4592,13 @@ pub async fn start(
                         }
 
                         P2pCommand::PutDid(record) => {
-                            if let Some(kad_record) = did_records::sign(record, &keypair) {
+                            let signed = did_records::sign(record, &keypair).and_then(|signed| {
+                                did_records::for_local_publish(
+                                    swarm.behaviour_mut().kademlia.store_mut(),
+                                    signed,
+                                )
+                            });
+                            if let Some(kad_record) = signed {
                                 match swarm.behaviour_mut().kademlia
                                     .put_record(kad_record, kad::Quorum::One)
                                 {
@@ -12288,6 +12294,36 @@ mod tests {
             .get_did_with_timeout(did, Duration::from_secs(3))
             .await;
         assert!(matches!(result, DidLookup::NotFound), "{result:?}");
+    }
+
+    #[sqlx::test]
+    async fn local_dht_publish_cannot_downgrade_a_newer_stored_record(pool: PgPool) {
+        let key = Keypair::generate();
+        let did = key.did().to_string();
+        let (handle, _shutdown) = did_test_swarm_with_key(&pool, vec![], key).await;
+        let record = |url: &str, timestamp: &str| DidRecord {
+            did: did.clone(),
+            http_url: url.into(),
+            peer_id: handle.local_peer_id.to_string(),
+            p2p_port: 9000,
+            timestamp: timestamp.into(),
+        };
+
+        handle
+            .put_did(record("https://new.example.com", "2026-01-02T00:00:00Z"))
+            .await;
+        // A startup publish stamped before the newer record landed.
+        handle
+            .put_did(record("https://old.example.com", "2026-01-01T00:00:00Z"))
+            .await;
+
+        match handle
+            .get_did_with_timeout(did, Duration::from_secs(3))
+            .await
+        {
+            DidLookup::Found(found) => assert_eq!(found.http_url, "https://new.example.com"),
+            other => panic!("the newer record must still be stored, got {other:?}"),
+        }
     }
 
     #[sqlx::test]
