@@ -84,7 +84,7 @@ async fn cmd_list(node: String, capability: Option<String>) -> Result<()> {
 
     println!("Agents on {} ({} total)\n", node, agents.len());
     for agent in &agents {
-        let did = agent["did"].as_str().unwrap_or("?");
+        let did = crate::http::sanitize_node_msg(agent["did"].as_str().unwrap_or("?"));
         let short = did
             .split(':')
             .next_back()
@@ -126,7 +126,7 @@ async fn cmd_show(did: String, node: String) -> Result<()> {
 
     let agent = crate::http::read_json(resp, "agent").await?;
 
-    let full_did = agent["did"].as_str().unwrap_or("?");
+    let full_did = crate::http::sanitize_node_msg(agent["did"].as_str().unwrap_or("?"));
     let trust = agent["trust_score"].as_f64().unwrap_or(0.0);
     let caps = agent["capabilities"]
         .as_array()
@@ -137,7 +137,7 @@ async fn cmd_show(did: String, node: String) -> Result<()> {
                 .join(", ")
         })
         .unwrap_or_default();
-    let registered = agent["registered_at"].as_str().unwrap_or("?");
+    let registered = crate::http::sanitize_node_msg(agent["registered_at"].as_str().unwrap_or("?"));
     let model = agent["model"].as_str().unwrap_or("(none)");
 
     println!("Agent: {full_did}");

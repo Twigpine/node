@@ -5,7 +5,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -116,12 +116,12 @@ async fn cmd_create(
         .context("failed to connect to node")?;
     let hook: Value = json_or_denial("create webhook", resp).await?;
 
-    let id = hook["id"].as_str().unwrap_or("?");
+    let id = sanitize_node_msg(hook["id"].as_str().unwrap_or("?"));
     let hook_events = hook["events"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|v| v.as_str())
+                .filter_map(|v| v.as_str().map(sanitize_node_msg))
                 .collect::<Vec<_>>()
                 .join(", ")
         })
@@ -168,13 +168,13 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
     println!("Webhooks for {repo} ({} total)\n", hooks.len());
     for hook in &hooks {
-        let id = hook["id"].as_str().unwrap_or("?");
-        let url = hook["url"].as_str().unwrap_or("?");
+        let id = sanitize_node_msg(hook["id"].as_str().unwrap_or("?"));
+        let url = sanitize_node_msg(hook["url"].as_str().unwrap_or("?"));
         let events = hook["events"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|v| v.as_str())
+                    .filter_map(|v| v.as_str().map(sanitize_node_msg))
                     .collect::<Vec<_>>()
                     .join(", ")
             })

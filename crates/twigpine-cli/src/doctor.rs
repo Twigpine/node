@@ -176,7 +176,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             {
                 Some(v) => {
-                    let node = v["node"].as_str().unwrap_or("unknown");
+                    let node = sanitize_node_msg(v["node"].as_str().unwrap_or("unknown"));
                     checks.push(Check::pass(
                         "registration",
                         format!("registered with {node}"),
@@ -260,9 +260,10 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
     match client.get("/").await {
         Ok(resp) if resp.status().is_success() => {
             let info = resp.json::<serde_json::Value>().await.unwrap_or_default();
-            let version = info["version"].as_str().unwrap_or("?");
+            let raw_version = info["version"].as_str().unwrap_or("?");
             let did = info["did"].as_str().unwrap_or("?");
-            let short_did = did.chars().take(30).collect::<String>();
+            let short_did = sanitize_node_msg(did).chars().take(30).collect::<String>();
+            let version = sanitize_node_msg(raw_version);
             checks.push(Check::pass(
                 "node",
                 format!("{} — v{version} ({short_did}…)", node_url),
@@ -270,11 +271,11 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
             // Capability drift: a node newer than this CLI may require features
             // (RFC 9421 signing, iCaptcha) the CLI doesn't speak.
             let gl_ver = env!("CARGO_PKG_VERSION");
-            if version != "?" && is_newer(version, gl_ver) {
+            if raw_version != "?" && is_newer(raw_version, gl_ver) {
                 checks.push(Check::warn(
                     "twigpine version",
                     format!(
-                        "node is v{version} but twigpine is v{gl_ver} — your CLI may be missing \
+                        "node is v{version} but twigpine is v{gl_ver} \u{2014} your CLI may be missing \
                          features (signing / iCaptcha) this node requires"
                     ),
                     "upgrade twigpine: curl -fsSL https://twigpine.com/install.sh | sh",

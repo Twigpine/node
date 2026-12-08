@@ -132,6 +132,201 @@ fn assert_no_forged_line(what: &str, text: &str) {
 }
 
 #[tokio::test]
+async fn remaining_status_sanitizes_node_version_and_open_work() {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "gitlawb://did:key:owner/project"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .await
+            .unwrap()
+            .success());
+    }
+    let mut node = mockito::Server::new_async().await;
+    serve(&mut node, "GET", "/", json!({"version": bad("Release")})).await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos/owner/project/pulls",
+        json!({"pulls": [{"number": 42, "status": "open", "title": bad("Open PR")}]}),
+    )
+    .await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos/owner/project/issues",
+        json!({"issues": [{"id": bad_lead("issue-42"), "status": "open", "title": bad("Open issue")}]}),
+    )
+    .await;
+
+    let result = twigpine(&["status", "--node", &node.url()], &dir).await;
+    assert!(result.ok, "{}", result.stderr);
+    assert_shows(
+        "status",
+        &result.stdout,
+        &["vRelease", "#42  Open PR", "issue-42  Open issue"],
+    );
+    assert_terminal_safe("status", &result.stdout);
+}
+
+#[tokio::test]
+async fn remaining_changelog_sanitizes_each_event_shape() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos/owner/project/changelog?limit=20",
+        json!({"events": [
+            {"type": "commit", "timestamp": bad_lead("2026-12-07"), "sha": bad_lead("abcdef01"), "message": bad_multiline("Commit subject")},
+            {"type": "pr_merged", "number": 42, "title": bad("Merged title")},
+            {"type": bad("Other event")}
+        ]}),
+    )
+    .await;
+    let result = twigpine(
+        &[
+            "changelog",
+            "owner/project",
+            "--limit",
+            "20",
+            "--node",
+            &node.url(),
+        ],
+        &dir,
+    )
+    .await;
+    assert!(result.ok, "{}", result.stderr);
+    assert_shows(
+        "changelog",
+        &result.stdout,
+        &[
+            "2026-12-07",
+            "abcdef01  Commit subject",
+            "#42  Merged title",
+            "Other event",
+        ],
+    );
+    assert_terminal_safe("changelog", &result.stdout);
+    assert!(!result.stdout.contains("second line"));
+}
+
+#[tokio::test]
+async fn remaining_doctor_sanitizes_saved_registration_and_node_metadata() {
+    let dir = identity().await;
+    let mut node = mockito::Server::new_async().await;
+    std::fs::write(
+        dir.path().join("ucan.json"),
+        json!({"node": bad("Saved node")}).to_string(),
+    )
+    .unwrap();
+    serve(
+        &mut node,
+        "GET",
+        "/",
+        json!({
+            "version": bad("Node version"),
+            "did": bad_lead("did:key:node-fixture")
+        }),
+    )
+    .await;
+    let out = Command::new(env!("CARGO_BIN_EXE_twigpine"))
+        .args(["doctor", "--dir"])
+        .arg(dir.path())
+        .env("TWIGPINE_NODE", node.url())
+        .env("TWIGPINE_GITHUB_API_URL", node.url())
+        .env("TWIGPINE_ICAPTCHA_URL", node.url())
+        .env_remove("TWIGPINE_KEY")
+        .env("HOME", dir.path())
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_shows(
+        "doctor",
+        &stdout,
+        &[
+            "registered with Saved node",
+            "vNode version",
+            "did:key:node-fixture",
+        ],
+    );
+    assert_terminal_safe("doctor", &stdout);
+}
+
+#[tokio::test]
+async fn remaining_node_dashboard_sanitizes_node_and_repository_fields() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    serve(
+        &mut node,
+        "GET",
+        "/",
+        json!({
+            "did": bad("Node DID"), "version": bad("Node version"), "network": bad("Node network")
+        }),
+    )
+    .await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/p2p/info",
+        json!({
+            "enabled": true, "peer_id": bad("Peer ID"), "topics": [bad("Topic")]
+        }),
+    )
+    .await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos",
+        json!([
+            {"name": bad("Repo name")}
+        ]),
+    )
+    .await;
+    serve(&mut node, "GET", "/api/v1/events/ref-updates?limit=5", json!([
+        {"repo": bad("Event repo"), "ref": bad("Event ref"), "timestamp": bad_lead("2026-12-07")}
+    ])).await;
+
+    let result = twigpine(&["node", "status", "--node", &node.url()], &dir).await;
+    assert!(result.ok, "{}", result.stderr);
+    assert_shows(
+        "node status",
+        &result.stdout,
+        &[
+            "Node DID",
+            "Node version",
+            "Node network",
+            "Peer ID",
+            "Topic",
+            "Repo name",
+            "Event repo",
+            "Event ref",
+            "2026-12-07",
+        ],
+    );
+    assert_terminal_safe("node status", &result.stdout);
+}
+
+#[tokio::test]
+async fn remaining_task_json_is_terminal_safe_without_changing_values() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    let task = json!({"id": "task-1", "description": bad_multiline("Task description")});
+    serve(&mut node, "GET", "/api/v1/tasks/task-1", task.clone()).await;
+
+    let result = twigpine(&["task", "view", "task-1", "--node", &node.url()], &dir).await;
+    assert!(result.ok, "{}", result.stderr);
+    assert_terminal_safe("task view", &result.stdout);
+    assert_eq!(serde_json::from_str::<Value>(&result.stdout).unwrap(), task);
+}
+
+#[tokio::test]
 async fn issue_create_sanitizes_the_node_returned_id() {
     let dir = identity().await;
     let mut node = mockito::Server::new_async().await;

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use uuid::Uuid;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -117,7 +117,7 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
     let payload: Value = resp.json().await.unwrap_or_default();
 
     if !status.is_success() {
-        let msg = payload["message"].as_str().unwrap_or("unknown error");
+        let msg = sanitize_node_msg(payload["message"].as_str().unwrap_or("unknown error"));
         bail!("failed to create repo ({status}): {msg}");
     }
 

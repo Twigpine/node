@@ -460,7 +460,7 @@ async fn cmd_export(node: String, dir: Option<PathBuf>) -> Result<()> {
         "socials": body.get("socials"),
     });
 
-    println!("{}", serde_json::to_string_pretty(&export)?);
+    println!("{}", crate::http::terminal_json(&export)?);
     Ok(())
 }
 

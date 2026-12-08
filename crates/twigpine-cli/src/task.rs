@@ -676,7 +676,7 @@ async fn cmd_fail(
 }
 
 fn print_json(v: &Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    println!("{}", crate::http::terminal_json(v).unwrap_or_default());
 }
 
 #[cfg(test)]
