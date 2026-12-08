@@ -6,6 +6,10 @@
 //!   - `@path`           — request path and query
 //!   - `content-digest`  — SHA-256 of the request body (structured-field byte sequence)
 //!
+//! [`sign_request_for`] also covers `@authority`. A node refuses a bound
+//! signature if it does not accept the signed authority. Nodes sharing an
+//! authority are not isolated by this check, even under different path prefixes.
+//!
 //! RFC 9421 headers produced by `sign_request`:
 //!   Content-Digest:   sha-256=:base64hash:
 //!   Signature-Input:  sig1=("@method" "@path" "content-digest");keyid="did:key:z6Mk...";alg="ed25519";created=<unix>;nonce="<32 hex chars>"
@@ -20,6 +24,7 @@ use chrono::Utc;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv6Addr;
 
 use crate::did::Did;
 use crate::identity::Keypair;
@@ -27,6 +32,82 @@ use crate::{Error, Result};
 
 /// The component identifiers covered by every Twigpine signature.
 pub const COVERED_COMPONENTS: &[&str] = &["@method", "@path", "content-digest"];
+
+/// The optional component that binds a signature to a target authority. Not in
+/// [`COVERED_COMPONENTS`]: a signature may omit it, and a node decides from
+/// its own configuration whether to require it. When covered, its value is
+/// [`authority_from_url`] of the node's URL.
+pub const AUTHORITY_COMPONENT: &str = "@authority";
+
+/// The `@authority` value for an `http` or `https` URL (RFC 9421 §2.2.3):
+/// the host lowercased, with the port only when it is not the scheme's
+/// default. Path, query and fragment are ignored.
+///
+/// The signer and the node both derive the value through this function, so
+/// `https://Node.Example:443/` and `https://node.example` cannot disagree.
+/// Userinfo is refused rather than stripped, since a URL carrying credentials
+/// is not one a node should advertise or a client should sign for.
+pub fn authority_from_url(url: &str) -> Result<String> {
+    let bad = |why: &str| Error::HttpSignature(format!("cannot derive @authority: {why}"));
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| bad("expected http:// or https://"))?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443u16,
+        "http" => 80,
+        _ => return Err(bad("expected http:// or https://")),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(bad("userinfo is not allowed"));
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (addr, after) = v6
+            .split_once(']')
+            .ok_or_else(|| bad("unterminated IPv6 literal"))?;
+        addr.parse::<Ipv6Addr>()
+            .map_err(|_| bad("invalid IPv6 literal"))?;
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or_else(|| bad("junk after IPv6 literal"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, _)) if h.contains(':') => {
+                return Err(bad("an IPv6 literal must be in brackets"))
+            }
+            Some((h, p)) => (h.to_string(), Some(p)),
+            None => (authority.to_string(), None),
+        }
+    };
+    if host.is_empty() {
+        return Err(bad("empty host"));
+    }
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad("invalid character in host"));
+    }
+    let host = host.to_ascii_lowercase();
+    match port {
+        None => Ok(host),
+        Some(p) => {
+            // Digits only: `u16::from_str` also takes a leading `+`, which no
+            // URL parser accepts as a port.
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("invalid port"));
+            }
+            let port: u16 = p.parse().map_err(|_| bad("invalid port"))?;
+            if port == default_port {
+                Ok(host)
+            } else {
+                Ok(format!("{host}:{port}"))
+            }
+        }
+    }
+}
 
 /// How old a signature may be and still verify.
 ///
@@ -241,16 +322,16 @@ pub fn build_signing_string(
 /// this one source. Writing the list out by hand in the header while passing
 /// the const to the signing-string builder lets a client sign over one set
 /// while advertising another, which no verifier can reconcile.
-fn covered_components_list() -> String {
-    COVERED_COMPONENTS
+fn covered_components_list(components: &[&str]) -> String {
+    components
         .iter()
         .map(|c| format!("\"{c}\""))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// The request-derived value for every component this signer knows how to
-/// cover. Kept alongside [`covered_components_list`] so the guard test can
+/// The request-derived value for every component in [`COVERED_COMPONENTS`];
+/// `sign_with` adds `@authority` itself when the caller names a target. Kept alongside [`covered_components_list`] so the guard test can
 /// check the two agree without signing anything.
 fn request_values_for(
     method: &str,
@@ -265,20 +346,65 @@ fn request_values_for(
 }
 
 /// Sign an HTTP request per RFC 9421 and return the three headers to inject.
+///
+/// Covers `@method`, `@path` and `content-digest` only, so the signature is
+/// not bound to a node: any node serving the same path accepts it once. Use
+/// [`sign_request_for`] to bind it to the node being called.
 pub fn sign_request(
     keypair: &Keypair,
     method: &str,
     path_and_query: &str,
     body: &[u8],
 ) -> SignedHeaders {
+    sign_with(keypair, method, path_and_query, body, None)
+}
+
+/// Sign an HTTP request per RFC 9421, also covering `@authority`, so the
+/// signature can only verify on a node that accepts the authority of `target_url`.
+///
+/// The authority is derived here with [`authority_from_url`], the same
+/// function a node uses on its own configured URLs, so the signer cannot
+/// produce a value the verifier normalizes differently. A node that predates
+/// `@authority` rejects these signatures; see `PROTOCOL.md`.
+pub fn sign_request_for(
+    keypair: &Keypair,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    target_url: &str,
+) -> Result<SignedHeaders> {
+    let authority = authority_from_url(target_url)?;
+    Ok(sign_with(
+        keypair,
+        method,
+        path_and_query,
+        body,
+        Some(&authority),
+    ))
+}
+
+fn sign_with(
+    keypair: &Keypair,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    authority: Option<&str>,
+) -> SignedHeaders {
     let created = Utc::now().timestamp();
     let content_digest = compute_content_digest(body);
     let did = keypair.did();
 
+    let mut components: Vec<&str> = COVERED_COMPONENTS.to_vec();
+    let mut request_values = request_values_for(method, path_and_query, &content_digest);
+    if let Some(authority) = authority {
+        components.push(AUTHORITY_COMPONENT);
+        request_values.insert(AUTHORITY_COMPONENT.to_string(), authority.to_string());
+    }
+
     // Full Signature-Input header value. The advertised component list is
-    // derived from COVERED_COMPONENTS rather than written out, so the wire
-    // header and the list we actually sign over cannot drift apart.
-    let advertised = covered_components_list();
+    // derived from the same slice the signing string is built from, so the
+    // wire header and the list we actually sign over cannot drift apart.
+    let advertised = covered_components_list(&components);
     // 128 bits from the OS CSPRNG, appended to the parameter tail. The tail is
     // sliced into `sig_params_value` below and so lands in the
     // `@signature-params` line, which puts the nonce under the signature
@@ -293,14 +419,11 @@ pub fn sign_request(
     // The @signature-params component value is the part after "sig1="
     let sig_params_value = &signature_input["sig1=".len()..];
 
-    let request_values = request_values_for(method, path_and_query, &content_digest);
-
     // Guarded by `sign_request_supplies_every_covered_component`: that test
     // fails cleanly if COVERED_COMPONENTS gains an entry `request_values_for`
     // cannot supply, which is the only way this could fail.
-    let signing_string =
-        build_signing_string(COVERED_COMPONENTS, sig_params_value, &request_values)
-            .expect("request_values_for covers COVERED_COMPONENTS (see guard test)");
+    let signing_string = build_signing_string(&components, sig_params_value, &request_values)
+        .expect("request_values_for covers COVERED_COMPONENTS (see guard test)");
 
     let sig_bytes = keypair.sign(signing_string.as_bytes());
     let sig_b64 = STANDARD.encode(sig_bytes.to_bytes());
@@ -962,6 +1085,149 @@ mod tests {
             HttpSignature::parse(&unbalanced, "sig1=:AAAA:").is_err(),
             "an unterminated component string must be a parse error"
         );
+    }
+
+    #[test]
+    fn authority_from_url_normalizes_case_and_default_port() {
+        for (url, want) in [
+            ("https://Node.Example", "node.example"),
+            ("https://node.example:443/x?y", "node.example"),
+            ("HTTPS://NODE.EXAMPLE/", "node.example"),
+            ("http://h:80", "h"),
+            ("http://h:443", "h:443"),
+            ("https://h:80", "h:80"),
+            ("https://h:8443", "h:8443"),
+            ("http://[::1]:7545", "[::1]:7545"),
+            ("https://[::1]", "[::1]"),
+            ("https://[2001:0DB8::1]:0443", "[2001:0db8::1]"),
+            ("https://node.example#frag", "node.example"),
+            ("https://h:0443", "h"),
+            ("http://h:080", "h"),
+            ("https://h:08443", "h:8443"),
+        ] {
+            assert_eq!(authority_from_url(url).unwrap(), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn authority_from_url_rejects_what_is_not_an_http_authority() {
+        for url in [
+            "https://u:p@h",
+            "https://u@h",
+            "ftp://h",
+            "https://",
+            "https:///path",
+            "h",
+            "node.example:443",
+            "",
+            "https://h:",
+            "https://h:notaport",
+            "https://h:99999",
+            "https://[::1",
+            "https://[not-an-ip]",
+            "https://[192.0.2.1]:443",
+            "https://[]",
+            "https://bad host",
+            "https://h:+443",
+            "https://::1",
+            "https://a:b:1",
+        ] {
+            assert!(authority_from_url(url).is_err(), "{url:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejected_authority_urls_do_not_echo_input() {
+        for (url, reason) in [
+            (
+                "https://example-user:example-pass@node.example",
+                "userinfo is not allowed",
+            ),
+            (
+                "ftp://example-user:example-pass@node.example",
+                "expected http:// or https://",
+            ),
+            (
+                "example-user:example-pass@node.example",
+                "expected http:// or https://",
+            ),
+        ] {
+            let error = authority_from_url(url).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("example-user"), "{error}");
+            assert!(!error.contains("example-pass"), "{error}");
+        }
+    }
+
+    /// Rebuild the signing string the way a verifier would, with `authority`
+    /// as the node's own value for `@authority`.
+    fn verify_with_authority(headers: &SignedHeaders, path: &str, authority: &str) -> bool {
+        use crate::identity::verify;
+        let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
+        let sig_params_value = headers.signature_input.strip_prefix("sig1=").unwrap();
+        let mut vals = HashMap::new();
+        vals.insert("@method".to_string(), "POST".to_string());
+        vals.insert("@path".to_string(), path.to_string());
+        vals.insert("content-digest".to_string(), headers.content_digest.clone());
+        vals.insert(AUTHORITY_COMPONENT.to_string(), authority.to_string());
+        let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
+        let s = build_signing_string(&components_ref, sig_params_value, &vals).unwrap();
+        let vk = sig.key_id.to_verifying_key().unwrap();
+        let sig_bytes: [u8; 64] = sig.signature_bytes.clone().try_into().unwrap();
+        verify(&vk, s.as_bytes(), &sig_bytes).is_ok()
+    }
+
+    #[test]
+    fn sign_request_for_covers_the_normalized_authority() {
+        let kp = Keypair::generate();
+        let headers =
+            sign_request_for(&kp, "POST", "/api/x", b"{}", "https://Node.Example:443").unwrap();
+        let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
+        assert_eq!(
+            sig.components,
+            ["@method", "@path", "content-digest", "@authority"],
+            "the advertised list must be the list that was signed"
+        );
+        assert!(sig.missing_components().is_empty());
+        assert!(verify_with_authority(&headers, "/api/x", "node.example"));
+        assert!(
+            !verify_with_authority(&headers, "/api/x", "other.example"),
+            "a signature for one authority must not verify for another"
+        );
+        assert!(
+            !verify_with_authority(&headers, "/api/x", "Node.Example:443"),
+            "the signed value is the normalized one"
+        );
+    }
+
+    #[test]
+    fn sign_request_for_rejects_a_target_that_is_not_a_url() {
+        let kp = Keypair::generate();
+        assert!(sign_request_for(&kp, "POST", "/api/x", b"", "node.example").is_err());
+        assert!(sign_request_for(&kp, "POST", "/api/x", b"", "https://u@node.example").is_err());
+    }
+
+    /// The legacy signer keeps its wire shape: three components, in order,
+    /// and a signing string laid out as before (no `@authority` line).
+    #[test]
+    fn sign_request_keeps_its_three_component_layout() {
+        let kp = Keypair::generate();
+        let headers = sign_request(&kp, "POST", "/api/x", b"{}");
+        assert!(headers
+            .signature_input
+            .starts_with(r#"sig1=("@method" "@path" "content-digest");keyid=""#));
+        let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
+        assert_eq!(sig.components, COVERED_COMPONENTS);
+        // Verifies over exactly the three-line-plus-params string.
+        use crate::identity::verify;
+        let params = headers.signature_input.strip_prefix("sig1=").unwrap();
+        let expected = format!(
+            "\"@method\": POST\n\"@path\": /api/x\n\"content-digest\": {}\n\"@signature-params\": {params}",
+            headers.content_digest
+        );
+        let vk = sig.key_id.to_verifying_key().unwrap();
+        let sig_bytes: [u8; 64] = sig.signature_bytes.clone().try_into().unwrap();
+        assert!(verify(&vk, expected.as_bytes(), &sig_bytes).is_ok());
     }
 
     #[test]

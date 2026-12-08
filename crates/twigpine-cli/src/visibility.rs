@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -183,10 +183,13 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     } else {
         println!("Visibility rules for {owner}/{name}:");
         for r in rules {
-            let glob = r["path_glob"].as_str().unwrap_or("?");
-            let mode = r["mode"].as_str().unwrap_or("?");
+            let glob = sanitize_node_msg(r["path_glob"].as_str().unwrap_or("?"));
+            let mode = sanitize_node_msg(r["mode"].as_str().unwrap_or("?"));
             let readers = r["reader_dids"].as_array().cloned().unwrap_or_default();
-            let readers: Vec<&str> = readers.iter().filter_map(|d| d.as_str()).collect();
+            let readers: Vec<String> = readers
+                .iter()
+                .filter_map(|d| d.as_str().map(sanitize_node_msg))
+                .collect();
             let readers_str = if readers.is_empty() {
                 "none".to_string()
             } else {

@@ -25,6 +25,10 @@ pub(crate) const HIDDEN_REFS: &[(&str, &str)] = &[
 /// makes git log every ref update regardless of namespace, which is
 /// what the recovery gate assumes.
 pub fn init_bare(path: &Path) -> Result<()> {
+    init_bare_with_git("git", path)
+}
+
+pub(crate) fn init_bare_with_git(git_bin: &str, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -36,7 +40,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
 
-    let output = Command::new("git")
+    let output = Command::new(git_bin)
         .args(["init", "--bare", "--object-format=sha1"])
         .arg(path)
         .output()
@@ -80,7 +84,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
     // rather than promoting something it cannot prove).
     // allow-unbounded-git: repo-creation-time local `git config`; the repo does
     // not serve pushes yet, so no admission permit or lease is held.
-    let config = Command::new("git")
+    let config = Command::new(git_bin)
         .args(["config", "core.logAllRefUpdates", "always"])
         .current_dir(path)
         .output();
@@ -111,7 +115,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
     // count.
     for &(key, value) in HIDDEN_REFS {
         // allow-unbounded-git: same init-time local `git config` as above.
-        let out = Command::new("git")
+        let out = Command::new(git_bin)
             .args(["config", "--add", key, value])
             .current_dir(path)
             .output();

@@ -208,7 +208,7 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
                 Ok(r) => r.json().await.unwrap_or_default(),
                 Err(_) => Value::Null,
             };
-            let node_did_str = node_info["did"].as_str().unwrap_or(&did).to_string();
+            let node_did_str = sanitize_node_msg(node_info["did"].as_str().unwrap_or(&did));
             let node_did = node_did_str.as_str();
 
             let gitlawb_url = format!("gitlawb://{node_did}/{repo_name}");

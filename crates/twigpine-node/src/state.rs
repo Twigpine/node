@@ -335,6 +335,15 @@ pub struct AppState {
     /// parked-task count is capped only per repo by `encrypt_inflight`. Cross-repo
     /// retained memory is therefore not bounded by this pool. The Pinata twin acquires
     /// before it derives and does not carry that residual.
+    ///
+    /// A permit is taken only when its loop has work to do: the IPFS path skips the
+    /// pool when no IPFS endpoint is configured, and the Pinata path when no Pinata JWT
+    /// is, when the push will not announce, or when there are no new tips to pin. A
+    /// push's announcement fanout (gossip, GraphQL broadcast, Arweave anchor, peer
+    /// notify) runs before acquiring here, so announcements never wait on this pool
+    /// even when Pinata is configured. The Pinata worker gates its hold, re-derivation
+    /// included, against one deadline of `PIN_BATCH_BUDGET` from acquire (#287), with
+    /// an in-flight upload bounded by the client ceiling plus record grace.
     pub pin_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds the outstanding post-push encryption-task set to at most one PER REPO by
     /// coalescing (#174 P2-2). This is NOT a global cap: N distinct repos still admit N
@@ -347,9 +356,8 @@ pub struct AppState {
     /// encryption task, the receive-pack handler consults this set: if the repo already
     /// has a task in flight it coalesces (skips the duplicate spawn) rather than parking
     /// a new waiter, and its tip pairs are recorded for that task's drain loop (#174 F5).
-    /// Coalescing only delays the coalesced push's walk — it never drops the withheld-blob
-    /// recovery copy, which `2a54c15` deliberately kept fail-closed (there is no
-    /// reconciliation sweep to re-derive a dropped copy). See [`EncryptInflight`].
+    /// Coalescing defers the duplicate walk rather than shedding it at admission.
+    /// See [`EncryptInflight`] for the backstops if a drain is dropped.
     pub encrypt_inflight: EncryptInflight,
     /// Per-repo in-process write serializer that SUPPLEMENTS the cluster-wide pg
     /// advisory lock on the receive-pack path (#174 U2/F3). On a client disconnect
@@ -446,10 +454,7 @@ pub struct AppState {
     /// own: a clone fetches one envelope per withheld blob, so sharing the hourly
     /// `/ipfs` bucket would cut a large clone off partway through.
     pub encrypted_blob_rate_limiter: RateLimiter,
-    /// The `git` executable the served-git withheld-blob walk spawns. Production is
-    /// `"git"` (resolved via PATH); injectable so a fake `git` can drive the walk's
-    /// process-group teardown in handler tests without mutating the process-global
-    /// PATH (#174).
+    /// Git executable from `TWIGPINE_GIT_BIN`, defaulting to `git` on PATH.
     pub git_bin: String,
     /// Content-addressed model block store. `None` unless model hosting is
     /// enabled, so every read site must handle the flag-off shape.
@@ -695,13 +700,19 @@ impl AppState {
 /// one; if a task IS in-flight the push [`Coalesces`](BeginOutcome::Coalesced) — no
 /// duplicate spawn — and its tip pairs are merged into the in-flight key's pending
 /// slot in the SAME critical section as the presence check. The in-flight task pins
-/// only its own pre-spawn object-list snapshot, so the merge is what keeps coalescing
-/// lossless (#174 F5): the task loop-drains the pending slot via
-/// [`EncryptInflightGuard::finish_or_take_pending`] before releasing the key, so a
-/// coalesced push's pins and recovery copies are delayed, never dropped (there is no
-/// reconciliation sweep, so a *dropped* job would be lost forever). Check-then-record
-/// as two lock acquisitions would race the task's final pending check — hence one
-/// critical section for both.
+/// only its own pre-spawn object-list snapshot. The merge lets the task loop-drain
+/// the pending slot via [`EncryptInflightGuard::finish_or_take_pending`] before
+/// releasing the key (#174 F5). Checking and recording under separate locks would
+/// race the task's final pending check.
+///
+/// If a drain is dropped, an enabled reconciliation sweep can repair eligible work
+/// on a pass that visits the repo, not necessarily the next pass (at most 100 repos
+/// per hourly pass). The sweep skips mirror rows and does not run when
+/// `TWIGPINE_RECONCILIATION_SWEEP=false` or neither IPFS nor Pinata is configured.
+/// Either backend supports public pin repair; encrypted recovery-copy repair
+/// requires local IPFS (`TWIGPINE_IPFS_API`). Even without a sweep, a later admitted
+/// push's full-history withheld-blob walk can seal missing recovery copies with
+/// local IPFS. Its public pin delta may not include the dropped objects.
 ///
 /// The returned [`EncryptInflightGuard`] is moved into the detached task. On normal
 /// exit the key is removed (and the guard disarmed) inside `finish_or_take_pending`'s
@@ -890,8 +901,10 @@ impl Drop for EncryptInflightGuard {
         // Normal exit disarmed us inside finish_or_take_pending's critical section;
         // an armed drop means the task ended abnormally (panic-unwind, or a future
         // code path that returns without finishing). Release the key so the repo is
-        // not permanently locked out, and log any pending work this loses — there
-        // is no sweep, so it stays lost until a later push re-walks the repo.
+        // not permanently locked out, and log dropped work. An eligible sweep visit
+        // can repair gaps. If the A→B drain is dropped, a later admitted B→C push can
+        // still seal missing recovery copies with local IPFS, but its public pin delta
+        // need not revisit objects introduced by B.
         if !self.armed {
             return;
         }
@@ -903,12 +916,16 @@ impl Drop for EncryptInflightGuard {
                     repo = %self.repo_id,
                     lost_tip_pairs = acc.len(),
                     "encryption task ended abnormally with coalesced pushes pending; \
-                     their pins/recovery copies are lost until a later push"
+                     dropping pending work. An enabled sweep can repair eligible work when it visits the repo \
+                     (not mirror rows; public pins need IPFS or Pinata, encrypted copies need local IPFS). \
+                     A later admitted push can seal missing copies with local IPFS but may miss dropped public pins"
                 ),
                 Some(PendingWork::FullScan) => tracing::warn!(
                     repo = %self.repo_id,
                     "encryption task ended abnormally with a pending full-scan drain; \
-                     it is lost until a later push"
+                     dropping pending work. An enabled sweep can repair eligible work when it visits the repo \
+                     (not mirror rows; public pins need IPFS or Pinata, encrypted copies need local IPFS). \
+                     A later admitted push can seal missing copies with local IPFS but may miss dropped public pins"
                 ),
                 _ => {}
             }

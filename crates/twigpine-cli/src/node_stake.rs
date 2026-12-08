@@ -212,7 +212,10 @@ pub async fn cmd_onchain_status(
 
     println!("  Operator wallet:  {}", info.operator);
     println!("  Staked:           {} $GITLAWB", wei_to_tokens(info.stake));
-    println!("  HTTP URL:         {}", info.httpUrl);
+    println!(
+        "  HTTP URL:         {}",
+        crate::http::sanitize_node_msg(&info.httpUrl)
+    );
     println!("  Last heartbeat:   {} (unix)", info.lastHeartbeat);
     println!("  Registered:       {} (unix)", info.registeredAt);
     println!("  Active flag:      {}", info.active);

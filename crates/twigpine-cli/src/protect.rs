@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -163,6 +163,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
         .as_array()
         .cloned()
         .unwrap_or_default();
+    let owner = sanitize_node_msg(&owner);
 
     if branches.is_empty() {
         println!("No protected branches in {owner}/{name}");
@@ -172,7 +173,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
             branches.len()
         );
         for b in &branches {
-            println!("  🔒 {}", b.as_str().unwrap_or("?"));
+            println!("  🔒 {}", sanitize_node_msg(b.as_str().unwrap_or("?")));
         }
     }
     Ok(())

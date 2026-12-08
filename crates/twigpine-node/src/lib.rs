@@ -143,6 +143,15 @@ pub async fn run() -> Result<()> {
         return run_admin_command(command, &config).await;
     }
 
+    let git_bin = twigpine_core::legacy_env::read("GIT_BIN")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("TWIGPINE_GIT_BIN must be valid UTF-8"))
+        })
+        .transpose()?
+        .unwrap_or_else(|| "git".to_string());
+
     // Merge the embedded seed list of public network nodes into the runtime
     // bootstrap peers. Operators can opt out via TWIGPINE_BOOTSTRAP_DISABLE_SEEDS.
     bootstrap::merge_seeds(&mut config);
@@ -308,11 +317,20 @@ pub async fn run() -> Result<()> {
     });
     info!(addr = %config.bind_addr(), "database ready; starting full HTTP server");
 
+    if let Some(public_url) = config.public_url.as_deref() {
+        if let Err(e) = twigpine_core::http_sig::authority_from_url(public_url) {
+            warn!(err = %e, "ignoring TWIGPINE_PUBLIC_URL for signature authority checks; valid TWIGPINE_SIGNATURE_AUTHORITIES still apply");
+        }
+    }
+    if config.accepted_signature_authorities().is_empty() {
+        warn!("no signature authority configured: bound signatures will be refused until TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES names a URL clients use");
+    }
+
     // Prune peer rows that point back at this node (stale self-loop entries)
     if let Some(public_url) = config.public_url.as_deref() {
         match db.prune_self_peers(public_url).await {
             Ok(0) => {}
-            Ok(n) => info!(removed = n, public_url, "pruned self-loop peer rows"),
+            Ok(n) => info!(removed = n, "pruned self-loop peer rows"),
             Err(e) => warn!(err = %e, "prune_self_peers failed (non-fatal)"),
         }
     }
@@ -394,7 +412,13 @@ pub async fn run() -> Result<()> {
 
     // Initialize Tigris S3 client if bucket is configured
     let tigris = if !config.tigris_bucket.is_empty() {
-        match git::tigris::TigrisClient::new(&config.tigris_bucket).await {
+        match git::tigris::TigrisClient::new(
+            &config.tigris_bucket,
+            config.max_tigris_archive_bytes,
+            std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+        )
+        .await
+        {
             Ok(client) => {
                 info!(bucket = %config.tigris_bucket, "tigris storage enabled");
                 Some(client)
@@ -681,7 +705,7 @@ pub async fn run() -> Result<()> {
             std::time::Duration::from_secs(3600),
             200_000,
         ),
-        git_bin: "git".to_string(),
+        git_bin,
         block_store,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.model_download_permits.max(1),
@@ -1109,7 +1133,13 @@ async fn run_admin_command(command: config::Command, config: &Config) -> Result<
             {
                 None
             } else {
-                match git::tigris::TigrisClient::new(&config.tigris_bucket).await {
+                match git::tigris::TigrisClient::new(
+                    &config.tigris_bucket,
+                    config.max_tigris_archive_bytes,
+                    std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+                )
+                .await
+                {
                     Ok(client) => Some(client),
                     Err(e) => {
                         // Fail closed: without the configured store we cannot

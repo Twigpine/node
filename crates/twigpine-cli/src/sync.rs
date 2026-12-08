@@ -87,8 +87,8 @@ pub async fn run(args: SyncArgs) -> Result<()> {
             println!("Known peers: {count}");
             if let Some(arr) = peers["peers"].as_array() {
                 for p in arr {
-                    let did = p["did"].as_str().unwrap_or("?");
-                    let url = p["http_url"].as_str().unwrap_or("?");
+                    let did = sanitize_node_msg(p["did"].as_str().unwrap_or("?"));
+                    let url = sanitize_node_msg(p["http_url"].as_str().unwrap_or("?"));
                     let ok = p["reachable"].as_bool().unwrap_or(false);
                     let status = if ok { "✓" } else { "✗" };
                     println!("  {status} {url}  ({did})");
