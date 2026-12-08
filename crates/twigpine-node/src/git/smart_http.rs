@@ -161,12 +161,16 @@ pub async fn upload_pack(
     )
     .await?;
 
-    let served_pack = response_served_pack(&output);
+    upload_pack_result(output)
+}
+
+fn upload_pack_result(body: Vec<u8>) -> Result<(Response, bool)> {
+    let served_pack = response_served_pack(&body);
     let resp = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/x-git-upload-pack-result")
         .header("Cache-Control", "no-cache")
-        .body(Body::from(output))?;
+        .body(Body::from(body))?;
     Ok((resp, served_pack))
 }
 
@@ -931,6 +935,51 @@ fn pkt_line(data: &str) -> Vec<u8> {
     format!("{len:04x}{data}").into_bytes()
 }
 
+/// An empty band-1 packet, which git's side-band demuxer reads and discards.
+/// It is the frame `git receive-pack` itself sends for `receive.keepAlive`.
+pub const SIDEBAND_KEEPALIVE: &[u8] = b"0005\x01";
+
+/// Largest payload a `side-band` packet carries after its band byte: that
+/// capability caps a packet at 1000 bytes, `side-band-64k` at 65520.
+const SIDEBAND_MAX_PAYLOAD: usize = 1000 - 4 - 1;
+
+/// Whether a receive-pack request negotiated `side-band` or `side-band-64k`,
+/// read off the capability list git attaches to its first command (after any
+/// `shallow` lines). A body with no capability list negotiated neither.
+pub fn requests_sideband(body: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(len) = body
+        .get(pos..pos + 4)
+        .and_then(|hdr| std::str::from_utf8(hdr).ok())
+        .and_then(|hdr| usize::from_str_radix(hdr, 16).ok())
+    {
+        let Some(line) = (len >= 4).then(|| body.get(pos + 4..pos + len)).flatten() else {
+            return false;
+        };
+        if let Some(nul) = line.iter().position(|&b| b == 0) {
+            return line[nul + 1..]
+                .split(u8::is_ascii_whitespace)
+                .any(|cap| cap == b"side-band-64k" || cap == b"side-band");
+        }
+        pos += len;
+    }
+    false
+}
+
+/// A band-3 packet carrying `message`, which git prints as `remote: <message>`
+/// and fails the push on. Cut to fit the smaller `side-band` packet limit.
+pub fn sideband_error(message: &str) -> Vec<u8> {
+    let mut end = message.len().min(SIDEBAND_MAX_PAYLOAD);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let payload = &message.as_bytes()[..end];
+    let mut packet = format!("{:04x}", payload.len() + 5).into_bytes();
+    packet.push(3);
+    packet.extend_from_slice(payload);
+    packet
+}
+
 /// Run `rev-list --objects --all` under `timeout` and return the reachable object
 /// ids minus the withheld blobs. Runs under [`drive_git_child`] (async, with the
 /// `tokio::time::timeout` + `process_group(0)` + [`KillGroupOnDrop`] teardown), so a
@@ -1021,7 +1070,7 @@ pub async fn build_filtered_pack(
 
 /// Serve a clone/fetch with the withheld blobs removed from the response pack.
 ///
-/// The framing is git protocol v0 (`NAK` then the pack), matching the v0 ref
+/// The framing is git protocol v0, matching the v0 ref
 /// advertisement that `info_refs` emits (it runs `git upload-pack
 /// --advertise-refs` without `GIT_PROTOCOL=version=2`, so clients negotiate v0).
 /// If `info_refs` ever advertises v2, this serve path must learn v2 framing too.
@@ -1035,13 +1084,9 @@ pub async fn build_filtered_pack(
 /// (git-remote-twigpine); the security guarantee (private bytes never leave the
 /// node) holds regardless of client.
 ///
-/// Negotiation is intentionally ignored: rather than honoring the client's
-/// `want`/`have` lines, this always sends a self-contained pack of every object
-/// across all refs minus the withheld blobs, and replies `NAK`. A fresh clone
-/// and an incremental fetch are both correct (the client de-duplicates objects
-/// it already has); the cost is that a fetch re-sends the full object set
-/// instead of a thin delta. Honoring negotiation for smaller fetch packs is an
-/// optimization follow-up, not a correctness requirement.
+/// Reply only `NAK` until the client sends `done`. We don't use `want`/`have`
+/// lines to choose objects: the final round gets `NAK` and a self-contained pack
+/// across all refs minus the withheld blobs.
 pub async fn upload_pack_excluding(
     git_bin: &str,
     repo_path: &Path,
@@ -1050,6 +1095,11 @@ pub async fn upload_pack_excluding(
     timeout: Duration,
     admission: Option<AdmissionGuard>,
 ) -> Result<(Response, bool)> {
+    let mut body = pkt_line("NAK\n");
+    if !request_finalizes_fetch(&request_body) {
+        return upload_pack_result(body);
+    }
+
     // Both filtered-pack stages run async under drive_git_child (duration-bounded,
     // process group reaped on disconnect, #174), and `admission` threads through
     // them so the caller's permits release only after the active stage's group is
@@ -1067,8 +1117,6 @@ pub async fn upload_pack_excluding(
     // otherwise stream the raw pack after NAK.
     let sideband = memmem(&request_body, b"side-band-64k");
 
-    let mut body = Vec::new();
-    body.extend_from_slice(&pkt_line("NAK\n"));
     if sideband {
         // Band 1 carries pack data, chunked under the pkt-line size limit.
         for chunk in pack.chunks(65515) {
@@ -1084,19 +1132,37 @@ pub async fn upload_pack_excluding(
         body.extend_from_slice(&pack);
     }
 
-    // The filtered path always builds and serves a self-contained pack, so this
-    // is always true; computing it (rather than hardcoding) keeps the signal
-    // honest if the framing ever changes. The handler does NOT count off this
-    // flag alone — a filtered response can't distinguish an accepted fresh clone
-    // from a rejected mid-negotiation one, so the count is gated on `done` too
-    // (#192 F2, see `should_count_fetch`).
-    let served_pack = response_served_pack(&body);
-    let resp = Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/x-git-upload-pack-result")
-        .header("Cache-Control", "no-cache")
-        .body(Body::from(body))?;
-    Ok((resp, served_pack))
+    upload_pack_result(body)
+}
+
+/// True when the last pkt-line of a well-framed request is `done`.
+pub(crate) fn request_finalizes_fetch(body: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 <= body.len() {
+        let header = &body[i..i + 4];
+        if !header.iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+        let Ok(hdr) = std::str::from_utf8(header) else {
+            return false;
+        };
+        let Ok(len) = usize::from_str_radix(hdr, 16) else {
+            return false;
+        };
+        match len {
+            0..=2 => i += 4, // flush/delim/response-end markers have no payload
+            3 => return false,
+            _ if i + len > body.len() => return false,
+            _ => {
+                let payload = &body[i + 4..i + len];
+                if payload.strip_suffix(b"\n").unwrap_or(payload) == b"done" {
+                    return i + len == body.len();
+                }
+                i += len;
+            }
+        }
+    }
+    false
 }
 
 /// True if `needle` occurs anywhere in `haystack`. Small substring scan used to
@@ -1427,18 +1493,21 @@ mod tests {
 
         // A realistic v0 request advertises side-band-64k, so the serve frames
         // the pack in band 1 (the path real clients exercise).
-        let req = Bytes::from_static(
-            b"0098want 0000000000000000000000000000000000000000 \
-              side-band-64k ofs-delta agent=git/2\n00000009done\n",
+        let mut req = pkt_line(
+            "want 0000000000000000000000000000000000000000 side-band-64k ofs-delta agent=git/2\n",
         );
-        let (resp, served_pack) =
-            upload_pack_excluding("git", &bare, req, &withheld, Duration::from_secs(30), None)
-                .await
-                .unwrap();
-        assert!(
-            served_pack,
-            "the filtered serve path always delivers a pack"
-        );
+        req.extend_from_slice(b"00000009done\n");
+        let (resp, served_pack) = upload_pack_excluding(
+            "git",
+            &bare,
+            req.into(),
+            &withheld,
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(served_pack, "the finalizing round must deliver a pack");
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let ids = pack_object_ids(&extract_pack(&body));
         assert!(
@@ -1472,6 +1541,41 @@ mod tests {
             i += len;
         }
         out
+    }
+
+    #[tokio::test]
+    async fn upload_pack_excluding_answers_intermediate_rounds_with_only_nak() {
+        use axum::body::to_bytes;
+
+        let td = TempDir::new().unwrap();
+        let (_work, bare, secret_oid, _public_oid) = fixture_with_secret(&td);
+        let withheld = HashSet::from([secret_oid]);
+        let want = pkt_line(
+            "want 1111111111111111111111111111111111111111 side-band-64k multi_ack_detailed\n",
+        );
+        for haves in [1, 2] {
+            let mut request = want.clone();
+            request.extend_from_slice(b"0000");
+            for have in 1..=haves {
+                request.extend(pkt_line(&format!("have {have:040x}\n")));
+            }
+            request.extend_from_slice(b"0000");
+            let (resp, served_pack) = upload_pack_excluding(
+                "git",
+                &bare,
+                request.into(),
+                &withheld,
+                Duration::from_secs(30),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body.len(), 8, "an intermediate round must send only NAK");
+            assert_eq!(&body[..], b"0008NAK\n");
+            assert!(!served_pack);
+        }
     }
 
     // Shared harness for the real-git server tests: a minimal smart-HTTP server
@@ -1658,11 +1762,7 @@ mod tests {
     }
 
     /// End-to-end: an incremental `git fetch` after a partial clone still works
-    /// and still withholds the private blob. The serve path ignores the client's
-    /// have/want negotiation and always sends a self-contained pack of all refs
-    /// minus the withheld blobs (it replies NAK, so the client treats it as "no
-    /// common commits" and accepts the full set). This is correct, just not
-    /// bandwidth-optimal; thin-pack/negotiation is an optimization follow-up.
+    /// and still withholds the private blob after multiple negotiation rounds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_git_fetch_after_partial_clone_still_withholds() {
         let td = TempDir::new().unwrap();
@@ -1675,6 +1775,11 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
+
+        for _ in 0..64 {
+            run_git(&["commit", "--allow-empty", "-qm", "shared history"], &work);
+        }
+        run_git(&["push", "-q", bare.to_str().unwrap(), &branch], &work);
 
         let (url, server) =
             spawn_filter_server(bare.clone(), HashSet::from([secret_oid.clone()])).await;
@@ -1720,11 +1825,21 @@ mod tests {
         };
         run_git(&["push", "-q", bare.to_str().unwrap(), &branch], &work);
 
-        // Incremental fetch: the client has c1 and asks for the update.
+        // Incremental fetch: the client has enough shared commits to batch haves
+        // into multiple rounds before it asks for the pack.
         let dest_f = dest.clone();
         let out = tokio::task::spawn_blocking(move || {
             Command::new("git")
-                .args(["-c", "protocol.version=2", "fetch", "-q", "origin"])
+                .args([
+                    "-c",
+                    "protocol.version=0",
+                    "-c",
+                    "fetch.negotiationAlgorithm=consecutive",
+                    "fetch",
+                    "-q",
+                    "origin",
+                ])
+                .env("GIT_TRACE_PACKET", "1")
                 .current_dir(&dest_f)
                 .output()
                 .unwrap()
@@ -1735,6 +1850,11 @@ mod tests {
             out.status.success(),
             "fetch failed: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        let trace = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            trace.matches("fetch-pack< NAK").count() >= 2,
+            "expected at least one negotiation reply before the final pack: {trace}"
         );
 
         // The new commit's blob arrived; the withheld blob is still absent.
@@ -2613,10 +2733,10 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let guard = AdmissionGuard::new(sem.clone().try_acquire_owned().unwrap(), ());
         let withheld = HashSet::from([secret_oid]);
-        let (resp, _served_pack) = upload_pack_excluding(
+        let (resp, served_pack) = upload_pack_excluding(
             "git",
             &bare,
-            Bytes::from_static(b"0000"),
+            Bytes::from_static(b"00000009done\n"),
             &withheld,
             Duration::from_secs(30),
             Some(guard),
@@ -2624,6 +2744,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(served_pack);
         assert_eq!(
             sem.available_permits(),
             1,
@@ -3195,5 +3316,71 @@ mod tests {
         // NAK with no following pack is a negotiation round.
         let nak_only = pkt_line("NAK\n");
         assert!(!response_served_pack(&nak_only));
+    }
+
+    fn command_pkt(line: &str) -> Vec<u8> {
+        format!("{:04x}{line}", line.len() + 4).into_bytes()
+    }
+
+    const OIDS: &str =
+        "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111";
+
+    #[test]
+    fn requests_sideband_reads_the_first_commands_capabilities() {
+        for caps in ["report-status side-band-64k", "side-band report-status"] {
+            let mut body = command_pkt(&format!("{OIDS} refs/heads/main\0{caps}"));
+            body.extend_from_slice(b"0000");
+            assert!(requests_sideband(&body), "{caps:?} negotiates a side band");
+        }
+
+        let mut plain = command_pkt(&format!("{OIDS} refs/heads/main\0report-status"));
+        plain.extend_from_slice(b"0000");
+        assert!(!requests_sideband(&plain), "no side-band capability");
+
+        let mut no_caps = command_pkt(&format!("{OIDS} refs/heads/main"));
+        no_caps.extend_from_slice(b"0000");
+        assert!(!requests_sideband(&no_caps), "no capability list at all");
+
+        let mut lookalike = command_pkt(&format!("{OIDS} refs/heads/main\0side-band-64kx"));
+        lookalike.extend_from_slice(b"0000");
+        assert!(
+            !requests_sideband(&lookalike),
+            "capabilities match whole words"
+        );
+
+        for malformed in [&b""[..], b"0000", b"zzzz", b"0003", b"00ffshort"] {
+            assert!(!requests_sideband(malformed), "{malformed:?}");
+        }
+    }
+
+    /// A shallow client sends `shallow` lines before its commands, and the
+    /// capability list rides the first command, not the first pkt-line.
+    #[test]
+    fn requests_sideband_looks_past_shallow_lines() {
+        let mut body = command_pkt("shallow 2222222222222222222222222222222222222222\n");
+        body.extend(command_pkt(&format!(
+            "{OIDS} refs/heads/main\0report-status side-band-64k"
+        )));
+        body.extend_from_slice(b"0000");
+        assert!(requests_sideband(&body));
+    }
+
+    #[test]
+    fn sideband_error_frames_a_band_3_packet_within_the_side_band_limit() {
+        assert_eq!(sideband_error("boom"), b"0009\x03boom");
+
+        let long = "é".repeat(600);
+        let packet = sideband_error(&long);
+        assert!(
+            packet.len() <= 1000,
+            "side-band caps a packet at 1000 bytes"
+        );
+        let len = usize::from_str_radix(std::str::from_utf8(&packet[..4]).unwrap(), 16).unwrap();
+        assert_eq!(len, packet.len(), "the header counts the whole packet");
+        assert_eq!(packet[4], 3);
+        assert!(
+            std::str::from_utf8(&packet[5..]).is_ok(),
+            "the cut lands on a char boundary"
+        );
     }
 }

@@ -7,7 +7,9 @@
 //! If `ipfs_api` is empty the functions are no-ops, so the node works fine
 //! without a local IPFS daemon.
 
+use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend};
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use twigpine_core::cid::Cid;
 
@@ -1810,6 +1812,30 @@ pub(crate) fn batch_budget_gate(
     Some(left)
 }
 
+pub(crate) struct KuboBackend<'a> {
+    api: Cow<'a, str>,
+}
+
+impl<'a> KuboBackend<'a> {
+    pub(crate) fn new(api: impl Into<Cow<'a, str>>) -> Self {
+        Self { api: api.into() }
+    }
+}
+
+#[async_trait::async_trait]
+impl PinningBackend for KuboBackend<'_> {
+    fn is_enabled(&self) -> bool {
+        !self.api.is_empty()
+    }
+
+    async fn pin_batch(&self, batch: PinBatch<'_>) -> PinBatchOutcome {
+        if !self.is_enabled() {
+            return PinBatchOutcome::default();
+        }
+        pin_batch(&self.api, batch).await
+    }
+}
+
 /// Pin any of the given candidate git objects that are not yet recorded in
 /// `pinned_cids`.
 ///
@@ -1887,61 +1913,22 @@ pub(crate) fn batch_budget_gate(
 /// `git_timeout`, and the same opportunistic legacy provider-CID repair on its skip
 /// branch. It still has no per-request override, since `pinata::pin_object` takes no
 /// timeout argument and its uploads are bounded by the shared client's own ceiling.
-/// Everything else about the shape (the skip-if-pinned check, the provenance recording,
-/// the fault arms) changes in lockstep. The returned pairs are the one deliberate
-/// exception: this side omits an object whose DB record exhausted its retries, because
-/// the return here is consumed for logging only, while the pinata side still returns it
-/// because its return feeds the announcement `cid_map`. See the record step for the
-/// reasoning.
+/// Both backends return only durably recorded pairs. Pinata's records also need
+/// to support branch CID publication.
 ///
 /// Returns a list of `(sha256_hex, cid)` pairs pinned AND durably recorded this
 /// call.
-/// What one `pin_new_objects` call (IPFS or Pinata twin) did, with the
-/// three backend states kept apart instead of inferred from each other:
-///
-/// - `confirmed`: `(sha, provider_cid)` pairs whose DB record durably
-///   landed. ONLY these may advance `gaps_filled`, branch/gossip CID
-///   state, or any "repaired" bookkeeping. A provider upload whose
-///   record timed out, failed, or was refused by the fence is absent
-///   here even though the bytes may sit on the provider.
-/// - `last_attempted`: the last OID whose loop body was entered — i.e.
-///   the backend did real work for it (reads, an upload attempt, or a
-///   skip-branch decision), whether that work succeeded, failed, or hit
-///   an unknown outcome. `None` when nothing was entered (empty input,
-///   immediate fence abort, or immediate budget gate). Durable
-///   continuation cursors advance to this, never to the tail of the
-///   planned vector: the tail may never have been visited, and
-///   promoting it would rotate an untouched suffix behind the backlog
-///   forever.
-#[derive(Debug, Default)]
-pub struct PinBatchOutcome {
-    pub confirmed: Vec<(String, String)>,
-    pub last_attempted: Option<String>,
-}
-
-// Eight because #173's git seam (`git_bin`, `git_timeout`) and pin provenance
-// (`repo_id`) sit alongside #174's batch budget. All four callers pass every one, and
-// grouping them into a context struct would add a type whose only job is to be
-// destructured back into these fields at the top of the loop.
-#[allow(clippy::too_many_arguments)]
-pub async fn pin_new_objects(
-    ipfs_api: &str,
-    repo_path: &std::path::Path,
-    git_bin: &str,
-    git_timeout: Duration,
-    object_list: Vec<String>,
-    db: &crate::db::Db,
-    repo_id: &str,
-    batch_budget: Duration,
-    fence: Option<&PolicyFence>,
-) -> PinBatchOutcome {
-    if ipfs_api.is_empty() {
-        return PinBatchOutcome {
-            confirmed: Vec::new(),
-            last_attempted: None,
-        };
-    }
-
+async fn pin_batch(ipfs_api: &str, batch: PinBatch<'_>) -> PinBatchOutcome {
+    let PinBatch {
+        repo_path,
+        git_bin,
+        git_timeout,
+        object_list,
+        db,
+        repo_id,
+        batch_budget,
+        fence,
+    } = batch;
     let deadline = Instant::now() + batch_budget;
     let total = object_list.len();
     let mut pinned = Vec::new();
@@ -2254,15 +2241,7 @@ pub async fn pin_new_objects(
                 //
                 // Returning the provider Hash rather than the resolver key is deliberate:
                 // the DB `cid` is the raw resolver key (recorded above), the returned value
-                // is the provider CID. On the record-failed case the twins DIVERGE and must
-                // stay that way. This return is log-only (`api/repos.rs` turns it into a
-                // count log plus one line per pair and consumes it nowhere else), so
-                // dropping a record-failed pin costs nothing and stops the log claiming a
-                // pin the resolver cannot serve. The pinata twin keeps its unconditional
-                // push because ITS return is a real input: `api/repos.rs` builds the
-                // sha-to-cid `cid_map` from it, which drives `upsert_branch_cid` and the
-                // p2p `publish_ref_update` gossip CID. Do not re-align them without moving
-                // that consumer first.
+                // is the provider CID. Reconciliation counts only durable pins.
                 //
                 // The bound here is FLOORED at DB_RECORD_GRACE. The add was handed the
                 // whole remainder, so a successful one can return with ~0 left, and an
@@ -3032,17 +3011,16 @@ mod tests {
         let (logs, _guard) = capture_logs();
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-batch-budget",
-                Duration::from_millis(5500),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-batch-budget",
+                batch_budget: Duration::from_millis(5500),
+                fence: None,
+            }),
         )
         .await
         .expect("wedge guard: a 5.5s budget cannot take 30s");
@@ -3096,17 +3074,16 @@ mod tests {
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids.clone(),
-                &db,
-                "repo-attempted",
-                Duration::from_secs(2),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-attempted",
+                batch_budget: Duration::from_secs(2),
+                fence: None,
+            }),
         )
         .await
         .expect("a 2s budget cannot take 30s");
@@ -3143,17 +3120,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(60),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-batch-continues",
-                Duration::from_secs(90),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-batch-continues",
+                batch_budget: Duration::from_secs(90),
+                fence: None,
+            }),
         )
         .await
         .expect("wedge guard: a 13s add plus an immediate one cannot take 60s");
@@ -3182,17 +3158,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-batch-rejects",
-                Duration::from_secs(60),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-batch-rejects",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("a rejecting endpoint answers immediately, so this cannot take 30s");
@@ -3324,17 +3299,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(25),
-            pin_new_objects(
-                "http://127.0.0.1:9",
-                &repo_path,
-                fake.to_str().unwrap(),
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(2),
-                None,
-            ),
+            KuboBackend::new("http://127.0.0.1:9").pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: fake.to_str().unwrap(),
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(2),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -3414,17 +3388,16 @@ mod tests {
         let (logs, _guard) = capture_logs();
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                &git_bin,
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-merge-test",
-                Duration::from_millis(2500),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: &git_bin,
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_millis(2500),
+                fence: None,
+            }),
         )
         .await
         .expect("wedge guard: a 2.5s budget cannot take 30s");
@@ -3488,17 +3461,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                &git_bin,
-                Duration::from_secs(30),
-                oids.clone(),
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: &git_bin,
+                git_timeout: Duration::from_secs(30),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an immediately-faulting store cannot take 30s");
@@ -3563,17 +3535,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                &git_bin,
-                Duration::from_secs(30),
-                oids.clone(),
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: &git_bin,
+                git_timeout: Duration::from_secs(30),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an immediate endpoint and four healthy objects cannot take 30s");
@@ -3632,17 +3603,16 @@ mod tests {
 
         let pinned = tokio::time::timeout(
             Duration::from_secs(30),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                &git_bin,
-                Duration::from_secs(30),
-                oids.clone(),
-                &db,
-                "repo-merge-test",
-                Duration::from_secs(60),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: &git_bin,
+                git_timeout: Duration::from_secs(30),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-merge-test",
+                batch_budget: Duration::from_secs(60),
+                fence: None,
+            }),
         )
         .await
         .expect("an immediate endpoint and four healthy objects cannot take 30s");
@@ -3916,17 +3886,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(10),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-stalled-db",
-                Duration::from_millis(1500),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-stalled-db",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -3987,17 +3956,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(10),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-skip-stalled",
-                Duration::from_millis(1500),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-skip-stalled",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -4054,17 +4022,16 @@ mod tests {
         let started = std::time::Instant::now();
         let pinned = tokio::time::timeout(
             Duration::from_secs(10),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-multi-stalled",
-                Duration::from_millis(1500),
-                None,
-            ),
+            KuboBackend::new(&endpoint).pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-multi-stalled",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         )
         .await
         .expect("three stalled objects must still cost one budget, not three");
@@ -4143,19 +4110,19 @@ mod tests {
             rollback(&mut conn).await;
         };
 
+        let backend = KuboBackend::new(&endpoint);
         let pin = tokio::time::timeout(
             Duration::from_secs(15),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids.clone(),
-                &db,
-                "repo-spent-budget",
-                Duration::from_millis(3000),
-                None,
-            ),
+            backend.pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids.clone(),
+                db: &db,
+                repo_id: "repo-spent-budget",
+                batch_budget: Duration::from_millis(3000),
+                fence: None,
+            }),
         );
         let (pinned, ()) = tokio::join!(pin, locker);
         let pinned = pinned.expect("the floored record must land well inside this wrap");
@@ -4217,19 +4184,19 @@ mod tests {
                 .unwrap();
         };
 
+        let backend = KuboBackend::new(&endpoint);
         let pin = tokio::time::timeout(
             Duration::from_secs(15),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-definite-error",
-                Duration::from_millis(1200),
-                None,
-            ),
+            backend.pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-definite-error",
+                batch_budget: Duration::from_millis(1200),
+                fence: None,
+            }),
         );
         let (pinned, ()) = tokio::join!(pin, commit);
         pinned.expect("a definite DB error resolves inside the record floor, not the wrap");
@@ -4311,19 +4278,19 @@ mod tests {
         };
 
         let started = std::time::Instant::now();
+        let backend = KuboBackend::new(&endpoint);
         let pin = tokio::time::timeout(
             Duration::from_secs(20),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-marker-floor",
-                Duration::from_millis(1500),
-                None,
-            ),
+            backend.pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-marker-floor",
+                batch_budget: Duration::from_millis(1500),
+                fence: None,
+            }),
         );
         let (pinned, ()) = tokio::join!(pin, controller);
         let pinned = pinned.expect("the floored marker write must land well inside this wrap");
@@ -4416,19 +4383,19 @@ mod tests {
         };
 
         let started = std::time::Instant::now();
+        let backend = KuboBackend::new(&endpoint);
         let pin = tokio::time::timeout(
             Duration::from_secs(10),
-            pin_new_objects(
-                &endpoint,
-                &repo_path,
-                "git",
-                Duration::from_secs(30),
-                oids,
-                &db,
-                "repo-repair-stalled",
-                Duration::from_millis(2200),
-                None,
-            ),
+            backend.pin_batch(PinBatch {
+                repo_path: &repo_path,
+                git_bin: "git",
+                git_timeout: Duration::from_secs(30),
+                object_list: oids,
+                db: &db,
+                repo_id: "repo-repair-stalled",
+                batch_budget: Duration::from_millis(2200),
+                fence: None,
+            }),
         );
         let (pinned, mut cids_lock) = tokio::join!(pin, controller);
         pinned.expect(

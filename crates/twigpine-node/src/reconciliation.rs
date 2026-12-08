@@ -8,6 +8,9 @@ use tokio::sync::watch;
 use crate::config::Config;
 use crate::db::Db;
 use crate::git::repo_store::RepoStore;
+use crate::ipfs_pin::KuboBackend;
+use crate::pinata::PinataBackend;
+use crate::pinning::{PinBatch, PinningBackend};
 
 /// How often to run a sweep pass.
 const SWEEP_INTERVAL_SECS: u64 = 3600;
@@ -1097,8 +1100,10 @@ async fn run_pass(
         // Backend enable flags live outside the `if has_public_work`
         // block because phase 2 (encrypted) consults `ipfs_enabled`
         // regardless of public-work state.
-        let ipfs_enabled = !config.ipfs_api.is_empty();
-        let pinata_enabled = !config.pinata_jwt.is_empty();
+        let ipfs = KuboBackend::new(&config.ipfs_api);
+        let pinata = PinataBackend::new(http_client, &config.pinata_upload_url, &config.pinata_jwt);
+        let ipfs_enabled = ipfs.is_enabled();
+        let pinata_enabled = pinata.is_enabled();
 
         // Fresh budget for the authorization-at-dispatch re-derivations (R1/R2):
         // the scan may have legitimately consumed its whole `scan_deadline`, and
@@ -1364,17 +1369,18 @@ async fn run_pass(
                                 let _ipfs_permit = pin_sem.clone().acquire_owned().await?;
                                 match tokio::time::timeout(
                                     PIN_PHASE_DEADLINE,
-                                    crate::ipfs_pin::pin_new_objects(
-                                        &config.ipfs_api,
-                                        &disk,
-                                        "git",
-                                        Duration::from_secs(config.git_service_timeout_secs),
-                                        to_pin,
+                                    ipfs.pin_batch(PinBatch {
+                                        repo_path: &disk,
+                                        git_bin: "git",
+                                        git_timeout: Duration::from_secs(
+                                            config.git_service_timeout_secs,
+                                        ),
+                                        object_list: to_pin,
                                         db,
-                                        &repo.id,
-                                        crate::ipfs_pin::PIN_BATCH_BUDGET,
-                                        Some(&fence),
-                                    ),
+                                        repo_id: &repo.id,
+                                        batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                                        fence: Some(&fence),
+                                    }),
                                 )
                                 .await
                                 {
@@ -1436,19 +1442,18 @@ async fn run_pass(
                                 let _pinata_permit = pin_sem.clone().acquire_owned().await?;
                                 match tokio::time::timeout(
                                     PIN_PHASE_DEADLINE,
-                                    crate::pinata::pin_new_objects(
-                                        http_client,
-                                        &config.pinata_upload_url,
-                                        &config.pinata_jwt,
-                                        &disk,
-                                        "git",
-                                        Duration::from_secs(config.git_service_timeout_secs),
-                                        to_pin,
+                                    pinata.pin_batch(PinBatch {
+                                        repo_path: &disk,
+                                        git_bin: "git",
+                                        git_timeout: Duration::from_secs(
+                                            config.git_service_timeout_secs,
+                                        ),
+                                        object_list: to_pin,
                                         db,
-                                        &repo.id,
-                                        crate::ipfs_pin::PIN_BATCH_BUDGET,
-                                        Some(&fence),
-                                    ),
+                                        repo_id: &repo.id,
+                                        batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                                        fence: Some(&fence),
+                                    }),
                                 )
                                 .await
                                 {

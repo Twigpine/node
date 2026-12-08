@@ -324,7 +324,7 @@ pub struct AppState {
     /// walk must not hold a foreground write slot, and a handler already holding a
     /// write permit that needed a second would self-deadlock at pool size 1.
     pub git_encrypt_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Bounds concurrent post-push pin loops (`ipfs_pin` / `pinata` `pin_new_objects`)
+    /// Bounds concurrent post-push `PinningBackend::pin_batch` calls
     /// across all repos (#174 F6). Both paths resolve their object lists after
     /// acquiring a permit (#296), so the waits do not retain per-push object lists.
     /// The pool defers work rather than dropping it when full.

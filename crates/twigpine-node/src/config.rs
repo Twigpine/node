@@ -37,6 +37,11 @@ pub const MAX_SIGNATURE_AUTHORITIES: usize = 8;
 /// daemon as before — the default (no-subcommand) startup path is unchanged.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Restore an operator-verified bare backup for a quarantined repo with no stored archive.
+    RecoverQuarantinedRepo {
+        owner_did: String,
+        repo_name: String,
+    },
     /// Dry-run (default) or, with --execute, delete empty spam-burst repos owned
     /// by the known burst DID. Never touches the hard-excluded DIDs, and verifies
     /// each repo is empty (zero git refs) per repo before selecting it.
@@ -511,6 +516,23 @@ pub struct Config {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub git_acquire_timeout_secs: u64,
+
+    /// Seconds a push may run without sending the client a byte before the node
+    /// writes a side-band keepalive. A push answers only after its lock wait,
+    /// under-lock refresh, git run and publish finish, which can take far longer
+    /// than the idle timeout of a proxy in front of the node (Fly closes
+    /// connections idle for 120s), so a client that negotiated `side-band-64k`
+    /// gets an empty band-1 packet this often once its push has run this long.
+    /// The response is committed to 200 at that point, so a push that fails
+    /// later reports its error on band 3, which git prints as `remote: <message>`.
+    /// Keep it well under every proxy's idle timeout. Default: 15s.
+    #[arg(
+        long,
+        env = "TWIGPINE_GIT_WRITE_KEEPALIVE_SECS",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    pub git_write_keepalive_secs: u64,
 
     /// Maximum connections in the PostgreSQL pool. This is a cap, not a floor
     /// (connections open lazily). Size against the database server's

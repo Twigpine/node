@@ -2,13 +2,14 @@
 //!
 //! Certificates are node-signed receipts proving that a push was accepted.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
 use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::repo::resolve_owner_repo_pair;
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
     NodeClient::new(node, load_keypair_from_dir(dir).ok())
@@ -85,30 +86,8 @@ pub async fn run(args: CertArgs) -> Result<()> {
     }
 }
 
-/// Resolve "repo" into (owner, name) using the caller's DID when no slash is given.
-async fn resolve_repo(
-    repo: &str,
-    node: &str,
-    dir: Option<&std::path::Path>,
-) -> Result<(String, String)> {
-    if let Some((owner, name)) = repo.split_once('/') {
-        Ok((owner.to_string(), name.to_string()))
-    } else {
-        let short = if let Ok(kp) = load_keypair_from_dir(dir) {
-            let did = kp.did().to_string();
-            did.split(':').next_back().unwrap_or(&did).to_string()
-        } else {
-            let client = signed_client(node, dir);
-            let info = crate::http::read_json(client.get_authed("/").await?, "node info").await?;
-            let did = info["did"].as_str().context("node info missing 'did'")?;
-            did.split(':').next_back().unwrap_or(did).to_string()
-        };
-        Ok((short, repo.to_string()))
-    }
-}
-
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
     let path = format!("/api/v1/repos/{owner}/{name}/certs");
@@ -142,7 +121,7 @@ async fn cmd_show(
     require_valid: bool,
     expect_node: Option<String>,
 ) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
     let id = resolve_cert_id(&client, &owner, &name, &id).await?;
@@ -596,25 +575,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_repo_surfaces_denial() {
-        // A slash-free repo with an empty identity dir forces the GET / node-info
-        // fetch. A gated 404 there must Err (surfacing the status), proving the
-        // read_json conversion is load-bearing rather than silently ignored.
+    async fn bare_repo_without_identity_requires_owner() {
         let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap(); // empty, no identity.pem, forces the GET / branch
-        let _m = server
+        let dir = tempfile::TempDir::new().unwrap();
+        let node_info = server
             .mock("GET", "/")
-            .with_status(404)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"denied"}"#)
-            .expect(1)
+            .with_body(r#"{"did":"did:key:zNode"}"#)
+            .expect(0)
             .create_async()
             .await;
-        let err = resolve_repo("noslash", &server.url(), Some(dir.path()))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("404"), "got: {err}");
-        _m.assert_async().await;
+        let result = cmd_list(
+            "noslash".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await;
+        node_info.assert_async().await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("pass `owner/name`"), "got: {err}");
     }
 
     // The `GET /` node-info lookup after the cert loads is a fail-soft diagnostic:
