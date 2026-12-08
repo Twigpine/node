@@ -829,7 +829,7 @@ pub fn deterministic_id(parts: &[&str]) -> String {
 /// no-op rather than creating a second push event. Migration v38
 /// made the request's `accepted_ordinal` the carrier of the push
 /// event identity, so this helper takes the ordinal the request row
-/// stamps at `mark_request_outcomes_committed` time.
+/// stamps when its post-Git outcomes commit.
 #[allow(dead_code)] // wired by the handler refactor in the next slice
 pub fn push_event_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["push_event", request_id, &ordinal.to_string()])
@@ -6563,51 +6563,6 @@ impl Db {
 
     // ── request-level surface (#26 Split PR 1 step 2) ────────────
 
-    /// Insert a `receive_pack_requests` row in state `received`. Step 2
-    /// calls this from the handler's intent path BEFORE
-    /// `smart_http::receive_pack` runs; a node crash after this point
-    /// and before the live outcomes commit leaves the row in
-    /// `received` and its children in `prepared`, which the reconcile
-    /// step (already on this branch) handles via on-disk SHA + reflog
-    /// proof.
-    ///
-    /// Prefer [`Db::insert_receive_pack_request_with_children`] for new
-    /// code: it writes the parent and all children in one transaction
-    /// so a refused pre-Git request cannot strand a payload-only
-    /// parent.
-    #[allow(dead_code)]
-    pub async fn insert_receive_pack_request(&self, req: &ReceivePackRequest) -> Result<()> {
-        sqlx::query(
-            r#"INSERT INTO receive_pack_requests
-               (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
-                state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
-                last_error, next_attempt_at, created_at, completed_at,
-                signature_header, signature_input, content_digest)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#,
-        )
-        .bind(&req.id)
-        .bind(&req.repo_id)
-        .bind(&req.pusher_did)
-        .bind(&req.node_did)
-        .bind(&req.request_bytes)
-        .bind(&req.request_bytes_hash)
-        .bind(&req.state)
-        .bind(req.git_exit_ok)
-        .bind(req.parsed_report.as_ref())
-        .bind(req.accepted_ordinal)
-        .bind(req.attempt_count)
-        .bind(req.last_error.as_deref())
-        .bind(req.next_attempt_at.as_deref())
-        .bind(&req.created_at)
-        .bind(req.completed_at.as_deref())
-        .bind(req.signature_header.as_deref())
-        .bind(req.signature_input.as_deref())
-        .bind(req.content_digest.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Atomic durable-intent write: parent request plus all ordered
     /// ref children in one transaction. Either all exist or none
     /// exist, so the reconcile/executor never sees a payload-only
@@ -6752,62 +6707,6 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(row_to_receive_pack_request))
-    }
-
-    /// `received → outcomes_committed`. The handler calls this once
-    /// per request, with the parsed report, the git exit, and the
-    /// ordinal of the first ref the report proves landed. The state
-    /// gate in the WHERE clause means a concurrent drain cannot
-    /// re-flip a row the handler is mid-update.
-    #[allow(dead_code)]
-    pub async fn mark_request_outcomes_committed(
-        &self,
-        request_id: &str,
-        git_exit_ok: bool,
-        parsed_report: &serde_json::Value,
-        accepted_ordinal: Option<i32>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = $3, parsed_report = $4,
-                   accepted_ordinal = $5
-               WHERE id = $1 AND state = $6"#,
-        )
-        .bind(request_id)
-        .bind(request_state::OUTCOMES_COMMITTED)
-        .bind(git_exit_ok)
-        .bind(parsed_report)
-        .bind(accepted_ordinal)
-        .bind(request_state::RECEIVED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// `received → rejected_at_git`. Step 2 calls this when git
-    /// returned non-zero with no parseable report. The children
-    /// stay in `prepared` and the reconcile step decides their
-    /// fate via on-disk SHA + reflog proof.
-    #[allow(dead_code)]
-    pub async fn mark_request_rejected_at_git(
-        &self,
-        request_id: &str,
-        last_error: Option<&str>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = FALSE, last_error = $3,
-                   completed_at = $4
-               WHERE id = $1 AND state = $5"#,
-        )
-        .bind(request_id)
-        .bind(request_state::REJECTED_AT_GIT)
-        .bind(last_error)
-        .bind(Utc::now().to_rfc3339())
-        .bind(request_state::RECEIVED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
     }
 
     /// Pre-git refusal after durable intent was written: atomically move the
@@ -7108,33 +7007,6 @@ impl Db {
         Ok(row.0)
     }
 
-    /// Backoff helper for the step-3 effect executor. Step 3
-    /// introduces the helper but does not call it; a future
-    /// refinement (per-attempt exponential backoff) will land the
-    /// call site. Pinning the contract here means the helper cannot
-    /// drift away from what the next slice will use.
-    #[allow(dead_code)] // call site lands in a follow-up; the helper signature is pinned here
-    pub async fn update_request_attempt(
-        &self,
-        request_id: &str,
-        attempt_count: i32,
-        next_attempt_at: &str,
-        last_error: &str,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET attempt_count = $2, next_attempt_at = $3, last_error = $4
-               WHERE id = $1"#,
-        )
-        .bind(request_id)
-        .bind(attempt_count)
-        .bind(next_attempt_at)
-        .bind(last_error)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// #26 Split PR 1 step 4 — bounded retirement. Deletes terminal
     /// `receive_pack_requests` rows whose `completed_at` is older
     /// than `older_than_iso`. Only `complete` and `rejected_at_git`
@@ -7236,43 +7108,10 @@ impl Db {
         Ok(res.rows_affected())
     }
 
-    /// Reconcile promotion of the request aggregate: `received` or
-    /// `rejected_at_git` → `outcomes_committed` with the normalized
-    /// accepted-ref outcome the executor consumes. Called by startup
-    /// reconcile after on-disk proof promotes children; without this
-    /// the child is `applied` but the parent can never schedule
-    /// effects. Returns rows affected (0 means the parent already
-    /// moved on — the caller must not treat that as success).
-    #[allow(dead_code)]
-    pub async fn promote_reconciled_request_outcomes(
-        &self,
-        request_id: &str,
-        git_exit_ok: bool,
-        parsed_report: &serde_json::Value,
-        accepted_ordinal: Option<i32>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = $3, parsed_report = $4,
-                   accepted_ordinal = $5
-               WHERE id = $1 AND state IN ($6, $7)"#,
-        )
-        .bind(request_id)
-        .bind(request_state::OUTCOMES_COMMITTED)
-        .bind(git_exit_ok)
-        .bind(parsed_report)
-        .bind(accepted_ordinal)
-        .bind(request_state::RECEIVED)
-        .bind(request_state::REJECTED_AT_GIT)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Idempotent version of promote_reconciled_request_outcomes that merges
-    /// later-page children into an already-executable parent without changing
-    /// the request's event identity. The first promotion sets both the report
-    /// and `accepted_ordinal` (min applied ordinal → push event id). Later
+    /// Promote the request aggregate and merge later-page children into an
+    /// already-executable parent without changing the request's event identity.
+    /// The first promotion sets both the report and `accepted_ordinal`
+    /// (min applied ordinal → push event id). Later
     /// pages only widen `parsed_report.ref_results` to the superset; the
     /// stored `accepted_ordinal` is preserved so the `(request_id,
     /// accepted_ordinal)` event key never rewrites after effects have used it.
@@ -7736,39 +7575,6 @@ impl Db {
         Ok(res.rows_affected())
     }
 
-    /// Per-ref variant of [`mark_pending_ref_transitions_uncertain`]:
-    /// flip to `uncertain` only the rows whose `ref_name` is in
-    /// `ref_names`. Used by the live handler for refs that are not
-    /// mentioned in the report-status output and need reconcile to
-    /// sort out which actually landed.
-    #[allow(dead_code)]
-    pub async fn mark_pending_ref_transitions_uncertain_for_names(
-        &self,
-        request_id: &str,
-        ref_names: &[&str],
-    ) -> Result<u64> {
-        if ref_names.is_empty() {
-            return Ok(0);
-        }
-        // P2 (reviewer-2 round 4): `cancelled_at` is reserved for rows
-        // that were *decided* not to land. An uncertain row is by
-        // definition undecided, so leave `cancelled_at` null and let
-        // any audit reason about it from `created_at`.
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1
-               WHERE request_id = $2 AND state IN ($3, $4) AND ref_name = ANY($5)"#,
-        )
-        .bind(pending_state::UNCERTAIN)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .bind(pending_state::APPLIED)
-        .bind(ref_names)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Count the `applied` rows remaining in the table. Used by the
     /// startup drain to decide whether the residual pass has work
     /// left or whether the backlog was fully consumed.
@@ -7995,27 +7801,6 @@ impl Db {
         Ok(row.map(|r| r.get::<String, _>("id")))
     }
 
-    /// Delete only `applied` rows for a `request_id` after their
-    /// durable effects have completed. `uncertain` rows are
-    /// reconciliation evidence and must survive live completion;
-    /// deleting them before startup reconcile runs loses landed-
-    /// but-unreported refs on mixed/partial reports.
-    #[allow(dead_code)]
-    pub async fn delete_pending_ref_transitions_by_request_id(
-        &self,
-        request_id: &str,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"DELETE FROM pending_ref_transitions
-               WHERE request_id = $1 AND state = $2"#,
-        )
-        .bind(request_id)
-        .bind(pending_state::APPLIED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Delete specific applied children by id after their effects
     /// complete. Preserves uncertain/cancelled siblings.
     pub async fn delete_pending_ref_transitions_by_ids(&self, ids: &[String]) -> Result<u64> {
@@ -8082,26 +7867,6 @@ impl Db {
         .bind(pending_state::UNCERTAIN)
         .bind(request_id)
         .bind(pending_state::PREPARED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Flip every `uncertain` row for a `request_id` to `cancelled`.
-    /// Called after the reconcile step has confirmed none of the refs
-    /// landed on disk (all rows still have state `uncertain`).
-    #[allow(dead_code)]
-    pub async fn mark_uncertain_rows_cancelled(&self, request_id: &str) -> Result<u64> {
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, cancelled_at = $2
-               WHERE request_id = $3 AND state = $4"#,
-        )
-        .bind(pending_state::CANCELLED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::UNCERTAIN)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
@@ -8443,22 +8208,6 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(res.rows_affected())
-    }
-
-    /// Enqueue a marker tombstone. Idempotent. Used by tests/direct calls;
-    /// production purge enqueues atomically inside `purge_terminal_batch`.
-    #[allow(dead_code)]
-    pub async fn enqueue_marker_cleanup(&self, request_id: &str, repo_id: &str) -> Result<()> {
-        sqlx::query(
-            r#"INSERT INTO marker_cleanup_queue (request_id, repo_id, attempts, created_at, last_error)
-               VALUES ($1,$2,0,$3,NULL) ON CONFLICT (request_id) DO NOTHING"#,
-        )
-        .bind(request_id)
-        .bind(repo_id)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn list_marker_cleanup_due(&self, limit: i64) -> Result<Vec<MarkerCleanup>> {
