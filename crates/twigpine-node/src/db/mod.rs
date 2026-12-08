@@ -5523,9 +5523,9 @@ impl Db {
     /// Malformed, stale, and future timestamps are filtered out before
     /// `GROUP BY ref_name, new_sha` so an unusable duplicate never masks a
     /// usable notification for the same ref/SHA. Ordered by
-    /// `(ref_name ASC, new_sha ASC)` so callers can probe each `ref_name` once
-    /// with O(1) probe state and stop early when a per-target probe budget is
-    /// reached.
+    /// `(ref_name COLLATE "C" ASC, new_sha COLLATE "C" ASC)` so callers can
+    /// merge-join directly against byte-ordered `git show-ref` output in O(1)
+    /// memory and one git subprocess with complete candidate coverage.
     pub fn stream_sync_lag_candidates<'a>(
         &'a self,
         repos: &'a [&'a str],
@@ -5557,7 +5557,7 @@ impl Db {
                        ELSE FALSE
                    END
              GROUP BY ref_name, new_sha
-             ORDER BY ref_name ASC, new_sha ASC",
+             ORDER BY ref_name COLLATE \"C\" ASC, new_sha COLLATE \"C\" ASC",
         )
         .bind(repos)
         .bind(node_did)
@@ -5574,11 +5574,12 @@ impl Db {
     }
 
     /// Settle all `pending` rows for `(repos, node_did, attempt_ts)` to
-    /// `status` (`"done"` or `"failed"`) in bounded SQL chunks so neither Rust
-    /// memory nor single-statement update size grows with backlog depth.
-    /// Always returns the exact number of rows committed before completion or
-    /// error so callers never drop partial progress or double-count unsettled
-    /// rows on retry.
+    /// `status` (`"done"` or `"failed"`) in bounded SQL chunks using primary-key
+    /// (`id`) keyset continuation so neither Rust memory, single-statement
+    /// update size, nor scan work across unrelated pending rows grows with
+    /// backlog depth. Always returns the exact number of rows committed before
+    /// completion or error so callers never drop partial progress or
+    /// double-count unsettled rows on retry.
     pub async fn settle_attempted_sync_rows(
         &self,
         repos: &[&str],
@@ -5595,38 +5596,95 @@ impl Db {
         }
         let processed_at = Utc::now().to_rfc3339();
         let mut settled = 0u64;
+        let mut last_id: Option<String> = None;
         loop {
-            match sqlx::query(
-                "UPDATE sync_queue
-                 SET status = $1, processed_at = $2
-                 WHERE status = 'pending'
-                   AND id IN (
-                       SELECT id FROM sync_queue
-                       WHERE status = 'pending'
-                         AND repo = ANY($3)
-                         AND node_did = $4
-                         AND attempted_at = $5
-                       LIMIT $6
-                   )",
-            )
-            .bind(status)
-            .bind(&processed_at)
-            .bind(repos)
-            .bind(node_did)
-            .bind(attempt_ts)
-            .bind(chunk_limit)
-            .execute(&self.pool)
-            .await
-            {
-                Ok(res) => {
-                    let n = res.rows_affected();
-                    settled += n;
-                    if n == 0 {
+            let row_res = match last_id.as_deref() {
+                None => {
+                    sqlx::query(
+                        "WITH batch AS (
+                             SELECT id
+                             FROM sync_queue
+                             WHERE status = 'pending'
+                               AND repo = ANY($3)
+                               AND node_did = $4
+                               AND attempted_at = $5
+                             ORDER BY id ASC
+                             LIMIT $6
+                         ),
+                         updated AS (
+                             UPDATE sync_queue
+                             SET status = $1, processed_at = $2
+                             FROM batch
+                             WHERE sync_queue.id = batch.id
+                               AND sync_queue.status = 'pending'
+                               AND sync_queue.attempted_at = $5
+                             RETURNING sync_queue.id
+                         )
+                         SELECT
+                             (SELECT COUNT(*)::BIGINT FROM batch) AS batch_count,
+                             (SELECT MAX(id) FROM batch) AS last_id,
+                             (SELECT COUNT(*)::BIGINT FROM updated) AS settled_count",
+                    )
+                    .bind(status)
+                    .bind(&processed_at)
+                    .bind(repos)
+                    .bind(node_did)
+                    .bind(attempt_ts)
+                    .bind(chunk_limit)
+                    .fetch_one(&self.pool)
+                    .await
+                }
+                Some(cursor) => {
+                    sqlx::query(
+                        "WITH batch AS (
+                             SELECT id
+                             FROM sync_queue
+                             WHERE status = 'pending'
+                               AND repo = ANY($3)
+                               AND node_did = $4
+                               AND attempted_at = $5
+                               AND id > $7
+                             ORDER BY id ASC
+                             LIMIT $6
+                         ),
+                         updated AS (
+                             UPDATE sync_queue
+                             SET status = $1, processed_at = $2
+                             FROM batch
+                             WHERE sync_queue.id = batch.id
+                               AND sync_queue.status = 'pending'
+                               AND sync_queue.attempted_at = $5
+                             RETURNING sync_queue.id
+                         )
+                         SELECT
+                             (SELECT COUNT(*)::BIGINT FROM batch) AS batch_count,
+                             (SELECT MAX(id) FROM batch) AS last_id,
+                             (SELECT COUNT(*)::BIGINT FROM updated) AS settled_count",
+                    )
+                    .bind(status)
+                    .bind(&processed_at)
+                    .bind(repos)
+                    .bind(node_did)
+                    .bind(attempt_ts)
+                    .bind(chunk_limit)
+                    .bind(cursor)
+                    .fetch_one(&self.pool)
+                    .await
+                }
+            };
+            match row_res {
+                Ok(row) => {
+                    let batch_count: i64 = row.get("batch_count");
+                    let settled_count: i64 = row.get("settled_count");
+                    settled += u64::try_from(settled_count).unwrap_or(0);
+                    let next_cursor: Option<String> = row.get("last_id");
+                    if batch_count < chunk_limit || next_cursor.is_none() {
                         return SyncSettlement {
                             settled,
                             error: None,
                         };
                     }
+                    last_id = next_cursor;
                 }
                 Err(e) => {
                     return SyncSettlement {
@@ -15944,6 +16002,64 @@ mod migration_tests {
         .await
         .unwrap();
         assert_eq!(still_pending, 2);
+
+        // Exact-multiple keyset continuation with interleaved unrelated pending
+        // IDs strictly before, between, and after the target's IDs.
+        let now_ts = chrono::Utc::now().to_rfc3339();
+        let interleaved = [
+            ("0000-unrelated", "z6Mkfoo/other-backlog", None),
+            ("1000-target", "z6Mkfoo/exact", Some("2026-01-01T00:00:00Z")),
+            ("2000-unrelated", "z6Mkfoo/other-backlog", None),
+            ("3000-target", "z6Mkfoo/exact", Some("2026-01-01T00:00:00Z")),
+            ("4000-unrelated", "z6Mkfoo/other-backlog", None),
+            ("5000-target", "z6Mkfoo/exact", Some("2026-01-01T00:00:00Z")),
+            ("6000-target", "z6Mkfoo/exact", Some("2026-01-01T00:00:00Z")),
+            ("7000-target-unstamped", "z6Mkfoo/exact", None),
+            ("ffff-unrelated", "z6Mkfoo/other-backlog", None),
+        ];
+        for (id, repo, attempted_at) in interleaved {
+            sqlx::query(
+                "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, status, enqueued_at, attempted_at)
+                 VALUES ($1, $2, $3, 'refs/heads/main', $4, 'pending', $5, $6)",
+            )
+            .bind(id)
+            .bind(repo)
+            .bind(origin_a)
+            .bind("7".repeat(40))
+            .bind(&now_ts)
+            .bind(attempted_at)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let exact = db
+            .settle_attempted_sync_rows(
+                &["z6Mkfoo/exact"],
+                origin_a,
+                "2026-01-01T00:00:00Z",
+                "done",
+                2,
+            )
+            .await;
+        assert!(exact.error.is_none());
+        assert_eq!(
+            exact.settled, 4,
+            "keyset continuation must settle all 4 stamped rows across exact-multiple chunks"
+        );
+        let unrelated_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkfoo/other-backlog' AND status = 'pending'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(unrelated_pending, 4);
+        let unstamped_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_queue WHERE id = '7000-target-unstamped' AND status = 'pending'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(unstamped_pending, 1);
     }
 
     /// Migration v32 makes pinned_cids.cid nullable so record_pinata_cid can

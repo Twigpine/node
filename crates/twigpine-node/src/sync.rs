@@ -626,7 +626,7 @@ pub(crate) async fn sync_origin_row_verdict(
     Ok((verdict, mirror_state))
 }
 
-const MAX_SYNC_LAG_PROBES_PER_TARGET: usize = 64;
+const SYNC_LAG_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_SETTLE_CHUNK_SIZE: i64 = 1000;
 
 struct CoalescedSyncGroup {
@@ -1249,7 +1249,6 @@ async fn process_batch(
             node_did,
             &attempt_ts,
             withheld,
-            MAX_SYNC_LAG_PROBES_PER_TARGET,
             crate::metrics::observe_sync_lag,
         )
         .await;
@@ -1536,14 +1535,134 @@ async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
     git_output(net.command(), args).await
 }
 
+/// Streaming byte-ordered cursor over `git -C <repo> show-ref` output.
+///
+/// Reads mirror ref tips in O(1) Rust memory and one git subprocess without
+/// touching the object store (so promisor mirrors never trigger lazy fetches).
+/// Paired with `Db::stream_sync_lag_candidates` (`ORDER BY ref_name COLLATE "C" ASC`),
+/// this resolves arbitrarily many distinct refs in one pass with complete coverage
+/// while preserving three-valued [`TipProbe`] semantics.
+struct MirrorRefCursor {
+    child: tokio::process::Child,
+    reader: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    line_buf: Vec<u8>,
+    current: Option<(String, Vec<u8>)>,
+    eof_valid_repo: Option<bool>,
+}
+
+impl MirrorRefCursor {
+    fn spawn(local_path: &Path) -> Option<Self> {
+        // allow-unbounded-git: bounded by the tokio::time::timeout wrapping
+        // `observe_sync_lag_for_target`, plus kill_on_drop and explicit reap.
+        let mut cmd = local_git();
+        cmd.kill_on_drop(true);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .arg("-C")
+            .arg(local_path)
+            .arg("show-ref");
+        let mut child = cmd.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        Some(Self {
+            child,
+            reader: Some(tokio::io::BufReader::new(stdout)),
+            line_buf: Vec::new(),
+            current: None,
+            eof_valid_repo: None,
+        })
+    }
+
+    async fn advance(&mut self) {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            let Some(reader) = self.reader.as_mut() else {
+                self.current = None;
+                return;
+            };
+            self.line_buf.clear();
+            match reader.read_until(b'\n', &mut self.line_buf).await {
+                Ok(0) => {
+                    self.reader = None;
+                    let valid = matches!(
+                        self.child.wait().await.ok().and_then(|s| s.code()),
+                        Some(0 | 1)
+                    );
+                    self.eof_valid_repo = Some(valid);
+                    self.current = None;
+                    return;
+                }
+                Ok(_) => {
+                    while matches!(self.line_buf.last(), Some(b'\n' | b'\r')) {
+                        self.line_buf.pop();
+                    }
+                    match show_ref_entry(&self.line_buf) {
+                        Ok(None) => continue,
+                        Ok(Some((sha, raw_ref))) => {
+                            self.current = Some((sha.to_string(), raw_ref.to_vec()));
+                            return;
+                        }
+                        Err(_) => {
+                            self.reader = None;
+                            self.current = None;
+                            self.eof_valid_repo = Some(false);
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.reader = None;
+                    self.current = None;
+                    self.eof_valid_repo = Some(false);
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn probe(&mut self, target_ref: &[u8]) -> TipProbe {
+        loop {
+            if let Some((sha, cur_ref)) = self.current.as_ref() {
+                match cur_ref.as_slice().cmp(target_ref) {
+                    std::cmp::Ordering::Less => {
+                        self.current = None;
+                        self.advance().await;
+                        continue;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        return TipProbe::Tip(sha.clone());
+                    }
+                    std::cmp::Ordering::Greater => {
+                        return TipProbe::Absent;
+                    }
+                }
+            }
+            if let Some(valid_repo) = self.eof_valid_repo {
+                return if valid_repo {
+                    TipProbe::Absent
+                } else {
+                    TipProbe::Unknown
+                };
+            }
+            self.advance().await;
+        }
+    }
+
+    async fn finish(mut self) {
+        drop(self.reader.take());
+        if self.eof_valid_repo.is_none() {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
+    }
+}
+
 /// Observe `gitlawb_sync_lag_seconds` for a coalesced target via a single
 /// streaming SQL scan of distinct `(ref_name, new_sha)` candidates whose
-/// `origin_timestamp` falls within the usable lag window. Probes at most
-/// `max_probes` distinct `ref_name`s per target so a giant multi-ref push
-/// cannot stall replication, settlement, or later targets in the same batch;
-/// all rows for the target are still settled regardless of this observability
-/// cap.
-#[allow(clippy::too_many_arguments)]
+/// `origin_timestamp` falls within the usable lag window, merge-joined against
+/// a single byte-ordered `git show-ref` stream. Covers arbitrarily many
+/// distinct visible refs in O(1) Rust memory and at most one git subprocess,
+/// bounded by [`SYNC_LAG_OBSERVATION_TIMEOUT`].
 async fn observe_sync_lag_for_target(
     db: &Db,
     local_path: &Path,
@@ -1551,62 +1670,68 @@ async fn observe_sync_lag_for_target(
     node_did: &str,
     attempt_ts: &str,
     withheld: bool,
-    max_probes: usize,
     mut observe: impl FnMut(Duration),
 ) {
     use futures::TryStreamExt;
-    if withheld || repos.is_empty() || max_probes == 0 {
+    if withheld || repos.is_empty() {
         return;
     }
     let now = Utc::now();
     let max_lag = chrono::Duration::from_std(MAX_SYNC_LAG_OBSERVATION)
         .expect("MAX_SYNC_LAG_OBSERVATION fits in chrono::Duration");
     let min_origin_ts = now - max_lag;
-    let mut last_probe: Option<(String, TipProbe)> = None;
-    let mut probes_used = 0usize;
-    let mut stream = std::pin::pin!(db.stream_sync_lag_candidates(
-        repos,
-        node_did,
-        attempt_ts,
-        min_origin_ts,
-        now,
-    ));
-    loop {
-        let candidate = match stream.try_next().await {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => break,
-            Err(e) => {
-                warn!(node_did = %node_did, err = %e, "failed to stream sync lag candidates");
-                break;
+    let work = async {
+        let mut stream = std::pin::pin!(db.stream_sync_lag_candidates(
+            repos,
+            node_did,
+            attempt_ts,
+            min_origin_ts,
+            now,
+        ));
+        let mut cursor: Option<MirrorRefCursor> = None;
+        loop {
+            let candidate = match stream.try_next().await {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(node_did = %node_did, err = %e, "failed to stream sync lag candidates");
+                    break;
+                }
+            };
+            if !candidate.ref_name.starts_with("refs/") {
+                continue;
             }
-        };
-        let same_ref = last_probe
-            .as_ref()
-            .is_some_and(|(r, _)| r == &candidate.ref_name);
-        if !same_ref && probes_used >= max_probes {
-            break;
+            let Some(lag) = sync_lag_from_datetime(candidate.origin_timestamp, now) else {
+                continue;
+            };
+            let mirror = match cursor.as_mut() {
+                Some(c) => c,
+                None => match MirrorRefCursor::spawn(local_path) {
+                    Some(c) => cursor.insert(c),
+                    None => break,
+                },
+            };
+            let probe = mirror.probe(candidate.ref_name.as_bytes()).await;
+            let outcome_visible = match probe {
+                TipProbe::Tip(sha) => sha == candidate.new_sha,
+                // `new_sha` is the all-zero sentinel on a delete row: the queued
+                // outcome is visible only once the mirror proves the ref is gone.
+                TipProbe::Absent => candidate.new_sha.bytes().all(|b| b == b'0'),
+                TipProbe::Unknown => break,
+            };
+            if outcome_visible {
+                observe(lag);
+            }
         }
-        let Some(lag) = sync_lag_from_datetime(candidate.origin_timestamp, now) else {
-            continue;
-        };
-        let probe = if same_ref {
-            &last_probe.as_ref().expect("same_ref implies Some").1
-        } else {
-            let tip = mirror_ref_tip(local_path, &candidate.ref_name).await;
-            probes_used += 1;
-            last_probe = Some((candidate.ref_name, tip));
-            &last_probe.as_ref().expect("just inserted").1
-        };
-        let outcome_visible = match probe {
-            TipProbe::Tip(sha) => sha == &candidate.new_sha,
-            // `new_sha` is the all-zero sentinel on a delete row: the queued
-            // outcome is visible only once the mirror proves the ref is gone.
-            TipProbe::Absent => candidate.new_sha.bytes().all(|b| b == b'0'),
-            TipProbe::Unknown => false,
-        };
-        if outcome_visible {
-            observe(lag);
+        if let Some(c) = cursor {
+            c.finish().await;
         }
+    };
+    if tokio::time::timeout(SYNC_LAG_OBSERVATION_TIMEOUT, work)
+        .await
+        .is_err()
+    {
+        warn!(node_did = %node_did, "timed out observing sync lag for target");
     }
 }
 
@@ -1641,6 +1766,7 @@ async fn observe_sync_lag_if_outcome_visible(
 /// other status (128 on a path that is not a repo, a signal, a usage error)
 /// means the read failed. A spawn error or the 10s timeout firing is also
 /// [`TipProbe::Unknown`].
+#[cfg(test)]
 async fn mirror_ref_tip(repo: &std::path::Path, ref_name: &str) -> TipProbe {
     // allow-unbounded-git: bounded by the tokio::time::timeout wrapping this
     // read below, plus kill_on_drop; rev-parse is a metadata lookup, not a
@@ -1780,25 +1906,33 @@ fn gitlawb_ref_is_exempt(raw_refname: &[u8]) -> bool {
         || raw_refname.starts_with(b"refs/gitlawb/issues/")
 }
 
-/// Parse one `git show-ref` output line into its refname bytes: `<hex-sha>`
-/// (40-hex SHA-1 or 64-hex SHA-256, which a sha256 mirror inherits from its
-/// origin), one space, then the refname. Empty lines (trailing newline) yield
-/// `Ok(None)`; anything else-shaped is an anomaly the caller fails on rather
-/// than skips — silently passing an unclassifiable line could leave an evil
-/// ref imported. Extracted so malformed input is unit-testable without git.
-fn show_ref_refname(line: &[u8]) -> anyhow::Result<Option<&[u8]>> {
+/// Parse one `git show-ref` output line into `(<hex-sha>, <refname-bytes>)`:
+/// `<hex-sha>` (40-hex SHA-1 or 64-hex SHA-256, which a sha256 mirror inherits
+/// from its origin), one space, then the refname. Empty lines (trailing
+/// newline) yield `Ok(None)`; anything else-shaped is an anomaly the caller
+/// fails on rather than skips.
+fn show_ref_entry(line: &[u8]) -> anyhow::Result<Option<(&str, &[u8])>> {
     if line.is_empty() {
         return Ok(None);
     }
     let Some(sp) = line.iter().position(|b| *b == b' ') else {
         return Err(anyhow::anyhow!("git show-ref emitted an unparsable line"));
     };
-    let (sha, raw) = (&line[..sp], &line[sp + 1..]);
-    let sha_ok = (sha.len() == 40 || sha.len() == 64) && sha.iter().all(|b| b.is_ascii_hexdigit());
+    let (sha_bytes, raw) = (&line[..sp], &line[sp + 1..]);
+    let sha_ok = (sha_bytes.len() == 40 || sha_bytes.len() == 64)
+        && sha_bytes.iter().all(|b| b.is_ascii_hexdigit());
     if !sha_ok || raw.is_empty() {
         return Err(anyhow::anyhow!("git show-ref emitted an unparsable line"));
     }
-    Ok(Some(raw))
+    let sha = std::str::from_utf8(sha_bytes)
+        .map_err(|_| anyhow::anyhow!("git show-ref emitted an unparsable line"))?;
+    Ok(Some((sha, raw)))
+}
+
+/// Parse one `git show-ref` output line into its refname bytes. Extracted so
+/// malformed input is unit-testable without git.
+fn show_ref_refname(line: &[u8]) -> anyhow::Result<Option<&[u8]>> {
+    Ok(show_ref_entry(line)?.map(|(_, raw)| raw))
 }
 
 /// Delete imported `refs/gitlawb/*` refs outside the two exempt subtrees.
@@ -7070,33 +7204,13 @@ exec git "$@"
             did,
             &batch.attempt_ts,
             false,
-            MAX_SYNC_LAG_PROBES_PER_TARGET,
             |d| observed.push(d),
         )
         .await;
         assert_eq!(
             observed.len(),
             3,
-            "expected one lag sample per distinct visible (ref, sha) even with stale/future/null duplicates, got {observed:?}"
-        );
-
-        // Probe cap bounds per-target git rev-parse work (2 distinct refs out of 3).
-        let mut capped = Vec::new();
-        observe_sync_lag_for_target(
-            &state.db,
-            &repo,
-            &["z6Mkfoo/hello"],
-            did,
-            &batch.attempt_ts,
-            false,
-            2,
-            |d| capped.push(d),
-        )
-        .await;
-        assert_eq!(
-            capped.len(),
-            2,
-            "max_probes = 2 must cap distinct-ref probes per target, got {capped:?}"
+            "expected one lag sample per distinct visible (ref, sha) even with stale/future/null/malformed duplicates, got {observed:?}"
         );
 
         let mut withheld_observed = Vec::new();
@@ -7107,11 +7221,114 @@ exec git "$@"
             did,
             &batch.attempt_ts,
             true,
-            MAX_SYNC_LAG_PROBES_PER_TARGET,
             |d| withheld_observed.push(d),
         )
         .await;
         assert!(withheld_observed.is_empty());
+
+        // >64 distinct visible refs (80 total, including mixed-case/punctuation
+        // refs that differ between locale and C-byte collation) plus deleted
+        // refs before and after the mirror's ref range must ALL be observed in
+        // a single streaming `git show-ref` pass with no 64-ref truncation.
+        let mut extra_refs: Vec<String> = vec![
+            "refs/heads/A".to_string(),
+            "refs/heads/Z".to_string(),
+            "refs/heads/a-1".to_string(),
+            "refs/heads/a_1".to_string(),
+            "refs/heads/a.1".to_string(),
+        ];
+        for i in 0..75 {
+            extra_refs.push(format!("refs/heads/b{i:03}"));
+        }
+        for ref_name in &extra_refs {
+            g(&["update-ref", ref_name, &release_sha], &repo);
+            state
+                .db
+                .enqueue_sync("z6Mkfoo/many", did, ref_name, &release_sha, None, Some(&ts))
+                .await
+                .unwrap();
+        }
+        let zero_sha = "0".repeat(40);
+        // Deleted refs both before (`refs/heads/0-deleted`) and after
+        // (`refs/heads/zzz-deleted`) the mirror's refs must be proved Absent.
+        for deleted in ["refs/heads/0-deleted", "refs/heads/zzz-deleted"] {
+            state
+                .db
+                .enqueue_sync("z6Mkfoo/many", did, deleted, &zero_sha, None, Some(&ts))
+                .await
+                .unwrap();
+        }
+        // A non-delete row for an absent ref must NOT be observed.
+        state
+            .db
+            .enqueue_sync(
+                "z6Mkfoo/many",
+                did,
+                "refs/heads/never-present",
+                &release_sha,
+                None,
+                Some(&ts),
+            )
+            .await
+            .unwrap();
+        let many_batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
+        let mut many_observed = Vec::new();
+        observe_sync_lag_for_target(
+            &state.db,
+            &repo,
+            &["z6Mkfoo/many"],
+            did,
+            &many_batch.attempt_ts,
+            false,
+            |d| many_observed.push(d),
+        )
+        .await;
+        assert_eq!(
+            many_observed.len(),
+            extra_refs.len() + 2,
+            "all 80 distinct visible refs + 2 deleted refs must be observed without truncation"
+        );
+
+        // Empty valid bare repo: `git show-ref` exits 1 -> delete rows ARE observed.
+        let empty_repo = td.path().join("empty.git");
+        std::fs::create_dir_all(&empty_repo).unwrap();
+        g(&["init", "-q", "--bare"], &empty_repo);
+        let mut empty_observed = Vec::new();
+        observe_sync_lag_for_target(
+            &state.db,
+            &empty_repo,
+            &["z6Mkfoo/many"],
+            did,
+            &many_batch.attempt_ts,
+            false,
+            |d| empty_observed.push(d),
+        )
+        .await;
+        assert_eq!(
+            empty_observed.len(),
+            2,
+            "valid empty bare repo must prove both delete rows Absent"
+        );
+
+        // Non-repo directory: `git show-ref` exits 128 -> Unknown (fail closed,
+        // even for delete rows).
+        let not_a_repo = td.path().join("not-a-repo");
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+        let mut non_repo_observed = Vec::new();
+        observe_sync_lag_for_target(
+            &state.db,
+            &not_a_repo,
+            &["z6Mkfoo/many"],
+            did,
+            &many_batch.attempt_ts,
+            false,
+            |d| non_repo_observed.push(d),
+        )
+        .await;
+        assert!(
+            non_repo_observed.is_empty(),
+            "non-repo directory must fail closed (Unknown) and observe nothing, got {non_repo_observed:?}"
+        );
     }
 
     /// A write+execute-only (`0300`) owner directory does not allow `read_dir`
