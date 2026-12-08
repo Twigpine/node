@@ -108,9 +108,7 @@ pub async fn create_pr(
     let _ = state.db.update_trust_score(&pr.author_did, new_score).await;
 
     webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
+        &state,
         &record.id,
         "pull_request.opened",
         serde_json::json!({
@@ -489,9 +487,7 @@ pub async fn close_pr(
     state.db.close_pr(&pr.id, closed_head.as_deref()).await?;
 
     webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
+        &state,
         &record.id,
         "pull_request.closed",
         serde_json::json!({
@@ -540,9 +536,7 @@ pub async fn create_review(
     state.db.create_pr_review(&review).await?;
 
     webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
+        &state,
         &record.id,
         "pull_request.reviewed",
         serde_json::json!({

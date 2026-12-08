@@ -6267,9 +6267,31 @@ impl Db {
 
 // ── Webhooks ──────────────────────────────────────────────────────────────────
 
+const MAX_WEBHOOKS_PER_REPO: i64 = 20;
+
+#[derive(Debug, thiserror::Error)]
+#[error("repository webhook limit reached ({MAX_WEBHOOKS_PER_REPO}); delete a hook before creating another")]
+pub(crate) struct WebhookQuotaExceeded;
+
 impl Db {
     pub async fn create_webhook(&self, hook: &Webhook) -> Result<()> {
         let events_json = serde_json::to_string(&hook.events)?;
+        let mut tx = self.pool.begin().await?;
+        // Separate statements: the count sees the previous lock holder's commit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('webhook-quota:' || $1, 0))")
+            .bind(&hook.repo_id)
+            .execute(&mut *tx)
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM webhooks WHERE repo_id = $1 LIMIT $2) AS hooks",
+        )
+        .bind(&hook.repo_id)
+        .bind(MAX_WEBHOOKS_PER_REPO)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count == MAX_WEBHOOKS_PER_REPO {
+            return Err(WebhookQuotaExceeded.into());
+        }
         sqlx::query(
             "INSERT INTO webhooks (id, repo_id, url, secret, events, created_by_did, created_at, active)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -6282,8 +6304,9 @@ impl Db {
         .bind(&hook.created_by_did)
         .bind(&hook.created_at)
         .bind(hook.active)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
