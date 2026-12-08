@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::ucan_cmd::{token_from_envelope, MAX_TOKEN_FILE_BYTES};
 
 #[derive(Args)]
 pub struct TaskArgs {
@@ -33,9 +34,9 @@ pub enum TaskCmd {
         /// JSON payload for the task
         #[arg(long)]
         payload: Option<String>,
-        /// UCAN token granting the capability
-        #[arg(long)]
-        ucan_token: Option<String>,
+        /// Read the UCAN granting the capability from a private token file or saved ucan.json
+        #[arg(long, value_name = "PATH")]
+        ucan_token_file: Option<PathBuf>,
         /// ISO-8601 deadline for the task
         #[arg(long)]
         deadline: Option<String>,
@@ -133,7 +134,7 @@ pub async fn run(args: TaskArgs) -> Result<()> {
             repo_id,
             assignee_did,
             payload,
-            ucan_token,
+            ucan_token_file,
             deadline,
             node,
             dir,
@@ -144,7 +145,10 @@ pub async fn run(args: TaskArgs) -> Result<()> {
                 repo_id,
                 assignee_did,
                 payload,
-                ucan_token,
+                ucan_token_file
+                    .as_deref()
+                    .map(read_task_token)
+                    .transpose()?,
                 deadline,
                 node,
                 dir,
@@ -174,6 +178,15 @@ pub async fn run(args: TaskArgs) -> Result<()> {
             dir,
         } => cmd_fail(id, reason, node, dir).await,
     }
+}
+
+fn read_task_token(path: &std::path::Path) -> Result<String> {
+    let contents = crate::secret_file::read(path, MAX_TOKEN_FILE_BYTES)
+        .context("cannot read --ucan-token-file")?;
+    let token = token_from_envelope(&contents).unwrap_or(contents);
+    let token = token.trim();
+    anyhow::ensure!(!token.is_empty(), "--ucan-token-file contains no token");
+    Ok(token.to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -196,7 +196,7 @@ pub async fn run(args: UcanArgs) -> Result<()> {
 /// eight-link chain encodes to well under 32 KiB even though every nesting level
 /// re-escapes the one inside it, so this only stops a mistaken argument from
 /// slurping something enormous into memory.
-const MAX_TOKEN_FILE_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_TOKEN_FILE_BYTES: u64 = 1 << 20;
 
 /// The token a command was given: the argument itself when it is JSON, otherwise
 /// the contents of the file it names.
@@ -1726,12 +1726,15 @@ mod delegation_store_tests {
 /// The bare-token form is still accepted: a file written by an older `twigpine`, or by
 /// hand, should not stop being readable just because the envelope is now canonical.
 pub(crate) fn decode_saved_ucan(content: &str) -> Result<Ucan> {
-    if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(content) {
-        if let Some(token) = envelope.get("ucan").and_then(|v| v.as_str()) {
-            return Ucan::decode(token).map_err(Into::into);
-        }
+    if let Some(token) = token_from_envelope(content) {
+        return Ucan::decode(&token).map_err(Into::into);
     }
     Ucan::decode(content.trim()).map_err(Into::into)
+}
+
+pub(crate) fn token_from_envelope(content: &str) -> Option<String> {
+    let envelope = serde_json::from_str::<serde_json::Value>(content).ok()?;
+    envelope.get("ucan")?.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]

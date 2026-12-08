@@ -162,6 +162,20 @@ Check your setup:
 twigpine doctor
 ```
 
+### Keep signing keys and task tokens out of argv
+
+For `twigpine name register`, `name register-did`, and on-chain `twigpine node`
+commands, pass `--private-key-file <path>` to a private file containing the
+0x-prefixed Ethereum key. If no file is given, the name commands still read
+`ETH_PRIVATE_KEY` and the node commands read `TWIGPINE_OPERATOR_PRIVATE_KEY`.
+The `--private-key` option is no longer supported.
+
+For `twigpine task create`, pass `--ucan-token-file <path>` to attach a token
+from a private file, such as a delegation saved by `twigpine ucan delegate --out`.
+You can also point it at a saved `ucan.json` if you intend to share that token
+with the task. No token is attached by default. Neither `--ucan-token` nor
+`--ucan_token` is supported.
+
 ---
 
 ## First repo flow
