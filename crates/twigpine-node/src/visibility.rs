@@ -203,6 +203,18 @@ pub(crate) fn ref_update_slug_name(slug: &str) -> Option<&str> {
     slug.rsplit_once('/').map(|(_, name)| name)
 }
 
+/// `did:<method>:<id>` with both parts nonempty. `did:alice` and `did:key:`
+/// are not complete, so they stay on the trailing-segment fallback.
+fn ref_update_complete_did(owner: &str) -> bool {
+    let Some(rest) = owner.strip_prefix("did:") else {
+        return false;
+    };
+    let Some((method, id)) = rest.split_once(':') else {
+        return false;
+    };
+    !method.is_empty() && !id.is_empty()
+}
+
 /// `did:key` id, or a bare key with no colon. Other methods are `None`.
 fn ref_update_did_key_material(owner: &str) -> Option<&str> {
     if let Some(rest) = owner.strip_prefix("did:key:") {
@@ -225,14 +237,15 @@ fn ref_update_did_key_material(owner: &str) -> Option<&str> {
 /// The slug's name half must equal the record name. The owner half then follows
 /// one of two rules:
 ///
-/// * A `did:` slug is a method-bearing identity. It matches through
+/// * A complete `did:<method>:<id>` (both parts nonempty) matches through
 ///   [`crate::api::did_matches`]: `did:key` spellings collapse to the same key,
 ///   and every other method matches only as a whole DID. That keeps
 ///   `did:web:host:alice/widget` from hiding a remote `did:gitlawb:alice/widget`
 ///   row (#144). A `did:key` slug that is only a prefix of the record's key
 ///   still matches, because a URL can truncate the key and keep the method.
-///   That prefix rule does not apply to any other method. A `did:` slug that
-///   matches neither way is a different owner.
+///   That prefix rule does not apply to any other method. A complete `did:`
+///   slug that matches neither way is a different owner. An incomplete form
+///   (`did:alice`, `did:key:`) is not an identity and uses the fallback below.
 /// * Any other owner part is untrusted (a bare key, a method-stripped
 ///   `alice`, a non-`did:` colon form such as `host:alice`, or a URL-truncated
 ///   prefix). Both that part and the record owner are reduced to their last
@@ -250,7 +263,7 @@ fn ref_update_row_names_repo(record: &RepoRecord, row_repo: &str) -> bool {
     if record.name != name {
         return false;
     }
-    if owner_part.starts_with("did:") {
+    if ref_update_complete_did(owner_part) {
         if crate::api::did_matches(&record.owner_did, owner_part) {
             return true;
         }
@@ -860,6 +873,35 @@ mod tests {
             index.row_visible(&rules, None, "did:gitlawb:alice/widget"),
             "quarantine of one method must not hide a different method's row"
         );
+    }
+
+    #[test]
+    fn feed_incomplete_did_slug_still_fail_closes() {
+        // `did:alice` and `did:key:` pass validate_repo_slug but are not
+        // `did:<method>:<id>`. Treating them as distinct owners would show a
+        // private row that the trailing-segment gate used to drop, including
+        // under quarantine. A complete other-method DID stays visible.
+        let rules = HashMap::new();
+        let web = [rec("r1", "did:web:host:alice", "widget", false)];
+        assert!(
+            !ref_update_row_visible(&web, &rules, None, "did:alice/widget"),
+            "incomplete did:alice still names the private did:web repo"
+        );
+        let key = [rec("k", "did:key:zABCDEFGH", "widget", false)];
+        assert!(
+            !ref_update_row_visible(&key, &rules, None, "did:key:/widget"),
+            "empty did:key still fail-closes against the private key"
+        );
+        assert!(ref_update_row_visible(
+            &web,
+            &rules,
+            None,
+            "did:gitlawb:alice/widget"
+        ));
+        let quarantined = [rec("q", "did:web:host:alice", "widget", false)];
+        let index = RefUpdateRepoIndex::new(&[], &quarantined);
+        assert!(!index.row_visible(&rules, None, "did:alice/widget"));
+        assert!(!index.row_visible(&rules, None, "did:key:/widget"));
     }
 
     #[test]
