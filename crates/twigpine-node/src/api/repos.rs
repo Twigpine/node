@@ -18218,6 +18218,7 @@ mod tests {
 
         let mut state = crate::test_support::test_state(pool.clone()).await;
         state.git_bin = git_bin;
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
         // Real (non-parked) store: release resolves and the tail gets its
         // publish-durability confirmation, so nothing parks.
@@ -19371,6 +19372,7 @@ exit 0
 
         let mut state = crate::test_support::test_state(pool).await;
         state.git_bin = git_bin.clone();
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
         let rec = seed_canonical_repo(&state.db, "z6f2acanon", "c1", "/unused").await;
         assert!(
             !rec.id.contains('/'),
@@ -19393,6 +19395,11 @@ exit 0
             .await
             .expect("a canonical row over the same disk still announces its push")
             .expect("the broadcast channel is open");
+        f2a_wait_for(
+            || f2a_delta_scanned(&log, &c2),
+            "the canonical row's local IPFS delta scan",
+        )
+        .await;
         assert_ne!(
             f2a_log(&log),
             "",
