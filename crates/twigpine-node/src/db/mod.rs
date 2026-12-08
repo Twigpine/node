@@ -3646,6 +3646,22 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn repo_create_has_owner(&self, repo: &RepoRecord) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM repos
+                WHERE id = $1 OR disk_path = $2 OR (({OWNER_KEY_CASE_SQL}) = $3 AND name = $4)
+            )"
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(&repo.id)
+            .bind(&repo.disk_path)
+            .bind(normalize_owner_key(&repo.owner_did))
+            .bind(&repo.name)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// Attach an external HTTPS upstream to a canonical repository in inbound
     /// mode. This is deliberately idempotent only for the same untouched
     /// inbound configuration; it never overwrites an existing upstream or

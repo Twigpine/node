@@ -25,10 +25,16 @@ pub(crate) const HIDDEN_REFS: &[(&str, &str)] = &[
 /// makes git log every ref update regardless of namespace, which is
 /// what the recovery gate assumes.
 pub fn init_bare(path: &Path) -> Result<()> {
-    if path.exists() {
-        bail!("repository already exists at {}", path.display());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    std::fs::create_dir_all(path)?;
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("repository already exists at {}", path.display());
+        }
+        Err(e) => return Err(e.into()),
+    }
 
     let output = Command::new("git")
         .args(["init", "--bare", "--object-format=sha1"])
