@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use twigpine_core::identity::Keypair;
 
-use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
+use crate::http::{json_or_denial, path_segment, repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -500,7 +500,7 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let resp = client
-        .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}"))
+        .get_maybe_signed(&repo_api_path(&owner, &name)?)
         .await
         .context("failed to connect to node")?;
     // A non-existent (or unreadable/quarantined) repo is a real 404 from the
@@ -541,7 +541,7 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
     // Replica count — failure to fetch is non-fatal (older nodes don't expose this).
     if let Ok(resp) = client
-        .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/replicas"))
+        .get_maybe_signed(&format!("{}/replicas", repo_api_path(&owner, &name)?))
         .await
     {
         if resp.status().is_success() {
@@ -573,7 +573,10 @@ async fn cmd_replica_register(
 
     let body = serde_json::to_vec(&json!({ "url": url }))?;
     let resp = client
-        .put(&format!("/api/v1/repos/{owner}/{name}/replicas"), &body)
+        .put(
+            &format!("{}/replicas", repo_api_path(&owner, &name)?),
+            &body,
+        )
         .await
         .context("failed to connect to origin node")?;
 
@@ -600,7 +603,7 @@ async fn cmd_replica_unregister(repo: String, node: String, dir: Option<PathBuf>
     let client = NodeClient::new(&node, Some(kp));
 
     let resp = client
-        .delete(&format!("/api/v1/repos/{owner}/{name}/replicas"), b"")
+        .delete(&format!("{}/replicas", repo_api_path(&owner, &name)?), b"")
         .await
         .context("failed to connect to origin node")?;
 
@@ -621,7 +624,7 @@ async fn cmd_replicas(repo: String, node: String, dir: Option<PathBuf>) -> Resul
     // the owner's signature. Sign when an identity is available.
     let client = NodeClient::new(&node, load_keypair_from_dir(dir.as_deref()).ok());
     let resp = client
-        .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/replicas"))
+        .get_maybe_signed(&format!("{}/replicas", repo_api_path(&owner, &name)?))
         .await
         .context("failed to connect to node")?;
     let body = crate::http::read_json(resp, "replicas list").await?;
@@ -668,9 +671,8 @@ pub(crate) async fn cmd_commits(
     // Signed as sent, so encode here: reqwest would otherwise percent-encode a
     // non-ASCII branch after signing and the node would reject the signature.
     let url = format!(
-        "/api/v1/repos/{}/{}/commits?branch={}&limit={limit}",
-        urlencoding::encode(&owner),
-        urlencoding::encode(&name),
+        "{}/commits?branch={}&limit={limit}",
+        repo_api_path(&owner, &name)?,
         urlencoding::encode(&branch)
     );
     let resp = crate::http::read_json(client.get_maybe_signed(&url).await?, "commits").await?;
@@ -729,7 +731,10 @@ async fn cmd_fork(
 
     let body = serde_json::to_vec(&serde_json::json!({ "name": name }))?;
     let resp = client
-        .post(&format!("/api/v1/repos/{owner}/{repo_name}/fork"), &body)
+        .post(
+            &format!("{}/fork", repo_api_path(&owner, &repo_name)?),
+            &body,
+        )
         .await
         .context("failed to connect to node")?;
     // Status before body: a rate-limit brake or any other non-JSON denial must
@@ -772,7 +777,7 @@ async fn cmd_label_add(
 
     let body = serde_json::to_vec(&serde_json::json!({ "label": label }))?;
     let resp = client
-        .post(&format!("/api/v1/repos/{owner}/{name}/labels"), &body)
+        .post(&format!("{}/labels", repo_api_path(&owner, &name)?), &body)
         .await
         .context("failed to connect to node")?;
     let result: Value = json_or_denial("add label", resp).await?;
@@ -797,7 +802,14 @@ async fn cmd_label_remove(
     let client = NodeClient::new(&node, Some(keypair));
 
     let resp = client
-        .delete(&format!("/api/v1/repos/{owner}/{name}/labels/{label}"), &[])
+        .delete(
+            &format!(
+                "{}/labels/{}",
+                repo_api_path(&owner, &name)?,
+                path_segment(&label)?
+            ),
+            &[],
+        )
         .await
         .context("failed to connect to node")?;
     // Parsed only to reject a denial; the success body carries nothing to print.
@@ -821,7 +833,7 @@ async fn cmd_label_list(repo: String, node: String, dir: Option<PathBuf>) -> Res
     // get_maybe_signed so the visibility gate is preserved.
     let resp = crate::http::read_json(
         client
-            .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/labels"))
+            .get_maybe_signed(&format!("{}/labels", repo_api_path(&owner, &name)?))
             .await
             .context("failed to connect to node")?,
         "list labels",
@@ -872,7 +884,7 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
     // Fetch repo info (get_repo is read-visibility-gated; sign so the owner can
     // inspect their own private repo).
     let resp = client
-        .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}"))
+        .get_maybe_signed(&repo_api_path(&owner, &name)?)
         .await
         .context("failed to connect to node")?;
     if !resp.status().is_success() {
@@ -889,7 +901,10 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
 
     // Fetch protected branches (read-visibility-gated; signed via the client).
     let protected: Vec<String> = match client
-        .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/branches/protected"))
+        .get_maybe_signed(&format!(
+            "{}/branches/protected",
+            repo_api_path(&owner, &name)?
+        ))
         .await
     {
         Ok(resp) if resp.status().is_success() => {
@@ -1704,6 +1719,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remaining_url_encoding_label_remove() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock(
+                "DELETE",
+                "/api/v1/repos/alice/demo/labels/topic%2Fnotes%20%23%25",
+            )
+            .match_request(crate::http::signature_binds_wire_target)
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
+        cmd_label_remove(
+            "alice/demo".into(),
+            "topic/notes #%".into(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_cmd_label_remove_success() {
         let dir = TempDir::new().unwrap();
         write_identity(&dir);
@@ -1713,7 +1754,7 @@ mod tests {
             .mock(
                 "DELETE",
                 mockito::Matcher::Regex(
-                    r"^/api/v1/repos/[^/]+/myrepo/labels/language:rust$".to_string(),
+                    r"^/api/v1/repos/[^/]+/myrepo/labels/language%3Arust$".to_string(),
                 ),
             )
             .with_status(200)

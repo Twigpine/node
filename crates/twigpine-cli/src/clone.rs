@@ -13,7 +13,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
-use crate::http::{decode_success_json, read_body_capped_bytes, sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, path_segment, read_body_capped_bytes, repo_api_path, sanitize_node_msg,
+    NodeClient,
+};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::encrypted_manifest::{
     canonical_repo_slug, repo_digest, validate_did_key_anchor, verify_signed_manifest,
@@ -323,7 +326,7 @@ async fn fetch_withheld(node: &str, owner: &str, name: &str) -> Result<(Vec<Stri
     let kp = load_keypair_from_dir(None).ok();
     let signed = kp.is_some();
     let client = NodeClient::new(node, kp);
-    let path = format!("/api/v1/repos/{owner}/{name}/withheld-paths");
+    let path = format!("{}/withheld-paths", repo_api_path(owner, name)?);
     let resp = if signed {
         client.get_signed(&path).await
     } else {
@@ -467,7 +470,7 @@ async fn recover_encrypted_blobs(
     let node_env = Some(node);
 
     let resp = match client
-        .get_signed(&format!("/api/v1/repos/{owner}/{name}/encrypted-blobs"))
+        .get_signed(&format!("{}/encrypted-blobs", repo_api_path(owner, name)?))
         .await
     {
         Ok(r) if r.status().is_success() => r,
@@ -512,7 +515,11 @@ async fn recover_encrypted_blobs(
         }
         let env_resp = match fetch_envelope(
             &client,
-            &format!("/api/v1/repos/{owner}/{name}/encrypted-blob/{oid}"),
+            &format!(
+                "{}/encrypted-blob/{}",
+                repo_api_path(owner, name)?,
+                path_segment(oid)?
+            ),
         )
         .await
         {

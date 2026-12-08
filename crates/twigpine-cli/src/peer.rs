@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{read_body_capped, sanitize_node_msg, NodeClient};
+use crate::http::{path_segment, read_body_capped, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -266,7 +266,7 @@ async fn cmd_add(peer_url: String, node: String, dir: Option<PathBuf>) -> Result
 
 async fn cmd_ping(did: String, node: String) -> Result<()> {
     let client = NodeClient::new(&node, None);
-    let path = format!("/api/v1/peers/{did}/ping");
+    let path = format!("/api/v1/peers/{}/ping", path_segment(&did)?);
     let resp = crate::http::read_json(client.get(&path).await?, "ping peer").await?;
 
     let url = sanitize_node_msg(resp["http_url"].as_str().unwrap_or("?"));
@@ -285,7 +285,7 @@ async fn cmd_ping(did: String, node: String) -> Result<()> {
 
 async fn cmd_resolve(did: String, node: String) -> Result<()> {
     let client = NodeClient::new(&node, None);
-    let encoded = urlencoding::encode(&did);
+    let encoded = path_segment(&did)?;
     let path = format!("/api/v1/resolve/{encoded}");
     let resp = crate::http::read_json(client.get(&path).await?, "resolve DID").await?;
 
@@ -620,6 +620,21 @@ mod tests {
         let err = cmd_list(server.url()).await.unwrap_err();
         assert!(err.to_string().contains("500"), "got: {err}");
         _m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn remaining_url_encoding_peer_ping() {
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("GET", "/api/v1/peers/did%3Akey%3Apeer%2Fdemo%23/ping")
+            .with_status(200)
+            .with_body(r#"{"reachable":true}"#)
+            .create_async()
+            .await;
+        cmd_ping("did:key:peer/demo#".into(), server.url())
+            .await
+            .unwrap();
+        m.assert_async().await;
     }
 
     #[tokio::test]

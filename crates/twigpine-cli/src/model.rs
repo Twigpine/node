@@ -38,7 +38,8 @@ use twigpine_core::model::reconstruction::{
 };
 
 use crate::http::{
-    json_or_denial, read_body_capped_bytes, read_json, sanitize_node_msg, NodeClient,
+    json_or_denial, path_segment, read_body_capped_bytes, read_json, repo_api_path,
+    sanitize_node_msg, NodeClient,
 };
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::did::Did;
@@ -829,7 +830,10 @@ async fn fetch_reconstruction(
     name: &str,
     commit: &str,
 ) -> Result<Option<Reconstruction>> {
-    let path = format!("/api/v1/repos/{owner}/{name}/models/releases/{commit}/reconstruction");
+    let path = format!(
+        "{}/models/releases/{commit}/reconstruction",
+        repo_api_path(owner, name)?
+    );
     let resp = client
         .get_signed(&path)
         .await
@@ -970,7 +974,7 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
     }
 
     let client = NodeClient::new(&args.node, Some(kp.clone()));
-    let base = format!("/api/v1/repos/{owner}/{name}");
+    let base = repo_api_path(&owner, &name)?;
 
     // 3. Dedup: reconstructions of prior releases in this clone, plus the
     //    declared parent's when given.
@@ -1029,7 +1033,10 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
     }
     if !state.session_id.is_empty() {
         let resp = client
-            .get_signed(&format!("{base}/models/sessions/{}", state.session_id))
+            .get_signed(&format!(
+                "{base}/models/sessions/{}",
+                path_segment(&state.session_id)?
+            ))
             .await
             .context("session status request failed")?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -1590,10 +1597,11 @@ async fn discover_release_anchors(
 
 /// Whether an untrusted id (anchor tx, provider CID) is safe to interpolate
 /// as one path segment of a gateway URL. Alnum plus the base32/base64url
-/// punctuation CIDs and tx ids actually use; `/`, `?`, `#`, and `..` would
+/// punctuation CIDs and tx ids actually use; `/`, `?`, `#`, and dot segments would
 /// rewrite the request path on the gateway host.
 fn url_path_safe(id: &str) -> bool {
     !id.is_empty()
+        && id != "."
         && !id.contains("..")
         && id
             .bytes()
@@ -2145,6 +2153,13 @@ async fn cmd_fetch(args: FetchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_url_encoding_model_gateway_rejects_dot_segment() {
+        assert!(!url_path_safe("."));
+        assert!(!url_path_safe(".."));
+        assert!(url_path_safe("valid-id_123"));
+    }
 
     const THR: u64 = 1024;
 

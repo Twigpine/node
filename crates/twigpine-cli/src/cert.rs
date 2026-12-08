@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{path_segment, repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::repo::resolve_owner_repo_pair;
 
@@ -90,7 +90,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
-    let path = format!("/api/v1/repos/{owner}/{name}/certs");
+    let path = format!("{}/certs", repo_api_path(&owner, &name)?);
     let resp = crate::http::read_json(client.get_authed(&path).await?, "certificates").await?;
 
     let certs = resp["certificates"].as_array().cloned().unwrap_or_default();
@@ -128,7 +128,11 @@ async fn cmd_show(
 
     // Fetch the certificate. read_json checks status first and surfaces the node's
     // capped+sanitized message on a non-2xx (a bounded error read, not the whole body).
-    let path = format!("/api/v1/repos/{owner}/{name}/certs/{id}");
+    let path = format!(
+        "{}/certs/{}",
+        repo_api_path(&owner, &name)?,
+        path_segment(&id)?
+    );
     let cert = crate::http::read_json(client.get_authed(&path).await?, "certificate").await?;
 
     let cert_id = cert["id"].as_str().unwrap_or("?");
@@ -451,7 +455,11 @@ async fn resolve_cert_id(client: &NodeClient, owner: &str, name: &str, id: &str)
         return Ok(id.to_string());
     }
 
-    let path = format!("/api/v1/repos/{owner}/{name}/certs?prefix={id}");
+    let path = format!(
+        "{}/certs?prefix={}",
+        repo_api_path(owner, name)?,
+        urlencoding::encode(id)
+    );
     let resp = crate::http::read_json(client.get_authed(&path).await?, "certificates").await?;
 
     let certs = resp["certificates"].as_array().cloned().unwrap_or_default();

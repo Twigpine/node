@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use twigpine_core::identity::Keypair;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{path_segment, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::node_stake;
 
@@ -435,7 +435,7 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
 
 async fn cmd_trust(did: String, node: String) -> Result<()> {
     let client = NodeClient::new(&node, None);
-    let path = format!("/api/v1/agents/{did}/trust");
+    let path = format!("/api/v1/agents/{}/trust", path_segment(&did)?);
     let resp = client
         .get(&path)
         .await

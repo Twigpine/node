@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::repo::resolve_owner_repo_pair;
 
@@ -106,7 +106,10 @@ async fn cmd_set(
     }))?;
 
     let resp = client
-        .put(&format!("/api/v1/repos/{owner}/{name}/visibility"), &body)
+        .put(
+            &format!("{}/visibility", repo_api_path(&owner, &name)?),
+            &body,
+        )
         .await
         .context("failed to connect to node")?;
 
@@ -134,7 +137,10 @@ async fn cmd_remove(
 
     let body = serde_json::to_vec(&serde_json::json!({ "path_glob": path_glob }))?;
     let resp = client
-        .delete(&format!("/api/v1/repos/{owner}/{name}/visibility"), &body)
+        .delete(
+            &format!("{}/visibility", repo_api_path(&owner, &name)?),
+            &body,
+        )
         .await
         .context("failed to connect to node")?;
 
@@ -152,7 +158,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
     // owner-only endpoint: must send a signed request
     let resp = client
-        .get_signed(&format!("/api/v1/repos/{owner}/{name}/visibility"))
+        .get_signed(&format!("{}/visibility", repo_api_path(&owner, &name)?))
         .await
         .context("failed to connect to node")?;
 

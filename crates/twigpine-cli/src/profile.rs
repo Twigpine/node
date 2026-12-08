@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{json_or_denial, path_segment, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::sanitize::{
     strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
@@ -304,7 +304,7 @@ async fn cmd_show(node: String, dir: Option<PathBuf>) -> Result<()> {
 
 async fn cmd_get(did: String, node: String) -> Result<()> {
     let client = NodeClient::new(&node, None);
-    let path = format!("/api/v1/agents/{did}/profile");
+    let path = format!("/api/v1/agents/{}/profile", path_segment(&did)?);
     let resp = client.get(&path).await.context("failed to fetch profile")?;
 
     let status = resp.status();

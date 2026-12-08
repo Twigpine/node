@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{path_segment, repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::repo::resolve_owner_repo_pair;
 
@@ -88,7 +88,11 @@ async fn cmd_set(branch: String, repo: String, node: String, dir: Option<PathBuf
 
     let resp = client
         .post(
-            &format!("/api/v1/repos/{owner}/{name}/branches/{branch}/protect"),
+            &format!(
+                "{}/branches/{}/protect",
+                repo_api_path(&owner, &name)?,
+                path_segment(&branch)?
+            ),
             b"",
         )
         .await
@@ -114,7 +118,11 @@ async fn cmd_remove(
 
     let resp = client
         .delete(
-            &format!("/api/v1/repos/{owner}/{name}/branches/{branch}/protect"),
+            &format!(
+                "{}/branches/{}/protect",
+                repo_api_path(&owner, &name)?,
+                path_segment(&branch)?
+            ),
             b"",
         )
         .await
@@ -133,7 +141,10 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let client = NodeClient::new(&node, load_keypair_from_dir(dir.as_deref()).ok());
 
     let resp = client
-        .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/branches/protected"))
+        .get_maybe_signed(&format!(
+            "{}/branches/protected",
+            repo_api_path(&owner, &name)?
+        ))
         .await
         .context("failed to connect to node")?;
 
@@ -162,6 +173,35 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remaining_url_encoding_protect_branch() {
+        let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = twigpine_core::identity::Keypair::generate();
+        std::fs::write(dir.path().join("identity.pem"), kp.to_pem().unwrap()).unwrap();
+        for method in ["POST", "DELETE"] {
+            let m = server
+                .mock(
+                    method,
+                    "/api/v1/repos/alice/demo/branches/feature%2Fdemo%25/protect",
+                )
+                .match_request(crate::http::signature_binds_wire_target)
+                .with_status(200)
+                .with_body("{}")
+                .create_async()
+                .await;
+            let branch = "feature/demo%".to_owned();
+            let repo = "alice/demo".to_owned();
+            let dir = Some(dir.path().to_path_buf());
+            if method == "POST" {
+                cmd_set(branch, repo, server.url(), dir).await.unwrap();
+            } else {
+                cmd_remove(branch, repo, server.url(), dir).await.unwrap();
+            }
+            m.assert_async().await;
+        }
+    }
 
     #[tokio::test]
     async fn test_cmd_set_success() {
