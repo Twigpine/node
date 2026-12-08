@@ -8147,6 +8147,38 @@ mod tests {
         );
     }
 
+    #[sqlx::test]
+    async fn stats_agent_and_push_counts_serve_warm_cache_during_db_outage(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = "did:key:zSTATSCOUNTSAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let repo = seed_repo(owner, "stats-counts");
+        state.db.create_repo(&repo).await.unwrap();
+        state.db.register_agent(owner, &[]).await.unwrap();
+        for commit in ["first", "second"] {
+            state
+                .db
+                .record_push(owner, &repo.id, commit, 1)
+                .await
+                .unwrap();
+        }
+
+        let router = crate::server::build_router(state.clone());
+        for phase in ["cold", "warm"] {
+            let resp = router
+                .clone()
+                .oneshot(anon_get("/api/v1/stats"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_body(resp).await;
+            assert_eq!(body["agents"], 1, "{phase} agent count");
+            assert_eq!(body["pushes"], 2, "{phase} push count");
+            if phase == "cold" {
+                state.db.pool().close().await;
+            }
+        }
+    }
+
     /// The anonymous stats handler must take its repo count from the cached
     /// aggregate. Loading the inventory and every rule per request produces the
     /// same number, so only a source check can see that regression.
