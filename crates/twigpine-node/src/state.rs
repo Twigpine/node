@@ -326,19 +326,12 @@ pub struct AppState {
     /// write permit that needed a second would self-deadlock at pool size 1.
     pub git_encrypt_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds concurrent post-push `PinningBackend::pin_batch` calls
-    /// across all repos (#174 F6). `encrypt_inflight` caps the pin-task COUNT to one
-    /// per repo, but each pin loop holds a full per-push object-id list while walking
-    /// it, so N distinct repos could hold N such MB-scale lists at once. This caps how
-    /// many run concurrently; a loop DEFERS (waits) when the pool is full, never drops.
+    /// across all repos (#174 F6). Both paths resolve their object lists after
+    /// acquiring a permit (#296), so the waits do not retain per-push object lists.
+    /// The pool defers work rather than dropping it when full.
     ///
-    /// It does NOT bound the lists held by tasks PARKED on it. The local IPFS path
-    /// materializes its list before acquiring, so a parked task still holds one, and the
-    /// parked-task count is capped only per repo by `encrypt_inflight`. Cross-repo
-    /// retained memory is therefore not bounded by this pool. The Pinata twin acquires
-    /// before it derives and does not carry that residual.
-    ///
-    /// A permit is taken only when its loop has work to do: the IPFS path skips the
-    /// pool when no IPFS endpoint is configured, and the Pinata path when no Pinata JWT
+    /// The IPFS path skips the pool when no IPFS endpoint is configured or there
+    /// are no candidates to resolve. The Pinata path skips it when no Pinata JWT
     /// is, when the push will not announce, or when there are no new tips to pin. A
     /// push's announcement fanout (gossip, GraphQL broadcast, Arweave anchor, peer
     /// notify) runs before acquiring here, so announcements never wait on this pool
@@ -350,10 +343,10 @@ pub struct AppState {
     /// coalescing (#174 P2-2). This is NOT a global cap: N distinct repos still admit N
     /// tasks; the cross-repo residual (an authenticated actor pushing to many repos
     /// leaves many parked tasks) is throttled by auth plus the per-IP/per-DID rate
-    /// limits. Its real cost, the MB-scale per-push object-id list each parked task
-    /// holds, is NOT bounded by `pin_semaphore` either; see that field's doc above for
-    /// why. Nothing currently bounds this memory across repos. `git_encrypt_semaphore` caps
-    /// *active* walks; this caps duplicate SPAWNS per repo. Before spawning a per-push
+    /// limits. Parked local IPFS tasks retain only the bounded tip pairs and repo
+    /// context, not ref names, rules or a resolved object list.
+    /// `git_encrypt_semaphore` caps *active* walks; this caps duplicate SPAWNS per repo.
+    /// Before spawning a per-push
     /// encryption task, the receive-pack handler consults this set: if the repo already
     /// has a task in flight it coalesces (skips the duplicate spawn) rather than parking
     /// a new waiter, and its tip pairs are recorded for that task's drain loop (#174 F5).
@@ -696,17 +689,21 @@ impl AppState {
 /// parks on `git_encrypt_semaphore.acquire_owned().await` (which DEFERS when the pool
 /// is full rather than shedding — `2a54c15` kept it fail-closed so the withheld-blob
 /// recovery copy is never dropped). The semaphore caps *active* walks, but nothing
-/// capped how many detached tasks *spawn and park* on that await: N rapid pushes to a
-/// repo spawn N parked tasks, each holding cloned object lists/rules/paths/keys — an
-/// unbounded outstanding set.
+/// capped how many detached tasks *spawn and park* on that await: before this set, N
+/// rapid pushes to a repo spawned N parked tasks, an unbounded outstanding set.
+///
+/// A task waiting on the pin pool now retains only its bounded tip pairs and repo
+/// context, not ref names, rules or a resolved object list. The local IPFS path
+/// re-reads the repo row and visibility rules and resolves the queued tips only after
+/// `pin_semaphore` admission (#296).
 ///
 /// This tracks the repo keys with an in-flight encryption task. Before spawning, the
 /// handler calls [`try_begin`](Self::try_begin) with the push's (old, new) tip pairs:
 /// if no task is in-flight the push is [`Admitted`](BeginOutcome::Admitted) and spawns
 /// one; if a task IS in-flight the push [`Coalesces`](BeginOutcome::Coalesced) — no
 /// duplicate spawn — and its tip pairs are merged into the in-flight key's pending
-/// slot in the SAME critical section as the presence check. The in-flight task pins
-/// only its own pre-spawn object-list snapshot. The merge lets the task loop-drain
+/// slot in the SAME critical section as the presence check. The in-flight task starts
+/// with its own tip pairs. The merge lets the task loop-drain
 /// the pending slot via [`EncryptInflightGuard::finish_or_take_pending`] before
 /// releasing the key (#174 F5). Checking and recording under separate locks would
 /// race the task's final pending check.
@@ -759,8 +756,8 @@ pub enum PendingWork {
 /// Outcome of [`EncryptInflight::try_begin`].
 pub enum BeginOutcome {
     /// No task was in flight: the caller spawns one, moving the guard into it. The
-    /// push's own tip pairs are NOT recorded — the caller's pre-spawn snapshot
-    /// covers them; the pending slot starts empty.
+    /// push's own tip pairs are NOT recorded; the caller supplies those separately
+    /// and the pending slot starts empty.
     Admitted(EncryptInflightGuard),
     /// A task is in flight; this push's tip pairs were merged into its pending
     /// slot (same critical section as the presence check). The in-flight task's

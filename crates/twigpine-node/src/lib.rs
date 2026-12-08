@@ -624,10 +624,8 @@ pub async fn run() -> Result<()> {
         git_encrypt_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent_git_pushes,
         )),
-        // Bounds how many post-push pin loops run concurrently across all repos (#174 F6),
-        // independent of the per-repo encrypt-task coalescing below. Not a bound on the
-        // MB-scale object-id lists themselves: parked tasks still hold theirs (see the
-        // field doc on AppState::pin_semaphore).
+        // Bounds concurrent post-push pin batches, including the object lists
+        // they resolve and hold (#174 F6, #296).
         pin_semaphore: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_pin_tasks)),
         // Coalesces the DETACHED post-push encryption tasks per repo so a rapid pusher
         // cannot grow the outstanding parked-waiter set past one task per repo (#174
