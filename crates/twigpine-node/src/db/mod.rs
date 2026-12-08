@@ -373,6 +373,18 @@ pub struct PullRequest {
     pub updated_at: String,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ChangelogPr {
+    pub number: i64,
+    pub title: String,
+    pub author_did: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub merged_by_did: Option<String>,
+    pub merged_at: Option<String>,
+    pub updated_at: String,
+}
+
 /// One append-only commit-status claim. A producer reporting twice for the same
 /// context leaves both rows; the visible status is a projection over the history,
 /// ordered on the database-assigned `seq`.
@@ -5589,6 +5601,19 @@ impl Db {
             rows.truncate(limit as usize);
         }
         Ok((rows.into_iter().map(row_to_pr).collect(), has_more))
+    }
+
+    /// The changelog's stable timestamp sort uses descending PR number for ties.
+    pub(crate) async fn list_changelog_prs(&self, repo_id: &str) -> Result<Vec<ChangelogPr>> {
+        Ok(sqlx::query_as(
+            "SELECT number,title,author_did,source_branch,target_branch,merged_by_did,
+                    merged_at,updated_at
+             FROM pull_requests WHERE repo_id=$1 AND status='merged'
+             ORDER BY number DESC",
+        )
+        .bind(repo_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn get_pr(&self, repo_id: &str, number: i64) -> Result<Option<PullRequest>> {
