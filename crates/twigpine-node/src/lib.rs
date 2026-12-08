@@ -26,6 +26,7 @@ pub mod models;
 mod operator;
 mod p2p;
 mod pinata;
+mod pinning;
 mod rate_limit;
 mod reconciliation;
 mod resolver_policy;
@@ -683,6 +684,14 @@ pub async fn run() -> Result<()> {
             config.task_read_rate_limit,
             std::time::Duration::from_secs(3600),
             200_000,
+        ),
+        graphql_ws_rate_limiter: rate_limit::RateLimiter::new_bounded(
+            config.graphql_ws_rate_limit,
+            std::time::Duration::from_secs(60),
+            10_000,
+        ),
+        graphql_ws_per_client: rate_limit::PerCallerConcurrency::with_default_max_keys(
+            config.max_graphql_ws_connections_per_client,
         ),
         encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
             crate::api::encrypted::MAX_CONCURRENT_ENCRYPTED_SERVES,
@@ -1905,6 +1914,7 @@ mod rate_limiter_sweep_tests {
         state.ipfs_rate_limiter = RateLimiter::new(10, window);
         state.ipfs_work_rate_limiter = RateLimiter::new(10, window);
         state.task_read_rate_limiter = RateLimiter::new(10, window);
+        state.graphql_ws_rate_limiter = RateLimiter::new(10, window);
         state.hf_read_rate_limiter = RateLimiter::new(10, window);
         state.resolve_rate_limiter = RateLimiter::new(10, window);
 
@@ -1921,6 +1931,7 @@ mod rate_limiter_sweep_tests {
                 s.ipfs_rate_limiter.clone(),
                 s.ipfs_work_rate_limiter.clone(),
                 s.task_read_rate_limiter.clone(),
+                s.graphql_ws_rate_limiter.clone(),
                 s.hf_read_rate_limiter.clone(),
                 s.resolve_rate_limiter.clone(),
             ]

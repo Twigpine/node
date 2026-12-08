@@ -1,24 +1,23 @@
 //! Verifier trait, registry, and policy.
 //!
-//! A [`Registry`] maps a type discriminator to a verifier. [`Policy`] decides
-//! what happens for types nothing is registered for: accept without trust,
-//! reject, or require an allowlist.
+//! A [`Registry`] requires a trusted signer and maps a type discriminator to a
+//! verifier. [`Policy`] controls how unregistered types and batch errors are
+//! handled.
 //!
 //! Under [`Policy::RequireAll`] the registry never short-circuits on unknown
-//! types — any attestation can be attached by any third party, so blocking
-//! the cert because an attacker added an unrelated `attacker/spam/v1` would
-//! be a denial-of-service vector. Unknown types are silently treated as
-//! `fully_verified = false`; the allowlist is enforced only by the
-//! presence-and-verified check on `required_types` after the batch runs.
+//! types or verification errors: any third party can attach an attestation.
+//! Unknown types from trusted signers are reported as `fully_verified = false`.
+//! Entries that fail verification are dropped, and only fully verified entries
+//! can satisfy `required_types`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::attestation::Attestation;
+use crate::attestation::{did_key_from_verifying_key, Attestation};
 use crate::error::{Error, Result};
 
 /// Verifier for one attestation type. Implementors declare the discriminator
-/// they handle and validate the payload's shape. The signature and cert-hash
-/// binding are checked by [`Registry::verify`] before `verify_payload` runs.
+/// they handle and validate the payload's shape. [`Registry::verify`] checks the
+/// signature, cert-hash binding, and signer trust before `verify_payload` runs.
 pub trait AttestationVerifier: Send + Sync {
     /// The discriminator this verifier handles. Must be a `'static` literal
     /// so the registry can key on it without copying.
@@ -31,13 +30,13 @@ pub trait AttestationVerifier: Send + Sync {
 /// What to do for attestation types with no registered verifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Policy {
-    /// Unknown types pass but are flagged `fully_verified = false`. Default.
+    /// Unknown types from trusted signers pass as `fully_verified = false`. Default.
     #[default]
     AcceptKnown,
 
     /// Every entry in `required_types` must be present and fully verified.
-    /// Unknown types beyond the required set are still accepted unverified,
-    /// so a malicious extra attestation cannot DoS the cert.
+    /// Unknown types from trusted signers are accepted unverified, and entries
+    /// that fail verification are dropped rather than aborting the batch.
     RequireAll,
 
     /// Reject every attestation whose type is not registered.
@@ -53,23 +52,30 @@ pub struct VerifiedAttestation {
     pub signer: String,
     /// Lowercase SHA-256 hex of the cert body the attestation bound to.
     pub cert_hash: String,
-    /// `true` when a verifier ran a payload check and accepted it. `false`
-    /// when the policy let an unknown type through without one.
+    /// `true` when the signer is trusted and a registered verifier accepted the
+    /// payload. `false` when the policy let an unknown type through.
     pub fully_verified: bool,
 }
 
-/// Verifiers keyed by type discriminator.
-#[derive(Default)]
+/// Verifiers keyed by type discriminator and configured with trusted signers.
 pub struct Registry {
     by_type: HashMap<&'static str, Box<dyn AttestationVerifier>>,
+    trusted_signers: HashSet<String>,
     policy: Policy,
     required_types: Vec<String>,
 }
 
 impl Registry {
-    /// Empty registry with the default policy.
-    pub fn new() -> Self {
-        Self::default()
+    /// Registry with no type verifiers and the default policy. Supply canonical
+    /// Ed25519 `did:key` strings from trusted configuration, not from the
+    /// attestations being verified. An empty allowlist trusts no signer.
+    pub fn new(trusted_signers: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            by_type: HashMap::new(),
+            trusted_signers: trusted_signers.into_iter().collect(),
+            policy: Policy::default(),
+            required_types: Vec::new(),
+        }
     }
 
     /// Register a verifier by value. Returns the prior verifier for the same
@@ -113,20 +119,18 @@ impl Registry {
         self.policy
     }
 
-    /// Verify signature, cert-hash binding, and (if a verifier is registered)
-    /// payload structure. Under `RequireAll` this is lenient on unknown types
-    /// — see the module docstring.
+    /// Verify signature, cert-hash binding, signer trust, and (if a verifier
+    /// is registered) payload structure.
     pub fn verify(
         &self,
         attestation: &Attestation,
         expected_cert_hash: [u8; 32],
     ) -> Result<VerifiedAttestation> {
-        // The key that actually verified is the trust anchor for the signer a
-        // consumer sees. `verify_signature` recovers it from the artifact's
-        // `signer` field and rejects a field that does not match the signing
-        // key, so this is the canonical DID of the key that signed — never a
-        // raw artifact string that could disagree with it.
         let verified_key = attestation.verify_signature(expected_cert_hash)?;
+        let signer = did_key_from_verifying_key(&verified_key);
+        if !self.trusted_signers.contains(&signer) {
+            return Err(Error::UntrustedSigner(signer));
+        }
 
         let fully = match self.by_type.get(attestation.type_.as_str()) {
             Some(v) => {
@@ -143,7 +147,7 @@ impl Registry {
 
         Ok(VerifiedAttestation {
             type_: attestation.type_.clone(),
-            signer: crate::attestation::did_key_from_verifying_key(&verified_key),
+            signer,
             cert_hash: attestation.cert_hash.clone(),
             fully_verified: fully,
         })
@@ -151,20 +155,12 @@ impl Registry {
 
     /// Verify a batch, then enforce `RequireAll`.
     ///
-    /// Under [`Policy::RequireAll`] this never short-circuits: an attestation
-    /// that fails to verify — bad signature, cert-hash mismatch, or malformed
-    /// payload, the actual `Err` paths of [`Registry::verify`] — is dropped
-    /// from the result rather than aborting the batch. A valid attestation of
-    /// a type with NO registered verifier is not one of those: under
-    /// `RequireAll` it verifies to `Ok` with `fully_verified: false` and stays
-    /// in the result, preserving the distinction between *untrusted* and
-    /// *invalid* (see `require_all_is_lenient_on_unknown_types_in_the_batch`).
-    /// Any third party can attach an attestation, so a hard error here would
-    /// let an unrelated `attacker/spam/v1` deny-of-service the whole cert (the
-    /// DoS vector the module docstring warns about). The `required_types`
-    /// check below is the real gate, and it only counts `fully_verified`
-    /// entries — so a required type represented solely by a malformed
-    /// attestation still fails with [`Error::RequiredMissing`].
+    /// Under [`Policy::RequireAll`], attestations that fail verification
+    /// (including those from untrusted signers) are dropped rather than
+    /// aborting the batch. A valid attestation of an unknown type from a
+    /// trusted signer stays in the result with `fully_verified: false`.
+    /// A required type without any fully verified entries fails with
+    /// [`Error::RequiredMissing`].
     ///
     /// Under `AcceptKnown` and `RejectUnknown` the batch stays strict: the
     /// first verification error is surfaced to the caller.
@@ -201,13 +197,17 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attestation::{did_key_from_verifying_key, Attestation, AttestationPayload};
+    use crate::attestation::AttestationPayload;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
     use serde::{Deserialize, Serialize};
 
     fn fresh() -> SigningKey {
         SigningKey::generate(&mut OsRng)
+    }
+
+    fn registry_for(signer: &SigningKey) -> Registry {
+        Registry::new([did_key_from_verifying_key(&signer.verifying_key())])
     }
 
     #[derive(Serialize, Deserialize)]
@@ -277,20 +277,63 @@ mod tests {
     fn registry_accepts_registered_type() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let mut reg = Registry::new();
+        let mut reg = registry_for(&sk);
         reg.register(DemoVerifier);
         let att = signed_demo(&sk, cert_hash, "ok");
         let v = reg.verify(&att, cert_hash).unwrap();
         assert!(v.fully_verified);
         assert_eq!(v.type_, "demo/v1");
         assert_eq!(v.cert_hash, hex::encode(cert_hash));
+        assert_eq!(v.signer, did_key_from_verifying_key(&sk.verifying_key()));
+    }
+
+    #[test]
+    fn registry_rejects_registered_type_from_untrusted_signer() {
+        let signer = fresh();
+        let cert_hash = sample_hash();
+        let att = signed_demo(&signer, cert_hash, "ok");
+        att.verify_signature(cert_hash).unwrap();
+
+        let mut reg = Registry::new([]);
+        reg.register(DemoVerifier);
+
+        let err = reg
+            .verify(&att, cert_hash)
+            .expect_err("a valid signature from an untrusted signer must be rejected");
+        assert!(matches!(err, Error::UntrustedSigner(did) if did == att.signer));
+    }
+
+    #[test]
+    fn require_all_needs_a_trusted_signer_for_the_required_type() {
+        let trusted = fresh();
+        let untrusted = fresh();
+        let cert_hash = sample_hash();
+        let real = signed_demo(&trusted, cert_hash, "ok");
+        let forged = signed_demo(&untrusted, cert_hash, "ok");
+        let mut reg = registry_for(&trusted)
+            .with_policy(Policy::RequireAll)
+            .require_types(["demo/v1"]);
+        reg.register(DemoVerifier);
+
+        let err = reg
+            .verify_all(std::slice::from_ref(&forged), cert_hash)
+            .expect_err("an untrusted signer cannot satisfy a required type");
+        assert!(matches!(err, Error::RequiredMissing(t) if t == "demo/v1"));
+
+        let verified = reg.verify_all(&[forged, real], cert_hash).unwrap();
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].fully_verified);
+        assert_eq!(
+            verified[0].signer,
+            did_key_from_verifying_key(&trusted.verifying_key())
+        );
     }
 
     #[test]
     fn accept_known_lets_unknown_pass_unverified() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let reg = Registry::new().with_policy(Policy::AcceptKnown);
+        let reg = registry_for(&sk).with_policy(Policy::AcceptKnown);
         let att = signed_demo(&sk, cert_hash, "ok");
         let v = reg.verify(&att, cert_hash).unwrap();
         assert!(!v.fully_verified);
@@ -300,7 +343,7 @@ mod tests {
     fn reject_unknown_blocks_unregistered_types() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let reg = Registry::new().with_policy(Policy::RejectUnknown);
+        let reg = registry_for(&sk).with_policy(Policy::RejectUnknown);
         let att = signed_demo(&sk, cert_hash, "ok");
         let err = reg.verify(&att, cert_hash).unwrap_err();
         assert!(matches!(err, Error::UnknownType(_)));
@@ -310,7 +353,7 @@ mod tests {
     fn require_all_enforces_presence() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let mut reg = Registry::new()
+        let mut reg = registry_for(&sk)
             .with_policy(Policy::RequireAll)
             .require_types(["demo/v1"]);
         reg.register(DemoVerifier);
@@ -332,7 +375,7 @@ mod tests {
     fn require_all_is_lenient_on_unknown_types_in_the_batch() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let mut reg = Registry::new()
+        let mut reg = registry_for(&sk)
             .with_policy(Policy::RequireAll)
             .require_types(["demo/v1"]);
         reg.register(DemoVerifier);
@@ -367,7 +410,7 @@ mod tests {
         wrong_hash[0] ^= 0xff;
 
         for policy in [Policy::AcceptKnown, Policy::RejectUnknown] {
-            let mut reg = Registry::new().with_policy(policy);
+            let mut reg = registry_for(&sk).with_policy(policy);
             reg.register(DemoVerifier);
             let good = signed_demo(&sk, cert_hash, "ok");
             let bad = signed_demo(&sk, wrong_hash, "ok");
@@ -389,7 +432,7 @@ mod tests {
     fn require_all_rejects_present_but_unverified_required_type() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let reg = Registry::new()
+        let reg = registry_for(&sk)
             .with_policy(Policy::RequireAll)
             .require_types(["demo/v1"]); // type listed, but no verifier registered.
 
@@ -417,7 +460,7 @@ mod tests {
     fn require_all_drops_a_malformed_extra_and_still_accepts() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let mut reg = Registry::new()
+        let mut reg = registry_for(&sk)
             .with_policy(Policy::RequireAll)
             .require_types(["demo/v1"]);
         reg.register(DemoVerifier);
@@ -443,7 +486,7 @@ mod tests {
     fn require_all_rejects_when_only_a_malformed_required_type_is_present() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let mut reg = Registry::new()
+        let mut reg = registry_for(&sk)
             .with_policy(Policy::RequireAll)
             .require_types(["demo/v1"]);
         reg.register(DemoVerifier);
@@ -461,7 +504,7 @@ mod tests {
     fn payload_check_failure_rejects() {
         let sk = fresh();
         let cert_hash = sample_hash();
-        let mut reg = Registry::new();
+        let mut reg = registry_for(&sk);
         reg.register(DemoVerifier);
         // Sign an empty `a` so the signature verifies but the payload check fails.
         let att = Attestation::sign(&sk, Demo { a: String::new() }, cert_hash).unwrap();
@@ -469,27 +512,27 @@ mod tests {
         assert!(matches!(err, Error::Payload(_)));
     }
 
-    /// `RequireAll` with an empty allowlist degenerates to "no required types
+    /// `RequireAll` with no required types degenerates to "no required types
     /// to check" — the loop over `required_types` is a no-op, so an empty
     /// batch verifies successfully. Pinned so operators relying on the empty
-    /// allowlist as a default-permissive RequireAll see consistent behavior.
+    /// required type list see consistent behavior.
     #[test]
     fn require_all_with_empty_allowlist_and_empty_batch_succeeds() {
-        let reg = Registry::new().with_policy(Policy::RequireAll);
+        let reg = Registry::new([]).with_policy(Policy::RequireAll);
         let verified = reg.verify_all(&[], sample_hash()).unwrap();
         assert!(verified.is_empty());
     }
 
     #[test]
     fn register_returns_the_prior_verifier_on_double_register() {
-        let mut reg = Registry::new();
+        let sk = fresh();
+        let mut reg = registry_for(&sk);
         assert!(reg.register(DemoVerifier).is_none());
         let prior = reg.register(DemoVerifierAlt);
         let prior = prior.expect("second register must return the previous verifier");
         assert_eq!(prior.type_(), "demo/v1");
 
         // Last-wins semantics confirmed by behavior.
-        let sk = fresh();
         let cert_hash = sample_hash();
         let att = signed_demo(&sk, cert_hash, "ok");
         let err = reg.verify(&att, cert_hash).unwrap_err();
@@ -514,7 +557,7 @@ mod tests {
         );
 
         let cert_hash = sample_hash();
-        let reg = Registry::new();
+        let reg = registry_for(&signer);
 
         // Control: an honest artifact reports the signer's canonical DID, and
         // it agrees with the artifact field.
