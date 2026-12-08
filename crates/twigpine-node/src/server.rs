@@ -101,6 +101,9 @@ async fn graphql_ws_handler(
 ) -> axum::response::Response {
     let key = state.client_key(&headers, peer);
     let Some(permit) = state.graphql_ws_per_client.try_acquire(&key) else {
+        // A shed is retried by clients, so it refunds the upgrade the middleware
+        // already charged, as the encrypted blob serve path does.
+        state.graphql_ws_rate_limiter.refund(&key).await;
         return crate::error::AppError::Overloaded(
             "GraphQL WebSocket connections at capacity for this source, retry shortly".into(),
         )
@@ -1376,6 +1379,26 @@ mod tests {
         let mut first = ws_upgrade(addr, "192.0.2.1", 101).await;
         ws_upgrade(addr, "192.0.2.1", 503).await;
         let _other = ws_upgrade(addr, "192.0.2.2", 101).await;
+
+        first.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            first.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("closed socket")
+        .unwrap();
+        ws_upgrade(addr, "192.0.2.1", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_concurrency_shed_does_not_spend_the_upgrade_budget() {
+        let addr = ws_limits_listener(2).await;
+        let mut first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        for _ in 0..5 {
+            ws_upgrade(addr, "192.0.2.1", 503).await;
+        }
 
         first.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
         let mut remainder = Vec::new();
