@@ -4,12 +4,10 @@ use std::time::Duration;
 
 fn main() -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
-    let config = std::fs::read_to_string(executable.parent().unwrap().join("config"))?;
+    let directory = executable.parent().unwrap();
+    let config = std::fs::read_to_string(directory.join("config"))?;
     let (mode, parameter) = config.split_once('\n').unwrap_or((&config, ""));
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if mode == "delay" {
-        std::thread::sleep(Duration::from_millis(parameter.parse().unwrap()));
-    }
     let batch = args.get(1).is_some_and(|arg| arg == "--batch-check");
     let input = if batch {
         let mut bytes = Vec::new();
@@ -18,17 +16,28 @@ fn main() -> std::io::Result<()> {
     } else {
         None
     };
+    if mode == "gate-type" && batch {
+        std::fs::write(directory.join("entered"), b"")?;
+        let release = directory.join("release");
+        while !release.try_exists()? {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let hang_oid = mode == "hang-oid"
+        && (args.iter().any(|arg| arg == parameter)
+            || input
+                .as_ref()
+                .is_some_and(|bytes| String::from_utf8_lossy(bytes).trim() == parameter));
+    if hang_oid {
+        std::fs::write(directory.join("hung"), b"")?;
+    }
     let cwd = std::env::current_dir()?;
     let hang = mode == "hang"
+        || hang_oid
         || (mode == "hang-repo" && cwd.file_name().is_some_and(|name| name == parameter))
         || (mode == "stall-ref-delete"
             && args.first().is_some_and(|arg| arg == "update-ref")
-            && args.get(1).is_some_and(|arg| arg == "-d"))
-        || (mode == "hang-oid"
-            && (args.iter().any(|arg| arg == parameter)
-                || input
-                    .as_ref()
-                    .is_some_and(|bytes| String::from_utf8_lossy(bytes).trim() == parameter)));
+            && args.get(1).is_some_and(|arg| arg == "-d"));
     if hang {
         std::thread::sleep(Duration::from_secs(30));
         std::process::exit(1);
