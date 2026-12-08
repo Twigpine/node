@@ -82,6 +82,7 @@ time once updated.
 **Requirements:**
 - Rust stable (≥ 1.91) — install via [rustup](https://rustup.rs)
 - PostgreSQL 16+ — required for the node (it uses `pg_input_is_valid`, which exists only on PostgreSQL 16 and later). Use the bundled `docker-compose.yml` for local dev.
+- Git 2.37+ (64-bit Linux or macOS for `twigpine-node` sync and mirroring; enforced at runtime for `http.curloptResolve` DNS pinning, and `--filter=blob:limit=10g` requires 64-bit `unsigned long` parsing, so Windows and 32-bit platforms reject `10g` regardless of Git version).
 - Docker (optional, for full-stack local testing)
 
 **Environment variables:**
