@@ -1097,9 +1097,13 @@ async fn run_admin_command(command: config::Command, config: &Config) -> Result<
                 !config.tigris_bucket.is_empty(),
                 "recover-quarantined-repo requires the node's configured Tigris bucket"
             );
-            let tigris = git::tigris::TigrisClient::new(&config.tigris_bucket)
-                .await
-                .context("connecting to Tigris for repository recovery")?;
+            let tigris = git::tigris::TigrisClient::new(
+                &config.tigris_bucket,
+                config.max_tigris_archive_bytes,
+                std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+            )
+            .await
+            .context("connecting to Tigris for repository recovery")?;
             let lock_pool = Db::lock_pool(
                 &config.database_url,
                 config.db_lock_pool_max_connections,

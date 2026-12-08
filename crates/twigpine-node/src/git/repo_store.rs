@@ -299,6 +299,16 @@ impl RepoStore {
             Some(Quarantine::Marker(QuarantineMarker { attempt: None, .. }))
         ) || (quarantine.is_some() && !local_path.exists())
         {
+            let _cold = self
+                .cold_downloads
+                .lock(&format!("{owner_slug}/{repo_name}"))
+                .await;
+            if local_path.exists() && !live_tree_publish_unresolved(&local_path) {
+                return Ok(self
+                    .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
+                    .await?
+                    .into_path_buf());
+            }
             // Unlike read_snapshot, acquire returns a bare path. Recover it
             // only under the writer's lock, or shed the read if it is held.
             let guard = self
@@ -440,7 +450,7 @@ impl RepoStore {
                 // is still confirmed here, store call included, as on main.
                 if local_path.exists() {
                     let confirmed = self
-                        .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
+                        .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path.clone())
                         .await?;
                     if confirmed.exists() {
                         return Ok(confirmed.into_path_buf());
@@ -6222,7 +6232,7 @@ pub(crate) mod tests {
                                         let _permit = release.acquire().await;
                                         axum::http::StatusCode::NOT_FOUND.into_response()
                                     }
-                                    None => axum::http::StatusCode::OK.into_response(),
+                                    None => [("etag", "\"gen-1\"")].into_response(),
                                 };
                             }
                             let n = get_count.fetch_add(1, Ordering::SeqCst);
@@ -6553,6 +6563,7 @@ pub(crate) mod tests {
         let repo = "abandoned-write";
         let path = validated_repo_disk_path(repos.path(), COLD_OWNER, repo).unwrap();
         seed_bare_repo(&path);
+        std::fs::write(path.join("MARKER"), "abandoned").unwrap();
         quarantine_local_tree(&path, repo, None);
 
         let mut calls = Vec::new();
@@ -6565,6 +6576,8 @@ pub(crate) mod tests {
         for call in calls {
             call.await.unwrap().expect("every caller is served");
         }
+        assert!(!path.join("MARKER").exists());
+        assert!(!live_tree_publish_unresolved(&path));
         assert_eq!(
             mock.gets(),
             1,
