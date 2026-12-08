@@ -163,12 +163,10 @@ async fn upload(
 /// statement is `batch_budget_gate`, which breaks the batch, so the overrun is one
 /// iteration's worth however many objects the push carried. Against the 120s
 /// `PIN_BATCH_BUDGET` that is roughly a 5% overrun for the batch, not an unbounded
-/// hold. The PERMIT's hold is NOT bounded by any of this, and that stays out of
-/// scope: `api::repos` acquires the permit (repos.rs ~2688) and only then re-derives
-/// the object list with `pinata_object_list_for_refs` (~2697), BEFORE this function is
-/// entered, and that walk carries no aggregate deadline. What is bounded is this
-/// loop's own hold, not the permit's total hold and not the semaphore's worst-case
-/// queue.
+/// hold. The permit's total hold is bounded by the caller: `api::repos`'
+/// `pin_to_pinata_under_permit` starts one deadline at permit acquire, re-derives the
+/// object list under it, and passes this function only what is left as
+/// `batch_budget` (#287). The semaphore's worst-case queue is still not bounded.
 ///
 /// The twin in `ipfs_pin.rs` is at parity with this loop on everything that bounds or
 /// repairs an object: the shared budget gate, the read bounded by the earlier of the
