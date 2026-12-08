@@ -630,6 +630,21 @@ pub(crate) async fn sync_origin_row_verdict(
     Ok((verdict, mirror_state))
 }
 
+struct CoalescedSyncGroup {
+    canonical_repo_slug: String,
+    owner_short: String,
+    repo_name: String,
+    node_did: String,
+    origin_url: String,
+    items: Vec<crate::db::SyncQueueItem>,
+}
+
+fn record_sync_processed_many(status: &str, count: usize) {
+    for _ in 0..count {
+        crate::metrics::record_sync_processed(status);
+    }
+}
+
 async fn process_batch(
     db: &Db,
     config: &Config,
@@ -658,19 +673,28 @@ async fn process_batch(
         Ok(p) => p,
         Err(e) => {
             warn!(err = %e, "failed to list peers for sync");
-            for item in &items {
-                let _ = db.mark_sync_failed(&item.id).await;
-            }
+            let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            let _ = db.mark_syncs_failed(&ids).await;
             return;
         }
     };
+
+    // Validate peer/slug per row and coalesce valid rows by
+    // `(canonical_repo_slug, node_did)` so a multi-ref push or duplicate
+    // notifications for one repo perform at most one mirror clone/fetch per
+    // batch while keeping distinct origins uncoalesced.
+    let mut unknown_peer_ids: Vec<String> = Vec::new();
+    let mut rejected_slug_ids: Vec<String> = Vec::new();
+    let mut groups: Vec<CoalescedSyncGroup> = Vec::new();
+    let mut group_index: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
 
     for item in items {
         let origin_url = match resolve_origin_url(&peers, &item.node_did) {
             Some(url) => url,
             None => {
                 warn!(node_did = %item.node_did, repo = %item.repo, "no peer URL found for sync origin — skipping");
-                let _ = db.mark_sync_failed(&item.id).await;
+                unknown_peer_ids.push(item.id);
                 continue;
             }
         };
@@ -686,13 +710,51 @@ async fn process_batch(
             Ok(pair) => pair,
             Err(e) => {
                 warn!(id = %item.id, repo = %item.repo, err = %e, "sync item has an invalid repo slug, skipping");
-                let _ = db.mark_sync_failed(&item.id).await;
-                crate::metrics::record_sync_processed("rejected");
+                rejected_slug_ids.push(item.id);
                 continue;
             }
         };
-        let owner_short = crate::db::normalize_owner_key(owner_short);
+        let owner_short = crate::db::normalize_owner_key(owner_short).to_string();
+        let repo_name = repo_name.to_string();
         let canonical_repo_slug = format!("{owner_short}/{repo_name}");
+        let key = (canonical_repo_slug.clone(), item.node_did.clone());
+        if let Some(&idx) = group_index.get(&key) {
+            groups[idx].items.push(item);
+        } else {
+            let idx = groups.len();
+            let node_did = item.node_did.clone();
+            groups.push(CoalescedSyncGroup {
+                canonical_repo_slug,
+                owner_short,
+                repo_name,
+                node_did,
+                origin_url,
+                items: vec![item],
+            });
+            group_index.insert(key, idx);
+        }
+    }
+
+    if !unknown_peer_ids.is_empty() {
+        let ids: Vec<&str> = unknown_peer_ids.iter().map(String::as_str).collect();
+        let _ = db.mark_syncs_failed(&ids).await;
+    }
+    if !rejected_slug_ids.is_empty() {
+        let ids: Vec<&str> = rejected_slug_ids.iter().map(String::as_str).collect();
+        let _ = db.mark_syncs_failed(&ids).await;
+        record_sync_processed_many("rejected", rejected_slug_ids.len());
+    }
+
+    for group in groups {
+        let lead = &group.items[0];
+        let item_count = group.items.len();
+        let item_ids: Vec<&str> = group.items.iter().map(|i| i.id.as_str()).collect();
+        let owner_short = group.owner_short.as_str();
+        let repo_name = group.repo_name.as_str();
+        let canonical_repo_slug = group.canonical_repo_slug.as_str();
+        let origin_url = group.origin_url.as_str();
+        let node_did = group.node_did.as_str();
+
         // Local disk path matching the repo_disk_path convention:
         // {repos_dir}/{owner_slug}/{name}.git
         let canonical_local_path = config
@@ -704,14 +766,14 @@ async fn process_batch(
             db,
             owner_short,
             repo_name,
-            &item.node_did,
+            node_did,
         )
         .await
         {
             Ok(authorized) => authorized,
             Err(e) => {
-                warn!(id = %item.id, repo = %item.repo, err = %e, "cannot read sync origin authorization; leaving the sync row pending");
-                crate::metrics::record_sync_processed("deferred");
+                warn!(id = %lead.id, repo = %canonical_repo_slug, count = item_count, err = %e, "cannot read sync origin authorization; leaving sync rows pending");
+                record_sync_processed_many("deferred", item_count);
                 continue;
             }
         };
@@ -726,7 +788,7 @@ async fn process_batch(
         let local_path = recorded_path.unwrap_or_else(|| canonical_local_path.clone());
         let registration_id = mirror_row
             .map(|row| row.id.clone())
-            .unwrap_or_else(|| canonical_repo_slug.clone());
+            .unwrap_or_else(|| canonical_repo_slug.to_string());
         let first_sync = row_verdict == SyncOriginRowVerdict::FirstSync;
         let origin_rejection = match row_verdict {
             SyncOriginRowVerdict::Denied(reason) => Some(reason),
@@ -740,9 +802,9 @@ async fn process_batch(
             // non-disclosure contract covers the HTTP acceptance response;
             // network-indistinguishable denial would require attacker-controlled
             // decoy fetches and would break the pre-contact authorization boundary.
-            warn!(id = %item.id, repo = %item.repo, node_did = %item.node_did, reason, "rejecting unauthorized sync origin");
-            let _ = db.mark_sync_failed(&item.id).await;
-            crate::metrics::record_sync_processed("rejected");
+            warn!(id = %lead.id, repo = %canonical_repo_slug, node_did = %node_did, count = item_count, reason, "rejecting unauthorized sync origin");
+            let _ = db.mark_syncs_failed(&item_ids).await;
+            record_sync_processed_many("rejected", item_count);
             continue;
         }
 
@@ -783,14 +845,14 @@ async fn process_batch(
                     | std::io::ErrorKind::NotADirectory
             );
             error!(
-                id = %item.id, repo = %item.repo, path = %owner_dir.display(), err = %e,
+                id = %lead.id, repo = %canonical_repo_slug, count = item_count, path = %owner_dir.display(), err = %e,
                 permanent, "cannot create the owner directory for a mirror"
             );
             if permanent {
-                let _ = db.mark_sync_failed(&item.id).await;
-                crate::metrics::record_sync_processed("rejected");
+                let _ = db.mark_syncs_failed(&item_ids).await;
+                record_sync_processed_many("rejected", item_count);
             } else {
-                crate::metrics::record_sync_processed("deferred");
+                record_sync_processed_many("deferred", item_count);
             }
             continue;
         }
@@ -798,11 +860,11 @@ async fn process_batch(
             crate::git::repo_store::Containment::Contained => {}
             crate::git::repo_store::Containment::Outside => {
                 warn!(
-                    id = %item.id, repo = %item.repo, path = %local_path.display(),
+                    id = %lead.id, repo = %canonical_repo_slug, count = item_count, path = %local_path.display(),
                     "mirror path resolves outside repos_dir, skipping"
                 );
-                let _ = db.mark_sync_failed(&item.id).await;
-                crate::metrics::record_sync_processed("rejected");
+                let _ = db.mark_syncs_failed(&item_ids).await;
+                record_sync_processed_many("rejected", item_count);
                 continue;
             }
             crate::git::repo_store::Containment::IoError(e) => {
@@ -813,17 +875,17 @@ async fn process_batch(
                 // per-repo rather than a whole-repos_dir outage.
                 //
                 // No stamping is needed at this branch. `dequeue_pending_syncs`
-                // stamps every row it hands out, so this row already sorts to
+                // stamps every row it hands out, so this target already sorts to
                 // the back and cannot hold the batch against healthy repos.
                 // There is still deliberately no attempt cap: bounding retries
                 // needs an attempts column, which is its own change. The metric
                 // is what makes a queue stalled on an operator condition
                 // distinguishable from an idle one.
                 error!(
-                    id = %item.id, repo = %item.repo, path = %local_path.display(), err = %e,
-                    "cannot resolve the mirror path against repos_dir; leaving the sync row pending"
+                    id = %lead.id, repo = %canonical_repo_slug, count = item_count, path = %local_path.display(), err = %e,
+                    "cannot resolve the mirror path against repos_dir; leaving sync rows pending"
                 );
-                crate::metrics::record_sync_processed("deferred");
+                record_sync_processed_many("deferred", item_count);
                 continue;
             }
         }
@@ -834,15 +896,15 @@ async fn process_batch(
         // takes the same failure path as a failed clone or fetch. It runs before
         // any peer HTTP request: the HTTP client dials an IP literal without the
         // resolver policy, so the literal check here has to come first.
-        let net = match git_source.prepare(&origin_url, &canonical_repo_slug).await {
+        let net = match git_source.prepare(origin_url, canonical_repo_slug).await {
             Ok(net) => net,
             Err(e) => {
-                handle_sync_item_error(db, &item, &origin_url, e).await;
+                handle_sync_group_error(db, &group.items, origin_url, e).await;
                 continue;
             }
         };
 
-        let withheld = fetch_withheld(client, &origin_url, owner_short, repo_name).await;
+        let withheld = fetch_withheld(client, origin_url, owner_short, repo_name).await;
         // Freeze the first-sync decision made by authorization. A path that
         // appears while the peer is being contacted must not turn this item
         // into a fetch into whoever won that race; the staged-clone install
@@ -864,17 +926,17 @@ async fn process_batch(
         // drift from resolve_mirror_mode's preserve branch.
         if lookup_unknown && mode == MirrorMode::Promisor {
             warn!(
-                repo = %item.repo,
+                repo = %canonical_repo_slug,
                 origin = %origin_url,
                 "withheld-paths lookup unavailable; using promisor mirror mode to avoid an unsafe full-clone downgrade"
             );
         }
 
-        let staging_path = owner_dir.join(format!(".{repo_name}.sync-{}.git", item.id));
+        let staging_path = owner_dir.join(format!(".{repo_name}.sync-{}.git", lead.id));
         if !exists && staging_path.exists() {
             if let Err(e) = remove_staging_path(&staging_path) {
-                warn!(id = %item.id, repo = %item.repo, path = %staging_path.display(), err = %e, "cannot clear stale mirror staging; leaving the sync row pending");
-                crate::metrics::record_sync_processed("deferred");
+                warn!(id = %lead.id, repo = %canonical_repo_slug, count = item_count, path = %staging_path.display(), err = %e, "cannot clear stale mirror staging; leaving sync rows pending");
+                record_sync_processed_many("deferred", item_count);
                 continue;
             }
         }
@@ -886,7 +948,7 @@ async fn process_batch(
 
         match result {
             Ok(()) => {
-                info!(repo = %item.repo, origin = %origin_url, "synced repo from peer");
+                info!(repo = %canonical_repo_slug, origin = %origin_url, coalesced_rows = item_count, "synced repo from peer");
                 // iCaptcha propagation gate: on a first-time mirror, re-verify the
                 // proof the repo was created with (fetched from the origin) before
                 // admitting it. A node that enforces iCaptcha quarantines a mirror
@@ -904,12 +966,12 @@ async fn process_batch(
                     .unwrap_or(true);
                 let quarantined = if is_new_in_db {
                     let proof =
-                        fetch_icaptcha_proof(client, &origin_url, owner_short, repo_name).await;
+                        fetch_icaptcha_proof(client, origin_url, owner_short, repo_name).await;
                     match crate::icaptcha::admit_mirror(db, proof.as_deref(), owner_short).await {
                         crate::icaptcha::MirrorAdmission::Admit => false,
                         crate::icaptcha::MirrorAdmission::Quarantine(reason) => {
                             warn!(
-                                repo = %item.repo, origin = %origin_url, reason,
+                                repo = %canonical_repo_slug, origin = %origin_url, reason,
                                 "quarantining mirrored repo: failed iCaptcha propagation gate"
                             );
                             true
@@ -931,15 +993,15 @@ async fn process_batch(
                     {
                         Ok(Some(guard)) => Some(guard),
                         Ok(None) => {
-                            warn!(repo = %item.repo, "repo namespace is busy before first mirror registration; leaving the sync row pending");
+                            warn!(repo = %canonical_repo_slug, count = item_count, "repo namespace is busy before first mirror registration; leaving sync rows pending");
                             let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
+                            record_sync_processed_many("deferred", item_count);
                             continue;
                         }
                         Err(e) => {
-                            warn!(repo = %item.repo, err = %e, "cannot lock repo namespace before first mirror registration; leaving the sync row pending");
+                            warn!(repo = %canonical_repo_slug, count = item_count, err = %e, "cannot lock repo namespace before first mirror registration; leaving sync rows pending");
                             let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
+                            record_sync_processed_many("deferred", item_count);
                             continue;
                         }
                     }
@@ -948,34 +1010,34 @@ async fn process_batch(
                 };
                 if first_sync {
                     let recheck =
-                        sync_origin_row_verdict(db, owner_short, repo_name, &item.node_did).await;
+                        sync_origin_row_verdict(db, owner_short, repo_name, node_did).await;
                     match recheck {
                         Ok((SyncOriginRowVerdict::FirstSync, _)) if !local_path.exists() => {}
                         Ok((SyncOriginRowVerdict::PinnedOrigin, _)) if !local_path.exists() => {}
                         Ok((SyncOriginRowVerdict::PinnedOrigin, _)) => {
-                            warn!(repo = %item.repo, path = %local_path.display(), "mirror completed concurrently before staged clone installation; leaving the sync row pending");
+                            warn!(repo = %canonical_repo_slug, count = item_count, path = %local_path.display(), "mirror completed concurrently before staged clone installation; leaving sync rows pending");
                             let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
+                            record_sync_processed_many("deferred", item_count);
                             continue;
                         }
                         Ok((SyncOriginRowVerdict::FirstSync, _)) => {
-                            warn!(repo = %item.repo, path = %local_path.display(), "unproven mirror path appeared under the namespace lock; rejecting first sync");
+                            warn!(repo = %canonical_repo_slug, count = item_count, path = %local_path.display(), "unproven mirror path appeared under the namespace lock; rejecting first sync");
                             let _ = remove_staging_path(&staging_path);
-                            let _ = db.mark_sync_failed(&item.id).await;
-                            crate::metrics::record_sync_processed("rejected");
+                            let _ = db.mark_syncs_failed(&item_ids).await;
+                            record_sync_processed_many("rejected", item_count);
                             continue;
                         }
                         Ok((SyncOriginRowVerdict::Denied(reason), _)) => {
-                            warn!(id = %item.id, repo = %item.repo, node_did = %item.node_did, reason, "sync origin authorization changed before registration");
+                            warn!(id = %lead.id, repo = %canonical_repo_slug, node_did = %node_did, count = item_count, reason, "sync origin authorization changed before registration");
                             let _ = remove_staging_path(&staging_path);
-                            let _ = db.mark_sync_failed(&item.id).await;
-                            crate::metrics::record_sync_processed("rejected");
+                            let _ = db.mark_syncs_failed(&item_ids).await;
+                            record_sync_processed_many("rejected", item_count);
                             continue;
                         }
                         Err(e) => {
-                            warn!(id = %item.id, repo = %item.repo, err = %e, "cannot re-read sync origin authorization under the namespace lock; leaving the sync row pending");
+                            warn!(id = %lead.id, repo = %canonical_repo_slug, count = item_count, err = %e, "cannot re-read sync origin authorization under the namespace lock; leaving sync rows pending");
                             let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
+                            record_sync_processed_many("deferred", item_count);
                             continue;
                         }
                     }
@@ -985,15 +1047,15 @@ async fn process_batch(
                 // installed directory.
                 if !exists {
                     if local_path.exists() {
-                        warn!(repo = %item.repo, path = %local_path.display(), "mirror path appeared before staged clone installation; leaving the sync row pending");
+                        warn!(repo = %canonical_repo_slug, count = item_count, path = %local_path.display(), "mirror path appeared before staged clone installation; leaving sync rows pending");
                         let _ = remove_staging_path(&staging_path);
-                        crate::metrics::record_sync_processed("deferred");
+                        record_sync_processed_many("deferred", item_count);
                         continue;
                     }
                     if let Err(e) = std::fs::rename(&staging_path, &local_path) {
-                        warn!(repo = %item.repo, path = %local_path.display(), err = %e, "failed to install staged mirror clone; leaving the sync row pending");
+                        warn!(repo = %canonical_repo_slug, count = item_count, path = %local_path.display(), err = %e, "failed to install staged mirror clone; leaving sync rows pending");
                         let _ = remove_staging_path(&staging_path);
-                        crate::metrics::record_sync_processed("deferred");
+                        record_sync_processed_many("deferred", item_count);
                         continue;
                     }
                 }
@@ -1004,22 +1066,22 @@ async fn process_batch(
                         local_path.to_str().unwrap_or(""),
                         machine_id,
                         quarantined,
-                        Some(&item.node_did),
+                        Some(node_did),
                     )
                     .await
                 {
-                    warn!(repo = %item.repo, err = %e, "failed to register mirror repo; leaving the sync row pending");
+                    warn!(repo = %canonical_repo_slug, count = item_count, err = %e, "failed to register mirror repo; leaving sync rows pending");
                     if !exists {
                         // An installed directory with no row would read as an
                         // unproven path to the retry's first-sync check.
                         let _ = remove_staging_path(&local_path);
                     }
-                    crate::metrics::record_sync_processed("deferred");
+                    record_sync_processed_many("deferred", item_count);
                     continue;
                 }
                 drop(_first_sync_lock);
                 // The lag is push-to-visible: sample at registration, before
-                // the encrypted-blob tail and mark_sync_done. A quarantined
+                // the encrypted-blob tail and mark_syncs_done. A quarantined
                 // mirror is admitted but withheld from readers, so it reports
                 // no visibility lag. The gate reads the PERSISTED flag, not the
                 // attempt-local one: on a re-sync `quarantined` is false while
@@ -1029,9 +1091,9 @@ async fn process_batch(
                     .is_repo_quarantined(&registration_id)
                     .await
                     .unwrap_or(true);
-                observe_sync_lag_if_outcome_visible(
+                observe_sync_lag_for_group(
                     &local_path,
-                    &item,
+                    &group.items,
                     withheld,
                     crate::metrics::observe_sync_lag,
                 )
@@ -1042,7 +1104,7 @@ async fn process_batch(
                 // registration wrote or updated (the local repo_id).
                 replicate_encrypted_blobs(
                     client,
-                    &origin_url,
+                    origin_url,
                     owner_short,
                     repo_name,
                     db,
@@ -1050,8 +1112,8 @@ async fn process_batch(
                     &config.ipfs_api,
                 )
                 .await;
-                let _ = db.mark_sync_done(&item.id).await;
-                crate::metrics::record_sync_processed("done");
+                let _ = db.mark_syncs_done(&item_ids).await;
+                record_sync_processed_many("done", item_count);
 
                 // Tell the origin we now host a replica so its replica_count
                 // reflects reality. Best-effort: idempotent on the origin and
@@ -1060,7 +1122,7 @@ async fn process_batch(
                     client,
                     keypair,
                     config.public_url.as_deref(),
-                    &origin_url,
+                    origin_url,
                     owner_short,
                     repo_name,
                 )
@@ -1071,9 +1133,9 @@ async fn process_batch(
                     let _ = remove_staging_path(&staging_path);
                 }
                 // Prune vs terminal classification lives in
-                // `handle_sync_item_error` (defer = stays pending for the
+                // `handle_sync_group_error` (defer = stays pending for the
                 // next tick; anything else = failed).
-                handle_sync_item_error(db, &item, &origin_url, e).await;
+                handle_sync_group_error(db, &group.items, origin_url, e).await;
             }
         }
     }
@@ -1297,36 +1359,69 @@ async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
     git_output(net.command(), args).await
 }
 
-/// Observe `gitlawb_sync_lag_seconds` for one dequeued row, but only when the
-/// mirror provably shows the queued outcome. If the origin advanced the same
-/// ref past this row before the fetch ran, the mirror carries the newer tip
-/// and this row's visibility was never real; a deletion confirms only when the
-/// ref is proven absent. A failed tip read proves nothing in either direction,
-/// so it never samples: on a delete-sentinel row a read error must not satisfy
-/// the absence arm the way a bare `Option` once allowed.
+/// Observe `gitlawb_sync_lag_seconds` for every row in a coalesced group whose
+/// queued outcome is provably visible in the mirror. Caches `mirror_ref_tip`
+/// per distinct `ref_name` within the group and emits at most one lag sample
+/// per distinct `(ref_name, new_sha)` so duplicate notifications for the same
+/// ref update do not inflate the histogram while every distinct ref in a
+/// multi-ref push is still measured.
+async fn observe_sync_lag_for_group(
+    local_path: &Path,
+    items: &[crate::db::SyncQueueItem],
+    withheld: bool,
+    mut observe: impl FnMut(Duration),
+) {
+    if withheld {
+        return;
+    }
+    let mut probes: std::collections::HashMap<&str, TipProbe> = std::collections::HashMap::new();
+    let mut observed_outcomes: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::new();
+    let now = Utc::now();
+    for item in items {
+        let Some(lag) = sync_lag_from_origin_timestamp(item.origin_timestamp.as_deref(), now)
+        else {
+            continue;
+        };
+        if observed_outcomes.contains(&(item.ref_name.as_str(), item.new_sha.as_str())) {
+            continue;
+        }
+        let probe = if let Some(cached) = probes.get(item.ref_name.as_str()) {
+            cached
+        } else {
+            let tip = mirror_ref_tip(local_path, &item.ref_name).await;
+            probes.entry(item.ref_name.as_str()).or_insert(tip)
+        };
+        let outcome_visible = match probe {
+            TipProbe::Tip(sha) => sha == &item.new_sha,
+            // `new_sha` is the all-zero sentinel on a delete row: the queued
+            // outcome is visible only once the mirror proves the ref is gone.
+            TipProbe::Absent => item.new_sha.bytes().all(|b| b == b'0'),
+            TipProbe::Unknown => false,
+        };
+        if !outcome_visible {
+            continue;
+        }
+        if observed_outcomes.insert((item.ref_name.as_str(), item.new_sha.as_str())) {
+            observe(lag);
+        }
+    }
+}
+
+#[cfg(test)]
 async fn observe_sync_lag_if_outcome_visible(
     local_path: &Path,
     item: &crate::db::SyncQueueItem,
     withheld: bool,
     observe: impl FnOnce(Duration),
 ) {
-    if withheld {
-        return;
-    }
-    let outcome_visible = match mirror_ref_tip(local_path, &item.ref_name).await {
-        TipProbe::Tip(sha) => sha == item.new_sha,
-        // `new_sha` is the all-zero sentinel on a delete row: the queued
-        // outcome is visible only once the mirror proves the ref is gone.
-        TipProbe::Absent => item.new_sha.bytes().all(|b| b == b'0'),
-        TipProbe::Unknown => false,
-    };
-    if !outcome_visible {
-        return;
-    }
-    if let Some(lag) = sync_lag_from_origin_timestamp(item.origin_timestamp.as_deref(), Utc::now())
-    {
-        observe(lag);
-    }
+    let mut observe = Some(observe);
+    observe_sync_lag_for_group(local_path, std::slice::from_ref(item), withheld, |lag| {
+        if let Some(f) = observe.take() {
+            f(lag);
+        }
+    })
+    .await;
 }
 
 /// Resolve `ref_name` inside `repo` as a three-valued [`TipProbe`] for the lag
@@ -1736,34 +1831,44 @@ impl std::fmt::Display for PruneInvalid {
 
 impl std::error::Error for PruneInvalid {}
 
-/// Classify a mirror sync failure for one queue row. Transient prune
-/// failures ([`PruneFailed`]) defer: the mirror is on disk but may still
-/// carry a non-exempt refs/gitlawb ref, a transient local-git condition a
-/// retry can clear — failing the row would leave it unretried until the
-/// next peer announcement, wedging serving in the meantime. Deterministic
-/// refusals ([`PruneInvalid`]) and everything else fail the row terminally:
-/// retrying a permanently bad path every tick would spin forever instead of
-/// surfacing. Extracted so the deferral (not just the prune itself) is
-/// unit-testable.
+/// Classify a mirror sync failure for a coalesced group of queue rows.
+/// Transient prune failures ([`PruneFailed`]) and [`SyncDeferred`] defer every
+/// row in the group (`pending` for retry on the next tick). Deterministic
+/// refusals ([`PruneInvalid`]) and everything else fail every row in the group
+/// terminally.
+async fn handle_sync_group_error(
+    db: &Db,
+    items: &[crate::db::SyncQueueItem],
+    origin_url: &str,
+    err: anyhow::Error,
+) {
+    let Some(lead) = items.first() else {
+        return;
+    };
+    if err.downcast_ref::<PruneFailed>().is_some() {
+        warn!(repo = %lead.repo, origin = %origin_url, count = items.len(), err = %err, "mirror prune failed; leaving sync rows pending for retry");
+        record_sync_processed_many("deferred", items.len());
+        return;
+    }
+    if err.downcast_ref::<SyncDeferred>().is_some() {
+        warn!(repo = %lead.repo, origin = %origin_url, count = items.len(), err = %err, "sync deferred; leaving sync rows pending for retry");
+        record_sync_processed_many("deferred", items.len());
+        return;
+    }
+    warn!(repo = %lead.repo, origin = %origin_url, count = items.len(), err = %err, "repo sync failed");
+    let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    let _ = db.mark_syncs_failed(&ids).await;
+    record_sync_processed_many("failed", items.len());
+}
+
+#[cfg(test)]
 async fn handle_sync_item_error(
     db: &Db,
     item: &crate::db::SyncQueueItem,
     origin_url: &str,
     err: anyhow::Error,
 ) {
-    if err.downcast_ref::<PruneFailed>().is_some() {
-        warn!(repo = %item.repo, origin = %origin_url, err = %err, "mirror prune failed; leaving sync row pending for retry");
-        crate::metrics::record_sync_processed("deferred");
-        return;
-    }
-    if err.downcast_ref::<SyncDeferred>().is_some() {
-        warn!(repo = %item.repo, origin = %origin_url, err = %err, "sync deferred; leaving sync row pending for retry");
-        crate::metrics::record_sync_processed("deferred");
-        return;
-    }
-    warn!(repo = %item.repo, origin = %origin_url, err = %err, "repo sync failed");
-    let _ = db.mark_sync_failed(&item.id).await;
-    crate::metrics::record_sync_processed("failed");
+    handle_sync_group_error(db, std::slice::from_ref(item), origin_url, err).await;
 }
 
 fn remove_staging_path(path: &Path) -> std::io::Result<()> {
@@ -5984,5 +6089,447 @@ git "$@"
             pins.lines().any(|l| l == pin),
             "the new origin has no pin in the mirror config: {pins:?}"
         );
+    }
+
+    /// Issue #96: a multi-ref push (more than the 10-target batch limit) plus
+    /// duplicate notifies for one repo must coalesce into a single git transfer
+    /// per `(repo, node_did)` per batch and must not starve another repo queued
+    /// behind it.
+    #[sqlx::test]
+    async fn process_batch_coalesces_multi_ref_push_and_does_not_starve_other_repos(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+
+        let (remote, peer_url) = rooted_remote(&["z6Mkfoo/hello", "z6Mkfoo/other"]);
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, &peer_url).await;
+
+        // First sync `hello` so the multi-ref burst exercises `fetch_repo`.
+        enqueue(&state.db, "z6Mkfoo/hello", did).await;
+        run_batch(&state, &repos_dir).await;
+        let hello_mirror = repos_dir.join("z6Mkfoo").join("hello.git");
+        assert!(hello_mirror.is_dir(), "initial clone of hello failed");
+
+        // Push 11 distinct branches to `hello` on the origin.
+        let origin = remote.path().join("origin");
+        let bare = remote
+            .path()
+            .join("r1")
+            .join("r2")
+            .join("root")
+            .join("z6Mkfoo")
+            .join("hello");
+        let mut expected_tips = Vec::new();
+        for i in 0..11 {
+            let branch = format!("branch-{i}");
+            g(&["checkout", "-qb", &branch], &origin);
+            std::fs::write(origin.join(format!("f{i}.txt")), format!("v{i}\n")).unwrap();
+            g(&["add", "."], &origin);
+            g(&["commit", "-qm", &format!("commit {i}")], &origin);
+            let sha = rev_parse(&origin, "HEAD");
+            let ref_name = format!("refs/heads/{branch}");
+            g(
+                &[
+                    "push",
+                    "-q",
+                    bare.to_str().unwrap(),
+                    &format!("HEAD:{ref_name}"),
+                ],
+                &origin,
+            );
+            expected_tips.push((ref_name, sha));
+        }
+
+        // Enqueue all 11 refs plus 1 exact duplicate notify for `hello` (12 rows > 10),
+        // then enqueue 3 rows for the brand-new repo `other` behind them.
+        for (i, (ref_name, sha)) in expected_tips.iter().enumerate() {
+            state
+                .db
+                .enqueue_sync(
+                    "z6Mkfoo/hello",
+                    did,
+                    ref_name,
+                    sha,
+                    None,
+                    Some("2026-07-29T00:00:00Z"),
+                )
+                .await
+                .unwrap();
+            if i == 0 {
+                // Exact duplicate notify for branch-0.
+                state
+                    .db
+                    .enqueue_sync(
+                        "z6Mkfoo/hello",
+                        did,
+                        ref_name,
+                        sha,
+                        None,
+                        Some("2026-07-29T00:00:00Z"),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        // Make `other` strictly newer than the burst so an uncoalesced 10-row
+        // dequeue would starve it onto a later tick.
+        for j in 0..3 {
+            state
+                .db
+                .enqueue_sync(
+                    "z6Mkfoo/other",
+                    did,
+                    &format!("refs/heads/init-{j}"),
+                    &"a".repeat(40),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE sync_queue SET enqueued_at = '2026-07-29T00:00:00Z' WHERE repo = 'z6Mkfoo/hello' AND status = 'pending'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sync_queue SET enqueued_at = '2026-07-29T00:01:00Z' WHERE repo = 'z6Mkfoo/other' AND status = 'pending'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let git_dir = TempDir::new().unwrap();
+        let bin = git_dir.path().join("counting-git");
+        let record = git_dir.path().join("record");
+        write_fake_git(
+            &bin,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec git \"$@\"\n",
+                record.display()
+            ),
+        );
+
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &reqwest::Client::new(),
+            &GitSource::UnhardenedWithGit(bin.to_str().unwrap().to_string()),
+        )
+        .await;
+
+        let log = std::fs::read_to_string(&record).unwrap_or_default();
+        let fetch_count = log.lines().filter(|l| l.contains(" fetch ")).count();
+        let clone_count = log.lines().filter(|l| l.starts_with("clone ")).count();
+        assert_eq!(
+            fetch_count, 1,
+            "12 pending rows for hello must coalesce into 1 git fetch, got {fetch_count}:\n{log}"
+        );
+        assert_eq!(
+            clone_count, 1,
+            "3 pending rows for other must coalesce into 1 git clone in the same batch, got {clone_count}:\n{log}"
+        );
+
+        // Every pending row for both repos must be settled in that single batch.
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue WHERE status = 'pending'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "all coalesced rows must be settled in one batch"
+        );
+        let failed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue WHERE status = 'failed'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(failed, 0);
+
+        // All 11 pushed refs must be present in hello's mirror, and `other` must exist.
+        for (ref_name, sha) in &expected_tips {
+            assert_eq!(rev_parse(&hello_mirror, ref_name), *sha);
+        }
+        assert!(repos_dir.join("z6Mkfoo").join("other.git").is_dir());
+    }
+
+    /// Coalescing must key on `(canonical_repo_slug, node_did)`, never on repo
+    /// alone: an unauthorized origin queued in the same batch as the pinned
+    /// origin must still be rejected with zero peer contact.
+    #[sqlx::test]
+    async fn process_batch_does_not_coalesce_different_origins_for_same_repo(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+
+        let (victim_remote, victim_url) = rooted_remote(&["z6Mkfoo/hello"]);
+        let (_attacker_remote, attacker_url) = rooted_remote(&["z6Mkfoo/hello"]);
+        let victim_did = "did:key:z6MkVictimOrigin";
+        let attacker_did = "did:key:z6MkAttackerOrigin";
+        seed_local_peer(&pool, victim_did, &victim_url).await;
+        seed_local_peer(&pool, attacker_did, &attacker_url).await;
+
+        enqueue(&state.db, "z6Mkfoo/hello", victim_did).await;
+        run_batch(&state, &repos_dir).await;
+        let mirror = repos_dir.join("z6Mkfoo").join("hello.git");
+        assert!(mirror.is_dir());
+
+        // Advance victim origin so we verify the legitimate fetch lands.
+        let origin = victim_remote.path().join("origin");
+        let bare = victim_remote
+            .path()
+            .join("r1")
+            .join("r2")
+            .join("root")
+            .join("z6Mkfoo")
+            .join("hello");
+        std::fs::write(origin.join("v.txt"), b"victim\n").unwrap();
+        g(&["add", "."], &origin);
+        g(&["commit", "-qm", "victim update"], &origin);
+        let new_tip = rev_parse(&origin, "HEAD");
+        g(&["push", "-q", bare.to_str().unwrap(), "HEAD"], &origin);
+
+        for branch in ["refs/heads/main", "refs/heads/extra"] {
+            state
+                .db
+                .enqueue_sync("z6Mkfoo/hello", victim_did, branch, &new_tip, None, None)
+                .await
+                .unwrap();
+            state
+                .db
+                .enqueue_sync("z6Mkfoo/hello", attacker_did, branch, &new_tip, None, None)
+                .await
+                .unwrap();
+        }
+
+        let git_dir = TempDir::new().unwrap();
+        let bin = git_dir.path().join("counting-git");
+        let record = git_dir.path().join("record");
+        write_fake_git(
+            &bin,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec git \"$@\"\n",
+                record.display()
+            ),
+        );
+
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &reqwest::Client::new(),
+            &GitSource::UnhardenedWithGit(bin.to_str().unwrap().to_string()),
+        )
+        .await;
+
+        let log = std::fs::read_to_string(&record).unwrap_or_default();
+        let fetch_count = log.lines().filter(|l| l.contains(" fetch ")).count();
+        assert_eq!(
+            fetch_count, 1,
+            "only the pinned origin may fetch, once for its two rows:\n{log}"
+        );
+        assert!(
+            !log.contains(&attacker_url),
+            "attacker origin must never be passed to git:\n{log}"
+        );
+
+        let victim_done: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkfoo/hello' AND node_did = $1 AND status = 'done'",
+        )
+        .bind(victim_did)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let attacker_failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkfoo/hello' AND node_did = $1 AND status = 'failed'",
+        )
+        .bind(attacker_did)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(victim_done, 3); // 1 initial + 2 coalesced
+        assert_eq!(attacker_failed, 2);
+        assert_eq!(rev_parse(&mirror, "HEAD"), new_tip);
+    }
+
+    /// When a coalesced group fails terminally, every row in the group must be
+    /// marked `failed` after a single git attempt; when a coalesced group defers,
+    /// every row in the group must stay `pending` (with `attempted_at` stamped)
+    /// while a healthy repo behind it still settles in the same batch.
+    #[sqlx::test]
+    async fn process_batch_coalesced_failure_and_deferral_apply_to_all_group_rows(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+
+        let did = "did:key:z6MkBrokenOrigin";
+        seed_local_peer(&pool, did, "file:///nonexistent-sync-origin-96").await;
+        for i in 0..3 {
+            state
+                .db
+                .enqueue_sync(
+                    "z6Mkfoo/broken",
+                    did,
+                    &format!("refs/heads/b{i}"),
+                    &"1".repeat(40),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let git_dir = TempDir::new().unwrap();
+        let bin = git_dir.path().join("counting-git");
+        let record = git_dir.path().join("record");
+        write_fake_git(
+            &bin,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit 128\n",
+                record.display()
+            ),
+        );
+
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &reqwest::Client::new(),
+            &GitSource::UnhardenedWithGit(bin.to_str().unwrap().to_string()),
+        )
+        .await;
+
+        let log = std::fs::read_to_string(&record).unwrap_or_default();
+        assert_eq!(
+            log.lines().count(),
+            1,
+            "coalesced failing group must invoke git once, not once per row:\n{log}"
+        );
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkfoo/broken' AND status = 'failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            failed, 3,
+            "every row in the failing group must settle as failed"
+        );
+
+        // Deferral path: 3 rows for a stuck owner defer together and do not
+        // starve a healthy repo behind them.
+        #[cfg(unix)]
+        {
+            let stuck = make_stuck_owner(&repos_dir, "z6Mkstuck");
+            let (_remote, healthy_url) = rooted_remote(&["z6Mkfoo/healthy"]);
+            let healthy_did = "did:key:z6MkHealthyOrigin";
+            seed_local_peer(&pool, healthy_did, &healthy_url).await;
+            for i in 0..3 {
+                state
+                    .db
+                    .enqueue_sync(
+                        "z6Mkstuck/deferred",
+                        healthy_did,
+                        &format!("refs/heads/d{i}"),
+                        &"2".repeat(40),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            enqueue(&state.db, "z6Mkfoo/healthy", healthy_did).await;
+
+            run_batch(&state, &repos_dir).await;
+
+            let deferred_pending_stamped: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkstuck/deferred' AND status = 'pending' AND attempted_at IS NOT NULL",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                deferred_pending_stamped, 3,
+                "all rows in a deferred group must stay pending with attempted_at stamped"
+            );
+            assert_eq!(sync_status(&pool, "z6Mkfoo/healthy").await, "done");
+
+            unstick(&stuck);
+        }
+    }
+
+    /// `observe_sync_lag_for_group` observes each distinct visible ref in a
+    /// coalesced group, skips superseded tips, and deduplicates identical
+    /// `(ref_name, new_sha)` rows without letting an untimestamped row mask a
+    /// timestamped duplicate.
+    #[tokio::test]
+    async fn observe_sync_lag_for_group_observes_distinct_visible_refs_and_dedupes_duplicates() {
+        let td = TempDir::new().unwrap();
+        let repo = td.path().join("mirror.git");
+        let work = td.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        g(&["init", "-q", "-b", "main"], &work);
+        g(&["config", "user.email", "t@t"], &work);
+        g(&["config", "user.name", "t"], &work);
+        std::fs::write(work.join("a"), b"1\n").unwrap();
+        g(&["add", "."], &work);
+        g(&["commit", "-qm", "c1"], &work);
+        let old_main = rev_parse(&work, "HEAD");
+        std::fs::write(work.join("a"), b"2\n").unwrap();
+        g(&["add", "."], &work);
+        g(&["commit", "-qm", "c2"], &work);
+        let new_main = rev_parse(&work, "HEAD");
+        g(&["checkout", "-qb", "feat"], &work);
+        std::fs::write(work.join("b"), b"3\n").unwrap();
+        g(&["add", "."], &work);
+        g(&["commit", "-qm", "c3"], &work);
+        let feat_sha = rev_parse(&work, "HEAD");
+        g(
+            &[
+                "clone",
+                "-q",
+                "--mirror",
+                work.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+            td.path(),
+        );
+
+        let ts = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let mk = |ref_name: &str, sha: &str, origin_ts: Option<String>| crate::db::SyncQueueItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            repo: "z6Mkfoo/hello".to_string(),
+            node_did: "did:key:z6MkOrigin".to_string(),
+            ref_name: ref_name.to_string(),
+            new_sha: sha.to_string(),
+            cid: None,
+            origin_timestamp: origin_ts,
+            status: "pending".to_string(),
+            enqueued_at: ts.clone(),
+        };
+        let items = vec![
+            // Superseded main commit -> must not be observed.
+            mk("refs/heads/main", &old_main, Some(ts.clone())),
+            // Untimestamped duplicate of current main -> must not mask next row.
+            mk("refs/heads/main", &new_main, None),
+            // Visible current main -> observed once.
+            mk("refs/heads/main", &new_main, Some(ts.clone())),
+            // Exact duplicate of current main -> must not double-count.
+            mk("refs/heads/main", &new_main, Some(ts.clone())),
+            // Distinct visible ref `feat` -> observed once.
+            mk("refs/heads/feat", &feat_sha, Some(ts.clone())),
+        ];
+
+        let mut observed = Vec::new();
+        observe_sync_lag_for_group(&repo, &items, false, |d| observed.push(d)).await;
+        assert_eq!(
+            observed.len(),
+            2,
+            "expected one lag sample per distinct visible (ref, sha), got {observed:?}"
+        );
+
+        let mut withheld_observed = Vec::new();
+        observe_sync_lag_for_group(&repo, &items, true, |d| withheld_observed.push(d)).await;
+        assert!(withheld_observed.is_empty());
     }
 }

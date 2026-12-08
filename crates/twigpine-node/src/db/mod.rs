@@ -5325,10 +5325,12 @@ impl Db {
         let slug = normalize_repo_slug(repo);
         let mut tx = self.pool.begin().await?;
         lock_repo_slug(&mut tx, &slug).await?;
+        // `sync_queue` intentionally keeps one row per ref-update notification
+        // so per-ref lag observation sees each pushed ref/SHA; `dequeue_pending_syncs`
+        // and `sync::process_batch` coalesce pending rows per `(repo, node_did)`.
         sqlx::query(
             "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, cid, origin_timestamp, status, enqueued_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)
-             ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(&slug)
@@ -5344,19 +5346,25 @@ impl Db {
         Ok(())
     }
 
-    /// Take up to `limit` pending syncs — the least recently attempted ones —
-    /// and stamp each with the time it was handed out.
+    /// Take all pending sync rows for up to `limit` distinct `(repo, node_did)`
+    /// targets — the least recently attempted ones — and stamp every returned
+    /// row with the time it was handed out.
     ///
-    /// Selecting and stamping in one statement is deliberate. A row the worker
-    /// cannot make progress on stays `pending` so it is retried, and if its
-    /// ordering key never moved it would remain among the oldest rows forever,
-    /// holding a fixed-size window against every healthy repo behind it.
-    /// Stamping on the way out makes the key "least recently handed out", so a
-    /// stuck row rotates to the back instead. Doing it here rather than at each
-    /// deferral branch in the worker is what makes that hold by construction:
-    /// no call site can forget it, and a batch that dies mid-loop still leaves
-    /// its rows stamped. `enqueued_at` is left alone so backlog age stays
-    /// measurable.
+    /// Selecting distinct `(repo, node_did)` targets rather than raw rows keeps
+    /// a multi-ref push (or duplicate notifications) for one repo from filling
+    /// the batch and starving other repos behind it, and lets `process_batch`
+    /// fetch once per `(repo, node_did)` while settling every dequeued row.
+    ///
+    /// Selecting and stamping in one statement is deliberate. A target the
+    /// worker cannot make progress on stays `pending` so it is retried, and if
+    /// its ordering key never moved it would remain among the oldest targets
+    /// forever, holding a fixed-size window against every healthy repo behind
+    /// it. Stamping on the way out makes the key "least recently handed out",
+    /// so a stuck target rotates to the back instead. Doing it here rather than
+    /// at each deferral branch in the worker is what makes that hold by
+    /// construction: no call site can forget it, and a batch that dies mid-loop
+    /// still leaves its rows stamped. `enqueued_at` is left alone so backlog
+    /// age stays measurable.
     ///
     /// Two things this deliberately does not promise. The returned rows are the
     /// right *set*, in no particular order — `RETURNING` does not sort, and
@@ -5371,16 +5379,25 @@ impl Db {
     /// SELECT could not, such as a read-only transaction or a lock timeout.
     pub async fn dequeue_pending_syncs(&self, limit: i64) -> Result<Vec<SyncQueueItem>> {
         let rows = sqlx::query(
-            // The outer `status = 'pending'` is not redundant with the
-            // subquery's: between the two, a concurrent worker can settle a row,
+            // The outer `sq.status = 'pending'` is not redundant with the
+            // CTE's: between the two, a concurrent worker can settle a row,
             // and without it the UPDATE would still stamp and return a row that
             // had already left the pending set.
-            "UPDATE sync_queue SET attempted_at = $2
-             WHERE status = 'pending' AND id IN (
-                 SELECT id FROM sync_queue WHERE status = 'pending'
-                 ORDER BY COALESCE(attempted_at, enqueued_at) ASC LIMIT $1
+            "WITH selected_targets AS (
+                 SELECT repo, node_did
+                 FROM sync_queue
+                 WHERE status = 'pending'
+                 GROUP BY repo, node_did
+                 ORDER BY MIN(COALESCE(attempted_at, enqueued_at)) ASC
+                 LIMIT $1
              )
-             RETURNING id, repo, node_did, ref_name, new_sha, cid, origin_timestamp, status, enqueued_at",
+             UPDATE sync_queue sq
+             SET attempted_at = $2
+             FROM selected_targets st
+             WHERE sq.status = 'pending'
+               AND sq.repo = st.repo
+               AND sq.node_did = st.node_did
+             RETURNING sq.id, sq.repo, sq.node_did, sq.ref_name, sq.new_sha, sq.cid, sq.origin_timestamp, sq.status, sq.enqueued_at",
         )
         .bind(limit)
         .bind(Utc::now().to_rfc3339())
@@ -5411,12 +5428,38 @@ impl Db {
         Ok(())
     }
 
+    pub async fn mark_syncs_done(&self, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE sync_queue SET status = 'done', processed_at = $1 WHERE id = ANY($2)")
+            .bind(Utc::now().to_rfc3339())
+            .bind(ids)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn mark_sync_failed(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE sync_queue SET status = 'failed', processed_at = $1 WHERE id = $2")
             .bind(Utc::now().to_rfc3339())
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    pub async fn mark_syncs_failed(&self, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE sync_queue SET status = 'failed', processed_at = $1 WHERE id = ANY($2)",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(ids)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
@@ -15479,6 +15522,108 @@ mod migration_tests {
         assert!(db.dequeue_pending_syncs(10).await.unwrap().is_empty());
         assert_eq!(attempted_at_of(&db, "z6Mkfoo/failed").await, None);
         assert_eq!(attempted_at_of(&db, "z6Mkfoo/done").await, None);
+    }
+
+    #[sqlx::test]
+    async fn dequeue_coalesces_targets_so_multi_ref_burst_does_not_starve_other_repos(
+        pool: sqlx::PgPool,
+    ) {
+        let db = super::Db::for_testing(pool);
+        db.migrate().await.unwrap();
+
+        let origin_a = "did:key:z6MkOriginA";
+        let origin_b = "did:key:z6MkOriginB";
+        // 15 rows for one (repo, origin) — including a duplicate ref — exceed the
+        // 10-target batch limit if counted as raw rows.
+        for i in 0..14 {
+            db.enqueue_sync(
+                "z6Mkfoo/burst",
+                origin_a,
+                &format!("refs/heads/b{i}"),
+                &"1".repeat(40),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        db.enqueue_sync(
+            "z6Mkfoo/burst",
+            origin_a,
+            "refs/heads/b0",
+            &"1".repeat(40),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Same repo from a different origin is a distinct target.
+        db.enqueue_sync(
+            "z6Mkfoo/burst",
+            origin_b,
+            "refs/heads/main",
+            &"2".repeat(40),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Another repo queued behind the burst.
+        db.enqueue_sync(
+            "z6Mkfoo/other",
+            origin_a,
+            "refs/heads/main",
+            &"3".repeat(40),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE sync_queue SET enqueued_at = '2026-07-29T00:00:00Z' WHERE repo = 'z6Mkfoo/burst' AND node_did = $1",
+        )
+        .bind(origin_a)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE sync_queue SET enqueued_at = '2026-07-29T00:00:01Z' WHERE repo = 'z6Mkfoo/burst' AND node_did = $1",
+        )
+        .bind(origin_b)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE sync_queue SET enqueued_at = '2026-07-29T00:00:02Z' WHERE repo = 'z6Mkfoo/other'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        // With limit = 1, only the oldest (repo, node_did) target is dequeued,
+        // returning all 15 of its pending rows and rotating them behind the
+        // untouched targets.
+        let first = db.dequeue_pending_syncs(1).await.unwrap();
+        assert_eq!(first.len(), 15);
+        assert!(first
+            .iter()
+            .all(|i| i.repo == "z6Mkfoo/burst" && i.node_did == origin_a));
+
+        // Second poll with limit = 1 selects the distinct origin for the same repo.
+        let second = db.dequeue_pending_syncs(1).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].repo, "z6Mkfoo/burst");
+        assert_eq!(second[0].node_did, origin_b);
+
+        // Third poll with limit = 1 reaches the repo behind the burst.
+        let third = db.dequeue_pending_syncs(1).await.unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].repo, "z6Mkfoo/other");
+
+        // With limit = 10, all three targets (17 rows total) dequeue in one batch.
+        let all = db.dequeue_pending_syncs(10).await.unwrap();
+        assert_eq!(all.len(), 17);
     }
 
     /// Migration v32 makes pinned_cids.cid nullable so record_pinata_cid can
