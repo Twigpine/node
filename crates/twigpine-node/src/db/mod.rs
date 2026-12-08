@@ -5223,6 +5223,7 @@ pub struct SyncQueueItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MirrorOriginRow {
     pub(crate) id: String,
+    pub(crate) owner_did: String,
     pub(crate) disk_path: String,
 }
 
@@ -5246,7 +5247,7 @@ impl Db {
         });
         let alternate_id = legacy_id.as_deref().unwrap_or(&canonical_id);
         let rows = sqlx::query(
-            "SELECT id, disk_path, origin_node_did FROM repos WHERE id IN ($1, $2) ORDER BY id",
+            "SELECT id, owner_did, disk_path, origin_node_did FROM repos WHERE id IN ($1, $2) ORDER BY id",
         )
         .bind(&canonical_id)
         .bind(alternate_id)
@@ -5260,6 +5261,7 @@ impl Db {
         };
         let mirror_row = MirrorOriginRow {
             id: row.get("id"),
+            owner_did: row.get("owner_did"),
             disk_path: row.get("disk_path"),
         };
         Ok(match row.get::<Option<String>, _>("origin_node_did") {

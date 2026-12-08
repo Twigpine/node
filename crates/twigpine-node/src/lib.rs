@@ -825,13 +825,7 @@ pub async fn run() -> Result<()> {
 
     // Start multi-node sync worker if auto_sync is enabled
     if config.auto_sync {
-        sync::start(
-            Arc::clone(&state.db),
-            Arc::clone(&state.config),
-            Arc::clone(&state.node_keypair),
-            state.repo_store.clone(),
-            state.subscribe_shutdown(),
-        );
+        sync::start(state.clone(), state.subscribe_shutdown());
         info!("auto-sync worker started");
     }
 

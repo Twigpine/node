@@ -1070,6 +1070,25 @@ impl RepoStore {
             .await
     }
 
+    pub(crate) async fn try_lock_repo_with_namespace(
+        &self,
+        owner_did: &str,
+        namespace_owner: &str,
+        repo_name: &str,
+    ) -> Result<Option<RepoLockGuard>> {
+        let (owner_slug, _) = self.local_path(owner_did, repo_name)?;
+        let (namespace_slug, _) = self.local_path(namespace_owner, repo_name)?;
+        let Some(mut guard) = self.try_lock_repo(owner_did, repo_name).await? else {
+            return Ok(None);
+        };
+        let key = advisory_lock_key(&namespace_slug, repo_name);
+        if namespace_slug != owner_slug && !guard.try_lock_namespace(key).await? {
+            guard.release().await;
+            return Ok(None);
+        }
+        Ok(Some(guard))
+    }
+
     /// [`try_lock_repo`](Self::try_lock_repo) against a caller-chosen pool. The
     /// Postgres advisory lock is DATABASE-global, so the lock still mutually
     /// excludes holders of the same key from any other pool — only the connection
@@ -1100,6 +1119,7 @@ impl RepoStore {
         Ok(Some(RepoLockGuard {
             conn: Some(conn),
             lock_key,
+            namespace_key: None,
             repo_name: repo_name.to_string(),
         }))
     }
@@ -2049,7 +2069,6 @@ pub(crate) fn validate_repo_name(repo_name: &str) -> Result<()> {
 /// `close_on_drop()` is a one-way setter, so the arming lives here in `Drop`
 /// rather than being set up front and cleared on success; "disarming" is
 /// `Option::take`, which is what `take_conn` does once an acquire is observed.
-/// This is the only place that issues `pg_try_advisory_lock`.
 struct LockProbe {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     /// True only when we have POSITIVELY established that this session does not
@@ -3263,18 +3282,41 @@ pub fn build_lock_pool(source: &PgPool, max_connections: u32, acquire_timeout: D
 pub struct RepoLockGuard {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     lock_key: i64,
+    namespace_key: Option<i64>,
     repo_name: String,
 }
 
 impl RepoLockGuard {
+    async fn try_lock_namespace(&mut self, key: i64) -> Result<bool> {
+        if key == self.lock_key {
+            return Ok(true);
+        }
+        let conn = self.conn.as_mut().context("missing repo lock connection")?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut **conn)
+            .await?;
+        if acquired {
+            self.namespace_key = Some(key);
+        }
+        Ok(acquired)
+    }
+
     /// Release the advisory lock on the same connection that took it, then return
     /// the connection to the pool.
     pub async fn release(mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(self.lock_key)
-                .execute(&mut *conn)
-                .await;
+        if let Some(conn) = self.conn.as_mut() {
+            for key in self.namespace_key.into_iter().chain([self.lock_key]) {
+                if sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(key)
+                    .execute(&mut **conn)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = self.conn.take();
         }
     }
 }
