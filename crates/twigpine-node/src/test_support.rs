@@ -23974,13 +23974,13 @@ mod tests {
             );
         }
 
-        // ── A nonce only counts when it carries entropy ──────────────────────
+        // ── A nonce only counts when it meets the length floor ──────────────
         //
         // `HttpSignature::parse` maps the raw parameter, so `nonce=""` is
         // `Some("")`, not `None`. Left alone that satisfies a flag whose whole
         // point is "every client signs a nonce", and it puts `ledger_key` on
-        // the `(keyid, nonce)` arm with a CONSTANT nonce, collapsing every
-        // request from that identity onto one key.
+        // the `(key_fingerprint, nonce)` arm with a constant nonce, collapsing
+        // every request from that identity onto one key.
 
         /// A task body with a caller-chosen `kind`, so two requests can differ
         /// in their signed bytes and nothing else.
@@ -23993,7 +23993,7 @@ mod tests {
             .expect("serialize task body")
         }
 
-        /// With the flag on, a nonce that is present but too short to be unique
+        /// With the flag on, a nonce that is present but below the length floor
         /// is refused by its own code, before the ledger is charged.
         #[sqlx::test]
         async fn short_nonces_are_rejected_when_the_flag_is_on(pool: PgPool) {
@@ -24053,12 +24053,10 @@ mod tests {
             assert_eq!(ledger_rows(&pool).await, 1);
         }
 
-        /// With the flag OFF a short nonce must not be TRUSTED as a unique key:
-        /// it has to fall back to the signing-string-hash arm. Proven by
-        /// execution rather than by inspecting the key — two requests from one
-        /// identity that differ only in their body, both carrying `nonce=""`,
-        /// must BOTH be admitted. On the nonce arm they would share one key and
-        /// the second would be a false replay.
+        /// With the flag off a short nonce must fall back to the signing-string
+        /// hash. Two requests from one identity with different bodies and the
+        /// same empty nonce must both be admitted. On the nonce arm they would
+        /// share one key and the second would be a false replay.
         #[sqlx::test]
         async fn an_empty_nonce_falls_back_to_the_hash_arm_when_the_flag_is_off(pool: PgPool) {
             let kp = Keypair::generate();

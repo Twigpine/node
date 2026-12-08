@@ -49,7 +49,7 @@ pub struct SignatureIdentity {
     /// accounting keys on this instead.
     pub key_fingerprint: String,
     /// The `nonce` parameter, absent on signatures from a pre-nonce signer.
-    /// Present but short is not the same as unique: see [`unique_nonce`].
+    /// A present nonce may still be shorter than `MIN_NONCE_CHARS`.
     pub nonce: Option<String>,
     /// Hex SHA-256 of the reconstructed signing string: exactly 64 characters.
     pub signing_string_hash: String,
@@ -767,30 +767,23 @@ const SIGNATURE_LEDGER_TTL_SECS: i64 =
 /// Clock disagreement between two instances that the ledger TTL must absorb.
 const CROSS_INSTANCE_SKEW_MARGIN_SECS: i64 = 60;
 
-/// The shortest nonce this node will treat as a unique ledger key.
+/// Minimum character count for using a nonce as part of a replay ledger key.
 ///
-/// `HttpSignature::parse` maps the raw parameter, so `nonce=""` arrives as
-/// `Some("")` rather than `None`. Length is the only property a verifier can
-/// check (entropy is not observable), so it is the floor: 16 characters is 64
-/// bits even on the weakest plausible alphabet, hex at 4 bits per character. At
-/// the enforced ceiling of `MAX_LIVE_SIGNATURES_PER_KEYID` (512) live rows per
-/// identity, the birthday probability of an accidental collision within one
-/// identity is about `512^2 / 2^65`, roughly 1e-14.
+/// With the nonce requirement enabled, this floor rejects empty and short
+/// nonces. Length alone proves neither entropy nor uniqueness. Clients should
+/// generate a fresh nonce with a CSPRNG for each request.
 ///
 /// Set below the 32 hex characters (128 bits) our own `sign_request` emits so
 /// the floor costs no upgrade churn, yet still admits a third-party client
 /// signing a 22-character base64 UUID or a 16-character hex draw.
 const MIN_NONCE_CHARS: usize = 16;
 
-/// The nonce, but only when it is long enough to stand in as a unique key.
+/// The nonce if it meets the length floor.
 ///
-/// Without this filter an empty nonce is `Some("")`, which both satisfies the
-/// staged `require a nonce` flag (whose stated purpose is that every client
-/// signs one) and puts [`ledger_key`] on its `(key, nonce)` arm with a value
-/// that is CONSTANT per identity: every mutation from that keypair would
-/// collapse onto one ledger key, so the first one in a retention window would
-/// succeed and every later one would be refused as a replay.
-fn unique_nonce(identity: &SignatureIdentity) -> Option<&str> {
+/// An empty nonce parses as `Some("")`, not `None`. Without the floor it would
+/// pass a presence check and produce the same ledger key every time that
+/// signing key used it.
+fn nonce_with_min_length(identity: &SignatureIdentity) -> Option<&str> {
     identity
         .nonce
         .as_deref()
@@ -808,15 +801,14 @@ fn unique_nonce(identity: &SignatureIdentity) -> Option<&str> {
 ///   * otherwise the signing-string hash, which is canonical by construction
 ///     and collapses whitespace variants of the `Signature` header onto one key.
 ///
-/// A too-short nonce takes the second arm rather than the first. That is the
-/// safe direction: the hash arm is unique by construction, so a client with a
-/// weak nonce loses only the ability to repeat byte-identical requests inside
-/// one second, whereas trusting the nonce would collapse its whole traffic onto
-/// one key. The fingerprint rather than `keyid` keeps the nonce arm on the
-/// resolved key, so two spellings of one DID cannot reuse a nonce.
+/// When the nonce requirement is off, absent and short nonces fall back to the
+/// signing-string hash. With either flag setting, the ledger rejects a repeated
+/// nonce that meets the floor while its entry for the resolved signing key is
+/// retained. Using the fingerprint rather than `keyid` keeps that check on the
+/// same key even if the DID is spelled differently.
 fn ledger_key(identity: &SignatureIdentity) -> String {
     let mut hasher = Sha256::new();
-    match unique_nonce(identity) {
+    match nonce_with_min_length(identity) {
         Some(nonce) => {
             // Kept from before the rename on purpose: see docs/LEGACY-NAMES.md.
             hasher.update(b"gitlawb/sig-nonce\x00");
@@ -1004,7 +996,7 @@ pub(crate) async fn spend_signature(
     // Staged rollout of R6: once every client signs a nonce, an operator closes
     // the signing-string fallback here. This runs before the ledger is charged,
     // so a refused request spends nothing.
-    if state.config.require_signature_nonce && unique_nonce(identity).is_none() {
+    if state.config.require_signature_nonce && nonce_with_min_length(identity).is_none() {
         // A present-but-short nonce gets its own code. It is a different
         // client bug from a pre-nonce signer (the client already emits the
         // parameter, it just does not fill it), and the two need different
@@ -1023,7 +1015,7 @@ pub(crate) async fn spend_signature(
                 tracing::warn!(
                     did = %identity.keyid,
                     len = nonce.chars().count(),
-                    "rejected a signature whose nonce is too short to be unique",
+                    "rejected a signature whose nonce is below the length floor",
                 );
                 LedgerRejection::new(
                     NodeDenial::NonceTooShort,
