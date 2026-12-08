@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1240,21 +1241,56 @@ pub struct ProfileRecord {
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
-    /// Last anonymously listable repo count, shared by clones. See
-    /// `anonymously_listable_repo_count_cached`.
-    anon_listable_count: Arc<tokio::sync::Mutex<AnonListableCount>>,
-    /// Arrival tickets for anonymous count callers. A refresh records the
-    /// tickets that arrived before it completed, so those waiters can share its
-    /// result even when the query outlasted the TTL.
-    anon_listable_count_arrivals: Arc<AtomicU64>,
+    anon_listable_count: CountCache,
+    agent_count: CountCache,
+    push_count: CountCache,
+}
+
+#[derive(Clone, Default)]
+struct CountCache {
+    slot: Arc<tokio::sync::Mutex<CountSlot>>,
+    arrivals: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
-struct AnonListableCount {
+struct CountSlot {
     cached: Option<(std::time::Instant, i64)>,
     served_through: u64,
     #[cfg(test)]
     recounts: u64,
+}
+
+impl CountCache {
+    /// Clones share one refresh. Callers already waiting when it completes
+    /// reuse the result even if the refresh took longer than the TTL. The task
+    /// owns the lock so dropping a caller can't interrupt the refresh.
+    async fn get_or_count(
+        &self,
+        ttl: Duration,
+        query: impl Future<Output = Result<i64>> + Send + 'static,
+    ) -> Result<i64> {
+        let ticket = self.arrivals.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut slot = self.slot.clone().lock_owned().await;
+        if let Some((at, count)) = slot.cached {
+            if at.elapsed() < ttl || ticket <= slot.served_through {
+                return Ok(count);
+            }
+        }
+        #[cfg(test)]
+        {
+            slot.recounts += 1;
+        }
+        let arrivals = self.arrivals.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let count = query.await?;
+            slot.cached = Some((started, count));
+            slot.served_through = arrivals.load(Ordering::SeqCst);
+            Ok(count)
+        })
+        .await
+        .context("stats count task")?
+    }
 }
 
 impl Db {
@@ -1273,8 +1309,9 @@ impl Db {
     pub fn for_testing(pool: PgPool) -> Self {
         Self {
             pool,
-            anon_listable_count: Arc::default(),
-            anon_listable_count_arrivals: Arc::default(),
+            anon_listable_count: CountCache::default(),
+            agent_count: CountCache::default(),
+            push_count: CountCache::default(),
         }
     }
 
@@ -1310,8 +1347,9 @@ impl Db {
             .context("connecting to postgres")?;
         let db = Self {
             pool,
-            anon_listable_count: Arc::default(),
-            anon_listable_count_arrivals: Arc::default(),
+            anon_listable_count: CountCache::default(),
+            agent_count: CountCache::default(),
+            push_count: CountCache::default(),
         };
         db.migrate().await?;
         Ok(db)
@@ -4359,41 +4397,16 @@ impl Db {
         Ok(row.get::<i64, _>("cnt"))
     }
 
-    /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
-    /// count. The lock is held across the query, so concurrent misses share one
-    /// count instead of each running it; an anonymous flood therefore costs at most
-    /// one aggregate per window. A caller that arrived before a refresh completed
-    /// receives that refresh's result even when the query outlasted `ttl`; a
-    /// caller arriving after completion still treats the expired value as expired.
-    /// The refresh runs in its own task that owns the lock, so a caller dropped
-    /// mid-count (client reset) neither releases the lock early nor discards the
-    /// result. A failed count is returned and never cached.
+    /// `count_anonymously_listable_repos`, reused for `ttl` from the start of
+    /// a successful refresh. A failed count is returned and never cached.
     pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
-        let ticket = self
-            .anon_listable_count_arrivals
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
-        let mut slot = self.anon_listable_count.clone().lock_owned().await;
-        if let Some((at, count)) = slot.cached {
-            if at.elapsed() < ttl || ticket <= slot.served_through {
-                return Ok(count);
-            }
-        }
-        #[cfg(test)]
-        {
-            slot.recounts += 1;
-        }
         let db = self.clone();
-        let arrivals = self.anon_listable_count_arrivals.clone();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let count = db.count_anonymously_listable_repos().await?;
-            slot.cached = Some((started, count));
-            slot.served_through = arrivals.load(Ordering::SeqCst);
-            Ok(count)
-        })
-        .await
-        .context("anonymous repo count task")?
+        self.anon_listable_count
+            .get_or_count(
+                ttl,
+                async move { db.count_anonymously_listable_repos().await },
+            )
+            .await
     }
 
     /// Resolve only the requested repository ids through the same canonical
@@ -5071,11 +5084,15 @@ impl Db {
         Ok(row.get::<i64, _>("cnt"))
     }
 
-    pub async fn count_agents(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COUNT(*) as cnt FROM agents")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
+    pub(crate) async fn agent_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let pool = self.pool.clone();
+        self.agent_count
+            .get_or_count(ttl, async move {
+                Ok(sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+                    .fetch_one(&pool)
+                    .await?)
+            })
+            .await
     }
 
     pub async fn list_agents(&self, capability: Option<&str>) -> Result<Vec<AgentRow>> {
@@ -5131,11 +5148,15 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn count_pushes(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COUNT(*) as cnt FROM push_events")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
+    pub(crate) async fn push_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let pool = self.pool.clone();
+        self.push_count
+            .get_or_count(ttl, async move {
+                Ok(sqlx::query_scalar("SELECT COUNT(*) FROM push_events")
+                    .fetch_one(&pool)
+                    .await?)
+            })
+            .await
     }
 }
 
@@ -23684,7 +23705,7 @@ mod anon_listable_count_tests {
             1,
             "a second request inside the window must be served without a recount"
         );
-        assert_eq!(db.anon_listable_count.lock().await.recounts, 1);
+        assert_eq!(db.anon_listable_count.slot.lock().await.recounts, 1);
     }
 
     #[sqlx::test]
@@ -23727,7 +23748,7 @@ mod anon_listable_count_tests {
             assert_eq!(call.await.unwrap().unwrap(), 1);
         }
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "concurrent cold requests must share one count query"
         );
@@ -23752,7 +23773,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         let waiter = {
@@ -23760,7 +23781,8 @@ mod anon_listable_count_tests {
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
         while db
-            .anon_listable_count_arrivals
+            .anon_listable_count
+            .arrivals
             .load(std::sync::atomic::Ordering::SeqCst)
             < 2
         {
@@ -23771,7 +23793,7 @@ mod anon_listable_count_tests {
         assert_eq!(cold.await.unwrap().unwrap(), 1);
         assert_eq!(waiter.await.unwrap().unwrap(), 1);
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "a waiter that joined the slow refresh must not start a second count"
         );
@@ -23786,7 +23808,7 @@ mod anon_listable_count_tests {
             2,
             "a request arriving after the expired refresh completes must recount"
         );
-        assert_eq!(db.anon_listable_count.lock().await.recounts, 2);
+        assert_eq!(db.anon_listable_count.slot.lock().await.recounts, 2);
     }
 
     /// A caller dropped mid-count (client reset) must not release the
@@ -23808,7 +23830,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         cold.abort();
@@ -23821,7 +23843,7 @@ mod anon_listable_count_tests {
             1
         );
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "a cancelled caller must not cause a second count"
         );
@@ -23843,7 +23865,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -23851,6 +23873,7 @@ mod anon_listable_count_tests {
         assert_eq!(cold.await.unwrap().unwrap(), 1);
         let elapsed = db
             .anon_listable_count
+            .slot
             .lock()
             .await
             .cached
@@ -23882,7 +23905,7 @@ mod anon_listable_count_tests {
             .await
             .is_err());
         assert!(
-            db.anon_listable_count.lock().await.cached.is_none(),
+            db.anon_listable_count.slot.lock().await.cached.is_none(),
             "a failed count must not be cached"
         );
     }
