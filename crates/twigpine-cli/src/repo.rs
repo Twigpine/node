@@ -759,13 +759,17 @@ async fn cmd_fork(
     Ok(())
 }
 
+pub(crate) fn split_owner_repo(repo: &str) -> Option<(&str, &str)> {
+    repo.split_once('/')
+}
+
 /// Returns (owner, repo_name) — if repo contains '/', splits on it; otherwise uses caller's DID.
 pub(crate) async fn resolve_owner_repo_pair(
     repo: &str,
     node: &str,
     dir: Option<&std::path::Path>,
 ) -> Result<(String, String)> {
-    if let Some((o, r)) = repo.split_once('/') {
+    if let Some((o, r)) = split_owner_repo(repo) {
         Ok((o.to_string(), r.to_string()))
     } else {
         let owner = resolve_owner_did(node, dir).await?;
