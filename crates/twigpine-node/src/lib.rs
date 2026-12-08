@@ -588,6 +588,7 @@ pub async fn run() -> Result<()> {
         peer_write_rate_limiter,
         federated_rate_limiter,
         shutdown_tx: shutdown_tx.clone(),
+        pr_merge_tasks: Default::default(),
         git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_git_ops)),
         git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent_git_pushes,
@@ -834,13 +835,7 @@ pub async fn run() -> Result<()> {
 
     // Start multi-node sync worker if auto_sync is enabled
     if config.auto_sync {
-        sync::start(
-            Arc::clone(&state.db),
-            Arc::clone(&state.config),
-            Arc::clone(&state.node_keypair),
-            state.repo_store.clone(),
-            state.subscribe_shutdown(),
-        );
+        sync::start(state.clone(), state.subscribe_shutdown());
         info!("auto-sync worker started");
     }
 
@@ -915,8 +910,7 @@ pub async fn run() -> Result<()> {
         info!("on-chain PoS disabled (TWIGPINE_CONTRACT_NODE_STAKING or TWIGPINE_OPERATOR_PRIVATE_KEY unset)");
     }
 
-    // axum's `with_graceful_shutdown` waits for in-flight requests to
-    // complete (up to the configured grace) once the future resolves.
+    // Axum drains in-flight requests once the shutdown signal fires.
     let shutdown_signal_for_axum = state.subscribe_shutdown();
     let grace = std::time::Duration::from_secs(config.shutdown_grace_secs);
     info!(grace_secs = config.shutdown_grace_secs, "axum server ready");
@@ -1010,13 +1004,23 @@ pub async fn run() -> Result<()> {
     // Server has stopped accepting new connections and drained in-flight
     // requests. Tear the rest of the system down.
     info!("HTTP server stopped, beginning process shutdown");
+    drain_pr_merges(&state.pr_merge_tasks, grace).await;
     if let Some(h) = metrics_handle {
         h.abort();
     }
-    let _ = grace; // recorded for operators in the log above; not enforced
     serve_result?;
     info!("clean exit");
     Ok(())
+}
+
+async fn drain_pr_merges(tasks: &state::PrMergeTasks, grace: std::time::Duration) {
+    let drain = tasks.wait();
+    tokio::pin!(drain);
+    if tokio::time::timeout(grace, &mut drain).await.is_err() {
+        // Aborting here could strand a landed ref without its merged PR row.
+        tracing::warn!("PR merge drain exceeded shutdown grace; waiting for finalization");
+        drain.await;
+    }
 }
 
 /// Pure resolver for a usize rate-limit env value. Returns `(resolved, invalid)`:
@@ -1304,7 +1308,7 @@ async fn connect_db_with_retry(
     db_startup: Arc<DbStartupStatus>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<Arc<Db>> {
-    let initial_retry_secs = config.db_retry_initial_secs;
+    let initial_retry_secs = config.db_retry_initial_secs.max(1);
     let max_retry_secs = config.db_retry_max_secs.max(initial_retry_secs);
     let acquire_timeout = std::time::Duration::from_secs(config.db_acquire_timeout_secs);
     let attempt_timeout = std::time::Duration::from_secs(config.db_connect_timeout_secs);
@@ -1322,22 +1326,26 @@ async fn connect_db_with_retry(
         // block on a cross-instance advisory lock, and an unbounded wait
         // there would wedge this loop — no retries, no logs, no recovery.
         // Timing out and retrying is safe; migrations are idempotent.
-        let attempt = match tokio::time::timeout(
-            attempt_timeout,
-            Db::connect(
-                &config.database_url,
-                config.db_max_connections,
-                acquire_timeout,
-            ),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!(
-                "connect + migrate attempt exceeded {}s (TWIGPINE_DB_CONNECT_TIMEOUT_SECS); \
-                 is another instance holding the migration lock?",
-                attempt_timeout.as_secs()
-            )),
+        let attempt = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|stop| *stop) => {
+                return None;
+            }
+            res = tokio::time::timeout(
+                attempt_timeout,
+                Db::connect(
+                    &config.database_url,
+                    config.db_max_connections,
+                    acquire_timeout,
+                ),
+            ) => match res {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!(
+                    "connect + migrate attempt exceeded {}s (TWIGPINE_DB_CONNECT_TIMEOUT_SECS); \
+                     is another instance holding the migration lock?",
+                    attempt_timeout.as_secs()
+                )),
+            },
         };
 
         match attempt {
@@ -1391,12 +1399,11 @@ async fn connect_db_with_retry(
                 }
 
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(retry_secs)) => {}
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            return None;
-                        }
+                    biased;
+                    _ = shutdown_rx.wait_for(|stop| *stop) => {
+                        return None;
                     }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(retry_secs)) => {}
                 }
             }
         }
@@ -1455,10 +1462,12 @@ fn is_likely_permanent_db_error(err: &anyhow::Error) -> bool {
 fn database_retry_delay_secs(initial_secs: u64, max_secs: u64, attempts: u64) -> u64 {
     // The exponent bound only keeps the u32 cast safe — max_secs is the real
     // (operator-configurable) cap, and saturating math handles overflow.
+    let floor = initial_secs.max(1);
+    let ceiling = max_secs.max(1);
     let exponent = attempts.saturating_sub(1).min(63) as u32;
-    initial_secs
+    floor
         .saturating_mul(2_u64.saturating_pow(exponent))
-        .min(max_secs)
+        .min(ceiling)
 }
 
 async fn run_degraded_server(
@@ -4923,5 +4932,480 @@ mod operator_client_tests {
         assert_eq!(resp.status(), 302);
         redirect.assert_async().await;
         target.assert_async().await;
+    }
+}
+
+#[cfg(test)]
+mod degraded_lifecycle_tests {
+    use super::{
+        build_degraded_router, connect_db_with_retry, database_retry_delay_secs,
+        is_likely_permanent_db_error, record_db_startup_failure, run_degraded_server,
+        DbStartupStatus, DB_SCHEMA_CONFLICT_CODE, DB_SCHEMA_CONFLICT_MESSAGE,
+    };
+    use crate::config::Config;
+    use crate::db::MigrationVersionCollision;
+    use crate::error::{DB_UNAVAILABLE_CODE, DB_UNAVAILABLE_MESSAGE};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use clap::Parser;
+    use serde_json::Value;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
+    use tokio::sync::{oneshot, watch};
+    use tower::ServiceExt;
+
+    fn test_config(database_url: String) -> Config {
+        let mut cfg = Config::parse_from(["twigpine-node"]);
+        cfg.database_url = database_url;
+        cfg
+    }
+
+    async fn read_json(resp: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[test]
+    fn database_retry_delay_doubles_clamps_never_busy_spins_and_never_overflows() {
+        assert_eq!(database_retry_delay_secs(5, 60, 1), 5);
+        assert_eq!(database_retry_delay_secs(5, 60, 2), 10);
+        assert_eq!(database_retry_delay_secs(5, 60, 3), 20);
+        assert_eq!(database_retry_delay_secs(5, 60, 4), 40);
+        assert_eq!(database_retry_delay_secs(5, 60, 5), 60);
+        assert_eq!(database_retry_delay_secs(5, 60, 6), 60);
+
+        // Zero attempts stays at initial delay.
+        assert_eq!(database_retry_delay_secs(5, 60, 0), 5);
+
+        // Zero inputs never produce a 0s busy-spin.
+        assert!(database_retry_delay_secs(0, 60, 1) >= 1);
+        assert!(database_retry_delay_secs(0, 0, 1) >= 1);
+        assert!(database_retry_delay_secs(5, 0, 1) >= 1);
+
+        // Clamps when initial exceeds max.
+        assert_eq!(database_retry_delay_secs(100, 10, 1), 10);
+
+        // High attempt counts and u64::MAX never overflow.
+        for attempts in [63_u64, 64, 65, 1000, u64::MAX] {
+            let delay = database_retry_delay_secs(5, 60, attempts);
+            assert!(delay >= 1);
+            assert_eq!(delay, 60);
+        }
+        assert_eq!(database_retry_delay_secs(u64::MAX, 60, u64::MAX), 60);
+        assert_eq!(
+            database_retry_delay_secs(u64::MAX, u64::MAX, u64::MAX),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn permanent_db_error_classification_and_schema_conflict_latch() {
+        let status = DbStartupStatus::default();
+
+        let transient_pool = anyhow::Error::from(sqlx::Error::PoolTimedOut).context("connect");
+        let fault = record_db_startup_failure(&transient_pool, &status);
+        assert!(!fault.permanent);
+        assert!(!fault.schema_conflict);
+        assert!(!status.schema_conflict());
+
+        let transient_io = anyhow::Error::from(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        )));
+        assert!(!is_likely_permanent_db_error(&transient_io));
+
+        let plain = anyhow::anyhow!("connect timed out");
+        assert!(!is_likely_permanent_db_error(&plain));
+
+        let bad_cfg = anyhow::Error::from(sqlx::Error::Configuration("bad url".into()))
+            .context("connecting to postgres");
+        let fault = record_db_startup_failure(&bad_cfg, &status);
+        assert!(fault.permanent);
+        assert!(!fault.schema_conflict);
+        assert!(!status.schema_conflict());
+
+        let collision = anyhow::Error::new(MigrationVersionCollision {
+            version: 42,
+            recorded_name: "042_old".into(),
+            build_name: "042_new",
+        })
+        .context("running migrations");
+        let fault = record_db_startup_failure(&collision, &status);
+        assert!(fault.permanent);
+        assert!(fault.schema_conflict);
+        assert!(status.schema_conflict());
+    }
+
+    #[tokio::test]
+    async fn connect_db_with_retry_returns_none_immediately_when_shutdown_already_set() {
+        let config = test_config("postgres://not-a-valid-url".into());
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(true);
+        let _keep_tx = shutdown_tx;
+
+        let started = Instant::now();
+        let result = connect_db_with_retry(&config, Arc::clone(&db_startup), shutdown_rx).await;
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(db_startup.attempts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_db_with_retry_returns_none_promptly_on_shutdown_during_backoff() {
+        let mut config = test_config("not-a-postgres-url".into());
+        config.db_retry_initial_secs = 60;
+        config.db_retry_max_secs = 60;
+        config.db_acquire_timeout_secs = 5;
+        config.db_connect_timeout_secs = 5;
+
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn({
+            let db_startup = Arc::clone(&db_startup);
+            async move { connect_db_with_retry(&config, db_startup, shutdown_rx).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while db_startup.next_retry_secs.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first attempt should fail fast and enter backoff");
+
+        assert_eq!(db_startup.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(db_startup.next_retry_secs.load(Ordering::Relaxed), 60);
+
+        let started = Instant::now();
+        shutdown_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown during backoff must return promptly")
+            .expect("retry task did not panic");
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn connect_db_with_retry_returns_none_promptly_on_shutdown_during_stalled_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let hold_server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                // Hold the TCP socket open without sending a Postgres handshake.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+
+        let mut config = test_config(format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/gitlawb_test?sslmode=disable"
+        ));
+        config.db_acquire_timeout_secs = 30;
+        config.db_connect_timeout_secs = 30;
+        config.db_retry_initial_secs = 30;
+        config.db_retry_max_secs = 30;
+
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn({
+            let db_startup = Arc::clone(&db_startup);
+            async move { connect_db_with_retry(&config, db_startup, shutdown_rx).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("connect attempt should reach the stalled listener")
+            .expect("listener signaled accept");
+
+        let started = Instant::now();
+        shutdown_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown during stalled connect must return promptly, not wait 30s")
+            .expect("retry task did not panic");
+        hold_server.abort();
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn connect_db_with_retry_ignores_false_shutdown_update_during_backoff() {
+        let mut config = test_config("not-a-postgres-url".into());
+        config.db_retry_initial_secs = 30;
+        config.db_retry_max_secs = 30;
+
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn({
+            let db_startup = Arc::clone(&db_startup);
+            async move { connect_db_with_retry(&config, db_startup, shutdown_rx).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while db_startup.next_retry_secs.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first attempt should fail fast and enter backoff");
+
+        shutdown_tx.send(false).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            db_startup.attempts.load(Ordering::Relaxed),
+            1,
+            "a false watch update must not break out of backoff sleep early"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown must end retry loop")
+            .expect("retry task did not panic");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_db_with_retry_keeps_retrying_during_persistent_outage() {
+        let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+
+        let mut config = test_config(format!(
+            "postgres://postgres:postgres@127.0.0.1:{closed_port}/gitlawb_test?sslmode=disable"
+        ));
+        config.db_retry_initial_secs = 1;
+        config.db_retry_max_secs = 2;
+        config.db_acquire_timeout_secs = 1;
+        config.db_connect_timeout_secs = 2;
+
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn({
+            let db_startup = Arc::clone(&db_startup);
+            async move { connect_db_with_retry(&config, db_startup, shutdown_rx).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while db_startup.attempts.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("retry loop should keep retrying across multiple attempts");
+
+        assert!(
+            !handle.is_finished(),
+            "persistent outage must keep retrying rather than returning"
+        );
+        let next_retry = db_startup.next_retry_secs.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&next_retry));
+
+        shutdown_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown must stop persistent retry loop")
+            .expect("retry task did not panic");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn degraded_router_returns_503_for_root_health_ready_and_api_routes() {
+        let db_startup = Arc::new(DbStartupStatus::default());
+        db_startup.attempts.store(3, Ordering::Relaxed);
+        db_startup.next_retry_secs.store(20, Ordering::Relaxed);
+
+        let router = build_degraded_router(
+            "did:key:zTestDegraded".into(),
+            Arc::clone(&db_startup),
+            Some("https://web.example".into()),
+        );
+
+        let root_resp = router
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let root_json = read_json(root_resp).await;
+        assert_eq!(root_json["status"], "degraded");
+        assert_eq!(root_json["database"], "initializing");
+        assert_eq!(root_json["error"], DB_UNAVAILABLE_CODE);
+        assert_eq!(root_json["message"], DB_UNAVAILABLE_MESSAGE);
+        assert_eq!(root_json["db_attempts"], 3);
+        assert_eq!(root_json["db_next_retry_secs"], 20);
+        assert_eq!(root_json["name"], "twigpine-node");
+        assert_eq!(root_json["did"], "did:key:zTestDegraded");
+        assert_eq!(root_json["web_url"], "https://web.example");
+
+        for (method, path) in [
+            ("GET", "/health"),
+            ("GET", "/ready"),
+            ("GET", "/api/v1/repos"),
+            ("POST", "/api/v1/repos"),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {path}"
+            );
+            let body = read_json(resp).await;
+            assert_eq!(body["status"], "degraded");
+            assert_eq!(body["database"], "initializing");
+            assert_eq!(body["error"], DB_UNAVAILABLE_CODE);
+            assert_eq!(body["db_attempts"], 3);
+            assert_eq!(body["db_next_retry_secs"], 20);
+            assert!(body.get("did").is_none());
+        }
+
+        // Without web_url, the field is omitted on `/`.
+        let router_no_web = build_degraded_router(
+            "did:key:zTestDegraded".into(),
+            Arc::clone(&db_startup),
+            None,
+        );
+        let root_no_web = read_json(
+            router_no_web
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(root_no_web.get("web_url").is_none());
+
+        // Latching schema conflict flips the degraded payload on both `/` and fallback routes.
+        db_startup.mark_schema_conflict();
+        for path in ["/", "/ready", "/health"] {
+            let resp = router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let body = read_json(resp).await;
+            assert_eq!(body["status"], "degraded");
+            assert_eq!(body["database"], "schema_conflict");
+            assert_eq!(body["error"], DB_SCHEMA_CONFLICT_CODE);
+            assert_eq!(body["message"], DB_SCHEMA_CONFLICT_MESSAGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_degraded_server_serves_503_and_hands_off_shared_socket_on_db_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let full_std_listener = listener.into_std().unwrap();
+        let degraded_listener =
+            TcpListener::from_std(full_std_listener.try_clone().unwrap()).unwrap();
+
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (db_ready_tx, db_ready_rx) = watch::channel(false);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let degraded_handle = tokio::spawn(run_degraded_server(
+            degraded_listener,
+            "did:key:zHandoff".into(),
+            Arc::clone(&db_startup),
+            None,
+            db_ready_rx,
+            shutdown_rx,
+        ));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/ready"))
+            .send()
+            .await
+            .expect("degraded server should respond");
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], DB_UNAVAILABLE_CODE);
+
+        db_ready_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), degraded_handle)
+            .await
+            .expect("degraded server must exit promptly on db_ready")
+            .expect("degraded task did not panic")
+            .expect("degraded server exited cleanly");
+
+        let full_listener = TcpListener::from_std(full_std_listener).unwrap();
+        let (full_stop_tx, mut full_stop_rx) = watch::channel(false);
+        let full_router = Router::new().route("/ready", get(|| async { StatusCode::OK }));
+        let full_handle = tokio::spawn(async move {
+            axum::serve(full_listener, full_router)
+                .with_graceful_shutdown(async move {
+                    let _ = full_stop_rx.wait_for(|stop| *stop).await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let full_resp = client
+            .get(format!("http://{addr}/ready"))
+            .send()
+            .await
+            .expect("full server should accept on the same bound socket");
+        assert_eq!(full_resp.status(), reqwest::StatusCode::OK);
+
+        full_stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), full_handle)
+            .await
+            .expect("full server must exit promptly")
+            .expect("full task did not panic");
+    }
+
+    #[tokio::test]
+    async fn run_degraded_server_exits_promptly_on_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db_startup = Arc::new(DbStartupStatus::default());
+        let (_db_ready_tx, db_ready_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let degraded_handle = tokio::spawn(run_degraded_server(
+            listener,
+            "did:key:zShutdown".into(),
+            db_startup,
+            None,
+            db_ready_rx,
+            shutdown_rx,
+        ));
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("degraded server should respond");
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), degraded_handle)
+            .await
+            .expect("degraded server must exit promptly on shutdown")
+            .expect("degraded task did not panic")
+            .expect("degraded server exited cleanly");
     }
 }

@@ -13,12 +13,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
-use crate::http::{read_body_capped_bytes, sanitize_node_msg, NodeClient};
+use crate::http::{decode_success_json, read_body_capped_bytes, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::encrypted_manifest::{
     canonical_repo_slug, repo_digest, validate_did_key_anchor, verify_signed_manifest,
     VerifiedManifest, VERIFIER_MANIFEST_CAP_BYTES,
 };
+
+const WITHHELD_PATHS_JSON_CAP: usize = 1024 * 1024;
+// The inventory is unpaginated and includes every encrypted blob in the repo.
+const ENCRYPTED_BLOBS_JSON_CAP: usize = 16 * 1024 * 1024;
 
 /// Report why one candidate blob could not be recovered, in the register of the
 /// recovery loop's other warnings.
@@ -87,7 +91,7 @@ pub struct CloneArgs {
     pub node: String,
 
     /// Arweave gateway for B3 manifest discovery/fetch when a node cannot supply
-    /// the encrypted-blob mapping.
+    /// the encrypted-blob mapping. An empty value disables gateway recovery.
     #[arg(
         long,
         default_value = "https://arweave.net",
@@ -355,10 +359,8 @@ async fn fetch_withheld(node: &str, owner: &str, name: &str) -> Result<(Vec<Stri
         Ok(r) => bail!("withheld-paths lookup failed: {}", r.status()),
         Err(err) => return Err(err).context("fetching withheld paths"),
     };
-    let body: WithheldPathsResponse = resp
-        .json()
-        .await
-        .context("parsing withheld-paths response")?;
+    let body: WithheldPathsResponse =
+        decode_success_json(resp, "withheld-paths", WITHHELD_PATHS_JSON_CAP).await?;
     Ok((body.withheld, body.reinclude))
 }
 
@@ -476,7 +478,8 @@ async fn recover_encrypted_blobs(
         Ok(r) => bail!("encrypted-blobs inventory unavailable: {}", r.status()),
         Err(err) => return Err(err).context("fetching encrypted-blobs inventory"),
     };
-    let body: EncryptedBlobsResponse = resp.json().await.context("parsing encrypted-blobs")?;
+    let body: EncryptedBlobsResponse =
+        decode_success_json(resp, "encrypted-blobs", ENCRYPTED_BLOBS_JSON_CAP).await?;
     if body.blobs.is_empty() {
         return Ok(vec![]);
     }
@@ -598,8 +601,7 @@ async fn read_protocol_body(resp: reqwest::Response, cap: usize) -> Result<Vec<u
 }
 
 /// POST one GraphQL query through the same timeout, byte cap, and JSON parse
-/// rules. `None` covers every gateway failure; callers decide whether that is
-/// silent absence or partial recovery.
+/// rules. `None` covers every request or JSON decoding failure.
 async fn post_graphql_json(
     client: &reqwest::Client,
     url: String,
@@ -894,9 +896,8 @@ fn merge_authenticated(
 /// discarded before they can cost a local object check or a gateway fetch.
 /// For each surviving blob still missing locally that the caller can decrypt,
 /// pull the envelope from a public IPFS gateway, decrypt, and install it as a
-/// loose object. Returns the repo-relative paths recovered. Best-effort;
-/// silent when gateways are unreachable, leaving the clone exactly as
-/// node-based recovery left it.
+/// loose object. Returns the repo-relative paths recovered, warning if
+/// discovery fails and retaining any usable candidates found before the failure.
 async fn recover_from_arweave(
     arweave_gateway: &str,
     ipfs_gateway: &str,
@@ -952,6 +953,10 @@ async fn recover_from_arweave_inner(
     use std::io::Write;
     use twigpine_core::encrypt::{open_blob, MAX_ENCRYPTED_ENVELOPE_BYTES};
 
+    if arweave_gateway.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
     let dest_str = dest.to_str().context("dest path not utf-8")?;
     let digest = repo_digest(slug);
     let ag = arweave_gateway.trim_end_matches('/');
@@ -979,9 +984,7 @@ async fn recover_from_arweave_inner(
     //    Collect (tx id, block height) refs across every page, deduping by id
     //    and bounding the loop so a hostile or buggy gateway cannot grow the
     //    set, the page count, or the downstream per-id fetch loop without
-    //    limit. Best-effort: a page-1 failure (gateway down/unconfigured)
-    //    stays silent as before; a failure or cap reached *after* discovery
-    //    began warns, since the recovery is then knowingly partial.
+    //    limit.
     let query = ARWEAVE_DISCOVERY_QUERY;
     let mut after: Option<String> = None;
     let mut seen: HashSet<String> = HashSet::new();
@@ -1004,39 +1007,20 @@ async fn recover_from_arweave_inner(
         }
         page_num += 1;
         let gql_body = serde_json::json!({ "query": query, "variables": { "digest": digest, "cursor": after } });
-        // Any gateway failure (non-2xx, send error, oversized or unparseable
-        // body) ends the loop.
         let remaining = limits.metadata_budget.saturating_sub(started.elapsed());
         let response =
             post_graphql_json(&client, format!("{ag}/graphql"), &gql_body, remaining).await;
-        let value = match response {
-            Some(v) => v,
-            None => {
-                // A failure *after* discovery began means recovery is knowingly
-                // partial, so warn. A page-1 failure is the benign unconfigured/
-                // unreachable-gateway case and stays silent, exactly as before.
-                if !refs.is_empty() {
-                    emit_warning(
-                        "warning: Arweave manifest discovery was interrupted by a gateway error; some authorized files may not be recovered",
-                    );
-                }
-                break;
-            }
-        };
-        if value
-            .get("data")
-            .and_then(|d| d.get("transactions"))
-            .and_then(|t| t.get("edges"))
-            .and_then(|e| e.as_array())
-            .is_none()
-        {
-            if !refs.is_empty() {
-                emit_warning(
-                    "warning: Arweave manifest discovery was interrupted by a gateway error; some authorized files may not be recovered",
-                );
-            }
+        let Some(value) = response.filter(|v| {
+            v.get("data")
+                .and_then(|d| d.get("transactions"))
+                .and_then(|t| t.get("edges"))
+                .is_some_and(serde_json::Value::is_array)
+        }) else {
+            emit_warning(
+                "warning: Arweave manifest discovery was interrupted by a gateway error; some authorized files may not be recovered",
+            );
             break;
-        }
+        };
         let page = parse_tx_page(&value);
         let full = page.refs.len() >= ARWEAVE_PAGE_SIZE;
         let mut cap_hit = false;
@@ -1369,6 +1353,7 @@ pub async fn run(args: CloneArgs) -> Result<()> {
         // effective clone node's self-reported DID. A failed or invalid implicit
         // lookup disables only Arweave recovery, never the rest of the clone.
         let expected_did = match args.expect_node.as_deref() {
+            _ if args.arweave_gateway.trim().is_empty() => None,
             Some(pin) => Some(pin.to_string()),
             None => match resolve_implicit_node_did(&args.node).await {
                 Ok(did) => Some(did),
@@ -1753,6 +1738,27 @@ mod tests {
             r#"{"withheld":"nope","reinclude":[]}"#
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn success_json_rejects_oversized_withheld_paths() {
+        let mut server = mockito::Server::new_async().await;
+        let mut body = String::from(r#"{"withheld":[],"reinclude":[]}"#);
+        body.push_str(&" ".repeat(1024 * 1024 + 1 - body.len()));
+        let _m = server
+            .mock("GET", "/api/v1/repos/alice/repo/withheld-paths")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+
+        let err = fetch_withheld(&server.url(), "alice", "repo")
+            .await
+            .expect_err("oversized JSON must not be accepted");
+        assert_eq!(
+            err.to_string(),
+            "withheld-paths response exceeds 1048576 bytes"
+        );
     }
 
     #[test]
@@ -2912,6 +2918,84 @@ mod tests {
             vec!["secret/b.txt".to_string()],
             "blob anchored only on page 2 must be recovered via pagination"
         );
+    }
+
+    async fn first_page_response(status: usize, body: &str) -> String {
+        reset_warnings();
+        let (_td, dest) = clone_with_missing_secrets(&[
+            ("public/a.txt", b"pub\n"),
+            ("secret/b.txt", b"SECRET\n"),
+        ]);
+        let actors = b3_actors();
+        let mut server = mockito::Server::new_async().await;
+        let discovery = server
+            .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"variables":{"cursor":null}}"#.into(),
+            ))
+            .with_status(status)
+            .with_body(body)
+            .create_async()
+            .await;
+        let _legacy = server
+            .mock("POST", "/graphql")
+            .with_status(200)
+            .with_body(r#"{"data":{"transactions":{"edges":[]}}}"#)
+            .create_async()
+            .await;
+
+        let paths = recover_from_arweave(
+            &server.url(),
+            &server.url(),
+            &actors.owner,
+            "myrepo",
+            &dest,
+            &actors.reader,
+            &actors.signer.did().to_string(),
+        )
+        .await
+        .expect("discovery failure must not abort recovery");
+        assert!(paths.is_empty());
+        discovery.assert_async().await;
+        warnings()
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_warns_on_invalid_first_page() {
+        for body in ["not JSON", r#"{"data":{"transactions":{"edges":null}}}"#] {
+            let warnings = first_page_response(200, body).await;
+            assert!(
+                warnings.contains("Arweave manifest discovery was interrupted"),
+                "invalid discovery page {body:?} must warn, got: {warnings:?}"
+            );
+            assert_eq!(warnings.lines().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_stays_silent_on_empty_first_page() {
+        let warnings = first_page_response(200, r#"{"data":{"transactions":{"edges":[]}}}"#).await;
+        assert!(warnings.is_empty(), "got unexpected warnings: {warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn recover_from_arweave_stays_silent_without_a_gateway() {
+        reset_warnings();
+        let dest = TempDir::new().unwrap();
+        let actors = b3_actors();
+        let paths = recover_from_arweave(
+            "",
+            "",
+            &actors.owner,
+            "myrepo",
+            dest.path(),
+            &actors.reader,
+            &actors.signer.did().to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(paths.is_empty());
+        assert!(warnings().is_empty());
     }
 
     /// Best-effort on mid-pagination failure: page 1 already yielded a usable

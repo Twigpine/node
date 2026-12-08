@@ -17,6 +17,10 @@ param(
   [string]$Version = "latest"
 )
 
+# `irm | iex` runs this text in the caller's own scope. Everything below runs in
+# a child scope, so the "Stop" error preference, the variables and Get-Setting
+# do not stay behind in the user's terminal, whether the install works or fails.
+& {
 $ErrorActionPreference = "Stop"
 
 # Windows PowerShell 5.1 may default to TLS 1.0; GitHub requires TLS 1.2+.
@@ -163,6 +167,51 @@ try {
     }
   }
 
+  # A program that is running cannot be replaced on Windows (and on Linux it
+  # cannot be opened for writing): `twigpine mcp serve` stays up under an agent
+  # client, git runs the remote helper during a fetch, and the daemon may be
+  # running too. Copy-Item would then stop partway through $plan and leave some
+  # names on the new build and others on the old one. Check every name this run
+  # writes or removes first, and stop before the install folder changes.
+  # A file that is only read-only is not "in use": the ReadWrite open fails with
+  # UnauthorizedAccessException before Windows checks sharing, and Copy-Item
+  # -Force replaces it as before. A read-only file can still be in use, though,
+  # so that case is opened again for Read with no sharing, which another open
+  # handle refuses, and checked against the running processes' paths.
+  $busy = @()
+  foreach ($name in @($plan | ForEach-Object { $_.Name }) + $stale) {
+    # Resolve the way PowerShell does: .NET resolves a relative path against the
+    # process directory, which is not $PWD after a cd.
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $InstallDir $name))
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    try {
+      [System.IO.File]::Open($path, "Open", "ReadWrite", "None").Dispose()
+    } catch [System.IO.IOException] {
+      $busy += $name
+    } catch [System.UnauthorizedAccessException] {
+      try {
+        [System.IO.File]::Open($path, "Open", "Read", "None").Dispose()
+        foreach ($p in Get-Process) {
+          try { if ($p.Path -eq $path) { $busy += $name } } catch { }
+        }
+      } catch [System.IO.IOException] {
+        $busy += $name
+      } catch [System.UnauthorizedAccessException] {
+      }
+    }
+  }
+  if ($busy.Count -gt 0) {
+    $busy = @($busy | Select-Object -Unique)
+    # Match on the executable path, so a program of the same name started from
+    # another folder is not named. A process whose path cannot be read is skipped.
+    $busyPaths = @($busy | ForEach-Object { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $InstallDir $_)) })
+    $running = @(foreach ($p in Get-Process) {
+      try { if ($busyPaths -contains $p.Path) { "$($p.ProcessName) (pid $($p.Id))" } } catch { }
+    })
+    $hint = if ($running.Count -gt 0) { " Running now: $($running -join ', ')." } else { "" }
+    throw "in use, cannot be replaced: $($busy -join ', ').$hint Quit what started them (an agent client running 'twigpine mcp serve' or 'gl mcp serve', a git fetch on a gitlawb:// remote, or the node), then run the installer again. Nothing was installed."
+  }
+
   $installed = @()
   foreach ($item in $plan) {
     Copy-Item -Path $item.Src -Destination (Join-Path $InstallDir $item.Name) -Force
@@ -196,3 +245,4 @@ Write-Host "  twigpine doctor"
 Write-Host "  twigpine quickstart"
 Write-Host ""
 Write-Host "Docs: https://explorer.twigpine.com/docs"
+}
