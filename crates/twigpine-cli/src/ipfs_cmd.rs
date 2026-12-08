@@ -468,11 +468,14 @@ async fn write_object(resp: reqwest::Response) -> Result<()> {
 /// `write_object` with the sink as a parameter, so a test can read back what a
 /// caller would have received on stdout. `write_object` supplies the real one.
 ///
-/// The body is STREAMED. `resp.bytes()` buffers the whole object first, so a node
-/// answering 200 with a very large body delivered fast made the client allocate all
-/// of it before a byte reached stdout; the 30 second client timeout bounds how long
-/// that takes, not how much it costs. Chunk-at-a-time the peak is one chunk, and the
-/// sibling error read is already capped at 8 KiB.
+/// The body is read chunk by chunk into a buffer bounded by
+/// `MAX_ENCRYPTED_OBJECT_BYTES` and written to `out` only once it has arrived whole
+/// and within the cap. An over-cap body or a read that dies part-way therefore
+/// leaves nothing on stdout or in `object.bin`, rather than a cap-sized prefix
+/// behind a failure. `resp.bytes()` was never an option: it buffers without a
+/// bound, so a node answering 200 with a very large body delivered fast made the
+/// client allocate all of it. The cap bounds this buffer, and the sibling error
+/// read is capped at 8 KiB.
 async fn write_object_to<W: std::io::Write>(
     mut resp: reqwest::Response,
     out: &mut W,
@@ -497,14 +500,17 @@ async fn write_object_to<W: std::io::Write>(
     }
 
     let mut remaining = cap;
+    let mut object: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.context("failed to read response body")? {
         anyhow::ensure!(
             chunk.len() as u64 <= remaining,
             "IPFS object response exceeds {cap} bytes"
         );
         remaining -= chunk.len() as u64;
-        out.write_all(&chunk).context("failed to write to stdout")?;
+        object.extend_from_slice(&chunk);
     }
+    out.write_all(&object)
+        .context("failed to write to stdout")?;
     // Flush explicitly rather than leaving the tail to the process-exit flush, which
     // discards its error: `twigpine ipfs get <cid> > object.bin` onto a full disk or a
     // closed pipe would otherwise leave a TRUNCATED file behind exit status 0, and on
@@ -2451,12 +2457,73 @@ mod tests {
         );
     }
 
-    /// The success path streams. `resp.bytes()` buffered the whole object first, so a
-    /// hostile node answering 200 with a very large body delivered fast made the
-    /// client allocate all of it before a byte reached stdout, while the sibling error
-    /// read was capped at 8 KiB.
-    ///
-    /// What is asserted here is the CORRECTNESS of streaming, not the allocation: a
+    /// A chunked 200 that runs past the cap, with no `Content-Length` to refuse it up
+    /// front, must leave the sink empty: the cap error comes before any byte is
+    /// written, not after a cap-sized prefix.
+    #[tokio::test]
+    async fn an_over_cap_chunked_object_writes_nothing_to_the_sink() {
+        reset_diag();
+        let cap = twigpine_core::encrypt::MAX_ENCRYPTED_OBJECT_BYTES as usize;
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("GET", "/ipfs/bafkreihuge")
+            .with_status(200)
+            .with_chunked_body(move |w| {
+                let block = [7u8; 64 * 1024];
+                for _ in 0..(cap / block.len() + 2) {
+                    w.write_all(&block)?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let resp = reqwest::get(format!("{}/ipfs/bafkreihuge", server.url()))
+            .await
+            .unwrap();
+        assert_eq!(resp.content_length(), None);
+        let mut sink: Vec<u8> = Vec::new();
+        let err = write_object_to(resp, &mut sink).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("IPFS object response exceeds {cap} bytes")
+        );
+        assert!(
+            sink.is_empty(),
+            "no prefix may reach the sink, got {}",
+            sink.len()
+        );
+        m.assert_async().await;
+    }
+
+    /// A body that dies mid-read leaves nothing behind either.
+    #[tokio::test]
+    async fn a_dropped_object_body_writes_nothing_to_the_sink() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        reset_diag();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 2048];
+            let _ = sock.read(&mut scratch).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nhalf",
+                )
+                .await;
+            let _ = sock.flush().await;
+        });
+        let resp = reqwest::get(format!("http://{addr}/ipfs/bafkreidrop"))
+            .await
+            .unwrap();
+        let mut sink: Vec<u8> = Vec::new();
+        assert!(write_object_to(resp, &mut sink).await.is_err());
+        assert!(sink.is_empty(), "no prefix may reach the sink");
+    }
+
+    /// The success path reads in chunks. What is asserted here is the CORRECTNESS of the
+    /// chunk loop, not the allocation: a
     /// body far larger than one chunk must arrive at the sink whole, in order, byte
     /// for byte. A chunk loop that dropped or reordered a chunk would be the obvious
     /// way to get the memory right and the object wrong, and on a content-addressed

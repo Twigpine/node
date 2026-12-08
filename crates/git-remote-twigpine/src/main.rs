@@ -25,7 +25,7 @@
 //! reader) still authenticates when the node demands it.
 
 use anyhow::{bail, Context, Result};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use twigpine_core::http_sig::sign_request;
 use twigpine_core::identity::Keypair;
 use twigpine_core::transport_policy::{allow_insecure_http_value, is_http, is_insecure_remote};
@@ -1055,7 +1055,7 @@ fn post_pack_round(
         );
     }
 
-    let bytes = copy_success_body(resp, GIT_PACK_BODY_CAP, "pack", stdout)?;
+    let bytes = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", stdout)?;
     tracing::debug!("pack response: {bytes} bytes from node");
     stdout.flush()?;
     Ok(())
@@ -1225,6 +1225,30 @@ fn copy_success_body(
                 == 0,
         "{what} response exceeds {cap} bytes"
     );
+    Ok(copied)
+}
+
+/// Largest response kept in memory by [`forward_success_body`] before it spills
+/// to an anonymous temp file.
+const SPOOL_IN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// [`copy_success_body`] into a spool, forwarded to `out` only once the whole body
+/// has arrived within `cap`. An over-cap or broken response then sends git nothing,
+/// and git is never handed a partial pack ahead of the error. Small responses
+/// (ACK/NAK rounds) stay in memory; a large pack spills to an unnamed temp file
+/// that is gone when it closes.
+fn forward_success_body(
+    resp: reqwest::blocking::Response,
+    cap: u64,
+    what: &str,
+    out: &mut impl Write,
+) -> Result<u64> {
+    let mut spool = tempfile::SpooledTempFile::new(SPOOL_IN_MEMORY_BYTES);
+    let copied = copy_success_body(resp, cap, what, &mut spool)?;
+    spool
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("reading {what} response"))?;
+    io::copy(&mut spool, out)?;
     Ok(copied)
 }
 
@@ -1676,6 +1700,54 @@ mod tests {
                 assert_eq!(sink, b"PAC");
             }
         }
+        mock.assert();
+    }
+
+    #[test]
+    fn forwarded_pack_body_sends_git_nothing_when_it_exceeds_the_cap() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/")
+            .with_chunked_body(|w| w.write_all(b"PACK"))
+            .expect(2)
+            .create();
+        let client = build_http_client(true).unwrap();
+        for cap in [4, 3] {
+            let resp = client.get(server.url()).send().unwrap();
+            assert_eq!(resp.content_length(), None);
+            let mut out = Vec::new();
+            let result = forward_success_body(resp, cap, "pack", &mut out);
+            if cap == 4 {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(out, b"PACK");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "pack response exceeds 3 bytes"
+                );
+                assert!(
+                    out.is_empty(),
+                    "no pack bytes may reach git before the error"
+                );
+            }
+        }
+        mock.assert();
+    }
+
+    #[test]
+    fn forwarded_pack_body_survives_a_spill_to_disk_intact() {
+        let payload: Vec<u8> = (0..(SPOOL_IN_MEMORY_BYTES + 1024 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut server = mockito::Server::new();
+        let body = payload.clone();
+        let mock = server.mock("GET", "/").with_body(body).create();
+        let client = build_http_client(true).unwrap();
+        let resp = client.get(server.url()).send().unwrap();
+        let mut out = Vec::new();
+        let copied = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", &mut out).unwrap();
+        assert_eq!(copied as usize, payload.len());
+        assert!(out == payload, "a spilled body must arrive unaltered");
         mock.assert();
     }
 
