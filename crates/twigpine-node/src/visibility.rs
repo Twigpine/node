@@ -204,7 +204,9 @@ pub(crate) fn ref_update_slug_name(slug: &str) -> Option<&str> {
 }
 
 /// `did:<method>:<id>` with both parts nonempty. `did:alice` and `did:key:`
-/// are not complete, so they stay on the trailing-segment fallback.
+/// are not complete, so they stay on the trailing-segment fallback. For
+/// `did:key`, the id must be a single key segment (`ref_update_did_key_material`);
+/// `did:key:extra:zABCDEF` is malformed and must not skip the fallback.
 fn ref_update_complete_did(owner: &str) -> bool {
     let Some(rest) = owner.strip_prefix("did:") else {
         return false;
@@ -212,7 +214,13 @@ fn ref_update_complete_did(owner: &str) -> bool {
     let Some((method, id)) = rest.split_once(':') else {
         return false;
     };
-    !method.is_empty() && !id.is_empty() && !id.ends_with(':')
+    if method.is_empty() || id.is_empty() || id.ends_with(':') {
+        return false;
+    }
+    if method == "key" {
+        return ref_update_did_key_material(owner).is_some();
+    }
+    true
 }
 
 /// `did:key` id, or a bare key with no colon. Other methods are `None`.
@@ -927,6 +935,22 @@ mod tests {
             !ref_update_row_visible(&web, &rules, None, "did:web:host:alice:/widget"),
             "trailing-colon malformed DID uses the conservative fallback"
         );
+    }
+
+    #[test]
+    fn feed_malformed_did_key_extra_colon_fail_closes() {
+        // `did:key:extra:zABCDEF` passes slug validation but is not a single key
+        // segment. It must use the trailing-segment fallback, not return early as
+        // a distinct complete owner (which would bypass quarantine/visibility).
+        let rules = HashMap::new();
+        let key = [rec("k", "did:key:zABCDEFGH", "widget", false)];
+        assert!(
+            !ref_update_row_visible(&key, &rules, None, "did:key:extra:zABCDEF/widget"),
+            "malformed did:key with extra colon segments still fail-closes"
+        );
+        let quarantined = [rec("q", "did:key:zABCDEFGH", "widget", false)];
+        let index = RefUpdateRepoIndex::new(&[], &quarantined);
+        assert!(!index.row_visible(&rules, None, "did:key:extra:zABCDEF/widget"));
     }
 
     #[test]
