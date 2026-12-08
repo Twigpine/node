@@ -229,22 +229,21 @@ fn ref_update_complete_did(owner: &str) -> bool {
         && id.split(':').all(|s| !s.trim_end_matches('.').is_empty())
 }
 
-/// Whether two complete DIDs could name the same owner. ASCII case and a
-/// trailing `.` on any segment are ignored, because a `did:web` host is a DNS
-/// name (`EXAMPLE.COM`, `example.com.`). Ignoring them for every method can
-/// only hide a remote row, never serve the private one.
+/// Whether two complete DIDs name the same owner: the same string, except that
+/// a `did:web` host is a DNS name, so its ASCII case and a trailing `.` are
+/// ignored (`EXAMPLE.COM`, `example.com.`). The path segments after the host
+/// and every other method compare exactly, so `did:web:example.com:Alice`
+/// stays a different owner from `did:web:example.com:alice`.
 fn ref_update_same_did(a: &str, b: &str) -> bool {
-    let mut a = a.split(':');
-    let mut b = b.split(':');
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y))
-                if x.trim_end_matches('.')
-                    .eq_ignore_ascii_case(y.trim_end_matches('.')) => {}
-            _ => return false,
-        }
-    }
+    let (Some(a), Some(b)) = (a.strip_prefix("did:web:"), b.strip_prefix("did:web:")) else {
+        return a == b;
+    };
+    let (a_host, a_path) = a.split_once(':').map_or((a, None), |(h, p)| (h, Some(p)));
+    let (b_host, b_path) = b.split_once(':').map_or((b, None), |(h, p)| (h, Some(p)));
+    a_path == b_path
+        && a_host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(b_host.trim_end_matches('.'))
 }
 
 /// Whether `row_repo`'s peer-supplied slug names the local `record`. The single
@@ -1055,12 +1054,15 @@ mod tests {
             assert!(!ref_update_row_visible(&web, &rules, None, slug), "{slug}");
             assert!(!index.row_visible(&rules, None, slug), "{slug} quarantined");
         }
-        assert!(ref_update_row_visible(
-            &web,
-            &rules,
-            None,
-            "did:web:example.com:alice2/widget"
-        ));
+        // Only the host is case-insensitive: a path that differs in case is a
+        // different owner and stays visible, also next to a quarantined repo.
+        for slug in [
+            "did:web:example.com:alice2/widget",
+            "did:web:example.com:Alice/widget",
+        ] {
+            assert!(ref_update_row_visible(&web, &rules, None, slug), "{slug}");
+            assert!(index.row_visible(&rules, None, slug), "{slug} quarantined");
+        }
     }
 
     #[test]
