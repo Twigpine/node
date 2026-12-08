@@ -203,30 +203,46 @@ pub(crate) fn ref_update_slug_name(slug: &str) -> Option<&str> {
     slug.rsplit_once('/').map(|(_, name)| name)
 }
 
+/// `did:key` id, or a bare key with no colon. Other methods are `None`.
+fn ref_update_did_key_material(owner: &str) -> Option<&str> {
+    if let Some(rest) = owner.strip_prefix("did:key:") {
+        if rest.is_empty() || rest.contains(':') {
+            return None;
+        }
+        return Some(rest);
+    }
+    if owner.is_empty() || owner.contains(':') {
+        return None;
+    }
+    Some(owner)
+}
+
 /// Whether `row_repo`'s peer-supplied slug names the local `record`. The single
 /// match predicate shared by the visibility check and quarantine veto in
 /// [`RefUpdateRepoIndex::row_visible`], so they cannot diverge about which rows a
 /// repo owns.
 ///
-/// A record matches when the slug's `name` half is equal and one owner key is a
-/// prefix of the other (prefix-tolerant: exact short key, full `did:key:` form,
-/// and the URL-truncated 8-char form). Both the slug owner and the record owner
-/// are reduced to their last ':'-delimited segment before comparing. The node's
-/// own emitter builds the wire slug via `normalize_owner_key` (bare short key for
-/// a single-segment `did:key:`, the full DID for every other method; see
-/// api/repos.rs), but the stored slug is UNTRUSTED: a peer can broadcast a row
-/// under any owner form, including a method-stripped `user/name`. Reducing both
-/// sides to the trailing segment matches a repo's own rows whichever form keyed
-/// them, and still catches an attacker-planted short slug.
+/// The slug's name half must equal the record name. The owner half then follows
+/// one of two rules:
 ///
-/// This intentionally diverges from `did_matches` / `DEDUP_CTE`, which strip only
-/// bare `did:key:` and keep other DID methods whole: those compare trusted,
-/// canonical DIDs, while this slug is untrusted. Applying the keep-whole rule here
-/// would fail open: a hostile `user/name` slug would not prefix-match a private
-/// `did:web:host:user` record and would leak. The price is a fail-SAFE over-match
-/// when a remote owner shares both a trailing segment and a repo name with a local
-/// private repo (negligible for full did:key ids; only did:web / truncated forms
-/// collide): it can hide a genuinely remote row, never serve a private one.
+/// * A `did:` slug is a method-bearing identity. It matches through
+///   [`crate::api::did_matches`]: `did:key` spellings collapse to the same key,
+///   and every other method matches only as a whole DID. That keeps
+///   `did:web:host:alice/widget` from hiding a remote `did:gitlawb:alice/widget`
+///   row (#144). A `did:key` slug that is only a prefix of the record's key
+///   still matches, because a URL can truncate the key and keep the method.
+///   That prefix rule does not apply to any other method. A `did:` slug that
+///   matches neither way is a different owner.
+/// * Any other owner part is untrusted (a bare key, a method-stripped
+///   `alice`, a non-`did:` colon form such as `host:alice`, or a URL-truncated
+///   prefix). Both that part and the record owner are reduced to their last
+///   `:` segment, then prefix-matched, so a hostile short slug still
+///   fail-closes against a private `did:web:host:alice` repo. Applying
+///   `did_matches` to that short form would miss the record and leak.
+///
+/// The node's emitter builds slugs via `normalize_owner_key` (bare key for
+/// `did:key`, the full DID for every other method). Stored slugs are still
+/// untrusted: a peer can broadcast either form.
 fn ref_update_row_names_repo(record: &RepoRecord, row_repo: &str) -> bool {
     let Some((owner_part, name)) = row_repo.rsplit_once('/') else {
         return false;
@@ -234,6 +250,24 @@ fn ref_update_row_names_repo(record: &RepoRecord, row_repo: &str) -> bool {
     if record.name != name {
         return false;
     }
+    if owner_part.starts_with("did:") {
+        if crate::api::did_matches(&record.owner_did, owner_part) {
+            return true;
+        }
+        // Exact `did_matches` misses a truncated `did:key:zABCDEF` against
+        // `did:key:zABCDEFGH` (or the bare key a mirror stores). Prefix-match
+        // only `did:key` material. Other methods stay exact, or #144 returns.
+        if let (Some(row_key), Some(record_key)) = (
+            ref_update_did_key_material(owner_part),
+            ref_update_did_key_material(&record.owner_did),
+        ) {
+            return record_key.starts_with(row_key) || row_key.starts_with(record_key);
+        }
+        return false;
+    }
+    // Still reduce a non-DID owner (`host:alice`, `alice`, `zABCDEF`) to its
+    // last segment before the prefix compare. Comparing the raw `host:alice`
+    // string against `alice` would miss the private repo and leak.
     let row_key = owner_part.split(':').next_back().unwrap_or(owner_part);
     let record_key = record
         .owner_did
@@ -786,12 +820,84 @@ mod tests {
     }
 
     #[test]
+    fn feed_cross_method_full_did_does_not_hide_a_distinct_remote_row() {
+        // #144: did:web:host:alice and did:gitlawb:alice share a trailing
+        // segment and a repo name, but they are different owners. Reducing
+        // both to "alice" hides the remote row from anonymous callers. A
+        // full `did:` slug of another method must stay visible. The private
+        // repo's own full DID, a short slug, and a non-did colon form stay
+        // fail-closed, including when the local row is quarantined.
+        let deduped = [rec("r1", "did:web:host:alice", "widget", false)];
+        let rules = HashMap::new();
+        assert!(
+            ref_update_row_visible(&deduped, &rules, None, "did:gitlawb:alice/widget"),
+            "distinct-method full DID must not be dropped as the local private repo"
+        );
+        assert!(
+            !ref_update_row_visible(&deduped, &rules, None, "did:web:host:alice/widget"),
+            "the private repo's own full DID stays hidden from anon"
+        );
+        assert!(
+            ref_update_row_visible(
+                &deduped,
+                &rules,
+                Some("did:web:host:alice"),
+                "did:web:host:alice/widget"
+            ),
+            "the owner still sees their own full-DID row"
+        );
+        assert!(
+            !ref_update_row_visible(&deduped, &rules, None, "host:alice/widget"),
+            "a non-did colon slug still fail-closes on the trailing segment"
+        );
+        let quarantined = [rec("q", "did:web:host:alice", "widget", false)];
+        let index = RefUpdateRepoIndex::new(&[], &quarantined);
+        assert!(
+            !index.row_visible(&rules, None, "did:web:host:alice/widget"),
+            "quarantine still hides the repo's own full DID"
+        );
+        assert!(
+            index.row_visible(&rules, None, "did:gitlawb:alice/widget"),
+            "quarantine of one method must not hide a different method's row"
+        );
+    }
+
+    #[test]
+    fn feed_truncated_did_key_slug_dropped_for_anon() {
+        // did_matches is exact, so a did:key slug truncated to 8 chars would
+        // miss the longer key and leak unless key material still prefix-matches.
+        // The same prefix must not treat did:key:alice as did:web:host:alice.
+        let rules = HashMap::new();
+        let full = [rec("r1", "did:key:zABCDEFGH", "widget", false)];
+        assert!(!ref_update_row_visible(
+            &full,
+            &rules,
+            None,
+            "did:key:zABCDEF/widget"
+        ));
+        let bare = [rec("m", "zABCDEFGH", "widget", false)];
+        assert!(!ref_update_row_visible(
+            &bare,
+            &rules,
+            None,
+            "did:key:zABCDEF/widget"
+        ));
+        let web = [rec("w", "did:web:host:alice", "widget", false)];
+        assert!(ref_update_row_visible(
+            &web,
+            &rules,
+            None,
+            "did:key:alice/widget"
+        ));
+    }
+
+    #[test]
     fn feed_multi_segment_did_slug_dropped_for_anon() {
         // A private repo owned by a multi-segment DID must also fail closed under
-        // the full-DID slug form. Post-#141 this IS the form the emitter broadcasts
+        // its own full-DID slug. Post-#141 this IS the form the emitter broadcasts
         // (normalize_owner_key keeps non-did:key methods whole), and a peer can craft
-        // it too. The gate drops it: both sides reduce to the last ':' segment
-        // ("user"), so they match. Fail-safe regardless of which form keyed the row.
+        // it too. `did_matches` treats that exact DID as this repo. A different
+        // method that only shares the trailing segment does not (#144).
         let deduped = [rec("r1", "did:web:host:user", "widget", false)];
         let rules = HashMap::new();
         assert!(!ref_update_row_visible(
