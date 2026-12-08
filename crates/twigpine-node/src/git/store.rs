@@ -1793,8 +1793,8 @@ pub fn list_tags_bounded(
 }
 
 /// List the tree at `commit_id:tree_path` (the root when `tree_path` is empty),
-/// the git child bounded by `deadline`. A path git cannot list (absent, or not a
-/// tree) is an empty listing; a deadline or spawn failure is an error.
+/// within `deadline`. An absent or non-tree path gives an empty listing;
+/// Git failures are errors.
 pub fn ls_tree_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -1802,24 +1802,38 @@ pub fn ls_tree_bounded(
     tree_path: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<TreeEntry>> {
+    let ls_tree = |args: &[&str]| -> Result<Vec<u8>> {
+        let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
+            git_bin, args, repo_path, b"", deadline,
+        )?;
+        if !status.success() {
+            bail!(
+                "git ls-tree failed ({status}): {}",
+                String::from_utf8_lossy(&err).trim()
+            );
+        }
+        Ok(out)
+    };
+
     let tree_spec = if tree_path.is_empty() {
         commit_id.to_string()
     } else {
+        // Prove the path is a directory without treating a failed object read
+        // as absence. A literal, exact path match excludes files and prefixes.
+        let dir = tree_path.strip_suffix('/').unwrap_or(tree_path);
+        let pathspec = format!(":(literal)./{dir}");
+        let trees = ls_tree(&["ls-tree", "-dz", "--full-tree", commit_id, "--", &pathspec])?;
+        if !trees
+            .split(|&b| b == 0)
+            .any(|row| row.splitn(2, |&b| b == b'\t').nth(1) == Some(dir.as_bytes()))
+        {
+            return Ok(Vec::new());
+        }
         format!("{commit_id}:{tree_path}")
     };
 
     // Use -l to include blob sizes; standard output: "<mode> <type> <hash> <size>\t<name>"
-    let (status, out, _) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
-        git_bin,
-        &["ls-tree", "-l", &tree_spec],
-        repo_path,
-        b"",
-        deadline,
-    )?;
-
-    if !status.success() {
-        return Ok(vec![]);
-    }
+    let out = ls_tree(&["ls-tree", "-l", &tree_spec])?;
 
     let stdout = String::from_utf8_lossy(&out);
     let entries = stdout
@@ -4775,6 +4789,16 @@ mod tests {
                 assert_eq!(entries[0].size, Some(b"promisor blob\n".len() as u64));
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_listing_propagates_git_errors_from_ls_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (bare, _) = bare_repo_with_blob(dir.path());
+        let err = super::ls_tree_bounded("git", &bare, "missing-ref", "", far_deadline())
+            .expect_err("git ls-tree failed, not an empty tree");
+        assert!(err.to_string().contains("git ls-tree"), "{err:#}");
     }
 
     /// #174 F3: the composed bounded read must round-trip a present object exactly as
