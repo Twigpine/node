@@ -517,6 +517,23 @@ pub struct Config {
     )]
     pub git_acquire_timeout_secs: u64,
 
+    /// Seconds a push may run without sending the client a byte before the node
+    /// writes a side-band keepalive. A push answers only after its lock wait,
+    /// under-lock refresh, git run and publish finish, which can take far longer
+    /// than the idle timeout of a proxy in front of the node (Fly closes
+    /// connections idle for 120s), so a client that negotiated `side-band-64k`
+    /// gets an empty band-1 packet this often once its push has run this long.
+    /// The response is committed to 200 at that point, so a push that fails
+    /// later reports its error on band 3, which git prints as `remote: <message>`.
+    /// Keep it well under every proxy's idle timeout. Default: 15s.
+    #[arg(
+        long,
+        env = "TWIGPINE_GIT_WRITE_KEEPALIVE_SECS",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    pub git_write_keepalive_secs: u64,
+
     /// Maximum connections in the PostgreSQL pool. This is a cap, not a floor
     /// (connections open lazily). Size against the database server's
     /// max_connections, remembering admin tooling opens its own pool. Writes pin

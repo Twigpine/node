@@ -3124,6 +3124,109 @@ async fn notify_peer_of_refs(
     }
 }
 
+/// Layer on the `git-receive-pack` mount in `server.rs`. A push answers only once its lock wait, refresh, git run and publish have
+/// all finished, and a proxy that closes idle connections (Fly's
+/// `idle_timeout`) cuts it off long before those budgets run out (#299). So
+/// when the client negotiated a side band, a push still running after
+/// `git_write_keepalive_secs` commits to 200 and streams keepalive packets
+/// until it finishes; see [`keep_push_alive`].
+pub async fn keep_receive_pack_alive(
+    State(state): State<AppState>,
+    parts: axum::http::request::Parts,
+    body: Bytes,
+    next: axum::middleware::Next,
+) -> Response {
+    let keepalive = smart_http::requests_sideband(&body)
+        .then(|| std::time::Duration::from_secs(state.config.git_write_keepalive_secs));
+    let push = next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(body),
+    ));
+    match keepalive {
+        Some(interval) => keep_push_alive(push, interval).await,
+        None => push.await,
+    }
+}
+
+/// Runs `push`, returning its response unchanged if it finishes within
+/// `interval`. Otherwise answers 200 at once and streams
+/// [`smart_http::SIDEBAND_KEEPALIVE`] every `interval` until it does, then the
+/// push's own body, or its error on band 3 if it failed.
+///
+/// The push future rides the response body rather than a spawned task, so a
+/// client that disconnects drops it exactly as it dropped the handler before:
+/// the write guard, lease and admission permits keep their disconnect paths.
+async fn keep_push_alive<F>(push: F, interval: std::time::Duration) -> Response
+where
+    F: Future<Output = Response> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+
+    let mut push = Box::pin(push);
+    tokio::select! {
+        biased;
+        response = &mut push => return response,
+        () = tokio::time::sleep(interval) => {}
+    }
+
+    // The first tick fires immediately: a keepalive goes out with the headers.
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let frames = stream::unfold(Some((push, ticks)), |pending| async move {
+        let (mut push, mut ticks) = pending?;
+        tokio::select! {
+            biased;
+            response = &mut push => Some((
+                Ok::<_, std::convert::Infallible>(late_push_outcome(response).await),
+                None,
+            )),
+            _ = ticks.tick() => Some((
+                Ok(Bytes::from_static(smart_http::SIDEBAND_KEEPALIVE)),
+                Some((push, ticks)),
+            )),
+        }
+    });
+
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        axum::body::Body::from_stream(frames),
+    )
+        .into_response()
+}
+
+/// The bytes that end a push whose 200 already went out: its body when it
+/// succeeded, otherwise its status and message on band 3, since the status
+/// line can no longer say it failed.
+async fn late_push_outcome(response: Response) -> Bytes {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    if status.is_success() {
+        if let Ok(body) = body {
+            return body;
+        }
+    }
+    let message = body
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("push failed")
+                .to_string()
+        });
+    Bytes::from(smart_http::sideband_error(&format!(
+        "{message} (HTTP {})",
+        status.as_u16()
+    )))
+}
+
 /// POST /:owner/:repo.git/git-receive-pack  (AUTH REQUIRED — enforced by middleware)
 pub async fn git_receive_pack(
     State(state): State<AppState>,
@@ -13555,6 +13658,257 @@ mod tests {
             state.repo_store.tigris_upload_site_reached(),
             1,
             "a completed push must reach the Tigris upload site once"
+        );
+    }
+
+    fn plain_response(body: &'static [u8]) -> Response {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        use http_body_util::BodyExt;
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// A push that finishes inside the interval keeps its own status: the
+    /// early 4xx/503 answers clients and tests read are untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_beats_the_keepalive_keeps_its_own_response() {
+        use axum::response::IntoResponse;
+
+        let interval = std::time::Duration::from_secs(15);
+        let shed = keep_push_alive(
+            async { AppError::Overloaded("git service at capacity".into()).into_response() },
+            interval,
+        )
+        .await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(shed.headers().contains_key("retry-after"));
+
+        let quick = keep_push_alive(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+                plain_response(b"0000")
+            },
+            interval,
+        )
+        .await;
+        assert_eq!(body_bytes(quick).await, b"0000", "no keepalive was due");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_push_streams_keepalives_then_its_body() {
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+            plain_response(b"0022\x01unpack ok\nok refs/heads/main\n0000")
+        };
+        let response = keep_push_alive(push, std::time::Duration::from_secs(15)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/x-git-receive-pack-result"
+        );
+
+        // Committed at 15s with a keepalive, then one at 30s and 45s, then the
+        // report at 50s.
+        let keepalive = smart_http::SIDEBAND_KEEPALIVE;
+        let expected = [
+            keepalive,
+            keepalive,
+            keepalive,
+            b"0022\x01unpack ok\nok refs/heads/main\n0000",
+        ]
+        .concat();
+        assert_eq!(body_bytes(response).await, expected);
+    }
+
+    /// Once the 200 is out the status line cannot carry a failure, so the
+    /// push's error goes on band 3, which git prints as `remote: <message>` and
+    /// fails the push on.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_fails_after_the_commit_reports_on_band_3() {
+        use axum::response::IntoResponse;
+
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            AppError::Overloaded("git service at capacity, retry shortly".into()).into_response()
+        };
+        let response = keep_push_alive(push, std::time::Duration::from_secs(15)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = [
+            smart_http::SIDEBAND_KEEPALIVE,
+            &smart_http::sideband_error("git service at capacity, retry shortly (HTTP 503)"),
+        ]
+        .concat();
+        assert_eq!(body_bytes(response).await, expected);
+    }
+
+    /// #299 through the route as `server.rs` mounts it: a push stuck behind
+    /// another holder's write lock answers 200 once a keepalive is due and keeps
+    /// sending them, then git's report once the lock frees. Before, the push
+    /// stayed silent for the whole wait, which is what an edge proxy's idle
+    /// timer closes.
+    ///
+    /// MUTATION (RED): drop the `keep_receive_pack_alive` layer and nothing
+    /// answers while the lock is held, so the bound below fails.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn receive_pack_streams_keepalives_while_waiting_on_the_write_lock(pool: sqlx::PgPool) {
+        use crate::git::repo_store::advisory_lock_key;
+        use axum::extract::ConnectInfo;
+        use http_body_util::BodyExt;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        const REPORT: &[u8] = b"0022\x01unpack ok\nok refs/heads/main\n0000";
+        let owner = "z6keepalive";
+        let name = "ka1";
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Drains the request so the handler's stdin write cannot EPIPE, then
+        // reports the ref applied.
+        let git_bin = write_fake_git(
+            tmp.path(),
+            "#!/bin/sh\ncat >/dev/null\nprintf '0022\\001unpack ok\\nok refs/heads/main\\n0000'\nexit 0\n",
+        );
+        // The push spawns git after the 200 is out, where an ETXTBSY exec race
+        // could only surface as a band-3 error. Settle it here first.
+        for attempt in 1..=12u64 {
+            match std::process::Command::new(&git_bin)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                }
+                other => {
+                    other.expect("the fake git runs");
+                    break;
+                }
+            }
+        }
+
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.git_bin = git_bin;
+        state.repo_store = crate::git::repo_store::RepoStore::new(
+            repos_dir.path().to_path_buf(),
+            None,
+            crate::git::repo_store::build_lock_pool(&pool, 4, std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(300),
+        );
+        let mut cfg = (*state.config).clone();
+        cfg.enforce_owner_push = false;
+        cfg.git_write_keepalive_secs = 1;
+        state.config = std::sync::Arc::new(cfg);
+        state
+            .db
+            .upsert_mirror_repo(owner, name, "/tmp/z6keepalive-ka1", None, false)
+            .await
+            .unwrap();
+        let server = include_str!("../server.rs");
+        let mount = server
+            .find("\"/{owner}/{repo}/git-receive-pack\"")
+            .map(|at| &server[at..])
+            .and_then(|tail| tail.find(".layer(DefaultBodyLimit").map(|end| &tail[..end]))
+            .expect("server.rs mounts git-receive-pack");
+        assert!(
+            mount.contains("post(repos::git_receive_pack)")
+                && mount.contains("repos::keep_receive_pack_alive"),
+            "the push mount must keep the keepalive layer:\n{mount}"
+        );
+        let app = axum::Router::new()
+            .route(
+                "/{owner}/{repo}/git-receive-pack",
+                axum::routing::post(git_receive_pack).layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    keep_receive_pack_alive,
+                )),
+            )
+            .with_state(state.clone());
+
+        let key = advisory_lock_key(&owner.replace([':', '/'], "_"), name);
+        let mut lock_conn = pool.acquire().await.expect("a connection for the lock");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(key)
+            .execute(&mut *lock_conn)
+            .await
+            .expect("hold the write lock on another session");
+
+        let line = format!(
+            "{ZERO_SHA} {} refs/heads/main\0report-status side-band-64k",
+            "1".repeat(40)
+        );
+        let mut request = axum::http::Request::post(format!("/{owner}/{name}/git-receive-pack"))
+            .body(axum::body::Body::from(format!(
+                "{:04x}{line}0000",
+                line.len() + 4
+            )))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::auth::AuthenticatedDid(
+                "did:key:z6keepalive".to_string(),
+            ));
+        request.extensions_mut().insert(ConnectInfo(
+            "203.0.113.84:5000".parse::<SocketAddr>().unwrap(),
+        ));
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.oneshot(request))
+                .await
+                .expect("a push waiting on the lock must answer once a keepalive is due")
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut body = response.into_body();
+        for nth in ["first", "second"] {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), body.frame())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("the {nth} keepalive must arrive while the lock is held")
+                })
+                .expect("the body is still open")
+                .expect("keepalive frames do not error")
+                .into_data()
+                .expect("a data frame");
+            assert_eq!(&frame[..], smart_http::SIDEBAND_KEEPALIVE, "{nth} frame");
+        }
+        assert!(
+            !write_lock_is_takeable(&pool, key).await,
+            "the keepalives went out while the other holder still had the lock"
+        );
+
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(key)
+            .execute(&mut *lock_conn)
+            .await
+            .unwrap();
+        let rest = tokio::time::timeout(std::time::Duration::from_secs(60), body.collect())
+            .await
+            .expect("the push finishes once the lock frees")
+            .unwrap()
+            .to_bytes();
+        let keepalives = rest
+            .strip_suffix(REPORT)
+            .unwrap_or_else(|| panic!("the stream must end with git's report; got {rest:?}"));
+        assert!(
+            keepalives
+                .chunks(smart_http::SIDEBAND_KEEPALIVE.len())
+                .all(|frame| frame == smart_http::SIDEBAND_KEEPALIVE),
+            "only keepalives precede the report; got {rest:?}"
+        );
+        assert_eq!(
+            state.repo_store.tigris_upload_site_reached(),
+            1,
+            "the push ran to its publish after the stream committed"
         );
     }
 

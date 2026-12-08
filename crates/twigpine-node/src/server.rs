@@ -480,7 +480,10 @@ pub fn build_router(state: AppState) -> Router {
         Router::new()
             .route(
                 "/{owner}/{repo}/git-receive-pack",
-                post(repos::git_receive_pack),
+                post(repos::git_receive_pack).layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    repos::keep_receive_pack_alive,
+                )),
             )
             .layer(DefaultBodyLimit::disable())
             .layer(RequestBodyLimitLayer::new(pack_limit)),
