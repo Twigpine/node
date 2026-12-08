@@ -4686,22 +4686,37 @@ impl Db {
                         .await?;
 
                     for mirror_id in &mirror_siblings {
+                        // Every other narrow (`set_visibility_rule`,
+                        // `set_repo_quarantine`) bumps `policy_epoch` with the
+                        // write, so a pin batch that captured a `PolicyFence`
+                        // on this mirror before the purge sees it as stale.
+                        // Bump once per mirror that actually changed, and not
+                        // at all when the mirror already carried the policy.
+                        let mut narrowed = false;
                         if !is_public {
-                            sqlx::query("UPDATE repos SET is_public = FALSE WHERE id = $1")
-                                .bind(mirror_id)
-                                .execute(&mut *tx)
-                                .await?;
+                            narrowed |= sqlx::query(
+                                "UPDATE repos SET is_public = FALSE WHERE id = $1 AND is_public",
+                            )
+                            .bind(mirror_id)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                > 0;
                         }
                         if quarantined {
-                            sqlx::query("UPDATE repos SET quarantined = TRUE WHERE id = $1")
-                                .bind(mirror_id)
-                                .execute(&mut *tx)
-                                .await?;
+                            narrowed |= sqlx::query(
+                                "UPDATE repos SET quarantined = TRUE WHERE id = $1 AND NOT quarantined",
+                            )
+                            .bind(mirror_id)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                > 0;
                         }
                         for (path_glob, mode, reader_dids, created_by, created_at) in
                             &canonical_rules
                         {
-                            sqlx::query(
+                            narrowed |= sqlx::query(
                                 "INSERT INTO visibility_rules
                                      (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
                                  VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -4709,7 +4724,12 @@ impl Db {
                                      mode = EXCLUDED.mode,
                                      reader_dids = EXCLUDED.reader_dids,
                                      created_by = EXCLUDED.created_by,
-                                     created_at = EXCLUDED.created_at",
+                                     created_at = EXCLUDED.created_at
+                                 WHERE (visibility_rules.mode, visibility_rules.reader_dids,
+                                        visibility_rules.created_by, visibility_rules.created_at)
+                                       IS DISTINCT FROM
+                                       (EXCLUDED.mode, EXCLUDED.reader_dids,
+                                        EXCLUDED.created_by, EXCLUDED.created_at)",
                             )
                             .bind(Uuid::new_v4().to_string())
                             .bind(mirror_id)
@@ -4718,6 +4738,16 @@ impl Db {
                             .bind(reader_dids)
                             .bind(created_by)
                             .bind(created_at)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                > 0;
+                        }
+                        if narrowed {
+                            sqlx::query(
+                                "UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = $1",
+                            )
+                            .bind(mirror_id)
                             .execute(&mut *tx)
                             .await?;
                         }
@@ -17764,6 +17794,104 @@ mod dedup_db_tests {
                 .unwrap()
                 .is_none(),
             "surviving mirror must inherit quarantine so get_repo_read_policy stays fail-closed"
+        );
+    }
+
+    /// A canonical delete that copies policy onto a surviving mirror is a
+    /// narrow, so it must bump that mirror's `policy_epoch` exactly once (and
+    /// abort a `PolicyFence` captured before it). A mirror that already
+    /// carried the policy is unchanged and keeps its epoch.
+    #[sqlx::test]
+    async fn canonical_delete_bumps_mirror_policy_epoch_once(pool: PgPool) {
+        let db = db(pool).await;
+        let owner = "did:key:z6MkMirrorEpochFixture";
+        let bare = crate::db::normalize_owner_key(owner);
+
+        // Private + quarantined canonical with two rules; public mirror.
+        let mut canonical = rec(
+            "rid-epoch-canonical",
+            owner,
+            "fenced",
+            "canonical",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        canonical.is_public = false;
+        db.create_repo(&canonical).await.unwrap();
+        db.set_repo_quarantine("rid-epoch-canonical", true)
+            .await
+            .unwrap();
+        for glob in ["/a", "/b"] {
+            db.set_visibility_rule(
+                "rid-epoch-canonical",
+                glob,
+                crate::db::VisibilityMode::A,
+                &["did:key:z6MkAllowedReader".into()],
+                owner,
+            )
+            .await
+            .unwrap();
+        }
+        let mirror_id = format!("{bare}/fenced");
+        db.create_repo(&rec(
+            &mirror_id,
+            bare,
+            "fenced",
+            "mirror",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+
+        let fence = crate::ipfs_pin::PolicyFence::capture(&db, &mirror_id)
+            .await
+            .expect("fence captured");
+        let before = db.repo_policy_epoch(&mirror_id).await.unwrap();
+        assert!(fence.is_current().await);
+
+        assert_eq!(
+            db.delete_repo_by_id("rid-epoch-canonical").await.unwrap(),
+            1
+        );
+
+        assert_eq!(
+            db.repo_policy_epoch(&mirror_id).await.unwrap(),
+            before + 1,
+            "one bump per mirror, however many flags and rules it inherited"
+        );
+        assert!(
+            !fence.is_current().await,
+            "a fence captured before the purge must abort"
+        );
+
+        // A mirror that already carries the canonical policy is not narrowed.
+        let same = rec(
+            "rid-epoch-same",
+            owner,
+            "same",
+            "canonical",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        db.create_repo(&same).await.unwrap();
+        let same_mirror = format!("{bare}/same");
+        db.create_repo(&rec(
+            &same_mirror,
+            bare,
+            "same",
+            "mirror",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+        let same_before = db.repo_policy_epoch(&same_mirror).await.unwrap();
+        assert_eq!(db.delete_repo_by_id("rid-epoch-same").await.unwrap(), 1);
+        assert_eq!(
+            db.repo_policy_epoch(&same_mirror).await.unwrap(),
+            same_before,
+            "an unchanged mirror must not abort in-flight fenced batches"
         );
     }
 
