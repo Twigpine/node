@@ -17,11 +17,12 @@ use twigpine_core::node_denial::NodeDenial;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
-use crate::git::{smart_http, store, visibility_pack};
+use crate::git::{is_zero_oid, smart_http, store, visibility_pack, ObjectFormat};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
 
-/// The git all-zeros object id — the create/delete sentinel in a ref update.
+/// The sha1 all-zeros object id, the create/delete sentinel in test ref updates.
+#[cfg(test)]
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 const FEDERATED_PEER_CONCURRENCY: usize = 4;
@@ -1900,12 +1901,12 @@ async fn resolve_drain_object_list(
             let new_tips: Vec<String> = pairs
                 .iter()
                 .map(|(_, n)| n.clone())
-                .filter(|s| s != ZERO_SHA)
+                .filter(|s| !is_zero_oid(s))
                 .collect();
             let old_tips: Vec<String> = pairs
                 .into_iter()
                 .map(|(o, _)| o)
-                .filter(|s| s != ZERO_SHA)
+                .filter(|s| !is_zero_oid(s))
                 .collect();
             (new_tips, old_tips, false)
         }
@@ -2008,12 +2009,12 @@ async fn pinata_object_list_for_refs(
     let new_tips: Vec<String> = ref_updates
         .iter()
         .map(|(_, _, new)| new.clone())
-        .filter(|s| s != ZERO_SHA)
+        .filter(|s| !is_zero_oid(s))
         .collect();
     let old_tips: Vec<String> = ref_updates
         .iter()
         .map(|(_, old, _)| old.clone())
-        .filter(|s| s != ZERO_SHA)
+        .filter(|s| !is_zero_oid(s))
         .collect();
     let pin_set = crate::git::push_delta::resolve_candidates_for_push(
         encrypt_sem.clone(),
@@ -4602,7 +4603,7 @@ pub(crate) fn heads_still_at_tip(
         // A deletion carries an all-zero new SHA. Storing it would hand the
         // rollup a target that resolves to no commit, so leave the last real
         // head standing.
-        if update.new_sha == ZERO_SHA {
+        if is_zero_oid(&update.new_sha) {
             continue;
         }
         let Some(branch) = branch_from_ref(&update.ref_name) else {
@@ -4696,7 +4697,7 @@ pub(crate) async fn record_push_events(
         .iter()
         // A deletion carries an all-zero new SHA. Recording it would hand a
         // poller a target that resolves to no commit.
-        .filter(|c| c.new_sha != ZERO_SHA)
+        .filter(|c| !is_zero_oid(&c.new_sha))
         .map(|c| crate::db::RepoPushEvent {
             id: crate::db::repo_push_event_id_for(request_id, c.ordinal),
             // Ignored on insert; the database assigns the ordering key.
@@ -4881,12 +4882,12 @@ pub(crate) async fn post_receive_replication_tail(
         let new_tips: Vec<String> = ref_updates
             .iter()
             .map(|u| u.new_sha.clone())
-            .filter(|s| s != ZERO_SHA)
+            .filter(|s| !is_zero_oid(s))
             .collect();
         let old_tips: Vec<String> = ref_updates
             .iter()
             .map(|u| u.old_sha.clone())
-            .filter(|s| s != ZERO_SHA)
+            .filter(|s| !is_zero_oid(s))
             .collect();
         let pin_set = crate::git::push_delta::resolve_candidates_for_push(
             state.git_encrypt_semaphore.clone(),
@@ -6515,7 +6516,16 @@ pub(crate) fn is_hex_sha(s: &str) -> bool {
 }
 
 /// Parse git receive-pack pkt-line ref updates from the request body.
-/// Format per line: `<40-hex-old> <40-hex-new> <refname>[NUL capabilities]\n`
+/// Format per line: `<old-oid> <new-oid> <refname>[NUL capabilities]\n`
+///
+/// Object ids are read at the push's negotiated object format: the
+/// `object-format` capability, or sha1 when the client sends none, which is
+/// what git assumes too. Git's receive-pack dies when that format differs from
+/// the repository's, so the width checked here is the width git parses with.
+/// A command whose ids are hex of the other width, or of two widths, refuses
+/// the whole push (`BadRequest`): dropping it would leave a ref update git
+/// might land with no intent row, no namespace gate, and no proof behind it
+/// (#511). An unknown format, or capability lines that disagree, refuse too.
 ///
 /// Returns `Err` if any command line in the ref-update section is not valid
 /// UTF-8. Silently skipping non-UTF-8 lines would allow a pusher to plant
@@ -6542,6 +6552,7 @@ fn parse_ref_updates(body: &[u8]) -> Result<Vec<RefUpdate>> {
     let mut updates = Vec::new();
     let mut commands = 0usize;
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut object_format: Option<ObjectFormat> = None;
     let mut pos = 0;
 
     while pos + 4 <= body.len() {
@@ -6580,37 +6591,72 @@ fn parse_ref_updates(body: &[u8]) -> Result<Vec<RefUpdate>> {
             }
         };
 
-        // Strip capabilities (after NUL) and trailing newline
-        let line = line
-            .split('\0')
-            .next()
-            .unwrap_or(line)
-            .trim_end_matches('\n');
+        // Split off capabilities (after NUL) and the trailing newline
+        let (line, capabilities) = match line.split_once('\0') {
+            Some((command, caps)) => (command, Some(caps.trim_end_matches('\n'))),
+            None => (line.trim_end_matches('\n'), None),
+        };
+        if let Some(caps) = capabilities {
+            let negotiated = negotiated_object_format(caps)?;
+            if *object_format.get_or_insert(negotiated) != negotiated {
+                return Err(AppError::BadRequest(
+                    "push declares conflicting object formats; push refused".into(),
+                ));
+            }
+        }
 
         let parts: Vec<&str> = line.splitn(3, ' ').collect();
-        if parts.len() == 3 && is_hex_sha(parts[0]) && is_hex_sha(parts[1]) {
-            commands += 1;
-            if commands > MAX_REF_UPDATES {
-                return Err(AppError::BadRequest(format!(
-                    "too many ref updates in one push: more than {MAX_REF_UPDATES}"
-                )));
-            }
-            let candidate = RefUpdate {
-                old_sha: parts[0].to_ascii_lowercase(),
-                new_sha: parts[1].to_ascii_lowercase(),
-                ref_name: parts[2].to_string(),
-            };
-            if seen.insert((
-                candidate.ref_name.clone(),
-                candidate.old_sha.clone(),
-                candidate.new_sha.clone(),
-            )) {
-                updates.push(candidate);
-            }
+        if parts.len() != 3 {
+            continue;
+        }
+        let (Some(old_format), Some(new_format)) = (
+            ObjectFormat::of_hex_oid(parts[0]),
+            ObjectFormat::of_hex_oid(parts[1]),
+        ) else {
+            continue;
+        };
+        let negotiated = *object_format.get_or_insert(ObjectFormat::Sha1);
+        if old_format != negotiated || new_format != negotiated {
+            return Err(AppError::BadRequest(format!(
+                "ref update object ids do not match the push's {} object format; push refused",
+                negotiated.name()
+            )));
+        }
+        commands += 1;
+        if commands > MAX_REF_UPDATES {
+            return Err(AppError::BadRequest(format!(
+                "too many ref updates in one push: more than {MAX_REF_UPDATES}"
+            )));
+        }
+        let candidate = RefUpdate {
+            old_sha: parts[0].to_ascii_lowercase(),
+            new_sha: parts[1].to_ascii_lowercase(),
+            ref_name: parts[2].to_string(),
+        };
+        if seen.insert((
+            candidate.ref_name.clone(),
+            candidate.old_sha.clone(),
+            candidate.new_sha.clone(),
+        )) {
+            updates.push(candidate);
         }
     }
 
     Ok(updates)
+}
+
+/// The object format a receive-pack capability list negotiates: its
+/// `object-format` value, or sha1 when the list names none.
+fn negotiated_object_format(capabilities: &str) -> Result<ObjectFormat> {
+    let Some(name) = capabilities
+        .split(' ')
+        .find_map(|cap| cap.strip_prefix("object-format="))
+    else {
+        return Ok(ObjectFormat::Sha1);
+    };
+    ObjectFormat::from_name(name).ok_or_else(|| {
+        AppError::BadRequest(format!("unsupported object format '{name}'; push refused"))
+    })
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -7924,6 +7970,255 @@ mod tests {
         let updates = parse_ref_updates(&mixed).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].ref_name, "refs/heads/good");
+    }
+
+    /// One receive-pack command pkt-line, optionally carrying a capability list.
+    fn command_pkt(old: &str, new: &str, refname: &str, caps: Option<&str>) -> String {
+        let line = match caps {
+            Some(caps) => format!("{old} {new} {refname}\0{caps}\n"),
+            None => format!("{old} {new} {refname}\n"),
+        };
+        format!("{:04x}{line}", line.len() + 4)
+    }
+
+    // #511: a push negotiated as sha256 carries 64-hex ids. Before the fix every
+    // such command parsed to nothing, so no intent row, namespace gate, or proof
+    // ever saw it while git still landed the ref.
+    #[test]
+    fn parse_ref_updates_reads_ids_at_the_negotiated_object_format() {
+        let zero = "0".repeat(64);
+        let tip = "a".repeat(64);
+        let next = "B".repeat(64);
+        let body = format!(
+            "{}{}0000",
+            command_pkt(
+                &zero,
+                &tip,
+                "refs/heads/main",
+                Some("report-status object-format=sha256")
+            ),
+            command_pkt(&tip, &next, "refs/heads/next", None),
+        );
+        let updates = parse_ref_updates(body.as_bytes()).expect("a sha256 push parses");
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].old_sha, zero);
+        assert_eq!(updates[0].new_sha, tip);
+        assert_eq!(updates[0].ref_name, "refs/heads/main");
+        assert_eq!(updates[1].new_sha, "b".repeat(64), "ids are lowercased");
+
+        // An explicit sha1 negotiation reads 40-hex ids exactly like the default.
+        let body = format!(
+            "{}0000",
+            command_pkt(
+                &"0".repeat(40),
+                &"c".repeat(40),
+                "refs/heads/main",
+                Some("object-format=sha1")
+            ),
+        );
+        assert_eq!(parse_ref_updates(body.as_bytes()).unwrap().len(), 1);
+    }
+
+    // #511: ids outside the negotiated width refuse the whole push instead of
+    // being dropped into a ref update nothing tracks.
+    #[test]
+    fn parse_ref_updates_refuses_ids_outside_the_negotiated_object_format() {
+        let sha1_zero = "0".repeat(40);
+        let sha1_tip = "a".repeat(40);
+        let sha256_zero = "0".repeat(64);
+        let sha256_tip = "a".repeat(64);
+        let refused = |body: String, why: &str| match parse_ref_updates(body.as_bytes()) {
+            Err(AppError::BadRequest(_)) => {}
+            other => panic!("{why}: expected BadRequest, got {other:?}"),
+        };
+
+        refused(
+            format!(
+                "{}0000",
+                command_pkt(
+                    &sha256_zero,
+                    &sha256_tip,
+                    "refs/heads/main",
+                    Some("report-status")
+                )
+            ),
+            "64-hex ids on a push that negotiated no format (sha1)",
+        );
+        refused(
+            format!(
+                "{}0000",
+                command_pkt(&sha256_zero, &sha256_tip, "refs/heads/main", None)
+            ),
+            "64-hex ids with no capability list at all (sha1)",
+        );
+        refused(
+            format!(
+                "{}0000",
+                command_pkt(
+                    &sha256_zero,
+                    &sha256_tip,
+                    "refs/heads/main",
+                    Some("object-format=sha1")
+                )
+            ),
+            "64-hex ids on a sha1 push",
+        );
+        refused(
+            format!(
+                "{}0000",
+                command_pkt(
+                    &sha1_zero,
+                    &sha1_tip,
+                    "refs/heads/main",
+                    Some("object-format=sha256")
+                )
+            ),
+            "40-hex ids on a sha256 push",
+        );
+        refused(
+            format!(
+                "{}0000",
+                command_pkt(
+                    &sha1_zero,
+                    &sha256_tip,
+                    "refs/heads/main",
+                    Some("object-format=sha256")
+                )
+            ),
+            "one command mixing both widths",
+        );
+        refused(
+            format!(
+                "{}{}0000",
+                command_pkt(
+                    &sha256_zero,
+                    &sha256_tip,
+                    "refs/heads/main",
+                    Some("object-format=sha256")
+                ),
+                command_pkt(&sha1_zero, &sha1_tip, "refs/heads/other", None),
+            ),
+            "a later command at the other width",
+        );
+        refused(
+            format!(
+                "{}{}0000",
+                command_pkt(&sha1_zero, &sha1_tip, "refs/heads/main", None),
+                command_pkt(
+                    &sha256_zero,
+                    &sha256_tip,
+                    "refs/heads/other",
+                    Some("object-format=sha256")
+                ),
+            ),
+            "a capability line that contradicts the format already in use",
+        );
+        refused(
+            format!(
+                "{}0000",
+                command_pkt(
+                    &sha1_zero,
+                    &sha1_tip,
+                    "refs/heads/main",
+                    Some("object-format=md5")
+                )
+            ),
+            "an unknown object format",
+        );
+    }
+
+    // #511: a sha256 push into the internal namespace is refused by the gate.
+    // Before the fix the command parsed to nothing, the gate saw no ref names,
+    // and the push went on toward git.
+    #[sqlx::test]
+    async fn receive_pack_gates_a_sha256_push_into_the_internal_namespace(pool: sqlx::PgPool) {
+        use axum::extract::{Path, State};
+        use axum::Extension;
+        use std::net::SocketAddr;
+
+        let owner = "z6sha256gate";
+        let name = "sg1";
+        let state = crate::test_support::test_state(pool.clone()).await;
+        state
+            .db
+            .upsert_mirror_repo(owner, name, "/tmp/z6sha256gate-sg1", None, false)
+            .await
+            .unwrap();
+        let repo_id = state
+            .db
+            .get_repo(owner, name)
+            .await
+            .unwrap()
+            .expect("mirror row exists")
+            .id;
+
+        let body = format!(
+            "{}0000",
+            command_pkt(
+                &"0".repeat(64),
+                &"a".repeat(64),
+                "refs/gitlawb/planted",
+                Some("report-status object-format=sha256"),
+            ),
+        );
+        let peer: SocketAddr = "203.0.113.95:5000".parse().unwrap();
+        let result = git_receive_pack(
+            State(state.clone()),
+            Path((owner.to_string(), name.to_string())),
+            Extension(crate::auth::AuthenticatedDid(format!("did:key:{owner}"))),
+            None,
+            crate::rate_limit::PeerAddr(Some(peer)),
+            axum::http::HeaderMap::new(),
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        match result {
+            Err(AppError::Forbidden(msg)) => assert!(
+                msg.contains("refs/gitlawb"),
+                "the namespace gate refuses; got: {msg}"
+            ),
+            other => panic!("a sha256 push into refs/gitlawb/* must be Forbidden; got {other:?}"),
+        }
+        let (req_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM receive_pack_requests WHERE repo_id = $1")
+                .bind(&repo_id)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(req_count, 0, "the gate fires before any intent row");
+    }
+
+    // #511: a sha256 deletion carries a 64-zero new id. It must not reach the
+    // poll surface as a push event naming a commit that does not exist.
+    #[sqlx::test]
+    async fn a_sha256_deletion_records_no_push_event(pool: sqlx::PgPool) {
+        let db = pr_head_db(pool).await;
+        let deletion = crate::test_support::pending_child(
+            "req-sha256-delete",
+            "repo-sha256",
+            "refs/heads/gone",
+            &"a".repeat(64),
+            &"0".repeat(64),
+            0,
+        );
+        let update = crate::test_support::pending_child(
+            "req-sha256-delete",
+            "repo-sha256",
+            "refs/heads/kept",
+            &"a".repeat(64),
+            &"b".repeat(64),
+            1,
+        );
+        record_push_events(&db, "req-sha256-delete", &[&deletion, &update])
+            .await
+            .unwrap();
+        let refs: Vec<(String,)> =
+            sqlx::query_as("SELECT ref_name FROM repo_push_events WHERE repo_id = $1")
+                .bind("repo-sha256")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(refs, vec![("refs/heads/kept".to_string(),)]);
     }
 
     #[test]
