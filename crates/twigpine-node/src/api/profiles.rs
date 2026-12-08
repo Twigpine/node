@@ -49,18 +49,25 @@ fn validate_profile(req: &SetProfileRequest) -> Result<(), String> {
     {
         return Err("display_name must be 50 characters or fewer".into());
     }
-    for (field, value) in [
-        ("avatar_url", req.avatar_url.as_deref()),
-        ("website", req.website.as_deref()),
+    for (field, value, schemes) in [
+        (
+            "avatar_url",
+            req.avatar_url.as_deref(),
+            &["http", "https", "ipfs"][..],
+        ),
+        ("website", req.website.as_deref(), &["http", "https"][..]),
     ] {
         if let Some(value) = value {
             if value.len() > MAX_URL_BYTES {
                 return Err(format!("{field} must be {MAX_URL_BYTES} bytes or fewer"));
             }
             if !url::Url::parse(value)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                .is_ok_and(|url| schemes.contains(&url.scheme()) && url.has_host())
             {
-                return Err(format!("{field} must be an absolute HTTP or HTTPS URL"));
+                return Err(format!(
+                    "{field} must be an absolute URL with one of these schemes: {}",
+                    schemes.join(", ")
+                ));
             }
         }
     }
@@ -282,6 +289,10 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (
+                json!({"website": "ipfs://bafkreigh2akiscaildcngbmqg4caxm5zuokk7obimmxx3kcfothonb57cq"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
                 json!({"socials": {"discord": "extra"}}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
@@ -320,6 +331,25 @@ mod tests {
         for (field, value) in payload.as_object().unwrap() {
             assert_eq!(&body[field], value);
         }
+    }
+
+    #[sqlx::test]
+    async fn profile_accepts_ipfs_avatar(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let router = crate::server::build_router(state.clone());
+        let key = Keypair::generate();
+        let avatar_url = "ipfs://bafkreigh2akiscaildcngbmqg4caxm5zuokk7obimmxx3kcfothonb57cq";
+
+        let response = put_profile(&router, &key, json!({"avatar_url": avatar_url})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["avatar_url"], avatar_url);
+        let saved = state
+            .db
+            .get_profile(&key.did().to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.avatar_url.as_deref(), Some(avatar_url));
     }
 
     #[sqlx::test]
