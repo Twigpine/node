@@ -1346,6 +1346,69 @@ pub fn resolve_head_id_bounded(
     bail!("git log failed for HEAD: ref is present but unreadable")
 }
 
+/// Resolve an exact local branch to one commit id under the read deadline.
+pub(crate) fn resolve_branch_id_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    branch: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<String>> {
+    use crate::git::visibility_pack::run_bounded_git_raw;
+
+    let full_ref = checked_local_branch_ref(branch)?;
+    let (status, _, err) = run_bounded_git_raw(
+        git_bin,
+        &["check-ref-format", &full_ref],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+    match status.code() {
+        Some(0) => {}
+        Some(1) => return Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()).into()),
+        _ => bail!(
+            "git check-ref-format failed: {}",
+            String::from_utf8_lossy(&err).trim()
+        ),
+    }
+
+    let (status, listed, err) = run_bounded_git_raw(
+        git_bin,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname) %(objectname)",
+            &full_ref,
+        ],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+    if !status.success() || err.iter().any(|b| !b.is_ascii_whitespace()) {
+        bail!(
+            "git for-each-ref failed for {full_ref}: {}",
+            String::from_utf8_lossy(&err).trim()
+        );
+    }
+    // A literal pattern can also match descendants. The exact name, when
+    // present, sorts first in the default refname order.
+    let Some(id) = listed
+        .strip_suffix(b"\n")
+        .and_then(|line| line.strip_prefix(full_ref.as_bytes()))
+        .and_then(|rest| rest.strip_prefix(b" "))
+    else {
+        return Ok(None);
+    };
+    if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
+        bail!("git for-each-ref printed an unexpected object id for {full_ref}");
+    }
+    let id = std::str::from_utf8(id).expect("a validated object id is ASCII hex");
+    match rev_parse_commit_bounded(git_bin, repo_path, id, deadline)? {
+        Some(commit) => Ok(Some(commit)),
+        None => bail!("{full_ref} is present but does not resolve to a commit"),
+    }
+}
+
 /// Longest line a `rev-list` of object ids can have (a SHA-256 id is 64 hex
 /// digits). Anything longer without a line break is not rev-list output.
 const MAX_REV_LIST_LINE: usize = 128;
@@ -1485,8 +1548,8 @@ pub fn log_after_bounded(
 }
 
 /// First page of up to `limit` commits reachable from `head_id`.
-/// `head_id` is an id from [`resolve_head_id_bounded`], so a failing `git log` is a
-/// read failure and never an empty page; the absent-ref case was settled there.
+/// `head_id` is a resolved commit id, so a failing `git log` is a read failure
+/// and never an empty page; the absent-ref case was settled during resolution.
 pub fn log_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -2425,6 +2488,10 @@ impl std::fmt::Display for GitRefValidationError {
     }
 }
 
+impl std::error::Error for GitRefValidationError {}
+
+const INVALID_BRANCH_FORMAT: &str = "branch ref is not a valid Git branch name";
+
 /// Reject revision shorthands and pseudoref names that are reserved as short names.
 fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
     if name == "@" {
@@ -2472,6 +2539,26 @@ pub(crate) fn validate_git_ref_with_git(
     git_bin: &str,
     name: &str,
 ) -> std::result::Result<(), GitRefValidationError> {
+    let full_ref = checked_local_branch_ref(name)?;
+    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
+    let output = Command::new(git_bin)
+        .args(["check-ref-format", &full_ref])
+        .output()
+        .map_err(|e| {
+            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
+            GitRefValidationError::GitUnavailable(format!(
+                "failed to run git check-ref-format: {e}"
+            ))
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()))
+    }
+}
+
+fn checked_local_branch_ref(name: &str) -> std::result::Result<String, GitRefValidationError> {
     if name.is_empty() {
         return Err(GitRefValidationError::Invalid(
             "branch ref must not be empty".into(),
@@ -2495,25 +2582,10 @@ pub(crate) fn validate_git_ref_with_git(
     if let Some(reason) = reject_revision_shorthand(name) {
         return Err(GitRefValidationError::Invalid(reason.into()));
     }
-    let full_ref = local_branch_ref(name);
-    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
-    let output = Command::new(git_bin)
-        .args(["check-ref-format", &full_ref])
-        .output()
-        .map_err(|e| {
-            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
-            GitRefValidationError::GitUnavailable(format!(
-                "failed to run git check-ref-format: {e}"
-            ))
-        })?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(GitRefValidationError::Invalid(
-            "branch ref is not a valid Git branch name".into(),
-        ))
+    if name.contains('\0') {
+        return Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()));
     }
+    Ok(local_branch_ref(name))
 }
 
 /// Reject both refs at the sink, so an option-shaped ref can never reach a git

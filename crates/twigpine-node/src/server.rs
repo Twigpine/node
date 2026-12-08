@@ -76,8 +76,8 @@ async fn graphql_handler(
         if let Some(axum::Extension(identity)) = signature_identity {
             // Spend before resolver validation, as REST does: a signed mutation
             // refused for ownership or input is still single-use.
-            if let Err((denial, message)) = auth::spend_signature(&state, &identity).await {
-                return graphql_ledger_denial(denial, message);
+            if let Err(rejection) = auth::spend_signature(&state, &identity).await {
+                return graphql_ledger_denial(rejection.denial, rejection.message);
             }
         } else if has_authenticated_did {
             return graphql_ledger_denial(
@@ -1481,6 +1481,79 @@ mod tests {
         assert!(
             auth_resp.contains("ws-auth-task-01"),
             "signed WS must authenticate delegator and return private task: {auth_resp}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn graphql_ws_surfaces_subscription_lag_error_and_continues(pool: PgPool) {
+        let state = test_state(pool).await;
+        let ref_tx = state.ref_update_tx.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut stream = connect_ws(addr).await;
+        ws_send_text(
+            &mut stream,
+            r#"{"id":"sub-1","type":"subscribe","payload":{"query":"subscription { refUpdates { repo newSha } }"}}"#,
+        )
+        .await;
+
+        // Wait until the server registers the broadcast receiver for this subscription.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ref_tx.receiver_count() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for refUpdates receiver"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // test_state uses a 1-slot broadcast buffer; send 3 events synchronously
+        // so 2 are dropped before the WS task polls the stream.
+        for seq in 1u8..=3 {
+            let _ = ref_tx.send(crate::state::RefUpdateBroadcast {
+                repo: "owner/repo".into(),
+                ref_name: "refs/heads/main".into(),
+                old_sha: format!("{:040x}", seq),
+                new_sha: format!("{:040x}", seq + 1),
+                pusher_did: "did:key:pusher".into(),
+                node_did: "did:key:node".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                owner_did: "did:key:owner".into(),
+            });
+        }
+
+        let first_frame = ws_recv_text(&mut stream).await;
+        let first_json: serde_json::Value = serde_json::from_str(&first_frame).unwrap();
+        assert_eq!(first_json["id"], "sub-1");
+        assert_eq!(first_json["type"], "next");
+        assert_eq!(
+            first_json["payload"]["errors"][0]["extensions"]["code"],
+            "LAGGED"
+        );
+        assert_eq!(
+            first_json["payload"]["errors"][0]["extensions"]["skipped"],
+            2
+        );
+
+        // The surviving event still arrives on the same subscription after the lag frame.
+        let second_frame = ws_recv_text(&mut stream).await;
+        let second_json: serde_json::Value = serde_json::from_str(&second_frame).unwrap();
+        assert_eq!(second_json["id"], "sub-1");
+        assert_eq!(second_json["type"], "next");
+        assert!(second_json["payload"]["errors"].is_null());
+        assert_eq!(
+            second_json["payload"]["data"]["refUpdates"]["newSha"],
+            format!("{:040x}", 4)
         );
     }
 
