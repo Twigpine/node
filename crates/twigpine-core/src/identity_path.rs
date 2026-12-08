@@ -123,12 +123,19 @@ pub fn identity_dir(home: Option<&Path>) -> Result<PathBuf> {
 /// helper would then push unsigned, blaming the home directory for a setting the
 /// operator had configured correctly.
 fn require_home(home: Option<&Path>) -> Result<&Path> {
-    home.ok_or_else(|| {
+    let home = home.ok_or_else(|| {
         Error::Key(format!(
             "could not determine the home directory, which is needed to resolve this \
              {KEY_ENV} value. Set {KEY_ENV} to an absolute path to avoid needing it."
         ))
-    })
+    })?;
+    if !home.is_absolute() {
+        return Err(Error::Key(format!(
+            "the home directory must be an absolute path. Set {KEY_ENV} to an absolute path \
+             to avoid needing it."
+        )));
+    }
+    Ok(home)
 }
 
 /// Apply the `TWIGPINE_KEY` rules to a raw value.
