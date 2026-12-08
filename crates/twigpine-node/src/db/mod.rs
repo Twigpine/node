@@ -5529,8 +5529,9 @@ impl Db {
     /// `GROUP BY ref_name, new_sha` so an unusable duplicate never masks a
     /// usable notification for the same ref/SHA. Ordered by
     /// `(ref_name COLLATE "C" ASC, new_sha COLLATE "C" ASC)` so callers can
-    /// merge-join directly against byte-ordered `git show-ref` output in O(1)
-    /// memory and one git subprocess with complete candidate coverage.
+    /// merge-join directly against byte-ordered metadata-only
+    /// `git for-each-ref` output in O(1) memory and one git subprocess with
+    /// complete candidate coverage.
     pub fn stream_sync_lag_candidates<'a>(
         &'a self,
         repos: &'a [&'a str],
@@ -5582,11 +5583,13 @@ impl Db {
 
     /// Settle all `pending` rows for `(repos, node_did, attempt_ts)` to
     /// `status` (`"done"` or `"failed"`) in bounded SQL chunks using primary-key
-    /// (`id`) keyset continuation so neither Rust memory, single-statement
-    /// update size, nor scan work across unrelated pending rows grows with
-    /// backlog depth. Always returns the exact number of rows committed before
-    /// completion or error so callers never drop partial progress or
-    /// double-count unsettled rows on retry.
+    /// (`id`) keyset continuation so Rust memory stays O(1), each SQL `UPDATE`
+    /// stays bounded to `chunk_limit` rows, and subsequent chunks do not revisit
+    /// earlier primary-key ranges. Because the only secondary index on
+    /// `sync_queue` is `(status)`, PostgreSQL still filters unrelated pending
+    /// rows when selecting each chunk. Always returns the exact number of rows
+    /// committed before completion or error so callers never drop partial
+    /// progress or double-count unsettled rows on retry.
     pub async fn settle_attempted_sync_rows(
         &self,
         repos: &[&str],
@@ -15855,6 +15858,65 @@ mod migration_tests {
         .await
         .unwrap();
         assert_eq!(unstamped_pending, 1);
+
+        // Regression for `WHERE sq.status = 'pending'` in `dequeue_pending_sync_targets`:
+        // when a target already has settled (`done` / `failed`) history rows alongside
+        // a new `pending` row for the exact same `(repo, node_did)`, dequeue must
+        // stamp and count only the `pending` row without touching settled rows.
+        let settled_attempted_at = "2026-01-01T00:00:00Z";
+        sqlx::query(
+            "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, status, enqueued_at, attempted_at, processed_at)
+             VALUES
+               ('mixed-done', 'z6Mkfoo/mixed-status', $1, 'refs/heads/main', $2, 'done', $3, $4, $4),
+               ('mixed-failed', 'z6Mkfoo/mixed-status', $1, 'refs/heads/main', $2, 'failed', $3, NULL, $4),
+               ('mixed-pending', 'z6Mkfoo/mixed-status', $1, 'refs/heads/main', $2, 'pending', '2026-01-01T00:00:00Z', NULL, NULL)",
+        )
+        .bind(origin_a)
+        .bind("8".repeat(40))
+        .bind(&now_ts)
+        .bind(settled_attempted_at)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mixed_batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let mixed_target = mixed_batch
+            .targets
+            .iter()
+            .find(|t| t.repo == "z6Mkfoo/mixed-status" && t.node_did == origin_a)
+            .expect("mixed-status pending target must be dequeued");
+        assert_eq!(
+            mixed_target.row_count, 1,
+            "dequeue must count only pending rows, not settled history rows for the same target"
+        );
+        let done_attempted: Option<String> =
+            sqlx::query_scalar("SELECT attempted_at FROM sync_queue WHERE id = 'mixed-done'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let failed_attempted: Option<String> =
+            sqlx::query_scalar("SELECT attempted_at FROM sync_queue WHERE id = 'mixed-failed'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let pending_attempted: Option<String> =
+            sqlx::query_scalar("SELECT attempted_at FROM sync_queue WHERE id = 'mixed-pending'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            done_attempted.as_deref(),
+            Some(settled_attempted_at),
+            "already-done row for the same target must not have its attempted_at overwritten"
+        );
+        assert_eq!(
+            failed_attempted, None,
+            "already-failed row for the same target must not be stamped"
+        );
+        assert_eq!(
+            pending_attempted.as_deref(),
+            Some(mixed_batch.attempt_ts.as_str()),
+            "pending row for the target must be stamped with attempt_ts"
+        );
     }
 
     /// Migration v32 makes pinned_cids.cid nullable so record_pinata_cid can
