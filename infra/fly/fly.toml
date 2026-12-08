@@ -6,6 +6,11 @@ primary_region = "iad"
 [build]
   dockerfile = "../../Dockerfile"
 
+[deploy]
+  # Allow two 60s DB startup attempts, a 5s backoff, and time for /ready to pass.
+  # Fly caps service-check grace at 60s. The deploy deadline is separate.
+  wait_timeout = "300s"
+
 [env]
   GITLAWB_HOST = "0.0.0.0"
   GITLAWB_PORT = "7545"
@@ -51,7 +56,7 @@ primary_region = "iad"
     # and a deploy with a bad DATABASE_URL fails visibly instead of going green.
     interval = "15s"
     timeout = "5s"
-    grace_period = "75s"
+    grace_period = "60s"
     method = "GET"
     path = "/ready"
 
