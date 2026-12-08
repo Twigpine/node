@@ -342,16 +342,16 @@ pub async fn create_repo(
     // Request is admissible — spend the proof now, immediately before the write.
     let verified_proof = proof.consume(&state.db).await?;
 
-    let (disk_path, create_upload) = state
+    let initialized = state
         .repo_store
-        .init_handle(&owner_did, &req.name)
-        .await
+        .init_local(&owner_did, &req.name)
         .map_err(|e| {
             // `{:#}` walks the anyhow chain to the leaf cause; the other git
             // handlers log their failures, this one didn't.
             tracing::error!(owner = %owner_did, repo = %req.name, err = %format!("{e:#}"), "repo create failed");
             AppError::Git(e.to_string())
         })?;
+    let disk_path = initialized.path().to_path_buf();
 
     let now = Utc::now();
     let record = crate::db::RepoRecord {
@@ -368,7 +368,31 @@ pub async fn create_repo(
         machine_id: state.machine_id.clone(),
     };
 
-    state.db.create_repo(&record).await?;
+    if let Err(e) = state.db.create_repo(&record).await {
+        // An absent row does not resolve a lost INSERT response: that statement
+        // may still be in flight. Only compensate a known rejection, and only
+        // if no row claims the namespace or directory.
+        if rejected_repo_insert(&e) {
+            match state.db.repo_create_has_owner(&record).await {
+                Ok(false) => {
+                    if let Err(cleanup_err) = initialized.remove_if_ours() {
+                        tracing::warn!(repo = %req.name, err = %cleanup_err,
+                            "could not remove unowned repo after row insert failed");
+                    }
+                }
+                Ok(true) => {}
+                Err(lookup_err) => {
+                    tracing::warn!(repo = %req.name, err = %lookup_err,
+                        "leaving initialized repo in place because ownership could not be checked");
+                }
+            }
+        } else {
+            tracing::warn!(repo = %req.name, err = %e,
+                "leaving initialized repo in place because the row insert outcome is unknown");
+        }
+        repo_lock.release().await;
+        return Err(e.into());
+    }
 
     // Keep the initial archive upload inside the creation lock: a purge or
     // retry that acquires the key after release must not find the row and dir
@@ -376,7 +400,11 @@ pub async fn create_repo(
     // 201: a failed or fenced upload leaves the row's storage inconsistent, so
     // roll the create back (row + dir) and surface the error instead of
     // reporting success.
-    if let Some(upload) = create_upload {
+    if let Some(upload) =
+        state
+            .repo_store
+            .spawn_initial_archive_upload(&owner_did, &req.name, initialized)
+    {
         let landed = match upload.await {
             Ok(inner) => inner,
             Err(e) => Err(anyhow::anyhow!("empty-repo upload task failed: {e}")),
@@ -427,6 +455,23 @@ pub async fn create_repo(
 
     let resp = to_response(&record, &state, 0);
     Ok((StatusCode::CREATED, Json(resp)))
+}
+
+fn rejected_repo_insert(err: &anyhow::Error) -> bool {
+    use sqlx::postgres::{PgDatabaseError, PgSeverity};
+
+    match err.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(err)) => {
+            err.try_downcast_ref::<PgDatabaseError>()
+                .is_some_and(|err| {
+                    err.severity() == PgSeverity::Error
+                        && !err.code().starts_with("08")
+                        && err.code() != "40003"
+                })
+        }
+        Some(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -19799,6 +19844,132 @@ exit 0
             dir.exists(),
             "on-disk dir present after an uncontended create"
         );
+    }
+
+    async fn call_create(state: &AppState, owner: &str, name: &str) -> Result<StatusCode> {
+        super::create_repo(
+            State(state.clone()),
+            Extension(AuthenticatedDid(owner.to_string())),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: name.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await
+        .map(|(status, _)| status)
+    }
+
+    #[sqlx::test]
+    async fn create_repo_row_insert_failure_cleans_disk_and_allows_retry(pool: sqlx::PgPool) {
+        exercise_create_repo_insert_failure(pool, None).await;
+    }
+
+    #[sqlx::test]
+    async fn create_repo_row_insert_failure_does_not_publish_archive(pool: sqlx::PgPool) {
+        let mock = crate::git::repo_store::tests::S3Mock::start().await;
+        exercise_create_repo_insert_failure(pool, Some(&mock)).await;
+        mock.shutdown();
+    }
+
+    async fn exercise_create_repo_insert_failure(
+        pool: sqlx::PgPool,
+        mock: Option<&crate::git::repo_store::tests::S3Mock>,
+    ) {
+        use crate::git::repo_store::{tests as rs_tests, RepoStore};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = match mock {
+            Some(mock) => RepoStore::for_testing_with_tigris(
+                dir.path().to_path_buf(),
+                pool.clone(),
+                rs_tests::mock_tigris(mock),
+            ),
+            None => RepoStore::for_testing(dir.path().to_path_buf(), pool.clone()),
+        };
+        let owner = "did:key:z6MkCreateInsertFail";
+        let name = "insert-fails";
+        let path = store::repo_disk_path(dir.path(), owner, name);
+
+        sqlx::query(
+            "ALTER TABLE repos ADD CONSTRAINT reject_create CHECK (name <> 'insert-fails')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = call_create(&state, owner, name).await.unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Db(sqlx::Error::Database(ref db_err))
+                if db_err.constraint() == Some("reject_create")
+        ));
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
+        assert!(!path.exists(), "failed row insert left a bare repo on disk");
+        if let Some(mock) = mock {
+            assert!(mock
+                .object_for(&rs_tests::owner_slug_of(owner), name)
+                .is_none());
+        }
+
+        sqlx::query("ALTER TABLE repos DROP CONSTRAINT reject_create")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            call_create(&state, owner, name).await.unwrap(),
+            StatusCode::CREATED
+        );
+        assert!(path.join("HEAD").is_file());
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_some());
+        if let Some(mock) = mock {
+            assert!(mock
+                .object_for(&rs_tests::owner_slug_of(owner), name)
+                .is_some());
+        }
+    }
+
+    #[sqlx::test]
+    async fn create_repo_row_insert_failure_preserves_a_directory_claimed_by_another_row(
+        pool: sqlx::PgPool,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
+        let owner = "did:key:z6MkCreateInsertFail";
+        let name = "already-claimed";
+        let path = store::repo_disk_path(dir.path(), owner, name);
+        let existing = RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            owner_did: "did:key:z6MkOtherOwner".to_string(),
+            name: "other-repo".to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            disk_path: path.to_string_lossy().into_owned(),
+            forked_from: None,
+            machine_id: None,
+        };
+        state.db.create_repo(&existing).await.unwrap();
+
+        let err = call_create(&state, owner, name).await.unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Db(sqlx::Error::Database(ref db_err)) if db_err.is_unique_violation()
+        ));
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
+        assert!(state
+            .db
+            .get_repo_by_id(&existing.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(path.join("HEAD").is_file(), "another row claims this path");
     }
 
     // ── U3/R2/R4: fork tail, guarded span, publish only after durability ─────

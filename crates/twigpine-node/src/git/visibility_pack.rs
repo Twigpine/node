@@ -361,8 +361,9 @@ pub(crate) fn run_bounded_git_streaming(
 }
 
 /// Run a bounded Git child without inheriting ambient Git/proxy/credential
-/// configuration. Reserved for owner-selected external HTTPS destinations;
-/// ordinary local Git operations retain their existing environment.
+/// configuration. Use for owner-selected HTTPS destinations, including reads
+/// that can trigger a lazy fetch from a mirror's promisor remote. The repository's
+/// local Git config, including any remote pin, remains in effect.
 pub(crate) fn run_bounded_git_raw_isolated_https(
     git_bin: &str,
     args: &[&str],
