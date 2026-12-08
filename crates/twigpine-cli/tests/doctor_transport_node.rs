@@ -327,6 +327,33 @@ fn connectivity_row_sanitizes_success_without_changing_the_probe() {
 }
 
 #[test]
+fn connectivity_row_sanitizes_node_version_and_did() {
+    let (port, _) = serve(|_, head| {
+        if head.starts_with("GET / HTTP/1.1\r\n") {
+            http(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                br#"{"version":"999.0.0\u0007\u202e\u001b\nforged-version","did":"\u0007\u202e\u001b\ndid:key:12345678901234567890123tail"}"#,
+            )
+        } else {
+            http("404 Not Found", "", b"")
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let run = doctor(Some(&url), &url);
+    assert_connectivity_row(
+        &run,
+        "✓",
+        &format!("{url} \u{2014} v999.0.0forged-version (did:key:1234567890123456789012…)"),
+    );
+    assert!(
+        !run.stdout.contains(['\u{7}', '\u{202e}', '\u{1b}']),
+        "raw terminal controls in doctor output: {:?}",
+        run.stdout
+    );
+}
+
+#[test]
 fn connectivity_row_sanitizes_http_failure() {
     let (port, _) = serve(|_, _| http("503 Service Unavailable", "", b""));
     let prefix = format!("http://127.0.0.1:{port}/");

@@ -262,11 +262,12 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
         Ok(resp) if resp.status().is_success() => {
             let info = resp.json::<serde_json::Value>().await.unwrap_or_default();
             let version = info["version"].as_str().unwrap_or("?");
-            let did = info["did"].as_str().unwrap_or("?");
+            let display_version = sanitize_node_msg(version);
+            let did = sanitize_node_msg(info["did"].as_str().unwrap_or("?"));
             let short_did = did.chars().take(30).collect::<String>();
             checks.push(Check::pass(
                 "node",
-                format!("{display_url} \u{2014} v{version} ({short_did}…)"),
+                format!("{display_url} \u{2014} v{display_version} ({short_did}…)"),
             ));
             // Capability drift: a node newer than this CLI may require features
             // (RFC 9421 signing, iCaptcha) the CLI doesn't speak.
@@ -275,7 +276,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
                 checks.push(Check::warn(
                     "twigpine version",
                     format!(
-                        "node is v{version} but twigpine is v{gl_ver} — your CLI may be missing \
+                        "node is v{display_version} but twigpine is v{gl_ver} \u{2014} your CLI may be missing \
                          features (signing / iCaptcha) this node requires"
                     ),
                     "upgrade twigpine: curl -fsSL https://twigpine.com/install.sh | sh",
