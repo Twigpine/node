@@ -2313,9 +2313,13 @@ mod tests {
         let key = Keypair::generate();
         let command = format!("{} {} refs/heads/topic", "1".repeat(40), "0".repeat(40));
         let body = format!("{:04x}{command}0000", command.len() + 4);
+        // The key's own DID as owner skips the delegation store, so the test
+        // never reads local credentials or calls out for a stored token.
+        let owner = key.did().to_string();
+        let owner = owner.strip_prefix("did:key:").unwrap();
         let request = build_pack_post_request(
             &reqwest::blocking::Client::new(),
-            "https://node.example/proxy/zOwner/myrepo.git/git-receive-pack",
+            &format!("https://node.example/proxy/{owner}/myrepo.git/git-receive-pack"),
             "git-receive-pack",
             body.as_bytes(),
             Some(&key),

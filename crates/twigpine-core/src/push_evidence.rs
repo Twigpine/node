@@ -163,8 +163,12 @@ impl PushEvidence {
     }
 }
 
+/// OIDs are lowercased here, as the node does when it parses the command list,
+/// so a signer handed uppercase hex still commits to the v1 encoding.
 fn leaf(update: &RefUpdate) -> Hash {
-    let tuple = (&update.ref_name, &update.old_sha, &update.new_sha);
+    let old_sha = update.old_sha.to_ascii_lowercase();
+    let new_sha = update.new_sha.to_ascii_lowercase();
+    let tuple = (&update.ref_name, &old_sha, &new_sha);
     let mut h = Sha256::new();
     h.update([0]);
     h.update(serde_json::to_vec(&tuple).expect("ref update contains only strings"));
@@ -287,5 +291,20 @@ mod tests {
             &updates[..2]
         )
         .is_none());
+    }
+
+    #[test]
+    fn uppercase_oids_sign_the_same_leaves_as_the_parsed_command_list() {
+        let pusher = Keypair::generate();
+        let parsed = [update("main", "a")];
+        let mut uppercase = parsed.clone();
+        uppercase[0].new_sha = uppercase[0].new_sha.to_ascii_uppercase();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let signed = PushEvidence::sign(&pusher, "zOwner", "repo", &nonce, &uppercase).unwrap();
+        let proof =
+            PushEvidence::verify_request(&signed, &pusher.did(), "zOwner", "repo", &nonce, &parsed)
+                .expect("the node parses OIDs to lowercase");
+        let evidence = proof.disclosures()(&parsed[0]).unwrap();
+        assert!(evidence.verify(&pusher.did(), "zOwner", "repo", &parsed[0]));
     }
 }

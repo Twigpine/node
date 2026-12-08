@@ -156,7 +156,7 @@ pub fn parse_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>, Re
         }
 
         let parts: Vec<&str> = line.splitn(3, ' ').collect();
-        if parts.len() != 3 {
+        if parts.len() != 3 || (strict && parts[2].is_empty()) {
             if strict {
                 return Err(Invalid(
                     "invalid receive-pack command; cannot verify pusher evidence".into(),
@@ -264,5 +264,11 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn evidence_rejects_a_command_with_no_ref_name() {
+        let nameless = pkt(&format!("{} {} ", "0".repeat(40), "1".repeat(40)));
+        assert!(parse_ref_updates(format!("{nameless}0000").as_bytes(), true).is_err());
     }
 }
