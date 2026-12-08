@@ -5068,6 +5068,15 @@ impl Db {
         Ok(filter_discoverable(agents, capability))
     }
 
+    pub async fn find_active_agent_dids(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT did FROM agents WHERE status = 'active' AND starts_with(did, $1) LIMIT 2",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn get_agent(&self, did: &str) -> Result<Option<AgentRow>> {
         let row = sqlx::query(
             "SELECT did, trust_score, capabilities, registered_at, last_seen, status \
