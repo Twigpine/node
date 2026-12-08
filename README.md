@@ -568,6 +568,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Running `twigpine-node` needs PostgreSQL 16+ and, outside Docker, Git 2.37+ on 64-bit Linux or macOS. Peer sync and upstream mirroring check `git --version` and need 2.37+ for `http.curloptResolve` DNS pinning; promisor sync's `--filter=blob:limit=10g` needs a 64-bit `unsigned long`, so Windows and 32-bit platforms reject it regardless of Git version. The Docker image (`debian:bookworm-slim`) bundles Git 2.39+.
+
 Run the node from source:
 
 ```bash
