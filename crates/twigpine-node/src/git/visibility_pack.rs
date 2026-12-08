@@ -265,6 +265,10 @@ fn run_bounded_git_sink_impl(
     // full SIGTERM -> grace -> SIGKILL; joining it before `child.wait()` keeps every
     // `kill(-pgid)` firing while the pid is still unreaped and guarantees a
     // stdout-closing-then-hanging member has been SIGKILLed rather than left running.
+    // A descendant can also keep stderr or stdin open after the leader exits.
+    // Join both workers while the watchdog can still break those pipes.
+    let err = err_reader.join().unwrap_or_default();
+    let _ = writer.join();
     loop {
         if child_terminated_without_reaping(pgid) {
             let _ = done_tx.send(());
@@ -277,8 +281,6 @@ fn run_bounded_git_sink_impl(
     }
     let killed = watchdog.join().unwrap_or(false);
     let status = child.wait().context("git wait failed")?;
-    let err = err_reader.join().unwrap_or_default();
-    let _ = writer.join();
     read_result.context("failed to read git stdout")?;
     // The watchdog runs off a wall clock that can race a child finishing right at the
     // deadline. A child that exited on its own (success) is not a timeout even if the
@@ -3070,6 +3072,29 @@ pub(crate) fn recipients_from_pairs(
 mod tests {
     use super::*;
 
+    #[cfg(all(unix, target_os = "linux"))]
+    fn absent_or_zombie(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state field follows the parenthesized comm, which can
+            // itself contain spaces and parens, so split at the last ')'.
+            Ok(stat) => match stat.rfind(')') {
+                Some(close) => {
+                    let state = stat[close + 1..].trim_start();
+                    state.starts_with('Z') || state.starts_with('X')
+                }
+                None => false,
+            },
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn absent_or_zombie(pid: i32) -> bool {
+        // SAFETY: kill(2) with signal 0 only probes existence.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
     /// Deadline for tests that run a fake `git` under the watchdog. The watchdog
     /// tears the whole process group down at the deadline, so it has to sit far
     /// above `/bin/sh` startup under load. Tighter, and the fake is killed before
@@ -3373,6 +3398,44 @@ esac\n";
             gone,
             "a SIGTERM-ignoring descendant (pid {desc}) must be SIGKILLed even after the leader exits cleanly, not orphaned"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_git_reaps_a_descendant_holding_stderr_after_leader_exit() {
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let body = "#!/bin/sh\nsh -c 'echo $$ > desc.pid; exec sleep 10' >&- &\nwhile [ ! -s desc.pid ]; do sleep 0.01; done\nexit 0\n";
+        let git_bin = write_fake_git(tmp.path(), body);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = tmp.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_bounded_git(
+                &git_bin,
+                &["rev-list"],
+                &path,
+                b"",
+                Instant::now() + SH_STARTUP_HEADROOM,
+            ));
+        });
+
+        rx.recv_timeout(SH_STARTUP_HEADROOM + Duration::from_secs(3))
+            .expect("runner must return within the watchdog budget")
+            .expect("the Git leader exited successfully");
+        let desc: i32 = std::fs::read_to_string(tmp.path().join("desc.pid"))
+            .expect("descendant started before the deadline")
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..200).any(|_| {
+            if absent_or_zombie(desc) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        });
+        assert!(gone, "stderr-holding descendant must stop");
     }
 
     /// #174 U1 (P1-a, RED-before/GREEN-after): the group LEADER closes its own
@@ -7091,27 +7154,6 @@ exec yes abcdefgh\n";
         // it, and a zombie still answers the process-group probe even though it
         // no longer runs the fixture loop. Absent or zombie therefore counts as
         // stopped; the group probe below only gates the cleanup signals.
-        #[cfg(target_os = "linux")]
-        fn absent_or_zombie(pid: i32) -> bool {
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                // The state field follows the parenthesized comm, which can
-                // itself contain spaces and parens, so split at the last ')'.
-                Ok(stat) => match stat.rfind(')') {
-                    Some(close) => {
-                        let state = stat[close + 1..].trim_start();
-                        state.starts_with('Z') || state.starts_with('X')
-                    }
-                    None => false,
-                },
-                Err(_) => true,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        fn absent_or_zombie(pid: i32) -> bool {
-            // SAFETY: kill(2) with signal 0 only probes existence.
-            let rc = unsafe { libc::kill(pid, 0) };
-            rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        }
         let mut group_gone = false;
         let mut stopped = false;
         for _ in 0..300 {

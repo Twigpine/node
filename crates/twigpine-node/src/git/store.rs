@@ -1793,8 +1793,8 @@ pub fn list_tags_bounded(
 }
 
 /// List the tree at `commit_id:tree_path` (the root when `tree_path` is empty),
-/// the git child bounded by `deadline`. A path git cannot list (absent, or not a
-/// tree) is an empty listing; a deadline or spawn failure is an error.
+/// within `deadline`. An absent or non-tree path gives an empty listing;
+/// Git failures are errors.
 pub fn ls_tree_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -1802,24 +1802,38 @@ pub fn ls_tree_bounded(
     tree_path: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<TreeEntry>> {
+    let ls_tree = |args: &[&str]| -> Result<Vec<u8>> {
+        let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
+            git_bin, args, repo_path, b"", deadline,
+        )?;
+        if !status.success() {
+            bail!(
+                "git ls-tree failed ({status}): {}",
+                String::from_utf8_lossy(&err).trim()
+            );
+        }
+        Ok(out)
+    };
+
     let tree_spec = if tree_path.is_empty() {
         commit_id.to_string()
     } else {
+        // Prove the path is a directory without treating a failed object read
+        // as absence. Require an exact tree match, not a file or gitlink.
+        let dir = tree_path.strip_suffix('/').unwrap_or(tree_path);
+        let pathspec = format!(":(literal)./{dir}");
+        let trees = ls_tree(&["ls-tree", "-dz", "--full-tree", commit_id, "--", &pathspec])?;
+        if !trees.split(|&b| b == 0).any(|row| {
+            row.starts_with(b"040000 tree ")
+                && row.splitn(2, |&b| b == b'\t').nth(1) == Some(dir.as_bytes())
+        }) {
+            return Ok(Vec::new());
+        }
         format!("{commit_id}:{tree_path}")
     };
 
     // Use -l to include blob sizes; standard output: "<mode> <type> <hash> <size>\t<name>"
-    let (status, out, _) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
-        git_bin,
-        &["ls-tree", "-l", &tree_spec],
-        repo_path,
-        b"",
-        deadline,
-    )?;
-
-    if !status.success() {
-        return Ok(vec![]);
-    }
+    let out = ls_tree(&["ls-tree", "-l", &tree_spec])?;
 
     let stdout = String::from_utf8_lossy(&out);
     let entries = stdout
@@ -2533,9 +2547,33 @@ fn map_ref_validation_to_anyhow(which: &str, err: GitRefValidationError) -> anyh
     }
 }
 
-fn guard_refs(target_branch: &str, source_branch: &str) -> Result<()> {
-    validate_git_ref(target_branch).map_err(|e| map_ref_validation_to_anyhow("target", e))?;
-    validate_git_ref(source_branch).map_err(|e| map_ref_validation_to_anyhow("source", e))?;
+fn guard_refs(
+    git_bin: &str,
+    repo_path: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    deadline: Instant,
+) -> Result<()> {
+    for (which, name) in [("target", target_branch), ("source", source_branch)] {
+        let full_ref =
+            checked_local_branch_ref(name).map_err(|e| map_ref_validation_to_anyhow(which, e))?;
+        if Instant::now() >= deadline {
+            return Err(crate::git::smart_http::GitServiceTimeout.into());
+        }
+        let (status, _, _) = crate::git::visibility_pack::run_bounded_git_raw(
+            git_bin,
+            &["check-ref-format", &full_ref],
+            repo_path,
+            b"",
+            deadline,
+        )?;
+        if !status.success() {
+            return Err(map_ref_validation_to_anyhow(
+                which,
+                GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2619,7 +2657,7 @@ pub(crate) fn resolve_branch_tips(
     source_branch: &str,
     deadline: std::time::Instant,
 ) -> Result<(String, String)> {
-    guard_refs(target_branch, source_branch)?;
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)?;
     let target = format!("{}^{{commit}}", local_branch_ref(target_branch));
     let source = format!("{}^{{commit}}", local_branch_ref(source_branch));
     let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
@@ -2887,7 +2925,7 @@ pub(crate) fn merge_branch(
         }
         run_bounded_git(git_bin, args, path, b"", deadline)
     };
-    guard_refs(target_branch, source_branch)?;
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)?;
     let target_ref = local_branch_ref(target_branch);
     let source_ref = local_branch_ref(source_branch);
     let tips = run(
@@ -3051,6 +3089,37 @@ mod tests {
     #[cfg(unix)]
     fn write_fake_git(path: &Path, body: &str) {
         crate::test_support::write_fake_git(path, body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_ref_validation_uses_the_configured_git_and_deadline() {
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path().join("git-shim");
+        write_fake_git(
+            &git,
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'check-ref-format refs/heads/main') exit 0 ;;\n  'check-ref-format refs/heads/topic') touch checked-source; exec sleep 30 ;;\n  *) exit 1 ;;\nesac\n",
+        );
+        let run = |deadline| {
+            merge_branch(
+                git.to_str().unwrap(),
+                tmp.path(),
+                "main",
+                "topic",
+                "did:key:merger",
+                "test merge",
+                deadline,
+            )
+            .err()
+            .expect("ref validation must time out")
+        };
+        assert!(run(Instant::now()).is::<crate::git::smart_http::GitServiceTimeout>());
+        assert!(!tmp.path().join("checked-source").exists());
+        assert!(run(Instant::now() + Duration::from_secs(2))
+            .is::<crate::git::smart_http::GitServiceTimeout>());
+        assert!(tmp.path().join("checked-source").exists());
     }
 
     #[test]
@@ -4775,6 +4844,16 @@ mod tests {
                 assert_eq!(entries[0].size, Some(b"promisor blob\n".len() as u64));
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_listing_propagates_git_errors_from_ls_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (bare, _) = bare_repo_with_blob(dir.path());
+        let err = super::ls_tree_bounded("git", &bare, "missing-ref", "", far_deadline())
+            .expect_err("git ls-tree failed, not an empty tree");
+        assert!(err.to_string().contains("git ls-tree"), "{err:#}");
     }
 
     /// #174 F3: the composed bounded read must round-trip a present object exactly as
