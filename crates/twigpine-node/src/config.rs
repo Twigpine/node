@@ -2741,6 +2741,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fly_deploy_wait_covers_db_startup() {
+        use clap::CommandFactory;
+
+        fn seconds(item: &toml_edit::Item) -> u64 {
+            item.as_str()
+                .and_then(|value| value.strip_suffix('s'))
+                .and_then(|value| value.parse().ok())
+                .expect("Fly duration must be in seconds")
+        }
+
+        let command = Config::command();
+        let default_secs = |id: &str| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .unwrap()
+                .get_default_values()[0]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let connect_default = default_secs("db_connect_timeout_secs");
+        let first_backoff = default_secs("db_retry_initial_secs");
+
+        for (name, source, retry) in [
+            (
+                "fly.toml",
+                include_str!("../../../infra/fly/fly.toml"),
+                true,
+            ),
+            (
+                "gitlawb-node-2.fly.toml",
+                include_str!("../../../infra/fly/gitlawb-node-2.fly.toml"),
+                false,
+            ),
+            (
+                "gitlawb-node-3.fly.toml",
+                include_str!("../../../infra/fly/gitlawb-node-3.fly.toml"),
+                false,
+            ),
+        ] {
+            let config = source.parse::<toml_edit::DocumentMut>().unwrap();
+            let attempt = config["env"]
+                .get("TWIGPINE_DB_CONNECT_TIMEOUT_SECS")
+                .map_or(connect_default, |item| {
+                    item.as_str().unwrap().parse().unwrap()
+                });
+            let startup = if retry {
+                let backoff = config["env"]
+                    .get("TWIGPINE_DB_RETRY_INITIAL_SECS")
+                    .map_or(first_backoff, |item| {
+                        item.as_str().unwrap().parse().unwrap()
+                    });
+                attempt * 2 + backoff
+            } else {
+                attempt
+            };
+            let check = config["http_service"]["checks"]
+                .as_array_of_tables()
+                .unwrap()
+                .iter()
+                .find(|check| check["path"].as_str() == Some("/ready"))
+                .unwrap_or_else(|| panic!("{name} must check /ready"));
+            let grace = seconds(&check["grace_period"]);
+            assert!(grace <= 60, "{name}: Fly caps grace at 60s");
+
+            let minimum_wait =
+                startup.max(grace) + seconds(&check["interval"]) + seconds(&check["timeout"]);
+            assert!(
+                seconds(&config["deploy"]["wait_timeout"]) > minimum_wait,
+                "{name}: deploy wait must cover {minimum_wait}s of startup and probe time"
+            );
+        }
+    }
+
     /// #174 F1: concurrent git writes pin the dedicated lock pool, not the main
     /// pool. `validate()` must reject an under-sized lock pool at boot.
     #[test]

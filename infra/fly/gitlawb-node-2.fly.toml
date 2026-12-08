@@ -9,6 +9,10 @@ primary_region = 'sjc'
 [build]
   dockerfile = '../../Dockerfile'
 
+[deploy]
+  # Allow one 1800s DB startup attempt plus time for /ready to pass.
+  wait_timeout = '1860s'
+
 [env]
   # 0.8.1: keep the libp2p key on the volume (new PeerId once, then stable)
   TWIGPINE_P2P_KEY = '/data/keys/p2p.key'
