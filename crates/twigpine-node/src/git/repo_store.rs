@@ -5,7 +5,8 @@
 //! - `acquire()` — ensures the repo is on local disk (downloads from Tigris on cache miss).
 //! - `upload_under_guard()`: uploads the updated repo to Tigris after a write, under a
 //!   per-repo advisory lock the caller already holds (the fork tail's durability step).
-//! - `init()` — creates a new bare repo locally and uploads to Tigris.
+//! - `init_local()` and `spawn_initial_archive_upload()`: create a bare repo locally,
+//!   then upload it to Tigris after the caller registers its row.
 //!
 //! When Tigris is disabled (bucket empty), this is a simple passthrough to local disk.
 
@@ -48,6 +49,36 @@ impl ConfirmedLiveTree {
 
     fn into_path_buf(self) -> PathBuf {
         self.0.into_path_buf()
+    }
+}
+
+pub(crate) struct InitializedRepo {
+    path: ValidatedRepoDiskPath,
+    identity: Option<same_file::Handle>,
+}
+
+impl InitializedRepo {
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    pub(crate) fn remove_if_ours(self) -> Result<()> {
+        let path = self.path.as_path();
+        let lock = super::tigris::publish_lock(path);
+        let _publish = lock.lock().expect("publish lock poisoned");
+        let Some(identity) = self.identity else {
+            anyhow::bail!("initialized repo identity could not be established");
+        };
+        let current = match same_file::Handle::from_path(path) {
+            Ok(current) => current,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if current != identity {
+            anyhow::bail!("initialized repo has been replaced");
+        }
+        drop((current, identity));
+        std::fs::remove_dir_all(path).context("removing unowned initialized repo")
     }
 }
 
@@ -907,25 +938,19 @@ impl RepoStore {
         Ok(guard)
     }
 
-    /// Initialize a new bare repo on local disk and upload to Tigris.
-    /// Test-only convenience over `init_handle`; every
-    /// production caller keeps the upload inside its lock.
+    /// Test-only convenience for callers that do not insert a row.
     #[cfg(test)]
     pub async fn init(&self, owner_did: &str, repo_name: &str) -> Result<PathBuf> {
-        let (path, upload) = self.init_handle(owner_did, repo_name).await?;
-        drop(upload);
+        let initialized = self.init_local(owner_did, repo_name)?;
+        let path = initialized.path().to_path_buf();
+        drop(self.spawn_initial_archive_upload(owner_did, repo_name, initialized));
         Ok(path)
     }
 
-    /// [`init`](Self::init) plus the background archive upload's JoinHandle, so
-    /// callers holding a lock can keep the upload inside the lock's lifetime.
-    pub async fn init_handle(
-        &self,
-        owner_did: &str,
-        repo_name: &str,
-    ) -> Result<(PathBuf, Option<tokio::task::JoinHandle<Result<()>>>)> {
-        let (owner_slug, local_path) = self.local_path(owner_did, repo_name)?;
-
+    pub(crate) fn init_local(&self, owner_did: &str, repo_name: &str) -> Result<InitializedRepo> {
+        let (_, local_path) = self.local_path(owner_did, repo_name)?;
+        let lock = super::tigris::publish_lock(local_path.as_path());
+        let _publish = lock.lock().expect("publish lock poisoned");
         store::init_bare(&local_path).context("initializing bare repo")?;
 
         // A fresh repo is a confirmed tree by the same rule as the swap: nothing
@@ -933,44 +958,41 @@ impl RepoStore {
         // at this path describes nothing and must not fence the new repo.
         clear_quarantine(&local_path, repo_name);
 
-        // Upload to Tigris in background
-        let mut upload_handle = None;
-        if let Some(ref tigris) = self.tigris {
-            let tigris = tigris.clone();
-            let owner_slug = owner_slug.clone();
-            let repo_name = repo_name.to_string();
-            let path = local_path.clone();
-            upload_handle = Some(tokio::spawn(async move {
-                // Create-only, and load-bearing: this uploads a freshly
-                // initialized EMPTY repo, so a user who pushes immediately
-                // after creating one would have their archive replaced by this
-                // background PUT if it were unconditional. A refusal means
-                // someone else already published this key and dropping our
-                // bytes is the correct outcome.
-                match tigris
-                    .upload(&owner_slug, &repo_name, &path, UploadPrecondition::IfAbsent)
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    // Distinct from the error arm: the fence refusing means
-                    // someone else already published this key, so the empty
-                    // bytes dropped — but for a create caller the archive then
-                    // belongs to another writer, which IS a creation failure.
-                    Err(UploadError::PreconditionLost { status }) => {
-                        info!(repo = %repo_name, status, "dropped the empty-repo upload: another writer already published this repo");
-                        Err(anyhow::anyhow!(
-                            "empty-repo upload fenced: key already published (status {status})"
-                        ))
-                    }
-                    Err(e) => {
-                        warn!(repo = %repo_name, err = %e, "failed to upload new repo to tigris");
-                        Err(anyhow::anyhow!("empty-repo upload failed: {e}"))
-                    }
-                }
-            }));
-        }
+        Ok(InitializedRepo {
+            identity: same_file::Handle::from_path(local_path.as_path()).ok(),
+            path: local_path,
+        })
+    }
 
-        Ok((local_path.into_path_buf(), upload_handle))
+    pub(crate) fn spawn_initial_archive_upload(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+        initialized: InitializedRepo,
+    ) -> Option<tokio::task::JoinHandle<Result<()>>> {
+        let tigris = self.tigris.clone()?;
+        let owner_slug = owner_did.replace([':', '/'], "_");
+        let repo_name = repo_name.to_string();
+        let path = initialized.path;
+        Some(tokio::spawn(async move {
+            // Never replace an archive another writer has already published.
+            match tigris
+                .upload(&owner_slug, &repo_name, &path, UploadPrecondition::IfAbsent)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(UploadError::PreconditionLost { status }) => {
+                    info!(repo = %repo_name, status, "dropped the empty-repo upload: another writer already published this repo");
+                    Err(anyhow::anyhow!(
+                        "empty-repo upload fenced: key already published (status {status})"
+                    ))
+                }
+                Err(e) => {
+                    warn!(repo = %repo_name, err = %e, "failed to upload new repo to tigris");
+                    Err(anyhow::anyhow!("empty-repo upload failed: {e}"))
+                }
+            }
+        }))
     }
 
     /// Upload a repo to Tigris after a write operation (push, merge, fork, etc.).
@@ -3745,6 +3767,22 @@ pub(crate) mod tests {
             pool,
             Duration::from_secs(300),
         )
+    }
+
+    #[tokio::test]
+    async fn initialized_repo_cleanup_refuses_a_replaced_directory() {
+        let dir = TempDir::new().unwrap();
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool);
+        let initialized = store.init_local("did:key:z6MkOwner", "repo").unwrap();
+        let path = initialized.path().to_path_buf();
+        std::fs::rename(&path, dir.path().join("previous.git")).unwrap();
+        store::init_bare(&path).unwrap();
+
+        assert!(initialized.remove_if_ours().is_err());
+        assert!(path.join("HEAD").is_file());
     }
 
     #[tokio::test]
