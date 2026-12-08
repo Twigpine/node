@@ -10,6 +10,7 @@
 //! If `strict_mode` is enabled, the node refuses to start unless it is
 //! registered and currently active.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ use alloy::{
 };
 use anyhow::{anyhow, Context, Result};
 use tracing::{error, info, warn};
+
+const HEARTBEAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ── Contract binding ────────────────────────────────────────────────────────
 
@@ -145,12 +148,9 @@ impl OperatorClient {
     }
 
     /// Spawn a background task that posts a heartbeat on `heartbeat_interval` cadence.
-    /// Errors are logged and retried on the next tick. The task exits cleanly
-    /// when `shutdown_rx` flips to `true`.
-    pub fn spawn_heartbeat_loop(
-        self: Arc<Self>,
-        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    ) {
+    /// Each attempt is bounded and failures are logged. The task stops waiting
+    /// for an in-flight heartbeat when `shutdown_rx` signals shutdown.
+    pub fn spawn_heartbeat_loop(self: Arc<Self>, shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         let interval_secs = self.cfg.heartbeat_interval.as_secs();
         info!(
             interval_hours = interval_secs / 3600,
@@ -158,26 +158,46 @@ impl OperatorClient {
             "operator heartbeat loop starting"
         );
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
-            // First tick fires immediately — use it to send an initial heartbeat
+            let client = self.as_ref();
+            run_heartbeat_loop(client.cfg.heartbeat_interval, shutdown_rx, || {
+                client.send_heartbeat()
+            })
+            .await;
+        });
+    }
+}
+
+async fn run_heartbeat_loop<Fut: Future<Output = Result<B256>>>(
+    heartbeat_interval: Duration,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    send_heartbeat: impl Fn() -> Fut,
+) {
+    let heartbeats = async {
+        let mut interval = tokio::time::interval(heartbeat_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate tick so the first heartbeat waits a full interval.
+        interval.tick().await;
+        loop {
             interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        match self.send_heartbeat().await {
-                            Ok(tx) => info!(tx = %tx, "operator heartbeat sent"),
-                            Err(e) => warn!(err = %e, "operator heartbeat failed — will retry"),
-                        }
-                    }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            info!("operator heartbeat loop: shutdown signal received, exiting");
-                            return;
-                        }
-                    }
+            match tokio::time::timeout(HEARTBEAT_ATTEMPT_TIMEOUT, send_heartbeat()).await {
+                Ok(Ok(tx)) => info!(tx = %tx, "operator heartbeat sent"),
+                Ok(Err(e)) => warn!(err = %e, "operator heartbeat failed; will retry on next tick"),
+                Err(_) => {
+                    // Dropping the RPC future does not undo a transaction that may have landed.
+                    warn!(
+                        timeout_secs = HEARTBEAT_ATTEMPT_TIMEOUT.as_secs(),
+                        "operator heartbeat timed out; transaction outcome unknown, waiting for next tick"
+                    );
                 }
             }
-        });
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|stop| *stop) => {
+            info!("operator heartbeat loop shutting down");
+        }
+        _ = heartbeats => {}
     }
 }
 
@@ -240,6 +260,53 @@ fn format_token(amount: U256) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        sync::{mpsc, watch},
+        time::{timeout, Instant},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_heartbeat_does_not_block_the_next_tick() {
+        let cadence = Duration::from_secs(3600);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_heartbeat_loop(cadence, shutdown_rx, move || {
+            attempt_tx.send(Instant::now()).unwrap();
+            std::future::pending()
+        }));
+
+        let first = attempt_rx.recv().await.unwrap();
+        let next = timeout(cadence + Duration::from_secs(1), attempt_rx.recv())
+            .await
+            .expect("hung heartbeat blocked the next scheduled attempt")
+            .unwrap();
+        assert!(
+            next.duration_since(first) >= cadence,
+            "retried before the next tick"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_an_in_flight_heartbeat() {
+        let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(run_heartbeat_loop(
+            Duration::from_secs(3600),
+            shutdown_rx,
+            move || {
+                attempt_tx.send(()).unwrap();
+                std::future::pending()
+            },
+        ));
+
+        attempt_rx.recv().await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown waited for a hung heartbeat")
+            .unwrap();
+    }
 
     #[test]
     fn node_did_hash_matches_solidity_keccak() {

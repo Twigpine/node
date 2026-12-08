@@ -2114,7 +2114,7 @@ async fn gate_and_serve(
 
 /// GET /api/v1/ipfs/pins
 ///
-/// Returns all CIDs that have been pinned from git objects received via push.
+/// Returns pins with a recorded source repository the caller can read at root.
 /// Each entry includes the git SHA-256 hex and the timestamp when it was
 /// pinned. The wire contract is nullable by design:
 ///
@@ -2133,9 +2133,8 @@ async fn gate_and_serve(
 ///   the raw-key contract (legacy provider key awaiting repair).
 /// - `pinata_pinned` — `true` iff the row has a non-null `pinata_cid`.
 ///
-/// Rows with neither a local nor a Pinata CID are omitted so the response
-/// only contains rows with at least one backend. Remote-only rows stay
-/// visible through `pinata_cid`/`pinata_pinned`; nothing is hidden.
+/// Rows with neither a local nor a Pinata CID are omitted. Authorized
+/// remote-only rows stay visible through `pinata_cid`/`pinata_pinned`.
 ///
 /// #218 review P2: the response surfaces writer-owned provenance so a
 /// `twigpine` consumer can distinguish local-only, remote-only, and dual rows
@@ -2144,14 +2143,14 @@ pub async fn list_pins(
     State(state): State<AppState>,
     auth: Option<Extension<crate::auth::AuthenticatedDid>>,
 ) -> Result<Json<serde_json::Value>> {
-    if auth.is_none() {
+    let Some(Extension(auth)) = auth else {
         return Err(crate::error::AppError::Unauthorized(
             "authentication required for pin listing".into(),
         ));
-    }
+    };
     // Bare `?` so connection-class sqlx failures downcast to `AppError::Db` and
     // map to 503 `db_unavailable` (not 500 via `.map_err(AppError::Internal)`) (#251).
-    let pins = state.db.list_pinned_cids().await?;
+    let pins = state.db.list_readable_pinned_cids(&auth.0).await?;
 
     let pins: Vec<serde_json::Value> = pins
         .into_iter()
@@ -2634,30 +2633,18 @@ mod closed_pool_tests {
         let raw2 = raw_cid_for(b"pins pinata-only bytes\n");
         let pinata2 = "QmPinataProviderCidForRawOnlyRow";
         assert_ne!(raw2, pinata2);
-        db.record_pinata_cid(
-            sha_pinata_raw,
-            &raw2,
-            pinata2,
-            Some("repo-p2-pinata-raw"),
-            i64::MAX,
-        )
-        .await
-        .unwrap();
+        db.record_pinata_cid(sha_pinata_raw, &raw2, pinata2, Some(&rec.id), i64::MAX)
+            .await
+            .unwrap();
 
         // (3) pinata-only (raw == provider): `record_pinata_cid` stores
         // `cid = NULL` so the resolver key isn't aliased to a dag-pb
         // provider CID that doesn't hash to the raw bytes (#173).
         let sha_pinata_null = "sha_p2_pinata_only_null_cid";
         let same = "QmPinataOnlyCidRawEqualsProvider";
-        db.record_pinata_cid(
-            sha_pinata_null,
-            same,
-            same,
-            Some("repo-p2-pinata-null"),
-            i64::MAX,
-        )
-        .await
-        .unwrap();
+        db.record_pinata_cid(sha_pinata_null, same, same, Some(&rec.id), i64::MAX)
+            .await
+            .unwrap();
 
         // (4) dual: local first (sets the flag and `cid`), then Pinata
         // (sets `pinata_cid` and preserves `cid` and `local_ipfs_provenance`).
@@ -2933,7 +2920,7 @@ mod tests {
                 axum::routing::get(crate::api::ipfs::get_by_cid),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::optional_signature,
             ))
             .with_state(state)

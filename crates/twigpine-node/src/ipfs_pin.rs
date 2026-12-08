@@ -7,7 +7,7 @@
 //! If `ipfs_api` is empty the functions are no-ops, so the node works fine
 //! without a local IPFS daemon.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 use twigpine_core::cid::Cid;
 
@@ -1713,8 +1713,33 @@ pub async fn cat(ipfs_api: &str, cid: &str, max_bytes: usize) -> Result<Vec<u8>>
     if ipfs_api.is_empty() {
         return Err(anyhow::anyhow!("IPFS not configured"));
     }
-    let url = format!("{}/api/v0/cat?arg={}", ipfs_api.trim_end_matches('/'), cid);
-    let mut resp = http_client().post(&url).send().await?;
+
+    const RAW: u64 = 0x55;
+    const DAG_PB: u64 = 0x70;
+    const SHA2_256: u64 = 0x12;
+    let parsed = cid.parse::<cid::Cid>().context("invalid IPFS CID")?;
+    let hash = parsed.hash();
+    anyhow::ensure!(
+        matches!(parsed.codec(), RAW | DAG_PB) && hash.code() == SHA2_256 && hash.size() == 32,
+        "unsupported IPFS CID: expected raw or DAG-PB with a 32-byte SHA-256 digest"
+    );
+    // The CID parser also accepts IPFS paths and trailing decoded bytes.
+    let base = match parsed.version() {
+        cid::Version::V0 => cid::multibase::Base::Base58Btc,
+        cid::Version::V1 => cid::multibase::Base::from_code(cid.chars().next().unwrap_or_default())
+            .context("invalid IPFS CID base")?,
+    };
+    anyhow::ensure!(
+        parsed.to_string_of_base(base)? == cid,
+        "expected a bare IPFS CID"
+    );
+
+    let url = format!("{}/api/v0/cat", ipfs_api.trim_end_matches('/'));
+    let mut resp = http_client()
+        .post(&url)
+        .query(&[("arg", parsed.to_string())])
+        .send()
+        .await?;
     if !resp.status().is_success() {
         return Err(anyhow::anyhow!("ipfs cat {cid}: {}", resp.status()));
     }
@@ -2714,11 +2739,13 @@ mod tests {
         endpoint
     }
 
+    const CAT_CID: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
     /// The second unhardened sink, reached from `sync.rs`. Same shape as above.
     #[tokio::test]
     async fn cat_against_silent_endpoint_errors_within_its_own_timeout() {
         let endpoint = crate::test_support::silent_http_endpoint().await;
-        let inner = tokio::time::timeout(Duration::from_secs(30), cat(&endpoint, "bafkqaaa", 1024))
+        let inner = tokio::time::timeout(Duration::from_secs(30), cat(&endpoint, CAT_CID, 1024))
             .await
             .expect(
                 "cat must return before the outer 30s timeout — an unbounded client hangs here",
@@ -2767,6 +2794,64 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cat_validates_cid_before_contacting_kubo() {
+        let mut server = mockito::Server::new_async().await;
+        let kubo = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+        let hash = cid::multihash::Multihash::wrap(0x12, &[0; 32]).unwrap();
+        let valid = cid::Cid::new_v1(0x55, hash);
+        let mut extra_bytes = valid.to_bytes();
+        extra_bytes.push(0);
+        let invalid = [
+            "not-a-cid".to_string(),
+            format!("/ipfs/{valid}"),
+            cid::multibase::encode(cid::multibase::Base::Base32Lower, extra_bytes),
+            cid::Cid::new_v1(0x71, hash).to_string(),
+            cid::Cid::new_v1(0x55, cid::multihash::Multihash::wrap(0, &[0; 32]).unwrap())
+                .to_string(),
+            cid::Cid::new_v1(0x55, cid::multihash::Multihash::wrap(0x12, &[0]).unwrap())
+                .to_string(),
+        ];
+        let mut results = Vec::new();
+        for cid in invalid {
+            let result = cat(&server.url(), &cid, 4096).await;
+            results.push((cid, result));
+        }
+        kubo.assert_async().await;
+        for (cid, result) in results {
+            assert!(result.is_err(), "accepted invalid or unsupported CID {cid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cat_encodes_supported_cids_as_one_query_argument() {
+        let hash = cid::multihash::Multihash::wrap(0x12, &[0xff; 32]).unwrap();
+        let raw = cid::Cid::new_v1(0x55, hash);
+        let alternate = raw
+            .to_string_of_base(cid::multibase::Base::Base64Pad)
+            .unwrap();
+        let raw = raw.to_string();
+        let chunked = cid::Cid::new_v1(0x70, hash).to_string();
+        let legacy = cid::Cid::new_v0(hash).unwrap().to_string();
+        let mut server = mockito::Server::new_async().await;
+        for (cid, canonical) in [(&alternate, &raw), (&chunked, &chunked), (&legacy, &legacy)] {
+            let kubo = server
+                .mock("POST", "/api/v0/cat")
+                .match_query(mockito::Matcher::Exact(format!("arg={canonical}")))
+                .with_status(200)
+                .with_body(b"envelope")
+                .create_async()
+                .await;
+            assert_eq!(cat(&server.url(), cid, 4096).await.unwrap(), b"envelope");
+            kubo.assert_async().await;
+        }
+    }
+
     /// #471: `cat` backs the anonymous encrypted-blob serve and the sync
     /// replicate loop, and both buffer what it returns. A body past the served
     /// object ceiling must be refused, not read into memory whole.
@@ -2781,7 +2866,7 @@ mod tests {
             .with_body(oversized)
             .create_async()
             .await;
-        let result = cat(&server.url(), "bafkreiaaaa", ceiling).await;
+        let result = cat(&server.url(), CAT_CID, ceiling).await;
         assert!(
             result.is_err(),
             "cat must refuse a body over the served ceiling, got {} bytes",
@@ -2806,7 +2891,7 @@ mod tests {
             })
             .create_async()
             .await;
-        let result = cat(&server.url(), "bafkreiaaaa", 64 * 1024).await;
+        let result = cat(&server.url(), CAT_CID, 64 * 1024).await;
         assert!(
             result.is_err(),
             "a chunked body past the ceiling must be refused, got {} bytes",
@@ -2833,12 +2918,12 @@ mod tests {
                 held.push(sock);
             }
         });
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            cat(&endpoint, "bafkreiaaaa", 64 * 1024),
-        )
-        .await
-        .expect("an over-ceiling Content-Length must be refused without waiting on the body");
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), cat(&endpoint, CAT_CID, 64 * 1024))
+                .await
+                .expect(
+                    "an over-ceiling Content-Length must be refused without waiting on the body",
+                );
         assert!(result.is_err(), "a declared oversize must be refused");
     }
 
@@ -2860,7 +2945,7 @@ mod tests {
             })
             .create_async()
             .await;
-        let bytes = cat(&server.url(), "bafkreiaaaa", max_bytes).await.unwrap();
+        let bytes = cat(&server.url(), CAT_CID, max_bytes).await.unwrap();
         assert_eq!(bytes.len(), 1_050_000);
         assert!(
             bytes.capacity() <= max_bytes,
@@ -2879,7 +2964,7 @@ mod tests {
             .with_body(vec![9u8; 4096])
             .create_async()
             .await;
-        let bytes = cat(&server.url(), "bafkreiaaaa", 4096).await.unwrap();
+        let bytes = cat(&server.url(), CAT_CID, 4096).await.unwrap();
         assert_eq!(bytes, vec![9u8; 4096]);
     }
 
@@ -2892,7 +2977,7 @@ mod tests {
             .with_body("boom")
             .create_async()
             .await;
-        assert!(cat(&server.url(), "bafkreiaaaa", 4096).await.is_err());
+        assert!(cat(&server.url(), CAT_CID, 4096).await.is_err());
     }
 
     /// The Hash text goes into the error and `encrypted_pin` logs that error,

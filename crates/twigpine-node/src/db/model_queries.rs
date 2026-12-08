@@ -727,22 +727,6 @@ impl Db {
 
     // ── verification ───────────────────────────────────────────────────────
 
-    /// `false` when the release left `verifying` first (the stale-verify
-    /// sweep rejected it mid-run); the caller then unwinds what it wrote.
-    pub async fn model_mark_published(&self, release_id: i64) -> Result<bool> {
-        let done = sqlx::query(
-            "UPDATE model_releases
-             SET state = 'published', published_at = $2
-             WHERE id = $1 AND state = 'verifying'",
-        )
-        .bind(release_id)
-        .bind(ts_now())
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(done > 0)
-    }
-
     /// Inside a claim transaction: the declared parent's repo is still fully
     /// public, taken FOR UPDATE so a visibility rule cannot commit between
     /// this check and the claim's commit.
