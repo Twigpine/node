@@ -3662,7 +3662,7 @@ pub async fn git_receive_pack(
         .with_hold(std::sync::Arc::clone(&guard))
         .with_lease(lease.clone());
 
-    // Marker hiding was verified above by `verify_recovery_prereqs`,
+    // Marker hiding was verified above by `verify_recovery_prereqs_bounded`,
     // which is warn-and-proceed (not a push refusal): on failure the
     // marker is still written and reconcile quarantines on a missing
     // or mismatched marker. Compute the value and write the per-request
@@ -3727,7 +3727,7 @@ pub async fn git_receive_pack(
     // The reflog action is best-effort binding (receive-pack writes a
     // fixed `push` message and ignores GIT_REFLOG_ACTION); causality
     // still relies on marker + tuple/timestamp + history guards. Marker
-    // namespace hiding was verified above by `verify_recovery_prereqs`.
+    // namespace hiding was verified above by `verify_recovery_prereqs_bounded`.
     // Kept from before the rename on purpose: see docs/LEGACY-NAMES.md.
     let reflog_action = format!("gitlawb-request:{request_id}");
     // Phase-flip the drop-guard: git is about to start, so a dropped future

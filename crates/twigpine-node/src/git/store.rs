@@ -131,47 +131,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ensure an existing repo hides the internal marker namespace.
-/// Idempotent; used at push time for repos predating the `init_bare`
-/// hideRefs config so advertisement cannot diverge by repo age.
-#[allow(dead_code)]
-pub fn ensure_marker_hidden(repo_path: &Path) {
-    let _ = ensure_marker_hidden_checked(repo_path);
-}
-
-pub fn ensure_marker_hidden_checked(repo_path: &Path) -> Result<()> {
-    for &(key, value) in HIDDEN_REFS {
-        // allow-unbounded-git: reached only through the #[allow(dead_code)]
-        // ensure_marker_hidden wrapper; the push path runs this config through
-        // verify_recovery_prereqs_bounded's timeout runner.
-        let current = Command::new("git")
-            .args(["config", "--get-all", key])
-            .current_dir(repo_path)
-            .output()
-            .context("git config --get-all hideRefs failed")?;
-        let already = String::from_utf8_lossy(&current.stdout)
-            .lines()
-            .any(|l| l.trim() == value);
-        if !already {
-            // allow-unbounded-git: same dead-code-only sync form as above.
-            let out = Command::new("git")
-                .args(["config", "--add", key, value])
-                .current_dir(repo_path)
-                .output()
-                .context("git config --add hideRefs failed")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "git config --add {key} failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Bounded variant of [`verify_recovery_prereqs`] for the push path: the
-/// same `core.logAllRefUpdates=always` plus hideRefs enablement, but
+/// Enable `core.logAllRefUpdates=always` and hideRefs for the push path
 /// through the configured git binary with a timeout so a hung config
 /// call cannot pin admission permits, the lease, and the repo write
 /// lock. Failures are surfaced; the caller treats them as
@@ -253,42 +213,6 @@ pub async fn verify_recovery_prereqs_bounded(
         }
     }
     Ok(())
-}
-
-/// Verify recovery prerequisites before the first durable intent or
-/// marker relies on them: `core.logAllRefUpdates=always` plus both
-/// hideRefs. Idempotently enables missing config; failures are
-/// surfaced so the handler refuses the push rather than discovering
-/// the gap only after an interrupted push.
-///
-/// Kept for tests/harnesses; the push path uses
-/// [`verify_recovery_prereqs_bounded`] so a hung config call cannot pin
-/// admission permits, the lease, and the write lock.
-#[allow(dead_code)]
-pub fn verify_recovery_prereqs(repo_path: &Path) -> Result<()> {
-    // allow-unbounded-git: #[allow(dead_code)] harness form; production
-    // callers use verify_recovery_prereqs_bounded's timeout runner.
-    let get = Command::new("git")
-        .args(["config", "--get", "core.logAllRefUpdates"])
-        .current_dir(repo_path)
-        .output()
-        .context("git config --get logAllRefUpdates failed")?;
-    let cur = String::from_utf8_lossy(&get.stdout).trim().to_string();
-    if cur != "always" {
-        // allow-unbounded-git: same dead-code harness form as above.
-        let out = Command::new("git")
-            .args(["config", "core.logAllRefUpdates", "always"])
-            .current_dir(repo_path)
-            .output()
-            .context("git config logAllRefUpdates failed")?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "enabling core.logAllRefUpdates=always failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-    ensure_marker_hidden_checked(repo_path)
 }
 
 /// Bounded marker write through the configured git binary with timeout.
