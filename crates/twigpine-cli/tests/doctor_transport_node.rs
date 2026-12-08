@@ -290,11 +290,6 @@ fn a_non_gitlawb_200_is_not_a_healthy_transport() {
 
 /// Control characters from an attacker-influenceable node URL must not reach the
 /// terminal raw, including inside the paste-ready remedy line.
-///
-/// Scoped to the rows this check owns. The unchanged `node` row at doctor.rs:180,
-/// :199 and :206 still interpolates the raw URL and is a separate pre-existing
-/// leak, so asserting over the whole of stdout would fail for a reason this
-/// change did not introduce and cannot fix without touching adjacent code.
 #[test]
 fn control_characters_in_the_node_url_are_stripped() {
     let r = doctor(None, "http://127.0.0.1:1/\u{1b}[31m\u{7}\u{202e}");
@@ -313,6 +308,84 @@ fn control_characters_in_the_node_url_are_stripped() {
         !owned.contains('\u{1b}') && !owned.contains('\u{7}') && !owned.contains('\u{202e}'),
         "raw control characters reached stdout:\n{owned:?}"
     );
+}
+
+fn assert_connectivity_row(run: &Run, icon: &str, detail: &str) {
+    let row = run
+        .stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix(icon))
+        .find_map(|line| line.trim_start().strip_prefix("node "))
+        .expect("missing connectivity row");
+    assert!(
+        row.trim_start().starts_with(detail),
+        "unexpected connectivity row: {row:?}"
+    );
+    assert!(
+        !row.contains(['\u{7}', '\u{202e}']),
+        "raw terminal controls in connectivity row: {row:?}"
+    );
+}
+
+#[test]
+fn connectivity_row_sanitizes_success_without_changing_the_probe() {
+    let (port, _) = serve(|_, head| {
+        if head.starts_with("GET /%07%E2%80%AE HTTP/1.1\r\n") {
+            did_ok()
+        } else {
+            http("404 Not Found", "", b"")
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}/");
+    let raw = format!("{base}\u{7}\u{202e}");
+    let run = doctor(Some(&raw), &raw);
+    assert_connectivity_row(&run, "✓", &format!("{base} \u{2014} v0.0.0"));
+}
+
+#[test]
+fn connectivity_row_sanitizes_node_version_and_did() {
+    let (port, _) = serve(|_, head| {
+        if head.starts_with("GET / HTTP/1.1\r\n") {
+            http(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                br#"{"version":"999.0.0\u0007\u202e\u001b\nforged-version","did":"did:key:\u0007\u202e\u001b\n12345678901234567890123tail"}"#,
+            )
+        } else {
+            http("404 Not Found", "", b"")
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let run = doctor(Some(&url), &url);
+    assert_connectivity_row(
+        &run,
+        "✓",
+        &format!("{url} \u{2014} v999.0.0forged-version (did:key:1234567890123456789012…)"),
+    );
+    assert!(
+        !run.stdout.contains(['\u{7}', '\u{202e}', '\u{1b}']),
+        "raw terminal controls in doctor output: {:?}",
+        run.stdout
+    );
+}
+
+#[test]
+fn connectivity_row_sanitizes_http_failure() {
+    let (port, _) = serve(|_, _| http("503 Service Unavailable", "", b""));
+    let prefix = format!("http://127.0.0.1:{port}/");
+    let capped = format!("{prefix}{}", "x".repeat(200 - prefix.len()));
+    let raw = format!("{capped}extra");
+    let run = doctor(Some(&raw), &raw);
+    assert_connectivity_row(&run, "✗", &format!("{capped} returned HTTP 503"));
+}
+
+#[test]
+fn connectivity_row_sanitizes_request_failure() {
+    let (port, _) = serve(|_, _| Vec::new());
+    let base = format!("http://127.0.0.1:{port}/");
+    let raw = format!("{base}\u{7}\u{202e}");
+    let run = doctor(Some(&raw), &raw);
+    assert_connectivity_row(&run, "✗", &format!("{base} unreachable:"));
 }
 
 /// #357's tiering: an unset variable is advisory (twigpine still works), a variable the

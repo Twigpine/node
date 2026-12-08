@@ -59,6 +59,42 @@ pub struct TaskEventBroadcast {
     pub at: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct PrMergeTasks(tokio::sync::watch::Sender<usize>);
+
+impl Default for PrMergeTasks {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
+}
+
+impl PrMergeTasks {
+    pub(crate) fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0.send_modify(|count| *count += 1);
+        let token = PrMergeTask(self.0.clone());
+        tokio::spawn(async move {
+            let _token = token;
+            future.await
+        })
+    }
+
+    pub(crate) async fn wait(&self) {
+        let _ = self.0.subscribe().wait_for(|count| *count == 0).await;
+    }
+}
+
+struct PrMergeTask(tokio::sync::watch::Sender<usize>);
+
+impl Drop for PrMergeTask {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 /// Shared application state — cloned cheaply into every handler via Arc.
 #[derive(Clone)]
 pub struct AppState {
@@ -246,6 +282,7 @@ pub struct AppState {
     ///   * the libp2p swarm task
     ///   * the gossip, sync, operator heartbeat, and rate-limit cleanup loops
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
+    pub(crate) pr_merge_tasks: PrMergeTasks,
     /// Bounds concurrent served git READ operations (upload-pack and its own
     /// `info/refs` advertisement ONLY — the receive-pack advertisement draws from
     /// `git_push_advert_semaphore`, so sizing this pool for both would undercount
@@ -1002,6 +1039,19 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: std::time::Duration,
     ) -> Option<RepoWriteLease> {
+        self.acquire_inner(repo_id, Some(steal_after)).await
+    }
+
+    /// Take the same lease without parking or stealing.
+    pub(crate) async fn try_acquire(&self, repo_id: &str) -> Option<RepoWriteLease> {
+        self.acquire_inner(repo_id, None).await
+    }
+
+    async fn acquire_inner(
+        &self,
+        repo_id: &str,
+        steal_after: Option<std::time::Duration>,
+    ) -> Option<RepoWriteLease> {
         // Take the entry refcount BEFORE the await, so the entry cannot be GC'd out from
         // under a waiter (a fresh entry for a new acquirer would split serialization).
         let sem = {
@@ -1033,6 +1083,7 @@ impl RepoWriteLeases {
         let permit = match Arc::clone(&sem).try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
+                let steal_after = steal_after?;
                 // Contended: park, holding a waiter slot for exactly the cancellable wait.
                 // Claimed in ONE critical section (check and increment together), so a
                 // burst of concurrent acquirers cannot all read an under-cap count and

@@ -137,6 +137,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         peer_write_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         federated_rate_limiter: RateLimiter::new_bounded(12, Duration::from_secs(60), 10_000),
         shutdown_tx: tokio::sync::watch::channel(false).0,
+        pr_merge_tasks: Default::default(),
         // Generous — no test drives the handler-level shed (git_permit is unit-tested).
         git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -5957,7 +5958,7 @@ mod tests {
                 axum::routing::get(crate::api::webhooks::list_webhooks),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::optional_signature,
             ))
             .with_state(state);
@@ -6202,7 +6203,7 @@ mod tests {
                     axum::routing::get(crate::api::repos::git_info_refs),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -6352,7 +6353,7 @@ mod tests {
                 axum::routing::post(crate::api::repos::git_receive_pack),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state);
@@ -6411,7 +6412,7 @@ mod tests {
                 axum::routing::post(crate::api::repos::git_receive_pack),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state);
@@ -6489,7 +6490,7 @@ mod tests {
                     crate::auth::require_ucan_chain,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
                 .with_state(state.clone())
@@ -6648,7 +6649,7 @@ mod tests {
                     axum::routing::get(crate::api::repos::git_info_refs),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -6664,7 +6665,7 @@ mod tests {
                     crate::auth::require_ucan_chain,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
                 .with_state(state.clone())
@@ -6866,7 +6867,7 @@ mod tests {
                 crate::auth::require_ucan_chain,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state.clone());
@@ -6970,7 +6971,7 @@ mod tests {
                 crate::auth::require_ucan_chain,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state.clone());
@@ -7031,7 +7032,7 @@ mod tests {
                     axum::routing::post(crate::api::repos::git_upload_pack),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -7185,7 +7186,7 @@ mod tests {
                     axum::routing::get(crate::api::repos::git_info_refs),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -16674,7 +16675,7 @@ mod tests {
                 axum::routing::get(crate::api::ipfs::get_by_cid),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::optional_signature,
             ))
             .with_state(state.clone())
@@ -20754,7 +20755,7 @@ mod tests {
                     axum::routing::get(crate::api::visibility::withheld_paths),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -20855,7 +20856,7 @@ mod tests {
                         axum::routing::get(crate::api::visibility::withheld_paths),
                     )
                     .layer(axum::middleware::from_fn_with_state(
-                        crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                        crate::auth::SignatureBodyLimit::standard(),
                         crate::auth::optional_signature,
                     ))
                     .with_state(state.clone())
@@ -22887,7 +22888,7 @@ mod tests {
                     crate::auth::consume_signature,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
                 .with_state(state)
@@ -23193,7 +23194,7 @@ mod tests {
             Router::new()
                 .route(PATH, axum::routing::post(probe_handler))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
         }
@@ -25805,6 +25806,127 @@ mod tests {
             resp.status(),
             StatusCode::UNAUTHORIZED,
             "exactly at the limit is allowed through to the signature check"
+        );
+    }
+
+    /// Issue #263: a stalled or trickled body on `git-receive-pack` must be cut
+    /// off at the configured `git_service_timeout_secs` deadline instead of
+    /// pinning the worker and pre-auth buffer indefinitely.
+    #[tokio::test]
+    async fn receive_pack_trickled_body_times_out_at_configured_git_budget() {
+        use clap::Parser;
+        use std::time::Duration;
+
+        let mut state = test_state_lazy();
+        state.config = Arc::new(crate::config::Config::parse_from([
+            "twigpine-node",
+            "--max-pack-bytes",
+            &(64 * 1024).to_string(),
+            "--git-service-timeout-secs",
+            "1",
+        ]));
+        let router = crate::server::build_router(state);
+
+        // 1 byte every 100ms: never idle, tiny total size, but exceeds the 1s budget.
+        let polled = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = polled.clone();
+        let stream = futures::stream::unfold(0usize, move |sent| {
+            let counter = counter.clone();
+            async move {
+                if sent >= 100 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"x")),
+                    sent + 1,
+                ))
+            }
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/zowner/repo/git-receive-pack")
+            .body(Body::from_stream(stream))
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(4), router.oneshot(req))
+            .await
+            .expect(
+                "trickled receive-pack body must time out at git_service_timeout_secs, not hang",
+            )
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::REQUEST_TIMEOUT,
+            "a body that exceeds the receive-pack read deadline must return 408"
+        );
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "body_read_timeout");
+        assert!(
+            polled.load(Ordering::SeqCst) < 100,
+            "middleware must stop polling once the deadline expires"
+        );
+    }
+
+    /// Positive discriminator for the receive-pack read deadline: a signed push
+    /// whose body trickles in chunks within `git_service_timeout_secs` must
+    /// still clear `require_signature` and reach the handler (404 on unseeded repo).
+    #[sqlx::test]
+    async fn signed_receive_pack_trickling_within_git_budget_reaches_handler(pool: PgPool) {
+        use clap::Parser;
+        use std::time::Duration;
+        use twigpine_core::http_sig::sign_request;
+
+        let mut state = test_state(pool).await;
+        state.config = Arc::new(crate::config::Config::parse_from([
+            "twigpine-node",
+            "--max-pack-bytes",
+            &(64 * 1024).to_string(),
+            "--git-service-timeout-secs",
+            "2",
+        ]));
+
+        let kp = Keypair::generate();
+        let short = kp
+            .did()
+            .to_string()
+            .split(':')
+            .next_back()
+            .unwrap()
+            .to_string();
+        let payload = vec![0x55u8; 4096];
+        let path = format!("/{short}/pushrepo/git-receive-pack");
+        let signed = sign_request(&kp, "POST", &path, &payload);
+
+        let chunks: Vec<bytes::Bytes> = payload
+            .chunks(1024)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let stream = futures::stream::unfold(chunks.into_iter(), |mut iter| async move {
+            let chunk = iter.next()?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Some((Ok::<_, std::convert::Infallible>(chunk), iter))
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&path)
+                    .header("content-digest", signed.content_digest)
+                    .header("signature-input", signed.signature_input)
+                    .header("signature", signed.signature)
+                    .body(Body::from_stream(stream))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "a signed push finishing within git_service_timeout_secs must pass auth and reach the handler"
         );
     }
 

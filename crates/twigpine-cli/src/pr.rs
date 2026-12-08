@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use twigpine_core::identity::Keypair;
 use twigpine_core::sanitize::{
     strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
 };
@@ -216,25 +217,9 @@ pub async fn run(args: PrArgs) -> Result<()> {
     }
 }
 
-fn resolve_owner(keypair: &twigpine_core::identity::Keypair) -> String {
+fn resolve_owner(keypair: &Keypair) -> String {
     let did = keypair.did().to_string();
     did.split(':').next_back().unwrap_or(&did).to_string()
-}
-
-fn pulls_path(repo: &str, default_owner: impl FnOnce() -> String) -> String {
-    let fallback;
-    let (owner, name) = match crate::repo::split_owner_repo(repo) {
-        Some(target) => target,
-        None => {
-            fallback = default_owner();
-            (fallback.as_str(), repo)
-        }
-    };
-    format!(
-        "/api/v1/repos/{}/{}/pulls",
-        urlencoding::encode(owner),
-        urlencoding::encode(name)
-    )
 }
 
 /// Try to read the owner DID short key from the current git repo's origin remote.
@@ -259,6 +244,41 @@ fn owner_from_remote_url(url: &str) -> Option<String> {
     Some(did.split(':').next_back().unwrap_or(did).to_string())
 }
 
+fn pr_client(
+    node: &str,
+    keypair: Keypair,
+    repo: &str,
+    default_owner: impl FnOnce(&Keypair) -> String,
+) -> Result<(NodeClient, String)> {
+    let fallback;
+    let (owner, name) = match crate::repo::split_owner_repo(repo) {
+        Some(target) => target,
+        None => {
+            fallback = default_owner(&keypair);
+            (fallback.as_str(), repo)
+        }
+    };
+    // URL parsers normalize standalone dot segments even when percent-encoded.
+    anyhow::ensure!(
+        !matches!(owner, "." | "..") && !matches!(name, "." | ".."),
+        "PR owner and repository must not be '.' or '..'"
+    );
+    let node = url::Url::parse(node).context("invalid PR node URL")?;
+    anyhow::ensure!(
+        node.query().is_none() && node.fragment().is_none(),
+        "PR node URL must not contain a query or fragment"
+    );
+    let pulls = format!(
+        "{}/api/v1/repos/{}/{}/pulls",
+        node.path().trim_end_matches('/'),
+        urlencoding::encode(owner),
+        urlencoding::encode(name),
+    );
+    // Include the node's mount path in the target NodeClient signs.
+    let client = NodeClient::new(&node[..url::Position::BeforePath], Some(keypair));
+    Ok((client, pulls))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_create(
     repo: String,
@@ -271,12 +291,11 @@ async fn cmd_create(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || {
+    let (client, pulls) = pr_client(&node, keypair, &repo, |keypair| {
         owner_override
             .or_else(detect_remote_owner)
-            .unwrap_or_else(|| resolve_owner(&keypair))
-    });
-    let client = NodeClient::new(&node, Some(keypair));
+            .unwrap_or_else(|| resolve_owner(keypair))
+    })?;
 
     let payload = serde_json::to_vec(&serde_json::json!({
         "title": title,
@@ -301,8 +320,7 @@ async fn cmd_create(
 
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let resp =
         crate::http::read_json(client.get_maybe_signed(&pulls).await?, "pull requests").await?;
@@ -341,8 +359,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
 async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let pr = crate::http::read_json(
         client
@@ -447,8 +464,7 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
 
 async fn cmd_diff(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let resp = crate::http::read_json(
         client
@@ -469,8 +485,7 @@ async fn cmd_diff(repo: String, number: u64, node: String, dir: Option<PathBuf>)
 
 async fn cmd_merge(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let body = serde_json::to_vec(&serde_json::json!({}))?;
     let resp = client
@@ -494,8 +509,7 @@ async fn cmd_review(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let payload = serde_json::to_vec(&serde_json::json!({
         "status": status,
@@ -525,8 +539,7 @@ async fn cmd_comment(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let payload = serde_json::to_vec(&serde_json::json!({ "body": body }))?;
     let resp = client
@@ -541,8 +554,7 @@ async fn cmd_comment(
 
 async fn cmd_comments(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let pulls = pulls_path(&repo, || resolve_owner(&keypair));
-    let client = NodeClient::new(&node, Some(keypair));
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let resp = crate::http::read_json(
         client
@@ -699,6 +711,76 @@ mod tests {
         .await
         .unwrap();
         _m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_cmd_create_signs_encoded_pr_segments() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock(
+                "POST",
+                "/api/v1/repos/team%20caf%C3%A9/demo%3Frepo%23%25/pulls",
+            )
+            .match_request(crate::http::signature_binds_wire_target)
+            .with_status(200)
+            .with_body(r#"{"number":3}"#)
+            .create_async()
+            .await;
+
+        cmd_create(
+            "demo?repo#%".to_string(),
+            "feat/demo".to_string(),
+            "main".to_string(),
+            "My PR".to_string(),
+            None,
+            Some("team café".to_string()),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+        m.assert_async().await;
+    }
+
+    #[test]
+    fn test_pr_client_rejects_dot_segments() {
+        for repo in ["./repo", "../repo", "owner/.", "owner/..", ".", ".."] {
+            let keypair = Keypair::generate();
+            assert!(pr_client("https://node.twigpine.com", keypair, repo, resolve_owner).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cmd_merge_signs_encoded_pr_segments() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let keypair = load_keypair_from_dir(Some(dir.path())).unwrap();
+        let owner = resolve_owner(&keypair);
+
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock(
+                "POST",
+                format!("/mount/api/v1/repos/{owner}/demo%20repo%2Fnotes/pulls/3/merge").as_str(),
+            )
+            .match_request(crate::http::signature_binds_wire_target)
+            .with_status(200)
+            .with_body(r#"{"merge_sha":"0123456789abcdef"}"#)
+            .create_async()
+            .await;
+
+        cmd_merge(
+            format!("{owner}/demo repo/notes"),
+            3,
+            format!("{}/mount", server.url()),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+        m.assert_async().await;
     }
 
     #[tokio::test]

@@ -814,7 +814,7 @@ pub(crate) async fn read_json(resp: reqwest::Response, what: &str) -> Result<Val
     decode_success_json(resp, what, API_JSON_BODY_CAP).await
 }
 
-/// Test helper for the signed read call sites: true when the request's signature
+/// Test helper for signed requests: true when the request's signature
 /// verifies over the target the server actually received. A signed target that
 /// differs from the wire target (an unencoded non-ASCII query value that reqwest
 /// then percent-encodes, say) makes the node 401 the request.
@@ -843,7 +843,7 @@ pub(crate) fn signature_binds_wire_target(req: &mockito::Request) -> bool {
         return false;
     };
     let mut values = HashMap::new();
-    values.insert("@method".to_string(), "GET".to_string());
+    values.insert("@method".to_string(), req.method().to_string());
     values.insert("@path".to_string(), req.path_and_query().to_string());
     values.insert("content-digest".to_string(), digest);
     let params = input.strip_prefix("sig1=").unwrap_or(&input);

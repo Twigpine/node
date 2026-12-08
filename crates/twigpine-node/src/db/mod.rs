@@ -373,6 +373,18 @@ pub struct PullRequest {
     pub updated_at: String,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ChangelogPr {
+    pub number: i64,
+    pub title: String,
+    pub author_did: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub merged_by_did: Option<String>,
+    pub merged_at: Option<String>,
+    pub updated_at: String,
+}
+
 /// One append-only commit-status claim. A producer reporting twice for the same
 /// context leaves both rows; the visible status is a projection over the history,
 /// ordered on the database-assigned `seq`.
@@ -3653,6 +3665,22 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn repo_create_has_owner(&self, repo: &RepoRecord) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM repos
+                WHERE id = $1 OR disk_path = $2 OR (({OWNER_KEY_CASE_SQL}) = $3 AND name = $4)
+            )"
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(&repo.id)
+            .bind(&repo.disk_path)
+            .bind(normalize_owner_key(&repo.owner_did))
+            .bind(&repo.name)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// Attach an external HTTPS upstream to a canonical repository in inbound
     /// mode. This is deliberately idempotent only for the same untouched
     /// inbound configuration; it never overwrites an existing upstream or
@@ -5207,6 +5235,7 @@ pub struct SyncQueueItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MirrorOriginRow {
     pub(crate) id: String,
+    pub(crate) owner_did: String,
     pub(crate) disk_path: String,
 }
 
@@ -5230,7 +5259,7 @@ impl Db {
         });
         let alternate_id = legacy_id.as_deref().unwrap_or(&canonical_id);
         let rows = sqlx::query(
-            "SELECT id, disk_path, origin_node_did FROM repos WHERE id IN ($1, $2) ORDER BY id",
+            "SELECT id, owner_did, disk_path, origin_node_did FROM repos WHERE id IN ($1, $2) ORDER BY id",
         )
         .bind(&canonical_id)
         .bind(alternate_id)
@@ -5244,6 +5273,7 @@ impl Db {
         };
         let mirror_row = MirrorOriginRow {
             id: row.get("id"),
+            owner_did: row.get("owner_did"),
             disk_path: row.get("disk_path"),
         };
         Ok(match row.get::<Option<String>, _>("origin_node_did") {
@@ -5442,6 +5472,10 @@ impl Db {
 // ── Pull Requests ─────────────────────────────────────────────────────────────
 
 impl Db {
+    /// Insert a PR with a caller-supplied number (test seeding only).
+    /// Production callers must use `create_pr_next_number` so allocation and
+    /// insert happen under one per-repo lock.
+    #[cfg(any(test, feature = "test-harness"))]
     pub async fn create_pr(&self, pr: &PullRequest) -> Result<()> {
         sqlx::query(
             "INSERT INTO pull_requests
@@ -5464,14 +5498,52 @@ impl Db {
         Ok(())
     }
 
-    pub async fn next_pr_number(&self, repo_id: &str) -> Result<i64> {
-        let row = sqlx::query(
-            "SELECT COALESCE(MAX(number), 0) + 1 AS next FROM pull_requests WHERE repo_id = $1",
+    /// Allocate the next per-repo PR number and insert the row atomically.
+    ///
+    /// Takes `FOR NO KEY UPDATE` on the `repos` row so concurrent PR creates
+    /// for the same repository serialize without blocking unrelated repos or
+    /// foreign-key `FOR KEY SHARE` inserts on child tables. Returns `Ok(None)`
+    /// if the repository row does not exist (e.g. deleted concurrently).
+    pub async fn create_pr_next_number(&self, pr: &PullRequest) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let locked: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM repos WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(&pr.repo_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let number: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM pull_requests WHERE repo_id = $1",
         )
-        .bind(repo_id)
-        .fetch_one(&self.pool)
+        .bind(&pr.repo_id)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(row.get::<i64, _>("next"))
+
+        sqlx::query(
+            "INSERT INTO pull_requests
+             (id, repo_id, number, title, body, author_did, source_branch, target_branch,
+              status, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10)",
+        )
+        .bind(&pr.id)
+        .bind(&pr.repo_id)
+        .bind(number)
+        .bind(&pr.title)
+        .bind(&pr.body)
+        .bind(&pr.author_did)
+        .bind(&pr.source_branch)
+        .bind(&pr.target_branch)
+        .bind(&pr.created_at)
+        .bind(&pr.updated_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(number))
     }
 
     pub async fn list_prs(&self, repo_id: &str) -> Result<Vec<PullRequest>> {
@@ -5529,6 +5601,19 @@ impl Db {
             rows.truncate(limit as usize);
         }
         Ok((rows.into_iter().map(row_to_pr).collect(), has_more))
+    }
+
+    /// The changelog's stable timestamp sort uses descending PR number for ties.
+    pub(crate) async fn list_changelog_prs(&self, repo_id: &str) -> Result<Vec<ChangelogPr>> {
+        Ok(sqlx::query_as(
+            "SELECT number,title,author_did,source_branch,target_branch,merged_by_did,
+                    merged_at,updated_at
+             FROM pull_requests WHERE repo_id=$1 AND status='merged'
+             ORDER BY number DESC",
+        )
+        .bind(repo_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn get_pr(&self, repo_id: &str, number: i64) -> Result<Option<PullRequest>> {
