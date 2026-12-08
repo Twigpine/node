@@ -574,21 +574,29 @@ mod helper_tests {
              `sh -n` exited {sh_n:?}\n----\n{script}\n----"
         );
 
-        // Also run the script for real against a tempdir. The
-        // non-tag tip must echo the two-token line, and the
-        // annotated-tag tip must echo the four-token line.
+        // Also run the script for real against a tempdir via `sh <path>`
+        // rather than exec'ing the freshly written file directly. Exec'ing a
+        // script written in-process races Linux `ETXTBSY` when a sibling test
+        // thread forks while the write fd is open; `sh` opens the script
+        // read-only, which never hits `ETXTBSY`.
+        assert!(
+            script.starts_with("#!/bin/sh\n"),
+            "generated script must start with #!/bin/sh shebang: got\n{script}"
+        );
         let td = tempfile::tempdir().expect("tempdir");
         let script_path = td.path().join("fake-git.sh");
         std::fs::write(&script_path, &script).expect("write script");
-        std::fs::set_permissions(
-            &script_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .expect("chmod");
-        let out = std::process::Command::new(&script_path)
+        let out = std::process::Command::new("sh")
+            .arg(&script_path)
             .arg("for-each-ref")
             .output()
             .expect("run script");
+        assert!(
+            out.status.success(),
+            "script exited {:?}: stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout.contains("commit0000000000000000000000000000000 commit"),
