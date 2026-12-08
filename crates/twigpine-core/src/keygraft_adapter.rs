@@ -89,9 +89,13 @@ pub fn verify_artifact_signature(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::Path;
 
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
     use keygraft::crypto::aws_lc::AwsLcBackend;
+    use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
+    use keygraft::keys::{Commitment, PublicKey, RootDid};
+    use keygraft::registry::Algorithm;
     use keygraft::verify::VerifierConfig;
 
     use super::*;
@@ -105,39 +109,103 @@ mod tests {
     }
 
     #[test]
-    fn resolves_twigpine_did_with_keygraft_binding() {
-        let vector: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../keybind/vectors/v0/positive/valid-binding.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let log: Vec<Vec<u8>> = vector["log"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().as_bytes().to_vec())
-            .collect();
-        let envelope: serde_json::Value = serde_json::from_slice(&log[0]).unwrap();
-        let did: Did = envelope["body"]["did"].as_str().unwrap().parse().unwrap();
+    fn resolves_did_and_verifies_pq_artifact_signature() {
+        let backend = AwsLcBackend;
+        let ed = backend.generate_keypair(Algorithm::Ed25519).unwrap();
+        let pq = backend.generate_keypair(Algorithm::MlDsa65).unwrap();
+        let next_ed = backend.generate_keypair(Algorithm::Ed25519).unwrap();
+        let next_pq = backend.generate_keypair(Algorithm::MlDsa65).unwrap();
+
+        let ed_pub = PublicKey::from_bytes(Algorithm::Ed25519, ed.public_key).unwrap();
+        let pq_pub = PublicKey::from_bytes(Algorithm::MlDsa65, pq.public_key).unwrap();
+        let next_ed_pub = PublicKey::from_bytes(Algorithm::Ed25519, next_ed.public_key).unwrap();
+        let next_pq_pub = PublicKey::from_bytes(Algorithm::MlDsa65, next_pq.public_key).unwrap();
+
+        let root = RootDid::from_key(&ed_pub).unwrap();
+        let next_keys_json =
+            serde_json::json!([next_ed_pub.multibase(), next_pq_pub.multibase()]).to_string();
+        let next_commit = Commitment::from_data(next_keys_json.as_bytes());
+
+        let body_str = serde_json::json!({
+            "created": 1_700_000_000u64,
+            "did": root.as_str(),
+            "keys": [ed_pub.multibase(), pq_pub.multibase()],
+            "next": format!("u{}", URL_SAFE_NO_PAD.encode(next_commit.multihash())),
+            "prev": null,
+            "seq": 0u64,
+            "type": "binding",
+            "v": 0u64,
+        })
+        .to_string();
+        let msg = signing_bytes(SignatureType::Binding, body_str.as_bytes());
+        let ed_sig = URL_SAFE_NO_PAD.encode(
+            backend
+                .sign(Algorithm::Ed25519, &ed.secret_key, &msg)
+                .unwrap(),
+        );
+        let pq_sig = URL_SAFE_NO_PAD.encode(
+            backend
+                .sign(Algorithm::MlDsa65, &pq.secret_key, &msg)
+                .unwrap(),
+        );
+        let envelope = format!(
+            r#"{{"body":{body_str},"sigs":[{{"key":"{}","sig":"{ed_sig}"}},{{"key":"{}","sig":"{pq_sig}"}}]}}"#,
+            ed_pub.multibase(),
+            pq_pub.multibase()
+        );
+
+        let did: Did = root.as_str().parse().unwrap();
         assert!(did.is_did_key());
 
-        let mut store = MemStore(HashMap::from([(did.as_str().to_owned(), log)]));
-        let out = resolve_did(
+        let mut store = MemStore(HashMap::from([(
+            did.as_str().to_owned(),
+            vec![envelope.into_bytes()],
+        )]));
+
+        let artifact = b"POST /v1/repo/push\ncontent-digest: sha-256=:abc:";
+        let pq_artifact_sig = backend
+            .sign(Algorithm::MlDsa65, &pq.secret_key, artifact)
+            .unwrap();
+        let ed_artifact_sig = backend
+            .sign(Algorithm::Ed25519, &ed.secret_key, artifact)
+            .unwrap();
+
+        // ML-DSA-65 artifact signature passes with require_qr = true
+        let out = verify_artifact_signature(
             &did,
             &mut store,
             &[],
             None,
             1_700_000_010,
             &VerifierConfig::default(),
-            &AwsLcBackend,
+            &backend,
+            "ml-dsa-65",
+            artifact,
+            &pq_artifact_sig,
+            true,
         )
         .unwrap();
-
         assert_eq!(out.current_keys().len(), 2);
         assert!(!out.revoked());
-        assert!(!out.forked());
+
+        // Classical Ed25519 artifact signature is rejected when require_qr = true
+        let err = verify_artifact_signature(
+            &did,
+            &mut store,
+            &[],
+            None,
+            1_700_000_010,
+            &VerifierConfig::default(),
+            &backend,
+            "ed25519",
+            artifact,
+            &ed_artifact_sig,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AdapterError::Verification(e) if e.code() == ErrorCode::PolicyUnmet
+        ));
     }
 }
