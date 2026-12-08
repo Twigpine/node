@@ -539,6 +539,71 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[tokio::test]
+    async fn db_io_error_stays_503_unavailable_direct_and_via_anyhow() {
+        use serde_json::{json, Value};
+
+        let expected = json!({
+            "error": DB_UNAVAILABLE_CODE,
+            "message": DB_UNAVAILABLE_MESSAGE,
+        });
+
+        let direct = AppError::Db(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        )))
+        .into_response();
+        assert_eq!(direct.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(direct.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+
+        let wrapped: AppError = anyhow::Error::from(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )))
+        .context("running query")
+        .into();
+        let resp = wrapped.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+    }
+
+    #[tokio::test]
+    async fn db_row_not_found_stays_opaque_500() {
+        use serde_json::{json, Value};
+
+        let expected = json!({
+            "error": "db_error",
+            "message": DB_ERROR_MESSAGE,
+        });
+
+        let direct = AppError::Db(sqlx::Error::RowNotFound).into_response();
+        assert_eq!(direct.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(direct.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+
+        let wrapped: AppError = anyhow::Error::from(sqlx::Error::RowNotFound)
+            .context("fetching row")
+            .into();
+        let resp = wrapped.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, expected);
+    }
+
     #[test]
     fn lock_pool_busy_via_anyhow_from_is_503_overloaded() {
         let err: AppError = anyhow::Error::new(crate::git::repo_store::LockPoolBusy).into();
