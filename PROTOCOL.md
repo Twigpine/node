@@ -56,8 +56,11 @@ with **today**. Anything the node does not ship yet is explicitly marked
   A node started with
   `TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses a signature without it
   as `400 signature_authority_required`, peer-to-peer requests included. A
-  node that predates `@authority` rejects a signature covering it, so clients
-  only start covering it once the nodes they talk to support it.
+  node that predates `@authority` rejects a signature covering it with
+  `400 signing_string_error`. `twigpine` and `git-remote-twigpine` cover it,
+  and when a node refuses the binding before running the request (that 400,
+  `401 invalid_signature`, or `500 signature_authority_unconfigured`) they
+  send the request once more without it and stop covering it for that node.
 - **`@path` value:** the node binds `@path` to the path *and* query string of
   the request, not to the path-only value RFC 9421 defines for `@path`. A
   second implementation must sign the request exactly as it goes on the
