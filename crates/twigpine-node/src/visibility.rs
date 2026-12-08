@@ -212,7 +212,7 @@ fn ref_update_complete_did(owner: &str) -> bool {
     let Some((method, id)) = rest.split_once(':') else {
         return false;
     };
-    !method.is_empty() && !id.is_empty()
+    !method.is_empty() && !id.is_empty() && !id.ends_with(':')
 }
 
 /// `did:key` id, or a bare key with no colon. Other methods are `None`.
@@ -902,6 +902,31 @@ mod tests {
         let index = RefUpdateRepoIndex::new(&[], &quarantined);
         assert!(!index.row_visible(&rules, None, "did:alice/widget"));
         assert!(!index.row_visible(&rules, None, "did:key:/widget"));
+    }
+
+    #[test]
+    fn feed_ref_update_match_edges_stay_fail_closed() {
+        // Pins three regressions called out on #757: prefix leakage for did:key
+        // and did:web, and incomplete `did::alice` staying on the fallback.
+        let rules = HashMap::new();
+        let key = [rec("k", "did:key:zABCDEFGH", "widget", false)];
+        assert!(
+            !ref_update_row_visible(&key, &rules, None, "did:key:zZZZOTHER/widget"),
+            "another did:key must not match via prefix"
+        );
+        let web = [rec("w", "did:web:host:alice", "widget", false)];
+        assert!(
+            !ref_update_row_visible(&web, &rules, None, "did:web:host:alice2/widget"),
+            "a longer did:web id must not exact-match a shorter repo owner"
+        );
+        assert!(
+            !ref_update_row_visible(&web, &rules, None, "did::alice/widget"),
+            "empty did method still fail-closes"
+        );
+        assert!(
+            !ref_update_row_visible(&web, &rules, None, "did:web:host:alice:/widget"),
+            "trailing-colon malformed DID uses the conservative fallback"
+        );
     }
 
     #[test]
