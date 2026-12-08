@@ -438,8 +438,7 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             .into_response();
     }
 
-    // Resolve did:key → VerifyingKey
-    let verifying_key = match sig.key_id.to_verifying_key() {
+    let verifying_key = match sig.key_id.decode_did_key() {
         Ok(vk) => vk,
         Err(e) => {
             return (

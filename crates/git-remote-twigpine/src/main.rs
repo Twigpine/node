@@ -1854,7 +1854,7 @@ mod tests {
             compute_content_digest(body),
             "content-digest must match the body"
         );
-        let vk = sig.key_id.to_verifying_key()?;
+        let vk = sig.key_id.decode_did_key()?;
         let mut values = HashMap::new();
         values.insert("@method".to_string(), method.to_uppercase());
         values.insert("@path".to_string(), path_and_query.to_string());

@@ -390,7 +390,7 @@ impl Ucan {
         use crate::identity::verify;
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
-        let vk = self.payload.iss.to_verifying_key()?;
+        let vk = self.payload.iss.decode_did_key()?;
         let signing_bytes = serde_json::to_vec(&self.payload)?;
 
         let sig_bytes_vec = URL_SAFE_NO_PAD

@@ -848,7 +848,7 @@ async fn call_tool(
                 .parse()
                 .map_err(|e: twigpine_core::Error| anyhow::anyhow!("{e}"))?;
             let is_did_key = did.is_did_key();
-            match did.to_verifying_key() {
+            match did.decode_did_key() {
                 Ok(vk) => {
                     let doc = twigpine_core::did::DidDocument::new(did, &vk);
                     Ok(serde_json::to_string_pretty(&doc)?)

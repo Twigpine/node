@@ -159,7 +159,7 @@ pub fn verify(
     // The named publisher was just proven equal to the caller-supplied DID,
     // so the key comes from that DID rather than a second parse of the field.
     let key = expected_did
-        .to_verifying_key()
+        .decode_did_key()
         .map_err(|e| ManifestError::Did(e.to_string()))?;
 
     use base64::{engine::general_purpose::STANDARD, Engine};

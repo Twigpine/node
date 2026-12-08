@@ -486,7 +486,7 @@ fn resolve_node_did(node_did: &str) -> Result<ed25519_dalek::VerifyingKey, Strin
         }
         .to_string());
     }
-    did.to_verifying_key()
+    did.decode_did_key()
         .map_err(|e| unresolvable(e.to_string()))
 }
 
