@@ -27,6 +27,10 @@ use crate::db::Db;
 use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
 use crate::resolver_policy::Denial;
 
+const MAX_WITHHELD_PATHS_JSON_BYTES: usize = 1024 * 1024;
+const MAX_ICAPTCHA_PROOF_JSON_BYTES: usize = 16 * 1024;
+const MAX_REPLICATION_LIST_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MirrorMode {
@@ -1085,9 +1089,35 @@ async fn process_batch(
     }
 }
 
+async fn read_peer_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= max_bytes as u64),
+        "peer JSON exceeds the {max_bytes} byte ceiling"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= max_bytes - body.len(),
+            "peer JSON exceeds the {max_bytes} byte ceiling"
+        );
+        let needed = body.len() + chunk.len();
+        if needed > body.capacity() {
+            let capacity = body.capacity().saturating_mul(2).max(needed).min(max_bytes);
+            body.reserve_exact(capacity - body.len());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
 /// Query the origin's anonymous `withheld-paths` endpoint. Returns the withheld
-/// glob list on a 2xx, or `None` on any non-success / network / parse error
-/// (treated as "unknown" by `resolve_mirror_mode`).
+/// glob list on a valid, in-budget 2xx response, or `None` (treated as "unknown"
+/// by `resolve_mirror_mode`).
 async fn fetch_withheld(
     client: &reqwest::Client,
     origin_url: &str,
@@ -1099,7 +1129,9 @@ async fn fetch_withheld(
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = read_peer_json(resp, MAX_WITHHELD_PATHS_JSON_BYTES)
+        .await
+        .ok()?;
     let globs = body
         .get("withheld")?
         .as_array()?
@@ -1110,8 +1142,8 @@ async fn fetch_withheld(
 }
 
 /// Fetch the iCaptcha proof token the origin recorded for this repo, used by the
-/// mirror-admission gate. Returns `None` on any non-success / network / parse
-/// error, or when the origin has no proof for the repo (treated as "no proof" by
+/// mirror-admission gate. Returns `None` on any failed or oversized response,
+/// or when the origin has no proof for the repo (treated as "no proof" by
 /// `icaptcha::admit_mirror`, which quarantines in enforce mode).
 async fn fetch_icaptcha_proof(
     client: &reqwest::Client,
@@ -1124,7 +1156,9 @@ async fn fetch_icaptcha_proof(
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = read_peer_json(resp, MAX_ICAPTCHA_PROOF_JSON_BYTES)
+        .await
+        .ok()?;
     body.get("proof")?.as_str().map(str::to_string)
 }
 
@@ -1231,10 +1265,12 @@ async fn replicate_encrypted_blobs(
             return;
         }
     };
-    let parsed: ReplicateResponse = match resp.json().await {
+    let parsed: ReplicateResponse = match read_peer_json(resp, MAX_REPLICATION_LIST_JSON_BYTES)
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
-            warn!(repo = %repo, err = %e, "failed to parse encrypted-blobs/replicate response");
+            warn!(repo = %repo, err = %e, "failed to decode encrypted-blobs/replicate response");
             return;
         }
     };
@@ -1966,6 +2002,90 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn peer_metadata_withheld_rejects_oversize_but_accepts_at_limit() {
+        let client = reqwest::Client::new();
+        let mut peer = mockito::Server::new_async().await;
+        for (len, expected) in [
+            (1024 * 1024, Some(vec!["/secret/**".to_string()])),
+            (1024 * 1024 + 1, None),
+        ] {
+            let mut body = br#"{"withheld":["/secret/**"]}"#.to_vec();
+            body.resize(len, b' ');
+            let mock = peer
+                .mock("GET", "/api/v1/repos/o/r/withheld-paths")
+                .with_status(200)
+                .with_body(body)
+                .create_async()
+                .await;
+            assert_eq!(
+                fetch_withheld(&client, &peer.url(), "o", "r").await,
+                expected,
+                "withheld-paths response of {len} bytes"
+            );
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_metadata_proof_rejects_oversize_chunked_body() {
+        let mut peer = mockito::Server::new_async().await;
+        let mock = peer
+            .mock("GET", "/api/v1/repos/o/r/icaptcha-proof")
+            .with_status(200)
+            .with_chunked_body(|w| {
+                w.write_all(br#"{"proof":"token"}"#)?;
+                for _ in 0..4 {
+                    w.write_all(&[b' '; 4096])?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let result = fetch_icaptcha_proof(&reqwest::Client::new(), &peer.url(), "o", "r").await;
+        mock.assert_async().await;
+        assert!(result.is_none(), "oversized proof response was accepted");
+    }
+
+    #[sqlx::test]
+    async fn peer_metadata_replication_rejects_oversize_listing(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let mut peer = mockito::Server::new_async().await;
+        let mut body = serde_json::json!({
+            "blobs": [{
+                "oid": "blob",
+                "cid": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        body.resize(16 * 1024 * 1024 + 1, b' ');
+        let advert = peer
+            .mock("GET", "/api/v1/repos/o/r/encrypted-blobs/replicate")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let cat = peer
+            .mock("POST", mockito::Matcher::Regex("^/api/v0/cat".to_string()))
+            .with_status(500)
+            .expect(0)
+            .create_async()
+            .await;
+        replicate_encrypted_blobs(
+            &reqwest::Client::new(),
+            &peer.url(),
+            "o",
+            "r",
+            &state.db,
+            "unused-repo-id",
+            &peer.url(),
+        )
+        .await;
+        advert.assert_async().await;
+        cat.assert_async().await;
+    }
 
     #[test]
     fn resolve_promisor_when_withheld_nonempty() {
