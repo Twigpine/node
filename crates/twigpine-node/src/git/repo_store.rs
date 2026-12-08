@@ -24,8 +24,8 @@ use tracing::{debug, info, warn};
 
 use super::store;
 use super::tigris::{
-    AttemptDelete, PublishAttemptId, PublishStage, PublishStageCell, TigrisClient, UploadError,
-    UploadPrecondition,
+    ArchiveTooLarge, AttemptDelete, PublishAttemptId, PublishStage, PublishStageCell, TigrisClient,
+    UploadError, UploadPrecondition,
 };
 
 /// A live tree this store has decided it may hand out: its quarantine sidecar
@@ -107,6 +107,9 @@ pub struct RepoStore {
     /// Tracks repos already confirmed to exist in Tigris — avoids redundant
     /// HEAD checks and background uploads for repos we've already migrated.
     migrated: Arc<Mutex<HashSet<String>>>,
+    /// One lock per repo for the cold download in [`RepoStore::acquire`], so a
+    /// burst of readers of a repo that is not on disk shares one download.
+    cold_downloads: ColdDownloadLocks,
     /// Test-only seam: armed here, copied into every `RepoWriteGuard` this store
     /// hands out, so a test that only holds the `AppState` (not the guard) can
     /// still park `release` at its pre-unlock point. See
@@ -117,6 +120,88 @@ pub struct RepoStore {
     /// other's uploads. See [`RepoStore::tigris_upload_site_reached`].
     #[cfg(test)]
     upload_site_reached: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Per-repo locks for the cold download in [`RepoStore::acquire`].
+///
+/// An entry lives only while someone holds or waits on its lock: a refcount kept
+/// under the map lock counts both, every reference is taken under that lock, and
+/// the entry is removed when the count reaches zero. A fresh entry therefore
+/// only ever replaces one nobody references, so two holders of one repo can
+/// never end up on different locks. Unlike `tigris::publish_lock`, nothing
+/// accumulates per repo ever seen.
+#[derive(Clone, Default)]
+struct ColdDownloadLocks {
+    repos: ColdDownloadMap,
+}
+
+type ColdDownloadMap = Arc<std::sync::Mutex<std::collections::HashMap<String, ColdDownloadSlot>>>;
+
+struct ColdDownloadSlot {
+    lock: Arc<Mutex<()>>,
+    refs: usize,
+}
+
+/// One reference to a repo's entry. Live from the moment the reference is
+/// taken, so a waiter cancelled while parked gives its reference back.
+struct ColdDownloadRef {
+    repos: ColdDownloadMap,
+    key: String,
+}
+
+impl Drop for ColdDownloadRef {
+    fn drop(&mut self) {
+        let mut map = self.repos.lock().expect("cold download lock map poisoned");
+        if let Some(slot) = map.get_mut(&self.key) {
+            slot.refs -= 1;
+            if slot.refs == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A held cold-download lock for one repo. `Send + 'static`, so it can move
+/// into the blocking extraction and be released only when that returns.
+pub(crate) struct ColdDownloadGuard {
+    // Field order is drop order: the lock is released before the reference is
+    // given back, so the entry outlives its own holder.
+    _held: tokio::sync::OwnedMutexGuard<()>,
+    _ref: ColdDownloadRef,
+}
+
+impl ColdDownloadLocks {
+    async fn lock(&self, key: &str) -> ColdDownloadGuard {
+        let (lock, reference) = {
+            let mut map = self.repos.lock().expect("cold download lock map poisoned");
+            let slot = map
+                .entry(key.to_string())
+                .or_insert_with(|| ColdDownloadSlot {
+                    lock: Arc::new(Mutex::new(())),
+                    refs: 0,
+                });
+            slot.refs += 1;
+            (
+                Arc::clone(&slot.lock),
+                ColdDownloadRef {
+                    repos: Arc::clone(&self.repos),
+                    key: key.to_string(),
+                },
+            )
+        };
+        ColdDownloadGuard {
+            _held: lock.lock_owned().await,
+            _ref: reference,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.repos
+            .lock()
+            .expect("cold download lock map poisoned")
+            .len()
+    }
 }
 
 impl RepoStore {
@@ -186,6 +271,7 @@ impl RepoStore {
             lock_hold_timeout: LOCK_HOLD_TIMEOUT,
             lock_acquire_deadline: LOCK_ACQUIRE_DEADLINE,
             migrated: Arc::new(Mutex::new(HashSet::new())),
+            cold_downloads: ColdDownloadLocks::default(),
             #[cfg(test)]
             pre_unlock_gate: None,
             #[cfg(test)]
@@ -197,6 +283,12 @@ impl RepoStore {
     /// If the repo exists locally but not yet in Tigris, a background upload is
     /// spawned to lazily migrate it (on-demand migration for pre-Tigris repos).
     /// Returns the local path to the bare repo.
+    ///
+    /// Concurrent cold reads of one repo share a single download: each caller
+    /// checks that the archive exists, then the first downloads under a per-repo
+    /// lock while the rest wait and read the tree it installs. A failed or
+    /// cancelled download is never handed to the waiters; the next one re-checks
+    /// and downloads for itself.
     pub async fn acquire(&self, owner_did: &str, repo_name: &str) -> Result<PathBuf> {
         // Validate at the sink CodeQL watches (`rust/path-injection`), not only inside
         // `local_path()`, so `exists` and every later filesystem touch share one barrier.
@@ -314,16 +406,52 @@ impl RepoStore {
                 }
             };
             if stored {
+                // One download per repo at a time: a burst of cold readers would
+                // otherwise each fetch and unpack the whole archive. The lock is
+                // taken only once the archive is known to exist, so a name with
+                // nothing stored never creates lock state.
+                let cold = self
+                    .cold_downloads
+                    .lock(&format!("{owner_slug}/{repo_name}"))
+                    .await;
+                // Whoever held the lock before us may have installed the tree.
+                // Confirm it only when one is there. With no tree, confirm can
+                // only reach the store to resolve a marker left by a write,
+                // which has no timeout; skipping it keeps that call off this
+                // lock in the common case. A tree that does carry such a marker
+                // is still confirmed here, store call included, as on main.
+                if local_path.exists() {
+                    let confirmed = self
+                        .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
+                        .await?;
+                    if confirmed.exists() {
+                        return Ok(confirmed.into_path_buf());
+                    }
+                }
                 debug!(repo = %repo_name, "cache miss — downloading from tigris");
+                // The lock rides into the extraction and is released when that
+                // returns, even if this caller's future is dropped first, so no
+                // second extraction of this repo can start beside it.
                 tigris
-                    .download(&owner_slug, repo_name, &local_path, None)
+                    .download_to(
+                        &owner_slug,
+                        repo_name,
+                        &local_path,
+                        true,
+                        None,
+                        Some(Box::new(cold)),
+                    )
                     .await
                     .map_err(|e| {
+                        let context = format!(
+                            "tigris download failed on a cache miss during acquire for {owner_slug}/{repo_name}"
+                        );
+                        if e.is::<ArchiveTooLarge>() {
+                            return e.context(context);
+                        }
                         warn!(repo = %repo_name, err = %format!("{e:#}"),
                             "acquire: tigris download failed on a cache miss");
-                        anyhow::Error::new(RepoUnavailable).context(format!(
-                            "tigris download failed on a cache miss during acquire for {owner_slug}/{repo_name}: {e:#}"
-                        ))
+                        anyhow::Error::new(RepoUnavailable).context(format!("{context}: {e:#}"))
                     })?;
                 // Mark as migrated since we just downloaded it
                 self.migrated
@@ -533,12 +661,22 @@ impl RepoStore {
                     // in the ASYNC layer, armed for the whole download await and
                     // disarmed only when `RepoSnapshot` takes ownership.
                     let snapshot = tigris
-                        .download_to(&owner_slug, repo_name, &local_path, false, None)
+                        .download_to(&owner_slug, repo_name, &local_path, false, None, None)
                         .await
                         .map_err(|e| {
-                            anyhow::Error::new(RepoUnavailable).context(format!(
-                                "tigris snapshot download failed during read_snapshot for {owner_slug}/{repo_name}: {e:#}"
-                            ))
+                            let context = format!(
+                                "tigris snapshot download failed during read_snapshot for {owner_slug}/{repo_name}"
+                            );
+                            if e.is::<ArchiveTooLarge>() {
+                                // The byte ceiling is permanent for this object at
+                                // this configuration. Keep the typed error in the
+                                // chain rather than reclassifying it as a retryable
+                                // storage blip.
+                                e.context(context)
+                            } else {
+                                anyhow::Error::new(RepoUnavailable)
+                                    .context(format!("{context}: {e:#}"))
+                            }
                         })?;
                     return match snapshot {
                         super::tigris::DownloadExtract::Snapshot(dir) => {
@@ -882,11 +1020,17 @@ impl RepoStore {
                     // do not know whether the local tree matches it. Proceeding on a
                     // cached copy and publishing fenced on the observed ETag can
                     // overwrite a newer archive with stale-local + this write.
+                    let context = format!(
+                        "tigris download failed during acquire_write for {owner_slug}/{repo_name}"
+                    );
+                    if err.is::<ArchiveTooLarge>() {
+                        return Err(err.context(context));
+                    }
                     warn!(repo = %repo_name, err = %err,
                         "write acquire: tigris download failed under the lock — refusing rather than writing against an unverified local tree");
-                    return Err(anyhow::Error::new(RepoUnavailable).context(format!(
-                        "tigris download failed during acquire_write for {owner_slug}/{repo_name}: {err:#}"
-                    )));
+                    return Err(
+                        anyhow::Error::new(RepoUnavailable).context(format!("{context}: {err:#}"))
+                    );
                 }
                 Some(Err(RefreshFailure::Unknown(e))) => {
                     // The HEAD itself failed, so we do not know whether a newer
@@ -5607,6 +5751,713 @@ pub(crate) mod tests {
         let _ = owner_slug;
 
         server.abort();
+    }
+
+    /// An archive over the configured byte ceiling is permanent for that object
+    /// at that cap. It must stay typed out of `read_snapshot`: wrapping it in
+    /// `RepoUnavailable` would make push advertisement answer a retryable 503
+    /// for a download that cannot succeed on retry.
+    #[sqlx::test]
+    async fn read_snapshot_preserves_archive_too_large_as_non_retryable(pool: PgPool) {
+        use axum::response::IntoResponse;
+
+        let mut archive_bytes = Vec::new();
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(dir.path().join("objects/info")).unwrap();
+            std::fs::create_dir_all(dir.path().join("refs/heads")).unwrap();
+            std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(dir.path().join("objects/info/packs"), "").unwrap();
+            let encoder = zstd::stream::Encoder::new(&mut archive_bytes, 3).unwrap();
+            let mut tar = tar::Builder::new(encoder);
+            tar.append_dir_all(".", dir.path()).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let cap = archive_bytes.len() as u64 - 1;
+        let archive = std::sync::Arc::new(archive_bytes);
+
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(move |method: axum::http::Method| {
+                let archive = archive.clone();
+                async move {
+                    match method {
+                        axum::http::Method::HEAD => axum::http::StatusCode::OK.into_response(),
+                        axum::http::Method::GET => {
+                            axum::body::Body::from(archive.as_ref().clone()).into_response()
+                        }
+                        _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let opts = (*pool.connect_options()).clone();
+        let lock_pool = no_reap_pool(&opts, 2).await;
+        let base = tempfile::TempDir::new().unwrap();
+        let store = RepoStore::for_testing_with_tigris(
+            base.path().to_path_buf(),
+            lock_pool,
+            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+                .with_max_archive_bytes(cap),
+        );
+
+        let err = match store
+            .read_snapshot("did:key:z6MkOverCap", "overcaprepo")
+            .await
+        {
+            Err(e) => e,
+            Ok(snapshot) => {
+                drop(snapshot);
+                panic!("an archive over the configured byte ceiling must fail the snapshot");
+            }
+        };
+        let typed = err
+            .downcast_ref::<crate::git::tigris::ArchiveTooLarge>()
+            .expect("the byte-ceiling rejection must survive read_snapshot as its typed error");
+        assert_eq!(typed.limit, cap);
+        assert!(
+            err.downcast_ref::<RepoUnavailable>().is_none(),
+            "a permanent byte-ceiling rejection must not classify as a transient acquire failure: {err:#}"
+        );
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("read_snapshot") && chain.contains("did_key_z6MkOverCap/overcaprepo"),
+            "the operator-facing chain must still identify the failed snapshot read, got {chain}"
+        );
+
+        server.abort();
+    }
+
+    #[sqlx::test]
+    async fn write_and_cold_acquire_preserve_archive_too_large_as_non_retryable(pool: PgPool) {
+        use axum::http::{Method, StatusCode};
+        use axum::response::IntoResponse;
+
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(|method: Method| async move {
+                match method {
+                    Method::HEAD => ([("etag", "\"gen-1\"")], "").into_response(),
+                    Method::GET => "oversized".into_response(),
+                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = tempfile::TempDir::new().unwrap();
+        let cap = 4;
+        let store = RepoStore::for_testing_with_tigris(
+            base.path().to_path_buf(),
+            no_reap_pool(&pool.connect_options(), 2).await,
+            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+                .with_max_archive_bytes(cap),
+        );
+        let owner = "did:key:z6MkOverCap";
+        let repo = "overcaprepo";
+
+        let cold_err = store.acquire(owner, repo).await.unwrap_err();
+        let write_err = match store.acquire_write(owner, repo).await {
+            Err(err) => err,
+            Ok(guard) => {
+                let _ = guard.release(false).await;
+                panic!("a write refresh over the archive ceiling must refuse the write");
+            }
+        };
+        for (err, operation) in [(&cold_err, "acquire"), (&write_err, "acquire_write")] {
+            assert_eq!(err.downcast_ref::<ArchiveTooLarge>().unwrap().limit, cap);
+            assert!(!err.is::<RepoUnavailable>(), "{err:#}");
+            assert!(
+                err.to_string().contains(&format!(
+                    "during {operation} for did_key_z6MkOverCap/{repo}"
+                )),
+                "{err:#}"
+            );
+        }
+        assert!(matches!(
+            crate::api::repos::acquire_write_app_error(&write_err, repo),
+            crate::error::AppError::Git(_)
+        ));
+        assert!(matches!(
+            crate::api::repos::acquire_app_error(cold_err),
+            crate::error::AppError::Git(_)
+        ));
+
+        server.abort();
+    }
+
+    // ---- Cold-download lock map ----
+
+    #[tokio::test]
+    async fn a_cold_lock_entry_is_freed_when_its_holder_drops() {
+        let locks = ColdDownloadLocks::default();
+        let guard = locks.lock("owner/repo").await;
+        assert_eq!(locks.len(), 1, "a held lock has an entry");
+        drop(guard);
+        assert_eq!(
+            locks.len(),
+            0,
+            "the entry must be freed once nobody holds or waits on it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_cold_lock_waiter_does_not_strand_the_entry() {
+        let locks = ColdDownloadLocks::default();
+        let guard = locks.lock("owner/repo").await;
+        let waiter = tokio::spawn({
+            let locks = locks.clone();
+            async move { locks.lock("owner/repo").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must park behind the holder"
+        );
+        waiter.abort();
+        let _ = waiter.await;
+        drop(guard);
+        assert_eq!(
+            locks.len(),
+            0,
+            "a waiter cancelled while parked left its reference behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_locks_for_different_repos_do_not_wait_on_each_other() {
+        let locks = ColdDownloadLocks::default();
+        let _a = locks.lock("owner/a").await;
+        let b = tokio::time::timeout(Duration::from_millis(500), locks.lock("owner/b")).await;
+        assert!(
+            b.is_ok(),
+            "a lock on one repo must not block a different repo"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_repo_never_has_two_cold_lock_holders() {
+        let locks = ColdDownloadLocks::default();
+        let guard = locks.lock("owner/repo").await;
+        let waiter = tokio::spawn({
+            let locks = locks.clone();
+            async move { locks.lock("owner/repo").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiter.is_finished(),
+            "a second holder got the lock while the first still held it"
+        );
+        assert_eq!(locks.len(), 1, "holder and waiter share one entry");
+        drop(guard);
+        let second = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the waiter gets the lock once the holder drops")
+            .unwrap();
+        assert_eq!(locks.len(), 1, "the waiter reuses the same entry");
+        drop(second);
+        assert_eq!(locks.len(), 0);
+    }
+
+    /// #487: concurrent cold reads of one repo must share a single archive
+    /// download. Without single-flight every caller runs its own GET, buffers the
+    /// whole archive and unpacks it, so N anonymous readers cost N archives.
+    #[sqlx::test]
+    async fn concurrent_cold_acquires_share_one_download(pool: PgPool) {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut archive_bytes = Vec::new();
+        {
+            let dir = TempDir::new().unwrap();
+            seed_bare_repo(dir.path());
+            let encoder = zstd::stream::Encoder::new(&mut archive_bytes, 3).unwrap();
+            let mut tar = tar::Builder::new(encoder);
+            tar.append_dir_all(".", dir.path()).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let archive = Arc::new(archive_bytes);
+        let gets = Arc::new(AtomicUsize::new(0));
+
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any({
+                let gets = gets.clone();
+                move |method: axum::http::Method| {
+                    let archive = archive.clone();
+                    let gets = gets.clone();
+                    async move {
+                        match method {
+                            axum::http::Method::HEAD => axum::http::StatusCode::OK.into_response(),
+                            axum::http::Method::GET => {
+                                gets.fetch_add(1, Ordering::SeqCst);
+                                // Hold the body long enough that every caller
+                                // is in flight before the first one finishes.
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                axum::body::Body::from(archive.as_ref().clone()).into_response()
+                            }
+                            _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let opts = (*pool.connect_options()).clone();
+        let repos = TempDir::new().unwrap();
+        let store = Arc::new(RepoStore::for_testing_with_tigris(
+            repos.path().to_path_buf(),
+            no_reap_pool(&opts, 2).await,
+            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+        ));
+        let owner = "did:key:z6MkColdFlightAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let repo = "cold-flight-repo";
+
+        const CALLERS: usize = 8;
+        let mut tasks = Vec::new();
+        for _ in 0..CALLERS {
+            let store = store.clone();
+            tasks.push(tokio::spawn(
+                async move { store.acquire(owner, repo).await },
+            ));
+        }
+        for t in tasks {
+            let path = t.await.unwrap().expect("every cold reader gets the repo");
+            assert!(
+                path.join("HEAD").exists(),
+                "the downloaded tree is installed"
+            );
+        }
+
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            1,
+            "{CALLERS} concurrent cold acquires of one repo must share one archive download"
+        );
+        server.abort();
+    }
+
+    // ---- Single-flight cold download: failure, cancellation and bound paths ----
+
+    /// How one GET of the cold-download mock answers.
+    #[derive(Clone)]
+    enum ColdGet {
+        /// The whole archive after `delay`.
+        Whole(Duration),
+        /// HTTP 500.
+        Fail,
+        /// Half the archive, then no further progress.
+        HalfThenStall,
+    }
+
+    /// An object-store mock for cold reads. GET number `i` answers per
+    /// `gets[i]` (the last plan repeats). Every HEAD answers 200, or 404 once
+    /// `hold_heads` is released when one is given. Counts both.
+    struct ColdMock {
+        endpoint: String,
+        heads: Arc<std::sync::atomic::AtomicUsize>,
+        gets: Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ColdMock {
+        async fn start(
+            gets: Vec<ColdGet>,
+            hold_heads: Option<Arc<tokio::sync::Semaphore>>,
+        ) -> Self {
+            use axum::response::IntoResponse;
+            let archive = {
+                let dir = TempDir::new().unwrap();
+                seed_bare_repo(dir.path());
+                Arc::new(crate::git::tigris::compress_repo(dir.path()).unwrap())
+            };
+            let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let get_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let plans = Arc::new(gets);
+            let app = axum::Router::new().route(
+                "/{*key}",
+                axum::routing::any({
+                    let heads = heads.clone();
+                    let get_count = get_count.clone();
+                    move |method: axum::http::Method| {
+                        let (archive, heads, get_count, plans, hold_heads) = (
+                            archive.clone(),
+                            heads.clone(),
+                            get_count.clone(),
+                            plans.clone(),
+                            hold_heads.clone(),
+                        );
+                        async move {
+                            if method == axum::http::Method::HEAD {
+                                heads.fetch_add(1, Ordering::SeqCst);
+                                return match hold_heads {
+                                    Some(release) => {
+                                        let _permit = release.acquire().await;
+                                        axum::http::StatusCode::NOT_FOUND.into_response()
+                                    }
+                                    None => axum::http::StatusCode::OK.into_response(),
+                                };
+                            }
+                            let n = get_count.fetch_add(1, Ordering::SeqCst);
+                            let plan = plans[n.min(plans.len() - 1)].clone();
+                            let bytes = bytes::Bytes::from(archive.as_ref().clone());
+                            match plan {
+                                ColdGet::Whole(delay) => {
+                                    tokio::time::sleep(delay).await;
+                                    axum::body::Body::from(bytes).into_response()
+                                }
+                                ColdGet::Fail => {
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                }
+                                ColdGet::HalfThenStall => {
+                                    let first = bytes.slice(..bytes.len() / 2);
+                                    let stream = futures::stream::unfold(0u8, move |step| {
+                                        let first = first.clone();
+                                        async move {
+                                            if step == 0 {
+                                                Some((Ok::<_, std::io::Error>(first), 1))
+                                            } else {
+                                                std::future::pending::<()>().await;
+                                                None
+                                            }
+                                        }
+                                    });
+                                    axum::body::Body::from_stream(stream).into_response()
+                                }
+                            }
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                endpoint,
+                heads,
+                gets: get_count,
+                server,
+            }
+        }
+
+        fn client(&self) -> TigrisClient {
+            TigrisClient::for_testing_with_endpoint("test-bucket", &self.endpoint)
+        }
+
+        fn gets(&self) -> usize {
+            self.gets.load(Ordering::SeqCst)
+        }
+
+        fn heads(&self) -> usize {
+            self.heads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ColdMock {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn cold_store(pool: &PgPool, repos: &Path, client: TigrisClient) -> Arc<RepoStore> {
+        let opts = (*pool.connect_options()).clone();
+        Arc::new(RepoStore::for_testing_with_tigris(
+            repos.to_path_buf(),
+            no_reap_pool(&opts, 2).await,
+            client,
+        ))
+    }
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..300 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    const COLD_OWNER: &str = "did:key:z6MkColdPathAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    /// A leader cancelled while its GET body is still arriving releases the
+    /// repo: the next caller downloads on its own and gets the tree, and
+    /// nothing is left behind.
+    #[sqlx::test]
+    async fn a_leader_cancelled_mid_get_hands_the_repo_to_the_next_caller(pool: PgPool) {
+        let mock = ColdMock::start(
+            vec![ColdGet::HalfThenStall, ColdGet::Whole(Duration::ZERO)],
+            None,
+        )
+        .await;
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), mock.client()).await;
+        let repo = "cancel-get";
+
+        let leader = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        assert!(
+            wait_for(|| mock.gets() == 1).await,
+            "the leader never sent its GET"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let path = tokio::time::timeout(Duration::from_secs(5), store.acquire(COLD_OWNER, repo))
+            .await
+            .expect("the next caller must not stay blocked behind a cancelled leader")
+            .expect("the next caller downloads the repo itself");
+        assert!(path.join("HEAD").exists());
+        assert_eq!(
+            mock.gets(),
+            2,
+            "one GET for the cancelled leader, one for the next caller"
+        );
+        let parent = path.parent().unwrap();
+        let spools = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-download."))
+            .count();
+        assert_eq!(spools, 0, "the cancelled leader left its spool behind");
+        assert_eq!(store.cold_downloads.len(), 0, "the lock map kept an entry");
+    }
+
+    /// A leader cancelled while its extraction runs keeps the repo until that
+    /// extraction returns: a second caller does not start a second download
+    /// beside it, and gets the tree the first extraction installs.
+    #[sqlx::test]
+    async fn a_leader_cancelled_mid_extract_keeps_the_repo_until_the_extract_returns(pool: PgPool) {
+        let mock = ColdMock::start(vec![ColdGet::Whole(Duration::ZERO)], None).await;
+        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(
+            &pool,
+            repos.path(),
+            mock.client().with_extract_gate(gate.clone()),
+        )
+        .await;
+        let repo = "cancel-extract";
+
+        let leader = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        assert!(
+            wait_for(|| mock.gets() == 1).await,
+            "the leader never sent its GET"
+        );
+        // The body is tiny, so the leader is parked at the extraction gate well
+        // before this.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let second = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let gets_while_extracting = mock.gets();
+        gate.open();
+        let path = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the second caller finishes once the extraction returns")
+            .unwrap()
+            .expect("the second caller gets the repo");
+        assert_eq!(
+            gets_while_extracting, 1,
+            "a second download started while the cancelled leader's extraction still ran"
+        );
+        assert!(path.join("HEAD").exists());
+        assert_eq!(
+            mock.gets(),
+            1,
+            "the installed tree must be reused, not downloaded again"
+        );
+    }
+
+    /// A failed download is the failing caller's alone: a caller waiting behind
+    /// it downloads for itself and succeeds.
+    #[sqlx::test]
+    async fn a_failed_leader_does_not_fail_the_waiting_caller(pool: PgPool) {
+        let mock = ColdMock::start(vec![ColdGet::Fail, ColdGet::Whole(Duration::ZERO)], None).await;
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), mock.client()).await;
+        let repo = "failed-leader";
+
+        let first = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        let second = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        let ok: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert_eq!(
+            ok.len(),
+            1,
+            "exactly one caller hit the failing GET: {results:?}"
+        );
+        assert!(ok[0].join("HEAD").exists(), "the other caller got the tree");
+        assert_eq!(mock.gets(), 2);
+    }
+
+    /// A leader with no timeout of its own whose GET stalls gives the repo up
+    /// after the stall bound, and reports an error rather than an absent repo;
+    /// a bounded caller behind it still gets the tree within its budget.
+    #[sqlx::test]
+    async fn a_stalled_leader_releases_the_repo_after_the_stall_bound(pool: PgPool) {
+        let mock = ColdMock::start(
+            vec![ColdGet::HalfThenStall, ColdGet::Whole(Duration::ZERO)],
+            None,
+        )
+        .await;
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(
+            &pool,
+            repos.path(),
+            mock.client()
+                .with_get_stall_timeout(Duration::from_millis(300)),
+        )
+        .await;
+        let repo = "stalled-leader";
+
+        let leader = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        assert!(
+            wait_for(|| mock.gets() == 1).await,
+            "the leader never sent its GET"
+        );
+        let second = tokio::time::timeout(Duration::from_secs(3), store.acquire(COLD_OWNER, repo))
+            .await
+            .expect("a bounded caller behind a stalled leader must get the repo within its budget")
+            .expect("the bounded caller downloads the repo");
+        assert!(second.join("HEAD").exists());
+        let led = tokio::time::timeout(Duration::from_secs(3), leader)
+            .await
+            .expect("the stalled leader must give up")
+            .unwrap();
+        assert!(
+            led.is_err(),
+            "a stalled download must surface as an error, not as an absent repo: {led:?}"
+        );
+    }
+
+    /// A name with no stored archive never creates lock state, even while its
+    /// existence check is still in flight.
+    #[sqlx::test]
+    async fn absent_names_create_no_cold_lock_state(pool: PgPool) {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mock = ColdMock::start(vec![ColdGet::Fail], Some(release.clone())).await;
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), mock.client()).await;
+
+        let mut calls = Vec::new();
+        for i in 0..20 {
+            let store = store.clone();
+            calls.push(tokio::spawn(async move {
+                store.acquire(COLD_OWNER, &format!("absent-{i}")).await
+            }));
+        }
+        assert!(
+            wait_for(|| mock.heads() == 20).await,
+            "every caller should be parked in its existence check"
+        );
+        assert_eq!(
+            store.cold_downloads.len(),
+            0,
+            "a caller took cold-download lock state before learning the repo exists"
+        );
+        release.add_permits(64);
+        for call in calls {
+            let path = call
+                .await
+                .unwrap()
+                .expect("an absent repo resolves to its path");
+            assert!(!path.exists(), "nothing is installed for an absent repo");
+        }
+        assert_eq!(store.cold_downloads.len(), 0);
+        assert_eq!(mock.gets(), 0);
+    }
+
+    /// Cold reads of two different repos run side by side.
+    #[sqlx::test]
+    async fn cold_reads_of_different_repos_do_not_serialize(pool: PgPool) {
+        let mock = ColdMock::start(vec![ColdGet::Whole(Duration::from_millis(400))], None).await;
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), mock.client()).await;
+
+        let started = std::time::Instant::now();
+        let a = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, "parallel-a").await }
+        });
+        let b = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, "parallel-b").await }
+        });
+        a.await.unwrap().expect("repo a");
+        b.await.unwrap().expect("repo b");
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "two repos' cold downloads ran one after the other ({:?})",
+            started.elapsed()
+        );
+    }
+
+    /// A tree left by an abandoned write (a marker naming no attempt) is
+    /// discarded and replaced by one shared download, and every caller is
+    /// served.
+    #[sqlx::test]
+    async fn an_abandoned_write_tree_is_replaced_by_one_shared_download(pool: PgPool) {
+        let mock = ColdMock::start(vec![ColdGet::Whole(Duration::from_millis(300))], None).await;
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), mock.client()).await;
+        let repo = "abandoned-write";
+        let path = validated_repo_disk_path(repos.path(), COLD_OWNER, repo).unwrap();
+        seed_bare_repo(&path);
+        quarantine_local_tree(&path, repo, None);
+
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            let store = store.clone();
+            calls.push(tokio::spawn(async move {
+                store.acquire(COLD_OWNER, repo).await
+            }));
+        }
+        for call in calls {
+            call.await.unwrap().expect("every caller is served");
+        }
+        assert_eq!(
+            mock.gets(),
+            1,
+            "the replacement tree must be downloaded once"
+        );
     }
 
     /// Build a store whose release-side upload lands on `mock` and gives up
