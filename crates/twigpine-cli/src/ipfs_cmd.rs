@@ -243,9 +243,13 @@ const MAX_CONTINUATION_LEN: usize = 2048;
 /// command-level tests can assert on what the caller is actually told. Callers
 /// see the same line either way; only the test-visible copy is conditional.
 fn diag(msg: &str) {
+    // Node-supplied header values pass through here, so strip terminal and bidi
+    // controls. No length cap: the resume hints carry a continuation token that
+    // is 756 characters today, and `sanitize_node_msg` would cut it at 200.
+    let msg = twigpine_core::sanitize::strip_terminal_controls(msg);
     eprintln!("{msg}");
     #[cfg(test)]
-    tests::record_diag(msg);
+    tests::record_diag(&msg);
 }
 
 async fn cmd_get(

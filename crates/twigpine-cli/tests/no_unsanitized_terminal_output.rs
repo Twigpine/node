@@ -2,8 +2,16 @@
 //! load-bearing by reverting real fixes in memory and watching the scan go red.
 //!
 //! Every `println!`, `eprintln!`, `print!`, `eprint!`, `bail!`, and `writeln!`
-//! in `crates/twigpine-cli/src/*.rs` (production code before `#[cfg(test)]`) is
-//! scanned for:
+//! in the production code under `crates/twigpine-cli/src`, nested modules
+//! included, is scanned. [`collect_production_sources`] walks the tree and skips
+//! test-only files (`tests.rs`, `tests/`), and [`blank_cfg_test_items`] blanks
+//! each `#[cfg(test)]` item in place, so a test helper in the middle of a file
+//! does not hide the production code after it. A call to a local helper that
+//! forwards one of its parameters into one of those macros unsanitized (a
+//! `diag` that only does `eprintln!("{msg}")`) counts as a print of the
+//! argument bound to that parameter, one hop deep.
+//!
+//! The scan looks for:
 //!
 //! 1. Direct wire-string expressions: raw `serde_json::to_string_pretty` /
 //!    `serde_json::to_string` or raw JSON `.as_str()` passed to a print/bail
@@ -12,7 +20,8 @@
 //!    `multi_line`, `shown`).
 //! 2. Tainted local bindings: a `let`, `if let Some`, `while let Some`, or
 //!    `match` catch-all arm that extracts a string from a JSON field or HTTP
-//!    response body without sanitizing it, plus transitive string bindings
+//!    response body or a response header (`headers.get(..)`) without sanitizing
+//!    it, plus transitive string bindings
 //!    derived from a tainted variable (e.g. `truncate(&ts, 10)` or `format!`),
 //!    reaching a print/bail macro unsanitized.
 //!
@@ -47,6 +56,13 @@ struct Fns {
     /// The ones that return a parameter's value unsanitized. Such a call is wire
     /// only when an argument is; the ordinary taint rules decide that.
     passthrough: HashSet<String>,
+    /// Every `fn` with a body, whatever it returns. Wrapper detection needs the
+    /// ones that return nothing, like a `diag` that only prints.
+    all_fns: Vec<FnDef>,
+    /// Local helpers that print a parameter through an `OUTPUT_MACROS` macro
+    /// without sanitizing it: name -> the forwarded parameter names. A call to
+    /// one of these is a print of the arguments bound to those parameters.
+    wrappers: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Fns {
@@ -417,6 +433,10 @@ fn contains_sanitizer(expr: &str) -> bool {
 /// HTTP response body.
 fn is_wire_string_source(expr: &str, fns: &Fns) -> bool {
     if fns.leak.iter().any(|f| contains_call(expr, f)) {
+        return true;
+    }
+    // A response header value is node-supplied too (`headers.get("x-git-hash")`).
+    if expr.contains("headers.get(") || expr.contains("headers().get(") {
         return true;
     }
     if expr.contains("read_body_capped") || expr.contains(".text().await") {
@@ -811,11 +831,18 @@ fn active_tainted(scopes: &[Scope]) -> HashSet<String> {
 /// trusted to sanitize, so its result is clean whatever it was handed.
 fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
     let src = blank_cfg_test_items(&strip_comments_preserve_lines(raw_text));
-    let candidates = string_returning_fns(&src);
+    let all_fns = fn_defs(&src);
+    let candidates: Vec<FnDef> = all_fns
+        .iter()
+        .filter(|f| f.returns_string)
+        .cloned()
+        .collect();
     let mut fns = Fns {
         local: candidates.iter().map(|c| c.name.clone()).collect(),
         leak: HashSet::new(),
         passthrough: HashSet::new(),
+        all_fns,
+        wrappers: std::collections::HashMap::new(),
     };
     // A returning fn can build on another, so iterate to a fixed point.
     for _ in 0..3 {
@@ -872,14 +899,47 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
             break;
         }
     }
+    // One-hop wrapper detection: a local fn whose body prints one of its own
+    // parameters through an output macro, unsanitized, is a print when called.
+    // Each parameter is judged on its own so a helper that sanitizes one and
+    // forwards another is only a wrapper for the forwarded one.
+    let all_fns = fns.all_fns.clone();
+    for f in &all_fns {
+        if f.params.is_empty() || OUTPUT_MACROS.contains(&f.name.as_str()) {
+            continue;
+        }
+        let mut forwarded = Vec::new();
+        for param in &f.params {
+            let mut root = Scope::new(false);
+            root.tainted.insert(param.clone());
+            let hits = scan_range(
+                file_name,
+                &f.body,
+                0,
+                f.body.len(),
+                OUTPUT_MACROS,
+                &fns,
+                vec![root],
+            );
+            if detail_names(&hits, param) {
+                forwarded.push(param.clone());
+            }
+        }
+        if !forwarded.is_empty() {
+            fns.wrappers.insert(f.name.clone(), forwarded);
+        }
+    }
     scan_impl(file_name, &src, OUTPUT_MACROS, &fns)
 }
 
-struct StringFn {
+#[derive(Clone)]
+struct FnDef {
     name: String,
     body: String,
     /// Parameter names: the caller can hand any of them a wire value.
     params: Vec<String>,
+    /// The return type mentions `String`.
+    returns_string: bool,
 }
 
 /// The text after the last top-level `;` of a `{ ... }` block body.
@@ -925,8 +985,8 @@ fn param_names(sig: &str) -> Vec<String> {
         .collect()
 }
 
-/// Each `fn` whose return type mentions `String`.
-fn string_returning_fns(src: &str) -> Vec<StringFn> {
+/// Each `fn` with a body.
+fn fn_defs(src: &str) -> Vec<FnDef> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut out = Vec::new();
@@ -964,17 +1024,16 @@ fn string_returning_fns(src: &str) -> Vec<StringFn> {
                     }
                     if let Some(open) = body_open {
                         let sig = &src[name_end..open];
-                        let returns_string = sig
-                            .find("->")
-                            .is_some_and(|arrow| sig[arrow..].contains("String"));
-                        if returns_string {
-                            if let Some(close) = find_matching_delim(src, open, b'{', b'}') {
-                                out.push(StringFn {
-                                    name: name.to_string(),
-                                    body: src[open..=close].to_string(),
-                                    params: param_names(sig),
-                                });
-                            }
+                        if let Some(close) = find_matching_delim(src, open, b'{', b'}') {
+                            let returns_string = sig
+                                .find("->")
+                                .is_some_and(|arrow| sig[arrow..].contains("String"));
+                            out.push(FnDef {
+                                returns_string,
+                                name: name.to_string(),
+                                body: src[open..=close].to_string(),
+                                params: param_names(sig),
+                            });
                         }
                     }
                     i = name_end;
@@ -1279,6 +1338,44 @@ fn scan_range(
                 }
             }
 
+            // 6. A call to a local wrapper helper that forwards a parameter into
+            //    an output macro is itself a print of that argument.
+            if let Some(forwarded) = fns.wrappers.get(ident) {
+                let open = skip_ws(&src, after_ident);
+                let is_call = open < n
+                    && bytes[open] == b'('
+                    && !preceded_by_fn_keyword(&src, i)
+                    && !(i > 0 && bytes[i - 1] == b'.');
+                if is_call {
+                    if let Some(close) = find_matching_delim(&src, open, b'(', b')') {
+                        let args = split_top_level_commas(&src[open + 1..close]);
+                        let lineno = line_number_at(&src, i);
+                        let snippet = src[i..=close]
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let tainted = active_tainted(&scopes);
+                        let at = Finding {
+                            file: file_name.to_string(),
+                            line: lineno,
+                            macro_name: ident.to_string(),
+                            detail: String::new(),
+                            snippet,
+                        };
+                        for name in forwarded {
+                            let Some(pos) = wrapper_param_index(fns, ident, name) else {
+                                continue;
+                            };
+                            if let Some(arg) = args.get(pos) {
+                                check_printed_expr(&at, arg, &tainted, fns, &mut findings);
+                            }
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+
             i = after_ident;
             continue;
         }
@@ -1287,6 +1384,47 @@ fn scan_range(
     }
 
     findings
+}
+
+/// Check one expression that reaches the terminal (a wrapper helper's argument)
+/// with the same rules `check_macro_call` applies to a macro argument. A
+/// `format!(..)` argument is checked as a macro call of its own, so both its
+/// `{var}` placeholders and its positional arguments are covered.
+fn check_printed_expr(
+    at: &Finding,
+    expr: &str,
+    tainted: &HashSet<String>,
+    fns: &Fns,
+    findings: &mut Vec<Finding>,
+) {
+    let t = expr.trim().trim_start_matches('&').trim_start();
+    if let Some(rest) = t.strip_prefix("format!") {
+        let rest = rest.trim_start();
+        if rest.starts_with('(') {
+            if let Some(close) = find_matching_delim(rest, 0, b'(', b')') {
+                check_macro_call(at, &rest[1..close], tainted, fns, findings);
+                return;
+            }
+        }
+    }
+    // Treat `expr` as the lone positional argument of a print.
+    check_macro_call(at, &format!("\"\", {expr}"), tainted, fns, findings);
+}
+
+/// True if the identifier at `i` is the name in a `fn <name>` definition.
+fn preceded_by_fn_keyword(src: &str, i: usize) -> bool {
+    let before = src[..i].trim_end();
+    before
+        .strip_suffix("fn")
+        .is_some_and(|rest| rest.is_empty() || !is_ident_char(rest.as_bytes()[rest.len() - 1]))
+}
+
+/// Position of parameter `name` in the wrapper `wrapper`.
+fn wrapper_param_index(fns: &Fns, wrapper: &str, name: &str) -> Option<usize> {
+    fns.all_fns
+        .iter()
+        .find(|f| f.name == wrapper)
+        .and_then(|f| f.params.iter().position(|p| p == name))
 }
 
 fn check_macro_call(
@@ -1642,6 +1780,19 @@ fn reverting_sanitization_in_formerly_truncated_modules_trips_the_gate() {
             list.iter().any(|f| f.detail.contains("`line`")),
             "an unsanitized render_pin row in cmd_list was not caught: {list:?}"
         );
+        // `diag` sanitizes every stderr line it writes. Take that away and the
+        // success-path header diagnostics in `write_object_to` reach stderr raw
+        // through the wrapper, which the scan must report.
+        let diag_needle = "let msg = twigpine_core::sanitize::strip_terminal_controls(msg);";
+        assert!(
+            text.contains(diag_needle),
+            "ipfs_cmd.rs diag anchor drifted"
+        );
+        let diag = scan_source("ipfs_cmd.rs[mutant]", &text.replacen(diag_needle, "", 1));
+        assert!(
+            detail_names(&diag, "git_hash") && detail_names(&diag, "content_cid"),
+            "reverting the diag sanitizer was not caught at the header diagnostics: {diag:?}"
+        );
     }
 
     // ucan_cmd.rs: no production site there reads a wire string, so prove the region
@@ -1813,4 +1964,46 @@ mod tests {
         !detail_names(&hits, "ignored"),
         "test modules stay out: {hits:?}"
     );
+
+    // A wrapper helper that forwards its parameter into `eprintln!` is a print
+    // at each call site: a wire `format!` argument fails, a sanitized one and a
+    // literal pass, and a wrapper that sanitizes its parameter is clean.
+    let wrap = r#"
+fn wrap(s: &str) {
+    eprintln!("{s}");
+}
+fn clean_wrap(s: &str) {
+    eprintln!("{}", sanitize_node_msg(s));
+}
+fn run(resp: &Value) {
+    wrap(&format!("name: {}", resp["name"].as_str().unwrap_or("?")));
+    wrap(&format!("name: {}", sanitize_node_msg(resp["name"].as_str().unwrap_or("?"))));
+    wrap("plain");
+    clean_wrap(&format!("name: {}", resp["name"].as_str().unwrap_or("?")));
+}
+"#;
+    let hits = scan_source("wrap.rs", wrap);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].snippet.starts_with("wrap(&format!"), "{hits:?}");
+    assert!(hits[0].detail.contains("wire expression"), "{hits:?}");
+
+    // Response header values bound by `if let Some` are wire data, including
+    // when they reach the terminal through a wrapper.
+    let header = r#"
+fn wrap(s: &str) {
+    eprintln!("{s}");
+}
+fn show(resp: &Response) {
+    let headers = resp.headers().clone();
+    if let Some(git_hash) = headers.get("x-git-hash") {
+        wrap(&format!("x-git-hash: {}", git_hash.to_str().unwrap_or("?")));
+    }
+    if let Some(cid) = headers.get("x-content-cid") {
+        eprintln!("x-content-cid: {}", sanitize_node_msg(cid.to_str().unwrap_or("?")));
+    }
+}
+"#;
+    let hits = scan_source("header.rs", header);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(detail_names(&hits, "git_hash"), "{hits:?}");
 }
