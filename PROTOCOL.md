@@ -66,9 +66,11 @@ with **today**. Anything the node does not ship yet is explicitly marked
   `enforce` and a verifier public key is loaded, a missing or invalid proof
   answers `403 icaptcha_proof_required` and sets `x-icaptcha-url` and
   `x-icaptcha-level` **on the response** (also mirrored as JSON fields) so
-  the client can go solve a challenge and retry. Fail-safe: `enforce` with
-  no public key loaded (unset and unfetchable) stays inert and admits the
-  request rather than rejecting every request.
+  the client can go solve a challenge and retry. If the key cannot load at
+  startup, the node stays up, but `enforce` refuses gated writes with
+  `503 icaptcha_unavailable` and no challenge headers. Restore the key and
+  restart the node to resume gated writes. `shadow` still permits writes
+  without a key.
 
 ## 4. Ref-Update Certificate
 

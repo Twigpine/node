@@ -54,6 +54,9 @@ pub enum AppError {
         level: u32,
     },
 
+    #[error("iCaptcha verification is unavailable")]
+    IcaptchaUnavailable,
+
     #[error("invalid request: {0}")]
     BadRequest(String),
 
@@ -237,6 +240,11 @@ impl IntoResponse for AppError {
                 }
                 return resp;
             }
+            AppError::IcaptchaUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "icaptcha_unavailable",
+                "iCaptcha verification is unavailable".into(),
+            ),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             AppError::UnresolvableDid(msg) => {
                 (StatusCode::BAD_REQUEST, "unresolvable_did", msg.clone())
