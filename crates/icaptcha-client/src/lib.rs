@@ -51,11 +51,17 @@ fn error_excerpt(resp: reqwest::blocking::Response) -> String {
 /// and cap the length — so a hostile response body cannot inject terminal
 /// escapes or flood the TTY.
 fn sanitize_excerpt(s: &str) -> String {
+    sanitize_line(s, MAX_ERR_CHARS)
+}
+
+/// [`sanitize_excerpt`] with the character cap as a parameter. The interactive
+/// prompt passes `usize::MAX`: cutting a riddle would hide its question.
+fn sanitize_line(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     let mut kept = 0;
     for ch in s.trim().chars() {
-        if kept >= MAX_ERR_CHARS {
+        if kept >= max_chars {
             break;
         }
         if ch.is_control() {
@@ -77,7 +83,7 @@ fn sanitize_excerpt(s: &str) -> String {
         if pending_space && !out.is_empty() {
             out.push(' ');
             kept += 1;
-            if kept >= MAX_ERR_CHARS {
+            if kept >= max_chars {
                 break;
             }
         }
@@ -328,12 +334,22 @@ pub fn obtain_proof(cfg: &IcaptchaCfg, solver: Option<&Solver>) -> Result<String
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build iCaptcha http client")?;
+    obtain_proof_with(&client, cfg, solver, interactive_prompt)
+}
 
-    let mut challenge = request_challenge(&client, cfg)?;
+/// [`obtain_proof`] with the HTTP client and the last-resort prompt supplied by
+/// the caller, so tests can run it without proxy env or a terminal.
+fn obtain_proof_with(
+    client: &reqwest::blocking::Client,
+    cfg: &IcaptchaCfg,
+    solver: Option<&Solver>,
+    prompt: impl Fn(&Challenge) -> Option<String>,
+) -> Result<String> {
+    let mut challenge = request_challenge(client, cfg)?;
     for _ in 0..MAX_ROUNDS {
         let answer = solvers::solve(&challenge.kind, &challenge.prompt)
             .or_else(|| solver.and_then(|s| s(&challenge)))
-            .or_else(|| interactive_prompt(&challenge))
+            .or_else(|| prompt(&challenge))
             .ok_or_else(|| {
                 anyhow!(
                     "cannot solve iCaptcha challenge type '{}' automatically; \
@@ -357,13 +373,7 @@ pub fn obtain_proof(cfg: &IcaptchaCfg, solver: Option<&Solver>) -> Result<String
             None => None,
         };
 
-        match submit_answer(
-            &client,
-            cfg,
-            &challenge.token,
-            &answer,
-            pow_nonce.as_deref(),
-        )? {
+        match submit_answer(client, cfg, &challenge.token, &answer, pow_nonce.as_deref())? {
             AnswerResult::Passed { proof } => return Ok(proof),
             AnswerResult::Continue { challenge: next } => challenge = next,
             AnswerResult::Failed { reason } => {
@@ -430,7 +440,7 @@ fn interactive_prompt_io<R: std::io::BufRead, W: std::io::Write>(
         "iCaptcha challenge ({}, level {}): {}\nAnswer: ",
         sanitize_excerpt(&challenge.kind),
         challenge.difficulty,
-        sanitize_excerpt(&challenge.prompt)
+        sanitize_line(&challenge.prompt, usize::MAX)
     );
     let _ = writer.flush();
     let mut line = String::new();
@@ -723,6 +733,30 @@ mod tests {
     }
 
     #[test]
+    fn interactive_prompt_shows_a_long_question_in_full() {
+        let question = format!("{} What is 2 + 2?", "x".repeat(MAX_ERR_CHARS));
+        let ch = Challenge {
+            challenge_id: "c1".into(),
+            kind: "riddle".into(),
+            difficulty: 1,
+            prompt: format!("{question}\x1b[2J"),
+            token: "tok".into(),
+            pow: None,
+        };
+        let mut input = std::io::Cursor::new(b"4\n".as_slice());
+        let mut out = Vec::new();
+        assert_eq!(
+            interactive_prompt_io(&ch, &mut input, &mut out).as_deref(),
+            Some("4")
+        );
+        let printed = String::from_utf8(out).expect("utf-8 prompt");
+        assert!(
+            printed.contains(&format!("{question}[2J\nAnswer: ")),
+            "question cut or not sanitized: {printed:?}"
+        );
+    }
+
+    #[test]
     fn obtain_proof_sanitizes_unsolvable_kind_and_pow_algorithm_in_errors() {
         let mut server = mockito::Server::new();
         let _unsolvable = server
@@ -746,7 +780,14 @@ mod tests {
             level: 1,
             api_key: None,
         };
-        let err = obtain_proof(&cfg, None)
+        // A direct client and a prompt that never answers: the test must not
+        // depend on proxy env or read a terminal it inherited.
+        let direct = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("direct client");
+        let no_prompt = |_: &Challenge| None;
+        let err = obtain_proof_with(&direct, &cfg, None, no_prompt)
             .expect_err("riddle challenge must fail")
             .to_string();
         assert!(!err.contains('\x1b'), "ESC leaked in kind error: {err:?}");
@@ -783,7 +824,7 @@ mod tests {
             level: 1,
             api_key: None,
         };
-        let pow_err = obtain_proof(&pow_cfg, None)
+        let pow_err = obtain_proof_with(&direct, &pow_cfg, None, no_prompt)
             .expect_err("unknown pow algorithm must fail")
             .to_string();
         assert!(

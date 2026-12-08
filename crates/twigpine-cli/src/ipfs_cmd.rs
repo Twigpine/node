@@ -131,8 +131,12 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     println!();
     for pin in &pins {
         for line in render_pin(pin) {
-            // The CIDs, hash and timestamp in a pin row are node-supplied.
-            println!("{}", sanitize_node_msg(&line));
+            // The CIDs, hash and timestamp in a pin row are node-supplied. No
+            // length cap: a long Pinata CID would lose its provider label.
+            println!(
+                "{}",
+                twigpine_core::sanitize::strip_terminal_controls(&line)
+            );
         }
         println!();
     }
