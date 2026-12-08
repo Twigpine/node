@@ -231,6 +231,7 @@ fn build_state(
         sync_trigger_rate_limiter: RateLimiter::new(60, Duration::from_secs(3600)),
         peer_write_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         shutdown_tx: watch::channel(false).0,
+        pr_merge_tasks: Default::default(),
         git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         git_push_advert_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -700,17 +701,6 @@ impl TestNode {
             updated_at: now,
         };
         self.db.create_pr(&pr).await.expect("seed pr");
-    }
-
-    /// Seed issue `issue_id` (a git-ref JSON blob authored by `author_did`) in the
-    /// repo's bare on-disk store. Like [`Self::seed_pr`], the `close_issue`
-    /// owner-or-author gate loads the issue before it runs, so the deny-prober row
-    /// for `.../issues/{id}/close` needs the issue present to reach the 403.
-    pub fn seed_issue(&self, owner_did: &str, name: &str, issue_id: &str, author_did: &str) {
-        let slug = owner_did.replace([':', '/'], "_");
-        let bare = self.repos_dir.join(&slug).join(format!("{name}.git"));
-        let json = format!(r#"{{"author":"{author_did}"}}"#);
-        crate::git::issues::create_issue(&bare, issue_id, &json).expect("seed issue");
     }
 
     /// Add a path-scoped visibility rule restricting `path_glob` to

@@ -5,7 +5,7 @@ use clap::Args;
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -52,7 +52,11 @@ pub async fn run(args: StatusArgs) -> Result<()> {
     match &remote {
         Some((did, repo)) => {
             let short_did = did.split(':').next_back().unwrap_or(did);
-            println!("  repo      {short_did}/{repo}");
+            println!(
+                "  repo      {}/{}",
+                sanitize_node_msg(short_did),
+                sanitize_node_msg(repo)
+            );
         }
         None => {
             println!("  repo      (not in a Twigpine repo — no twigpine:// remote)");
@@ -63,7 +67,7 @@ pub async fn run(args: StatusArgs) -> Result<()> {
     match client.get("/").await {
         Ok(resp) if resp.status().is_success() => {
             let info = resp.json::<Value>().await.unwrap_or_default();
-            let version = info["version"].as_str().unwrap_or("?");
+            let version = sanitize_node_msg(info["version"].as_str().unwrap_or("?"));
             println!("  node      {} (v{version})", args.node);
         }
         _ => {
@@ -92,7 +96,7 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                     println!("  PRs       {} open", open.len());
                     for pr in open.iter().take(3) {
                         let n = pr["number"].as_i64().unwrap_or(0);
-                        let title = pr["title"].as_str().unwrap_or("?");
+                        let title = sanitize_node_msg(pr["title"].as_str().unwrap_or("?"));
                         println!("            #{n}  {title}");
                     }
                     if open.len() > 3 {
@@ -120,8 +124,8 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                 } else {
                     println!("  issues    {} open", open.len());
                     for issue in open.iter().take(3) {
-                        let id = issue["id"].as_str().unwrap_or("?");
-                        let title = issue["title"].as_str().unwrap_or("?");
+                        let id = sanitize_node_msg(issue["id"].as_str().unwrap_or("?"));
+                        let title = sanitize_node_msg(issue["title"].as_str().unwrap_or("?"));
                         println!("            {:.8}  {title}", id);
                     }
                     if open.len() > 3 {

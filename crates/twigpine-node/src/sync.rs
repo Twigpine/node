@@ -18,11 +18,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use tracing::{error, info, warn};
 use twigpine_core::identity::Keypair;
 
 use crate::db::Db;
+use crate::git::dns_pin::resolve_pins;
 use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
 use crate::resolver_policy::Denial;
 
@@ -313,14 +315,14 @@ async fn git_version(git_bin: &str) -> Option<(u64, u64)> {
 /// `protocol.http.allow` and `protocol.https.allow` are `always` because peer
 /// URLs may be plain http. URL-scoped config outranks the generic keys, so each
 /// http and credential control is repeated at the exact URL.
-fn peer_git_config(url: &str, curlopt_resolve: Option<&str>) -> Vec<(String, String)> {
+fn peer_git_config(url: &str, pins: &[String]) -> Vec<(String, String)> {
     let http_scope = |name: &str| format!("http.{url}.{name}");
     let mut config = vec![
         ("http.proxy".to_string(), "".to_string()),
         // A mirror's own `remote.origin.proxy` outranks `http.proxy`.
         ("remote.origin.proxy".to_string(), "".to_string()),
         ("http.followRedirects".to_string(), "false".to_string()),
-        // Reset inherited multi-valued resolver entries before the pin.
+        // Reset inherited multi-valued resolver entries before the pins.
         ("http.curloptResolve".to_string(), "".to_string()),
         ("http.extraHeader".to_string(), "".to_string()),
         ("http.cookieFile".to_string(), "".to_string()),
@@ -334,10 +336,10 @@ fn peer_git_config(url: &str, curlopt_resolve: Option<&str>) -> Vec<(String, Str
         (http_scope("saveCookies"), "false".to_string()),
         (http_scope("sslVerify"), "true".to_string()),
     ];
-    if let Some(resolve) = curlopt_resolve {
+    for pin in pins {
         config.extend([
-            ("http.curloptResolve".to_string(), resolve.to_string()),
-            (http_scope("curloptResolve"), resolve.to_string()),
+            ("http.curloptResolve".to_string(), pin.clone()),
+            (http_scope("curloptResolve"), pin.clone()),
         ]);
     }
     config.extend([
@@ -392,22 +394,6 @@ fn local_git() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     scrub_ambient_git_env(&mut cmd);
     cmd
-}
-
-/// The `http.curloptResolve` entry pinning `host:port` to `addrs`. No `+`
-/// prefix: that form needs libcurl 7.75, and an older libcurl reads the `+`
-/// as part of the hostname, so the pin would never match.
-fn resolve_pin(host: &str, port: u16, mut addrs: Vec<std::net::IpAddr>) -> String {
-    addrs.sort_unstable();
-    let list = addrs
-        .iter()
-        .map(|ip| match ip {
-            std::net::IpAddr::V4(v4) => v4.to_string(),
-            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{host}:{port}:{list}")
 }
 
 /// A git handle for one peer row: the git binary, one canonical remote string
@@ -503,7 +489,7 @@ impl NetworkGit {
             );
         }
 
-        let pin = if let Some(ip) = literal {
+        let pins = if let Some(ip) = literal {
             // No lookup happens for a literal, so there is nothing to pin,
             // but the address still gets the same classification a resolved
             // answer gets: the stored-URL gate is the only other check on
@@ -511,7 +497,7 @@ impl NetworkGit {
             if !crate::api::peers::mirror_upstream_ip_permitted(ip) {
                 anyhow::bail!("peer host {host} is not a public address");
             }
-            None
+            Vec::new()
         } else {
             let addrs = resolver.resolve_host(&host).await.map_err(|denial| {
                 let message = format!("peer host {host} refused: {denial}");
@@ -522,12 +508,12 @@ impl NetworkGit {
                     }
                 }
             })?;
-            Some(resolve_pin(&host, port, addrs))
+            resolve_pins(&host, port, addrs)
         };
 
         Ok(Self {
             git_bin: git_bin.to_string(),
-            config: peer_git_config(&remote, pin.as_deref()),
+            config: peer_git_config(&remote, &pins),
             remote,
         })
     }
@@ -552,11 +538,10 @@ impl NetworkGit {
         &self.remote
     }
 
-    /// The non-empty `http.curloptResolve` pin, if this handle carries one.
-    fn pin(&self) -> Option<&str> {
+    fn pins(&self) -> impl Iterator<Item = &str> {
         self.config
             .iter()
-            .find(|(k, v)| k == "http.curloptResolve" && !v.is_empty())
+            .filter(|(k, v)| k == "http.curloptResolve" && !v.is_empty())
             .map(|(_, v)| v.as_str())
     }
 
@@ -1532,7 +1517,125 @@ async fn git_run(args: &[&str]) -> anyhow::Result<()> {
 }
 
 async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
-    git_output(net.command(), args).await
+    git_run_net_command(net.command(), net.remote(), args).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("git {args} failed: {stderr}")]
+struct GitTransferFailed {
+    args: String,
+    stderr: String,
+}
+
+async fn git_run_net_command(
+    mut command: tokio::process::Command,
+    remote: &str,
+    args: &[&str],
+) -> anyhow::Result<()> {
+    let out = command
+        .env("LC_ALL", "C")
+        .env("GIT_HTTP_MAX_RETRIES", "0")
+        .args(args)
+        .output()
+        .await
+        .map_err(|err| {
+            let message = format!("git failed to run: {err}");
+            let transient = matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::OutOfMemory
+            );
+            #[cfg(unix)]
+            let transient = transient || err.raw_os_error() == Some(libc::ETXTBSY);
+            if transient {
+                SyncDeferred(message).into()
+            } else {
+                anyhow::Error::msg(message)
+            }
+        })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let failure = GitTransferFailed {
+        args: format!("{args:?}"),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    if retryable_origin_diagnostic(remote, &failure.stderr) {
+        return Err(SyncDeferred(failure.to_string()).into());
+    }
+    Err(failure.into())
+}
+
+fn retryable_origin_diagnostic(remote: &str, stderr: &str) -> bool {
+    if !remote.starts_with("https://") && !remote.starts_with("http://") {
+        return false;
+    }
+    let retryable_status = |raw: &str| {
+        raw.parse::<reqwest::StatusCode>().is_ok_and(|status| {
+            status.is_server_error()
+                || matches!(
+                    status,
+                    reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+                )
+        })
+    };
+    stderr.lines().any(|line| {
+        // Git exposes numeric HTTP and libcurl codes for smart HTTP RPC errors.
+        if let Some(rpc) = line.strip_prefix("error: RPC failed; ") {
+            let mut fields = rpc.split_ascii_whitespace();
+            return match (fields.next(), fields.next()) {
+                (Some("HTTP"), Some(status)) => retryable_status(status),
+                (Some("curl"), Some(code)) => matches!(
+                    code,
+                    // Connect, HTTP/2, partial response, timeout, empty response,
+                    // send/receive failures, and HTTP/2 stream errors.
+                    "7" | "16" | "18" | "28" | "52" | "55" | "56" | "92"
+                ),
+                _ => false,
+            };
+        }
+
+        // Initial ref discovery exposes no libcurl code. Match only known
+        // C-locale diagnostics for this URL, never arbitrary remote messages.
+        let suffix = |prefix| {
+            let rest = line.strip_prefix(prefix)?.strip_prefix(remote)?;
+            Some(rest.strip_prefix('/').unwrap_or(rest))
+        };
+        if suffix("fatal: rate limited by '")
+            .is_some_and(|rest| rest.starts_with("', please try again "))
+        {
+            return true;
+        }
+        let Some(detail) =
+            suffix("fatal: unable to access '").and_then(|rest| rest.strip_prefix("': "))
+        else {
+            return false;
+        };
+        if let Some(status) = detail.strip_prefix("The requested URL returned error: ") {
+            return status
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(retryable_status);
+        }
+        [
+            "Failed to connect to ",
+            "Couldn't connect to server",
+            "Operation timed out",
+            "Operation too slow.",
+            "Connection timed out",
+            "Resolving timed out",
+            "Timeout was reached",
+            "Empty reply from server",
+            "Recv failure:",
+            "Send failure:",
+            "HTTP/2 stream ",
+            "transfer closed with ",
+        ]
+        .iter()
+        .any(|prefix| detail.starts_with(prefix))
+    })
 }
 
 /// Streaming byte-ordered cursor over `git -C <repo> for-each-ref` output.
@@ -1810,6 +1913,20 @@ async fn git_run_lenient(args: &[&str]) {
     let _ = local_git().args(args).output().await;
 }
 
+async fn unset_mirror_config(repo: &str, key: &str) -> anyhow::Result<()> {
+    let output = local_git()
+        .args(["-C", repo, "config", "--unset-all", key])
+        .output()
+        .await?;
+    if output.status.success() || output.status.code() == Some(5) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "git config could not unset {key}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Read a single git config value; `None` if unset or on error.
 async fn git_config_get(repo: &str, key: &str) -> Option<String> {
     let out = local_git()
@@ -1834,17 +1951,7 @@ async fn git_config_get(repo: &str, key: &str) -> Option<String> {
 /// refresh, which is the fail-closed side.
 async fn persist_peer_git_config(net: &NetworkGit, local_str: &str) -> anyhow::Result<()> {
     persist_generic_git_config(net, local_str).await?;
-    if let Some(pin) = net.pin() {
-        git_run(&[
-            "-C",
-            local_str,
-            "config",
-            "--replace-all",
-            "http.curloptResolve",
-            pin,
-        ])
-        .await?;
-    } else {
+    if net.pins().next().is_none() {
         git_run_lenient(&[
             "-C",
             local_str,
@@ -1853,8 +1960,88 @@ async fn persist_peer_git_config(net: &NetworkGit, local_str: &str) -> anyhow::R
             "http.curloptResolve",
         ])
         .await;
+    } else {
+        publish_peer_pins(net, local_str, PinUpdate::Replace).await?;
     }
     Ok(())
+}
+
+enum PinUpdate {
+    RetainExisting,
+    Replace,
+}
+
+/// Publish the entire ordered set at once. A lazy fetch must never read an
+/// intermediate config containing only a list that its libcurl rejects.
+async fn publish_peer_pins(
+    net: &NetworkGit,
+    local_str: &str,
+    update: PinUpdate,
+) -> anyhow::Result<()> {
+    let pins: Vec<_> = net.pins().map(str::to_owned).collect();
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let config = Path::new(local_str).join("config");
+    tokio::task::spawn_blocking(move || {
+        let lock = config.with_extension("lock");
+        // Git config writers also acquire config.lock before touching a bare
+        // mirror's config. Git edits the staged copy, not the live file.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .with_context(|| format!("locking {}", config.display()))?;
+        let result = (|| {
+            std::fs::copy(&config, &lock)?;
+            let edit = |args: &[&str], allow_missing| -> anyhow::Result<()> {
+                let out = local_git()
+                    .as_std_mut()
+                    .args(["config", "--file"])
+                    .arg(&lock)
+                    .args(args)
+                    .output()?;
+                if !out.status.success() && !(allow_missing && out.status.code() == Some(5)) {
+                    anyhow::bail!(
+                        "git config failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                Ok(())
+            };
+            let key = "http.curloptResolve";
+            match update {
+                PinUpdate::RetainExisting => {
+                    // Only hostname peers have pins, so the second colon ends
+                    // the host:port prefix even when the address itself is IPv6.
+                    let (end, _) = pins[0]
+                        .match_indices(':')
+                        .nth(1)
+                        .context("pin is missing its host:port prefix")?;
+                    let mut endpoint = String::with_capacity(end);
+                    for ch in pins[0][..end].chars() {
+                        if r"\.^$*+?()[{|".contains(ch) {
+                            endpoint.push('\\');
+                        }
+                        endpoint.push(ch);
+                    }
+                    let pattern = format!("^([+-]?{endpoint}:|-{endpoint}$)");
+                    edit(&["--unset-all", key, &pattern], true)?;
+                }
+                PinUpdate::Replace => edit(&["--unset-all", key], true)?,
+            }
+            for pin in &pins {
+                edit(&["--add", key, pin], false)?;
+            }
+            std::fs::rename(&lock, &config)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&lock);
+        }
+        result
+    })
+    .await?
 }
 
 /// The non-pin, non-URL-scoped part of [`persist_peer_git_config`].
@@ -2132,7 +2319,7 @@ impl std::fmt::Display for PruneFailed {
 impl std::error::Error for PruneFailed {}
 
 /// Marker for a failure a retry can clear that is not a prune: a transient
-/// DNS lookup, `git --version` read, or local config write around a peer transfer.
+/// DNS lookup, origin transfer, `git --version` read, or local mirror config write.
 /// Handled like [`PruneFailed`]: the row stays `pending`.
 #[derive(Debug)]
 struct SyncDeferred(String);
@@ -2282,17 +2469,7 @@ async fn clone_repo(net: &NetworkGit, local_path: &Path, mode: MirrorMode) -> an
     args.push(net.remote());
     args.push(local_str);
 
-    let out = net
-        .command()
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("git clone failed to spawn: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow::anyhow!("git clone --mirror failed: {stderr}"));
-    }
+    git_run_net(net, &args).await?;
     // The transfer is done; a local config write failing here is retryable.
     persist_peer_git_config(net, local_str)
         .await
@@ -2313,33 +2490,22 @@ async fn clone_repo(net: &NetworkGit, local_path: &Path, mode: MirrorMode) -> an
 ///
 /// `Promisor` applies the promisor config first (covers a repo that became
 /// mode-B after a plain initial mirror). `Plain` on a mirror that was previously
-/// a promisor (the repo went private -> public) clears the partial-clone config
-/// and `--refetch`es, so the once-withheld, now-public blobs are backfilled
+/// a promisor (the repo went private -> public) refetches without a filter
+/// before clearing the partial-clone config, so once-withheld blobs are backfilled
 /// rather than left permanently missing.
 async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> anyhow::Result<()> {
     let local_str = local_path.to_str().unwrap_or(".");
 
-    // Publish the hardening and the new pin before the new URL, so a lazy
+    // Publish the hardening and the new pins before the new URL, so a lazy
     // fetch that reads the mirror config between the two never sees the new
-    // origin without its pin. Existing pins stay until the post-fetch
-    // persist below replaces them all with this one.
+    // origin without its pin. Pins for other endpoints stay until the
+    // post-fetch persist below replaces them with the new set.
     persist_generic_git_config(net, local_str)
         .await
         .map_err(defer_config_write)?;
-    if let Some(pin) = net.pin() {
-        git_run(&[
-            "-C",
-            local_str,
-            "config",
-            "--replace-all",
-            "--fixed-value",
-            "http.curloptResolve",
-            pin,
-            pin,
-        ])
+    publish_peer_pins(net, local_str, PinUpdate::RetainExisting)
         .await
         .map_err(defer_config_write)?;
-    }
 
     git_run(&[
         "-C",
@@ -2386,35 +2552,30 @@ async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> an
                 .as_deref()
                 == Some("true");
             if was_promisor {
-                git_run_lenient(&[
-                    "-C",
-                    local_str,
-                    "config",
-                    "--unset",
-                    "remote.origin.promisor",
-                ])
-                .await;
-                git_run_lenient(&[
-                    "-C",
-                    local_str,
-                    "config",
-                    "--unset",
-                    "remote.origin.partialclonefilter",
-                ])
-                .await;
-                git_run_net(
-                    net,
+                let mut command = net.command();
+                command.env("GIT_NO_LAZY_FETCH", "1");
+                git_run_net_command(
+                    command,
+                    net.remote(),
                     &[
                         "-C",
                         local_str,
                         "fetch",
                         "--refetch",
+                        "--no-filter",
                         "--no-auto-maintenance",
                         "--prune",
                         "origin",
                     ],
                 )
-                .await
+                .await?;
+                // Keep the retry marker until the backfill and filter cleanup succeed.
+                for key in ["remote.origin.partialclonefilter", "remote.origin.promisor"] {
+                    unset_mirror_config(local_str, key)
+                        .await
+                        .map_err(defer_config_write)?;
+                }
+                Ok(())
             } else {
                 git_run_net(
                     net,
@@ -2800,12 +2961,17 @@ mod tests {
 
         let err = clone_repo(&NetworkGit::unhardened(injected), &dest, MirrorMode::Plain)
             .await
-            .expect_err("a remote that is not a repository must fail the clone")
-            .to_string();
+            .expect_err("a remote that is not a repository must fail the clone");
+        let failure = err
+            .downcast_ref::<GitTransferFailed>()
+            .expect("git clone failed");
 
         assert!(
-            err.contains(injected),
-            "git must report the argument as a repository, not consume it as an option: {err}"
+            failure
+                .stderr
+                .contains(&format!("repository '{injected}' does not exist")),
+            "git must report the argument as a repository, not consume it as an option: {}",
+            failure.stderr
         );
     }
 
@@ -3792,6 +3958,297 @@ mod tests {
             object_count(&mirror) > before,
             "fetch pulled nothing into the existing mirror"
         );
+    }
+
+    #[sqlx::test]
+    async fn process_batch_origin_clone_retries_after_503(pool: PgPool) {
+        process_batch_origin_http_failure(pool, false, 503, "pending", false).await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_origin_fetch_retries_after_429(pool: PgPool) {
+        process_batch_origin_http_failure(pool, true, 429, "pending", false).await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_origin_missing_repo_stays_failed(pool: PgPool) {
+        process_batch_origin_http_failure(pool, false, 404, "failed", false).await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_origin_refetch_backfills_after_defer_with_config_locked(pool: PgPool) {
+        process_batch_origin_http_failure(pool, true, 503, "pending", true).await;
+    }
+
+    #[test]
+    fn origin_diagnostics_distinguish_transient_and_terminal_failures() {
+        let remote = "https://peer.example/owner/repo";
+        for diagnostic in [
+            "error: RPC failed; HTTP 408 curl 22",
+            "error: RPC failed; HTTP 502 curl 22",
+            "error: RPC failed; curl 28 Operation timed out",
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
+            "fatal: unable to access 'https://peer.example/owner/repo/': HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)",
+        ] {
+            assert!(
+                retryable_origin_diagnostic(remote, diagnostic),
+                "{diagnostic}"
+            );
+        }
+        for diagnostic in [
+            "error: RPC failed; HTTP 401 curl 56",
+            "error: RPC failed; HTTP 403 curl 22",
+            "fatal: unable to access 'https://peer.example/owner/repo/': SSL certificate problem",
+            "fatal: unable to access 'https://other.example/owner/repo/': HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)",
+            "fatal: protocol error: bad line length character",
+            "remote: error: RPC failed; HTTP 503",
+        ] {
+            assert!(
+                !retryable_origin_diagnostic(remote, diagnostic),
+                "{diagnostic}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_clone_defers_a_refused_connection() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let remote = format!("http://{}/owner/repo", socket.local_addr().unwrap());
+        let net = NetworkGit {
+            config: peer_git_config(&remote, &[]),
+            ..NetworkGit::unhardened(&remote)
+        };
+        let dir = TempDir::new().unwrap();
+        let err = clone_repo(&net, &dir.path().join("mirror.git"), MirrorMode::Plain)
+            .await
+            .unwrap_err();
+        assert!(err.is::<SyncDeferred>(), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn origin_clone_defers_a_transport_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = format!("http://{}/owner/repo", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut config = peer_git_config(&remote, &[]);
+        config.push(("http.lowSpeedLimit".to_string(), "1".to_string()));
+        config.push(("http.lowSpeedTime".to_string(), "1".to_string()));
+        let net = NetworkGit {
+            config,
+            ..NetworkGit::unhardened(&remote)
+        };
+        let dir = TempDir::new().unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            clone_repo(&net, &dir.path().join("mirror.git"), MirrorMode::Plain),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        server.abort();
+        assert!(err.is::<SyncDeferred>(), "{err:#}");
+    }
+
+    async fn process_batch_origin_http_failure(
+        pool: PgPool,
+        fetch: bool,
+        status: u16,
+        expected: &str,
+        backfill: bool,
+    ) {
+        use axum::http::StatusCode;
+
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkOrigin";
+        let (origin, _) = rooted_remote(&[repo]);
+        let origin_root = origin.path().join("r1/r2/root");
+        let bare = origin_root.join(repo);
+        let mirror = repos_dir.join("z6Mkfoo/hello.git");
+        let config_lock = mirror.join("config.lock");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_url = format!("http://{}", listener.local_addr().unwrap());
+        let response = Arc::new(AtomicUsize::new(200));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/repos/z6Mkfoo/hello/withheld-paths",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"withheld": []})) }),
+            )
+            .route(
+                "/z6Mkfoo/hello/{*path}",
+                axum::routing::any({
+                    let response = response.clone();
+                    let hits = hits.clone();
+                    let config_lock = config_lock.clone();
+                    move |request| {
+                        let origin_root = origin_root.clone();
+                        let config_lock = config_lock.clone();
+                        let response = response.clone();
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let status = response.load(Ordering::SeqCst) as u16;
+                            if status != 200 {
+                                if backfill {
+                                    std::fs::write(&config_lock, b"locked during the outage")
+                                        .unwrap();
+                                }
+                                return (
+                                    StatusCode::from_u16(status).unwrap(),
+                                    [(axum::http::header::CONTENT_TYPE, "text/plain".to_string())],
+                                    Vec::new(),
+                                );
+                            }
+                            serve_sync_test_git(origin_root, request).await
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        seed_local_peer(&pool, did, &peer_url).await;
+        enqueue(&state.db, repo, did).await;
+        if fetch {
+            run_batch(&state, &repos_dir).await;
+            assert_eq!(sync_status(&pool, repo).await, "done");
+            if backfill {
+                g(&["config", "uploadpack.allowFilter", "true"], &bare);
+                let partial = home.path().join("partial.git");
+                g(
+                    &[
+                        "clone",
+                        "--mirror",
+                        "--filter=blob:none",
+                        &format!("file://{}", bare.display()),
+                        partial.to_str().unwrap(),
+                    ],
+                    home.path(),
+                );
+                std::fs::remove_dir_all(mirror.join("objects")).unwrap();
+                std::fs::rename(partial.join("objects"), mirror.join("objects")).unwrap();
+                assert!(!Command::new("git")
+                    .current_dir(&mirror)
+                    .args(["cat-file", "-e", "HEAD:a.txt"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            g(&["config", "remote.origin.promisor", "true"], &mirror);
+            g(
+                &[
+                    "config",
+                    "remote.origin.partialclonefilter",
+                    "blob:limit=10g",
+                ],
+                &mirror,
+            );
+            if !backfill {
+                let worktree = origin.path().join("origin");
+                std::fs::write(worktree.join("b.txt"), b"second\n").unwrap();
+                g(&["add", "."], &worktree);
+                g(&["commit", "-qm", "second"], &worktree);
+                g(&["push", "-q", bare.to_str().unwrap(), "HEAD"], &worktree);
+            }
+            requeue(&pool, repo).await;
+        }
+
+        let before = hits.load(Ordering::SeqCst);
+        response.store(usize::from(status), Ordering::SeqCst);
+        run_batch(&state, &repos_dir).await;
+        let after = hits.load(Ordering::SeqCst);
+        assert!(after > before, "git did not contact the origin");
+        assert_eq!(sync_status(&pool, repo).await, expected);
+        if backfill {
+            std::fs::remove_file(config_lock).unwrap();
+        }
+        if fetch {
+            assert_eq!(git_config(&mirror, "remote.origin.promisor"), "true");
+            assert_eq!(
+                git_config(&mirror, "remote.origin.partialclonefilter"),
+                "blob:limit=10g"
+            );
+        }
+
+        response.store(200, Ordering::SeqCst);
+        run_batch(&state, &repos_dir).await;
+        if expected == "pending" {
+            assert_eq!(sync_status(&pool, repo).await, "done");
+            let upstream = mirror_ref_tip(&bare, "HEAD").await;
+            assert!(matches!(upstream, TipProbe::Tip(_)));
+            assert_eq!(mirror_ref_tip(&mirror, "HEAD").await, upstream);
+            if fetch {
+                assert_eq!(git_config(&mirror, "remote.origin.promisor"), "");
+                assert_eq!(git_config(&mirror, "remote.origin.partialclonefilter"), "");
+            }
+            if backfill {
+                g(&["cat-file", "-e", "HEAD:a.txt"], &mirror);
+            }
+        } else {
+            assert_eq!(sync_status(&pool, repo).await, "failed");
+            assert_eq!(hits.load(Ordering::SeqCst), after);
+            assert!(!mirror.exists());
+        }
+        server.abort();
+    }
+
+    async fn serve_sync_test_git(
+        origin_root: PathBuf,
+        request: axum::extract::Request,
+    ) -> (
+        axum::http::StatusCode,
+        [(axum::http::HeaderName, String); 1],
+        Vec<u8>,
+    ) {
+        use axum::http::{header::CONTENT_TYPE, StatusCode};
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+        let mut child = tokio::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", origin_root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", parts.uri.path())
+            .env("QUERY_STRING", parts.uri.query().unwrap_or_default())
+            .env("REQUEST_METHOD", parts.method.as_str())
+            .env(
+                "CONTENT_TYPE",
+                parts
+                    .headers
+                    .get(CONTENT_TYPE)
+                    .map_or("", |v| v.to_str().unwrap()),
+            )
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&body).await.unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        let boundary = out
+            .stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let headers = std::str::from_utf8(&out.stdout[..boundary]).unwrap();
+        let content_type = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Type: "))
+            .unwrap_or_default();
+        (
+            StatusCode::OK,
+            [(CONTENT_TYPE, content_type.to_string())],
+            out.stdout[boundary + 4..].to_vec(),
+        )
     }
 
     #[sqlx::test]
@@ -5840,7 +6297,82 @@ git "$@"
 
         let config = recorded_config(&read_record(&record));
         let pin = format!("b.example:8443:{PUBLIC_V4},[{PUBLIC_V6}]");
-        assert!(config.contains(&("http.curloptResolve".to_string(), pin)));
+        assert!(config.contains(&("http.curloptResolve".to_string(), pin.clone())));
+        let single = format!("b.example:8443:{PUBLIC_V4}");
+        for key in [
+            "http.curloptResolve",
+            "http.https://b.example:8443/owner/repo.curloptResolve",
+        ] {
+            let values: Vec<_> = config
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(values, ["", &pin, &single, &pin], "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_pins_an_ipv6_only_answer_without_brackets() {
+        let td = TempDir::new().unwrap();
+        let (bin, record) = fake_git(td.path(), "git version 2.37.0");
+        let (resolver, _) = answering(&[PUBLIC_V6]);
+
+        let net = NetworkGit::prepare("https://v6.example", "owner/repo", &resolver, &bin)
+            .await
+            .unwrap();
+        clone_through(&net).await;
+
+        let config = recorded_config(&read_record(&record));
+        let pin = format!("v6.example:443:{PUBLIC_V6}");
+        for key in [
+            "http.curloptResolve",
+            "http.https://v6.example/owner/repo.curloptResolve",
+        ] {
+            let values: Vec<_> = config
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(values, ["", &pin], "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_pins_persist_the_full_compatible_sequence() {
+        let td = TempDir::new().unwrap();
+        let (bin, _) = fake_git(td.path(), "git version 2.37.0");
+        let (resolver, _) = answering(&[PUBLIC_V4, PUBLIC_V6]);
+        let net = NetworkGit::prepare("https://b.example", "owner/repo", &resolver, &bin)
+            .await
+            .unwrap();
+        let mirror = td.path().join("m.git");
+        g(
+            &["init", "-q", "--bare", mirror.to_str().unwrap()],
+            td.path(),
+        );
+        g(&["remote", "add", "origin", "https://a.example"], &mirror);
+        g(
+            &[
+                "config",
+                "http.curloptResolve",
+                "a.example:443:93.184.216.34",
+            ],
+            &mirror,
+        );
+
+        fetch_repo(&mirror, &net, MirrorMode::Plain).await.unwrap();
+
+        let full = format!("b.example:443:{PUBLIC_V4},[{PUBLIC_V6}]");
+        let single = format!("b.example:443:{PUBLIC_V4}");
+        let output = Command::new("git")
+            .current_dir(&mirror)
+            .args(["config", "--local", "--get-all", "http.curloptResolve"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let config = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(config.lines().collect::<Vec<_>>(), [&full, &single, &full]);
     }
 
     #[tokio::test]
@@ -6133,10 +6665,12 @@ git "$@"
     async fn git_2_36_refuses_a_hostname_and_runs_an_ip_literal() {
         let td = TempDir::new().unwrap();
         let (bin, record) = fake_git(td.path(), "git version 2.36.1");
-        let (resolver, _) = answering(&[PUBLIC_V4]);
+        let (resolver, calls) = answering(&[PUBLIC_V4, PUBLIC_V6]);
 
         let res = NetworkGit::prepare("http://a.example", "owner/repo", &resolver, &bin).await;
         assert!(res.is_err(), "no pin support, so no hostname origin");
+        assert!(res.err().unwrap().to_string().contains("Git 2.37+"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(read_record(&record).invocations, 0);
 
         let net = NetworkGit::prepare("http://93.184.216.34:8080", "owner/repo", &resolver, &bin)
@@ -6209,7 +6743,7 @@ git "$@"
         let net = NetworkGit {
             git_bin: "git".to_string(),
             remote: remote.clone(),
-            config: peer_git_config(&remote, None),
+            config: peer_git_config(&remote, &[]),
         };
         let td = TempDir::new().unwrap();
 
@@ -6303,7 +6837,7 @@ git "$@"
         let net = NetworkGit {
             git_bin: "git".to_string(),
             remote: remote.to_string(),
-            config: peer_git_config(remote, None),
+            config: peer_git_config(remote, &[]),
         };
         let cmd = net.command();
         let count = cmd
@@ -6645,7 +7179,7 @@ exec git "$@"
         let net = NetworkGit {
             git_bin: "git".to_string(),
             remote: remote.clone(),
-            config: peer_git_config(&remote, None),
+            config: peer_git_config(&remote, &[]),
         };
 
         let _ = fetch_repo(&mirror, &net, MirrorMode::Plain).await;
@@ -6658,12 +7192,12 @@ exec git "$@"
         );
     }
 
-    async fn ls_remote_hits(pin: Option<&str>, port: u16) {
+    async fn ls_remote_hits(pins: &[String], port: u16) {
         let remote = format!("http://pinned.invalid:{port}/x");
         let net = NetworkGit {
             git_bin: "git".to_string(),
             remote: remote.clone(),
-            config: peer_git_config(&remote, pin),
+            config: peer_git_config(&remote, pins),
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(20),
@@ -6677,15 +7211,15 @@ exec git "$@"
     #[tokio::test]
     async fn git_dials_the_pinned_address() {
         let (port, accepted) = counting_listener().await;
-        let pin = resolve_pin("pinned.invalid", port, vec!["127.0.0.1".parse().unwrap()]);
-        ls_remote_hits(Some(&pin), port).await;
+        let pins = resolve_pins("pinned.invalid", port, vec!["127.0.0.1".parse().unwrap()]);
+        ls_remote_hits(&pins, port).await;
         assert!(
             accepted.load(Ordering::SeqCst) >= 1,
-            "the pin {pin} was not honored"
+            "the pins {pins:?} were not honored"
         );
 
         let (port, accepted) = counting_listener().await;
-        ls_remote_hits(None, port).await;
+        ls_remote_hits(&[], port).await;
         assert_eq!(accepted.load(Ordering::SeqCst), 0, "no pin, no dial");
     }
 
@@ -6709,10 +7243,11 @@ exec git "$@"
         );
         let remote = "http://b.invalid:1/x";
         let pin = "b.invalid:1:127.0.0.1";
+        let full = "b.invalid:1:127.0.0.1,127.0.0.2";
         let net = NetworkGit {
             git_bin: "git".to_string(),
             remote: remote.to_string(),
-            config: peer_git_config(remote, Some(pin)),
+            config: peer_git_config(remote, &[full.into(), pin.into(), full.into()]),
         };
 
         let res = fetch_repo(&mirror, &net, MirrorMode::Plain).await;
@@ -6729,6 +7264,71 @@ exec git "$@"
         assert!(
             pins.lines().any(|l| l == pin),
             "the new origin has no pin in the mirror config: {pins:?}"
+        );
+        assert_eq!(
+            pins.lines().collect::<Vec<_>>(),
+            ["a.invalid:1:127.0.0.1", full, pin, full]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_replaces_superseded_pins_for_the_same_host_and_port() {
+        let td = TempDir::new().unwrap();
+        let bin = td.path().join("fake-git");
+        write_fake_git(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'git version 2.37.0'; exit 0; fi\n\
+             echo 'test fetch failure' >&2\n\
+             exit 1\n",
+        );
+        let (resolver, _) = answering(&[PUBLIC_V4, PUBLIC_V6]);
+        let net = NetworkGit::prepare(
+            "https://peer.example:8443",
+            "owner/repo",
+            &resolver,
+            bin.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mirror = td.path().join("m.git");
+        g(
+            &["init", "-q", "--bare", mirror.to_str().unwrap()],
+            td.path(),
+        );
+        g(&["remote", "add", "origin", net.remote()], &mirror);
+
+        let full = format!("peer.example:8443:{PUBLIC_V4},[{PUBLIC_V6}]");
+        let single = format!("peer.example:8443:{PUBLIC_V4}");
+        let old_full = "peer.example:8443:8.8.4.4,8.8.8.8";
+        let other_host = "peerXexample:8443:8.8.4.4";
+        let other_port = "peer.example:8444:8.8.8.8";
+        for pin in [
+            other_host,
+            old_full,
+            "peer.example:8443:8.8.4.4",
+            old_full,
+            "+peer.example:8443:8.8.8.8",
+            "-peer.example:8443",
+            other_port,
+        ] {
+            g(&["config", "--add", "http.curloptResolve", pin], &mirror);
+        }
+
+        let err = fetch_repo(&mirror, &net, MirrorMode::Plain)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("test fetch failure"), "{err}");
+        let out = Command::new("git")
+            .current_dir(&mirror)
+            .args(["config", "--local", "--get-all", "http.curloptResolve"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pins = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            pins.lines().collect::<Vec<_>>(),
+            [other_host, other_port, &full, &single, &full]
         );
     }
 

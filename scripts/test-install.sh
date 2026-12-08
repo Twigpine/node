@@ -21,6 +21,9 @@ TARGETS="aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86
 W=$(mktemp -d)
 SERVER_PID=""
 cleanup() {
+  for pid in "${BUSY_PID:-}" "${HOLD_PID:-}" "${OTHER_PID:-}"; do
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+  done
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -366,6 +369,51 @@ ps1_installed_old() {
     && has gitlawb-node "gitlawb-node $1 genuine" && has twigpine-node "gitlawb-node $1 genuine"
 }
 ps1_nothing() { nothing_installed; }
+# run_ps1_iex: install.ps1 the way the docs give it (irm | iex), then print what
+# the run left in that same PowerShell session.
+run_ps1_iex() {
+  rm -rf "${W:?}/home" && mkdir -p "$W/home"
+  # shellcheck disable=SC2016 # PowerShell expands these, not sh
+  TEST_PS1="$ROOT/install.ps1" PROCESSOR_ARCHITECTURE=AMD64 \
+    TWIGPINE_INSTALL_DIR="$W/home/bin" \
+    TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+    TWIGPINE_CHECKSUMS_URL="${LIST_URL:-$BASE/web/install-checksums.txt}" \
+    pwsh -NoProfile -NonInteractive -Command '
+      $before = @(Get-Variable | ForEach-Object { $_.Name })
+      try { Invoke-Expression (Get-Content -Raw -LiteralPath $env:TEST_PS1) } catch { Write-Output "install failed: $_" }
+      $left = @(Get-Variable | ForEach-Object { $_.Name } |
+        Where-Object { $before -notcontains $_ -and $_ -notin "before", "_", "PSItem" })
+      if (Get-Command Get-Setting -ErrorAction SilentlyContinue) { $left += "function Get-Setting" }
+      if ($ErrorActionPreference -ne "Continue") { $left += "ErrorActionPreference=$ErrorActionPreference" }
+      Write-Output "left in session: [$($left -join ", ")]"
+    ' > "$W/out" 2>&1
+}
+# run_as <path>: start a real program from <path> and set RUN_PID. It is a copy
+# of perl, which runs under any name; a multi-call coreutils sleep refuses to run
+# as gl.exe and would leave nothing in use. Fails if the program did not stay up.
+run_as() {
+  rm -f "$1"
+  cp "$(command -v perl)" "$1"
+  chmod 755 "$1"
+  "$1" -e 'sleep 60' &
+  RUN_PID=$!
+  sleep 0.2
+  kill -0 "$RUN_PID" 2>/dev/null || { echo "  $1 exited at once; nothing is in use" >&2; return 1; }
+}
+# start_busy <name>: a running program at <name> in the install folder, the way a
+# client keeps `twigpine mcp serve` running. stop_busy ends it.
+BUSY_PID=""
+start_busy() {
+  run_as "$W/home/bin/$1" || true
+  BUSY_PID=$RUN_PID
+}
+stop_busy() {
+  if [ -n "$BUSY_PID" ]; then
+    kill "$BUSY_PID" 2>/dev/null || true
+    wait "$BUSY_PID" 2>/dev/null || true
+    BUSY_PID=""
+  fi
+}
 
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) PS1_OK=no ;; # would edit the real user PATH
@@ -456,6 +504,173 @@ if [ "$PS1_OK" = yes ] && command -v pwsh >/dev/null 2>&1; then
   if run_ps1 && ps1_installed 9.9.0; then
     ok "reads CRLF, upper-case and binary-marker entries"
   else bad "reads CRLF, upper-case and binary-marker entries"; fi
+
+  # irm | iex runs the script in the caller's own scope. Neither a finished
+  # install nor a failed one may leave its variables, Get-Setting or the "Stop"
+  # error preference behind in that session.
+  reset_server
+  if run_ps1_iex && ps1_installed 9.9.0 && grep -qx 'left in session: \[\]' "$W/out"; then
+    ok "an install under iex leaves the session as it was"
+  else bad "an install under iex leaves the session as it was"; fi
+
+  reset_server
+  LIST_URL="$BASE/web/missing.txt"
+  if run_ps1_iex && grep -q "install failed" "$W/out" && ps1_nothing \
+    && grep -qx 'left in session: \[\]' "$W/out"; then
+    ok "a failed install under iex leaves the session as it was"
+  else bad "a failed install under iex leaves the session as it was"; fi
+
+  # The documented way to pin a version passes -Version to a script block, which
+  # must still reach the body now that it runs in a child scope.
+  reset_server
+  rm -rf "${W:?}/home" && mkdir -p "$W/home"
+  # shellcheck disable=SC2016 # PowerShell expands these, not sh
+  if TEST_PS1="$ROOT/install.ps1" PROCESSOR_ARCHITECTURE=AMD64 \
+    TWIGPINE_INSTALL_DIR="$W/home/bin" TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+    TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+    pwsh -NoProfile -NonInteractive -Command \
+    '& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:TEST_PS1))) -Version v9.8.0' \
+    > "$W/out" 2>&1 && ps1_installed 9.8.0; then
+    ok "installs a pinned version through a script block"
+  else bad "installs a pinned version through a script block"; fi
+
+  # A read-only program that nothing runs is replaced, as Copy-Item -Force does.
+  reset_server
+  if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+    chmod 444 "$W/home/bin/twigpine.exe"
+    KEEP_HOME=yes
+    if run_ps1 && ps1_installed 9.9.0; then
+      ok "replaces a read-only program that is not running"
+    else bad "replaces a read-only program that is not running"; fi
+    KEEP_HOME=""
+  else bad "replaces a read-only program that is not running"; fi
+
+  # Read-only and in use at once: the ReadWrite open is refused for the
+  # permission before sharing is checked, so the check must try again with Read.
+  # A second pwsh holding the file with no sharing stands in for the running
+  # program (.NET enforces FileShare.None across processes with flock).
+  reset_server
+  if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+    chmod 444 "$W/home/bin/git-remote-twigpine.exe"
+    rm -f "$W/held"
+    # shellcheck disable=SC2016 # PowerShell expands these, not sh
+    HOLD="$W/home/bin/git-remote-twigpine.exe" MARK="$W/held" pwsh -NoProfile -NonInteractive -Command '
+      $f = [System.IO.File]::Open($env:HOLD, "Open", "Read", "None")
+      New-Item -ItemType File -Path $env:MARK | Out-Null
+      Start-Sleep -Seconds 60' > /dev/null 2>&1 &
+    HOLD_PID=$!
+    i=0
+    while [ ! -e "$W/held" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+    KEEP_HOME=yes
+    if ! run_ps1 && grep -q "in use" "$W/out" && grep -q "git-remote-twigpine.exe" "$W/out" \
+      && has twigpine "twigpine 9.8.0 genuine" && has twig "twigpine 9.8.0 genuine"; then
+      ok "stops when a read-only program is in use"
+    else bad "stops when a read-only program is in use"; fi
+    KEEP_HOME=""
+    kill "$HOLD_PID" 2>/dev/null || true
+    wait "$HOLD_PID" 2>/dev/null || true
+    HOLD_PID=""
+  else bad "stops when a read-only program is in use"; fi
+
+  # A program that is running cannot be replaced (on Windows; on Linux it cannot
+  # be opened for writing, ETXTBSY), so an upgrade must stop before it changes
+  # anything rather than leave some names on the new build. run_as starts the
+  # stand-in for the running program.
+  if [ "$(uname -s)" = Linux ]; then
+    reset_server
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      KEEP_HOME=yes
+      start_busy gl.exe
+      if ! run_ps1 && grep -q "in use" "$W/out" && grep -q "gl.exe" "$W/out" \
+        && has twigpine "twigpine 9.8.0 genuine" && has twig "twigpine 9.8.0 genuine" \
+        && has git-remote-gitlawb "git-remote-twigpine 9.8.0 genuine"; then
+        ok "stops before changing anything when a program is in use"
+      else bad "stops before changing anything when a program is in use"; fi
+      stop_busy
+      if run_ps1 && ps1_installed 9.9.0; then
+        ok "upgrades once the program in use has quit"
+      else bad "upgrades once the program in use has quit"; fi
+      KEEP_HOME=""
+    else bad "stops before changing anything when a program is in use"; fi
+
+    # A running program holds no handle that refuses an open with no sharing, so
+    # a read-only one that is running must be found by its process, not the open.
+    reset_server
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      KEEP_HOME=yes
+      start_busy gl.exe
+      chmod 444 "$W/home/bin/gl.exe"
+      if ! run_ps1 && grep -q "in use" "$W/out" && grep -q "gl.exe" "$W/out" \
+        && has twigpine "twigpine 9.8.0 genuine" && has twig "twigpine 9.8.0 genuine"; then
+        ok "stops when a read-only program is running"
+      else bad "stops when a read-only program is running"; fi
+      stop_busy
+      KEEP_HOME=""
+    else bad "stops when a read-only program is running"; fi
+
+    # The error names the process running the installed file, and not a program
+    # of the same name started from another folder. The message is printed bare,
+    # so the check does not depend on where pwsh wraps its error view.
+    reset_server
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      KEEP_HOME=yes
+      mkdir -p "$W/elsewhere"
+      run_as "$W/elsewhere/gl.exe" || true
+      OTHER_PID=$RUN_PID
+      start_busy gl.exe
+      # shellcheck disable=SC2016 # PowerShell expands these, not sh
+      if ! TEST_PS1="$ROOT/install.ps1" PROCESSOR_ARCHITECTURE=AMD64 \
+        TWIGPINE_INSTALL_DIR="$W/home/bin" TWIGPINE_DOWNLOAD_BASE="$BASE/gh" \
+        TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+        pwsh -NoProfile -NonInteractive -Command \
+        'try { & $env:TEST_PS1 } catch { $_.Exception.Message; exit 1 }' > "$W/out" 2>&1 \
+        && grep -qF "Running now: gl.exe (pid $BUSY_PID)." "$W/out" \
+        && ! grep -qF "pid $OTHER_PID" "$W/out"; then
+        ok "names the process running the installed program, not a namesake"
+      else bad "names the process running the installed program, not a namesake"; fi
+      stop_busy
+      kill "$OTHER_PID" 2>/dev/null || true
+      wait "$OTHER_PID" 2>/dev/null || true
+      OTHER_PID=""
+      KEEP_HOME=""
+    else bad "names the process running the installed program, not a namesake"; fi
+
+    # The daemon a newer release no longer ships is removed, so it is checked too.
+    reset_server
+    make_release 9.6.1 genuine no-daemon
+    sh "$UPDATE" "$W/srv/web/install-checksums.txt" v9.6.1 "$W/srv/gh/v9.6.1"/*.sha256 > /dev/null
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      KEEP_HOME=yes
+      start_busy twigpine-node.exe
+      if ! run_ps1 -Version v9.6.1 && grep -q "in use" "$W/out" && grep -q "twigpine-node.exe" "$W/out" \
+        && has twigpine "twigpine 9.8.0 genuine" && has gitlawb-node "twigpine-node 9.8.0 genuine"; then
+        ok "checks a daemon the new release no longer ships"
+      else bad "checks a daemon the new release no longer ships"; fi
+      stop_busy
+      if run_ps1 -Version v9.6.1 && has twigpine "twigpine 9.6.1 genuine" \
+        && [ ! -e "$W/home/bin/twigpine-node.exe" ] && [ ! -e "$W/home/bin/gitlawb-node.exe" ]; then
+        ok "removes a daemon the new release no longer ships"
+      else bad "removes a daemon the new release no longer ships"; fi
+      KEEP_HOME=""
+    else bad "checks a daemon the new release no longer ships"; fi
+
+    # A relative install folder is checked where PowerShell resolves it. After a
+    # cd, $PWD and the process directory .NET resolves against are not the same.
+    reset_server
+    if run_ps1 -Version v9.8.0 && ps1_installed 9.8.0; then
+      start_busy gl.exe
+      # shellcheck disable=SC2016 # PowerShell expands $env:TEST_PS1, not sh
+      if ! (
+        cd "$W" && PROCESSOR_ARCHITECTURE=AMD64 TWIGPINE_INSTALL_DIR=bin \
+          TWIGPINE_DOWNLOAD_BASE="$BASE/gh" TWIGPINE_CHECKSUMS_URL="$BASE/web/install-checksums.txt" \
+          TEST_PS1="$ROOT/install.ps1" \
+          pwsh -NoProfile -NonInteractive -Command 'Set-Location home; & $env:TEST_PS1' > "$W/out" 2>&1
+      ) && grep -q "in use" "$W/out" && has twigpine "twigpine 9.8.0 genuine"; then
+        ok "checks a relative install folder where PowerShell resolves it"
+      else bad "checks a relative install folder where PowerShell resolves it"; fi
+      stop_busy
+    else bad "checks a relative install folder where PowerShell resolves it"; fi
+  fi
 fi
 
 echo "update-install-checksums.sh"

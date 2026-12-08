@@ -129,28 +129,17 @@ fn child_terminated_without_reaping(pid: i32) -> bool {
 
 #[cfg(unix)]
 fn run_bounded_git_raw_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
-    let (status, err, _stopped) = run_bounded_git_sink_impl(
-        git_bin,
-        args,
-        repo_path,
-        stdin_bytes,
-        deadline,
-        isolated_https,
-        isolated_config,
-        &mut |chunk| {
+    let (status, err, _stopped) =
+        run_bounded_git_sink_impl(command, label, stdin_bytes, deadline, &mut |chunk| {
             out.extend_from_slice(chunk);
             true
-        },
-    )?;
+        })?;
     Ok((status, out, err))
 }
 
@@ -159,23 +148,17 @@ fn run_bounded_git_raw_impl(
 /// call returns `stopped == true` with whatever status the killed child had. A
 /// stop is a result, never a timeout.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_sink_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    mut command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc::RecvTimeoutError;
 
-    let label = args.first().copied().unwrap_or("git");
-    let mut command = git_child_command(git_bin, args, repo_path, isolated_https, isolated_config);
     let mut child = command
         .process_group(0)
         .spawn()
@@ -314,7 +297,12 @@ pub(crate) fn run_bounded_git_raw(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(git_bin, args, repo_path, stdin_bytes, deadline, false, &[])
+    run_bounded_git_raw_impl(
+        git_child_command(git_bin, args, repo_path, false, &[]),
+        args.first().copied().unwrap_or("git"),
+        stdin_bytes,
+        deadline,
+    )
 }
 
 /// Bounded git whose stdout is handed to `on_chunk` as it arrives instead of
@@ -333,13 +321,10 @@ pub(crate) fn run_bounded_git_streaming(
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     run_bounded_git_sink_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, false, &[]),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        false,
-        &[],
         on_chunk,
     )
 }
@@ -371,7 +356,14 @@ pub(crate) fn run_bounded_git_raw_isolated_https(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(git_bin, args, repo_path, stdin_bytes, deadline, true, &[])
+    run_bounded_git_raw_isolated_https_with_config(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        &[],
+    )
 }
 
 /// Isolated HTTPS runner with command-scope Git configuration supplied as
@@ -386,13 +378,10 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
     config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     run_bounded_git_raw_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, true, config),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        true,
-        config,
     )
 }
 
@@ -400,7 +389,6 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
 /// wrapper the walk callers use. Probes that must distinguish exit classes —
 /// `git cat-file` absence vs an object-store access failure — call
 /// [`run_bounded_git_raw`] and classify the status/stderr themselves.
-#[cfg(unix)]
 pub(crate) fn run_bounded_git(
     git_bin: &str,
     args: &[&str],
@@ -408,8 +396,21 @@ pub(crate) fn run_bounded_git(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>> {
+    run_bounded_git_with_env(git_bin, args, repo_path, stdin_bytes, deadline, &[])
+}
+
+pub(crate) fn run_bounded_git_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>> {
     let label = args.first().copied().unwrap_or("git");
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
+    let mut command = git_child_command(git_bin, args, repo_path, false, &[]);
+    command.envs(env.iter().copied());
+    let (status, out, err) = run_bounded_git_raw_impl(command, label, stdin_bytes, deadline)?;
     if !status.success() {
         anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
     }
@@ -430,19 +431,15 @@ pub(crate) fn run_bounded_git(
 /// targets (#174).
 #[cfg(not(unix))]
 fn run_bounded_git_raw_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    mut command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     use std::io::{Read, Write};
     use std::sync::mpsc::RecvTimeoutError;
 
-    let label = args.first().copied().unwrap_or("git");
-    let mut child = git_child_command(git_bin, args, repo_path, isolated_https, isolated_config)
+    let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn git {label}"))?;
 
@@ -500,23 +497,6 @@ fn run_bounded_git_raw_impl(
         return Err(crate::git::smart_http::GitServiceTimeout.into());
     }
     Ok((status, out, err))
-}
-
-/// Non-Unix thin wrapper matching the Unix [`run_bounded_git`] semantics.
-#[cfg(not(unix))]
-pub(crate) fn run_bounded_git(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
-    stdin_bytes: &[u8],
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let label = args.first().copied().unwrap_or("git");
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
-    if !status.success() {
-        anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
-    }
-    Ok(out)
 }
 
 /// Fail closed unless every ref ultimately resolves to a commit (a ref pointing
@@ -1789,9 +1769,37 @@ pub fn withheld_object_oids_bounded(
     owner_did: &str,
     caller: Option<&str>,
 ) -> Result<HashSet<String>> {
+    withheld_object_oids_bounded_from(
+        repo_path,
+        git_bin,
+        timeout,
+        rules,
+        is_public,
+        owner_did,
+        caller,
+        &[],
+    )
+}
+
+/// [`withheld_object_oids_bounded`] that also walks `roots`, commit OIDs a caller
+/// will derive replication candidates from. A ref can move off a pushed tip before
+/// a deferred worker re-derives its pin set; walking only what the refs reach then
+/// leaves that tip's withheld blobs unclassified while they are still candidates.
+/// Each root must be a hex object id, so none can be read as a git option.
+#[allow(clippy::too_many_arguments)]
+pub fn withheld_object_oids_bounded_from(
+    repo_path: &Path,
+    git_bin: &str,
+    timeout: Duration,
+    rules: &[VisibilityRule],
+    is_public: bool,
+    owner_did: &str,
+    caller: Option<&str>,
+    roots: &[String],
+) -> Result<HashSet<String>> {
     let deadline = Instant::now() + timeout;
     assert_all_refs_are_commits(repo_path, git_bin, deadline)?;
-    let history = object_paths(repo_path, git_bin, deadline, true)?;
+    let history = object_paths_from(repo_path, git_bin, deadline, true, roots)?;
     let pairs: Vec<_> = history.blobs.into_iter().chain(history.trees).collect();
     Ok(withheld_from_pairs(
         &pairs, rules, is_public, owner_did, caller,
@@ -2177,6 +2185,23 @@ fn object_paths(
     deadline: Instant,
     include_trees: bool,
 ) -> Result<HistoryPaths> {
+    object_paths_from(repo_path, git_bin, deadline, include_trees, &[])
+}
+
+/// [`object_paths`] that also walks from `roots`, which must be hex object ids.
+fn object_paths_from(
+    repo_path: &Path,
+    git_bin: &str,
+    deadline: Instant,
+    include_trees: bool,
+    roots: &[String],
+) -> Result<HistoryPaths> {
+    for root in roots {
+        anyhow::ensure!(
+            matches!(root.len(), 40 | 64) && root.bytes().all(|b| b.is_ascii_hexdigit()),
+            "withheld walk root is not an object id: {root:?}"
+        );
+    }
     let mut args = vec![
         "log",
         "--all",
@@ -2201,12 +2226,21 @@ fn object_paths(
     if include_trees {
         args.push("-t");
     }
+    // Roots go on stdin: a push can name more tips than fit on argv.
+    let mut stdin = Vec::new();
+    if !roots.is_empty() {
+        args.push("--stdin");
+        for root in roots {
+            stdin.extend_from_slice(root.as_bytes());
+            stdin.push(b'\n');
+        }
+    }
     args.push("--");
 
     let mut raw = RawHistory::default();
     let mut parse_result = Ok(());
     let (status, stderr, _) =
-        run_bounded_git_streaming(git_bin, &args, repo_path, b"", deadline, &mut |chunk| {
+        run_bounded_git_streaming(git_bin, &args, repo_path, &stdin, deadline, &mut |chunk| {
             parse_result = raw.chunk(chunk, include_trees);
             parse_result.is_ok()
         })?;
@@ -7142,5 +7176,66 @@ exec yes abcdefgh\n";
             .downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
             .is_some());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A walk root that is not an object id is refused before any git runs, so a
+    /// caller-supplied root can never reach git's argv as an option.
+    #[cfg(unix)]
+    #[test]
+    fn withheld_walk_refuses_a_root_that_is_not_an_object_id() {
+        let tmp = TempDir::new().unwrap();
+        let marker = tmp.path().join("ran.marker");
+        let git = write_fake_git(
+            tmp.path(),
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        );
+        for root in ["--output=/tmp/x", "HEAD", &"a".repeat(39), &"g".repeat(40)] {
+            let err = object_paths_from(
+                tmp.path(),
+                &git,
+                Instant::now() + std::time::Duration::from_secs(5),
+                true,
+                &[root.to_string()],
+            )
+            .err()
+            .unwrap_or_else(|| panic!("root {root:?} must be refused"));
+            assert!(
+                err.to_string().contains("not an object id"),
+                "root {root:?} refused for the wrong reason: {err}"
+            );
+        }
+        assert!(!marker.exists(), "git must not run for a refused root");
+    }
+
+    /// A push can update thousands of refs, so the walk's roots must not ride on
+    /// argv: past ARG_MAX the spawn fails and the walk fails closed, suppressing
+    /// that push's announcements. 60k roots is about 2.4 MB of hex.
+    #[test]
+    fn withheld_walk_takes_more_roots_than_fit_on_argv() {
+        let (_td, bare, secret, _public) = fixture();
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&bare)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let roots = vec![head; 60_000];
+        let got = object_paths_from(
+            &bare,
+            "git",
+            Instant::now() + std::time::Duration::from_secs(60),
+            true,
+            &roots,
+        )
+        .expect("a large root set must walk, not fail to spawn");
+        assert!(
+            got.blobs.iter().any(|(oid, _)| *oid == secret),
+            "the walk still classifies the roots' blobs"
+        );
     }
 }

@@ -176,7 +176,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             {
                 Some(v) => {
-                    let node = v["node"].as_str().unwrap_or("unknown");
+                    let node = sanitize_node_msg(v["node"].as_str().unwrap_or("unknown"));
                     checks.push(Check::pass(
                         "registration",
                         format!("registered with {node}"),
@@ -252,12 +252,14 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
     // empty with unset. The probe must apply the same normalization or it
     // would dial "" and Fail while the env row only Warns.
     let node_url = effective_node_url(&args.node);
+    let display_url = sanitize_node_msg(node_url);
     match probe_node(node_url, NODE_PROBE_TIMEOUT).await {
         NodeProbeOutcome::TwigpineNode { did, version } => {
-            let short_did = did.chars().take(30).collect::<String>();
+            let display_version = sanitize_node_msg(&version);
+            let short_did = sanitize_node_msg(&did).chars().take(30).collect::<String>();
             checks.push(Check::pass(
                 "node",
-                format!("{} — v{version} ({short_did}…)", node_url),
+                format!("{display_url} \u{2014} v{display_version} ({short_did}…)"),
             ));
             // Capability drift: a node newer than this CLI may require features
             // (RFC 9421 signing, iCaptcha) the CLI doesn't speak.
@@ -266,7 +268,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
                 checks.push(Check::warn(
                     "twigpine version",
                     format!(
-                        "node is v{version} but twigpine is v{gl_ver} — your CLI may be missing \
+                        "node is v{display_version} but twigpine is v{gl_ver} \u{2014} your CLI may be missing \
                          features (signing / iCaptcha) this node requires"
                     ),
                     "upgrade twigpine: curl -fsSL https://twigpine.com/install.sh | sh",
@@ -276,48 +278,42 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
         NodeProbeOutcome::RefusedPlaintextRemote => {
             checks.push(Check::fail(
                 "node",
-                format!("{} ({PLAINTEXT_REMOTE_REFUSAL})", node_url),
+                format!("{display_url} ({PLAINTEXT_REMOTE_REFUSAL})"),
                 "use https:// or set TWIGPINE_ALLOW_INSECURE_HTTP=1 for a trusted private network",
             ));
         }
         NodeProbeOutcome::OversizedOrIncomplete => {
             checks.push(Check::fail(
                 "node",
-                format!(
-                    "{} response too large or incomplete for a Twigpine node",
-                    node_url
-                ),
+                format!("{display_url} response too large or incomplete for a Twigpine node"),
                 "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }
         NodeProbeOutcome::NotTwigpineNode => {
             checks.push(Check::fail(
                 "node",
-                format!(
-                    "{} something is listening but it is not a Twigpine node",
-                    node_url
-                ),
+                format!("{display_url} something is listening but it is not a Twigpine node"),
                 "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }
         NodeProbeOutcome::HttpError(status) => {
             checks.push(Check::fail(
                 "node",
-                format!("{} returned HTTP {status}", node_url),
+                format!("{display_url} returned HTTP {status}"),
                 "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }
         NodeProbeOutcome::Unreachable(e) => {
             checks.push(Check::fail(
                 "node",
-                format!("{} unreachable: {e}", node_url),
+                format!("{display_url} unreachable: {e}"),
                 "check your internet connection or set TWIGPINE_NODE",
             ));
         }
         NodeProbeOutcome::ProbeFailed(e) => {
             checks.push(Check::fail(
                 "node",
-                format!("{} probe failed: {e}", node_url),
+                format!("{display_url} probe failed: {e}"),
                 "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }

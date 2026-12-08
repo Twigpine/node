@@ -1332,6 +1332,7 @@ mod tests {
             peer_write_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
             federated_rate_limiter: RateLimiter::new_bounded(12, Duration::from_secs(60), 10_000),
             shutdown_tx: tokio::sync::watch::channel(false).0,
+            pr_merge_tasks: Default::default(),
             git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_push_advert_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),

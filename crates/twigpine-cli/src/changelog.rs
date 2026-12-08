@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -65,6 +65,8 @@ pub async fn run(args: ChangelogArgs) -> Result<()> {
     let body = crate::http::read_json(resp, "changelog").await?;
 
     let events = body["events"].as_array().cloned().unwrap_or_default();
+    let owner = sanitize_node_msg(&owner);
+    let name = sanitize_node_msg(&name);
 
     if events.is_empty() {
         println!("No activity yet in {owner}/{name}");
@@ -74,24 +76,24 @@ pub async fn run(args: ChangelogArgs) -> Result<()> {
     println!("Changelog — {owner}/{name}\n");
 
     for event in &events {
-        let ts = event["timestamp"].as_str().unwrap_or("?");
-        let date = crate::text::truncate(ts, 10);
+        let ts = sanitize_node_msg(event["timestamp"].as_str().unwrap_or("?"));
+        let date = crate::text::truncate(&ts, 10);
 
         match event["type"].as_str().unwrap_or("") {
             "commit" => {
-                let sha = event["sha"].as_str().unwrap_or("?");
+                let sha = sanitize_node_msg(event["sha"].as_str().unwrap_or("?"));
                 let msg = event["message"].as_str().unwrap_or("?");
-                let first_line = msg.lines().next().unwrap_or(msg);
-                let short_sha = crate::text::truncate(sha, 8);
+                let first_line = sanitize_node_msg(msg.lines().next().unwrap_or(msg));
+                let short_sha = crate::text::truncate(&sha, 8);
                 println!("  {date}  commit      {short_sha}  {first_line}");
             }
             "pr_merged" => {
                 let n = event["number"].as_i64().unwrap_or(0);
-                let title = event["title"].as_str().unwrap_or("?");
+                let title = sanitize_node_msg(event["title"].as_str().unwrap_or("?"));
                 println!("  {date}  pr merged   #{n}  {title}");
             }
             other => {
-                println!("  {date}  {other}");
+                println!("  {date}  {}", sanitize_node_msg(other));
             }
         }
     }

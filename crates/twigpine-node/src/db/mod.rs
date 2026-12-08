@@ -373,6 +373,18 @@ pub struct PullRequest {
     pub updated_at: String,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ChangelogPr {
+    pub number: i64,
+    pub title: String,
+    pub author_did: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub merged_by_did: Option<String>,
+    pub merged_at: Option<String>,
+    pub updated_at: String,
+}
+
 /// One append-only commit-status claim. A producer reporting twice for the same
 /// context leaves both rows; the visible status is a projection over the history,
 /// ordered on the database-assigned `seq`.
@@ -817,7 +829,7 @@ pub fn deterministic_id(parts: &[&str]) -> String {
 /// no-op rather than creating a second push event. Migration v38
 /// made the request's `accepted_ordinal` the carrier of the push
 /// event identity, so this helper takes the ordinal the request row
-/// stamps at `mark_request_outcomes_committed` time.
+/// stamps when its post-Git outcomes commit.
 #[allow(dead_code)] // wired by the handler refactor in the next slice
 pub fn push_event_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["push_event", request_id, &ordinal.to_string()])
@@ -1542,28 +1554,6 @@ impl Db {
             .into_iter()
             .filter(|(version, _)| !MIGRATIONS.iter().any(|m| m.version == *version))
             .map(|(version, name)| RecordedOrphanMigration { version, name })
-            .collect())
-    }
-
-    /// Returns `(version, name, applied_at)` for every applied migration,
-    /// oldest first. Useful for ops/observability — surface via `twigpine status`
-    /// or `/api/v1/stats` in a follow-up.
-    #[allow(dead_code)]
-    pub async fn migration_status(&self) -> Result<Vec<(i64, String, String)>> {
-        let rows = sqlx::query(
-            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get::<i64, _>("version"),
-                    r.get("name"),
-                    r.get("applied_at"),
-                )
-            })
             .collect())
     }
 }
@@ -3409,16 +3399,44 @@ const OWNER_KEY_CASE_SQL: &str = "CASE WHEN owner_did LIKE 'did:key:%' AND posit
 const REPO_RECORD_COLUMNS: &str = "id, name, owner_did, description, is_public, default_branch,
                                   created_at, updated_at, disk_path, forked_from, machine_id";
 
-fn canonical_repo_sql(columns: &str) -> String {
+fn canonical_repo_sql(columns: &str, owner_key: &str, name: &str) -> String {
     format!(
         "SELECT {columns}
          FROM repos
-         WHERE ({OWNER_KEY_CASE_SQL}) = $1
-           AND name = $2
+         WHERE ({OWNER_KEY_CASE_SQL}) = {owner_key}
+           AND name = {name}
          -- A public mirror must never win over a canonical row.
          ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
                   created_at ASC, id ASC
          LIMIT 1"
+    )
+}
+
+fn root_rule_join_sql() -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+             SELECT reader_dids FROM visibility_rules v
+             WHERE v.repo_id = d.id AND v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
+             ORDER BY v.path_glob DESC LIMIT 1
+         ) root_rule ON TRUE"
+    )
+}
+
+fn root_read_predicate_sql(owner_key: &str, caller: &str) -> String {
+    format!(
+        "(
+             ({owner_key}::text IS NOT NULL AND ({repo_owner_key}) = {owner_key}::text)
+             OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
+                WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
+                WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
+                    COALESCE(root_rule.reader_dids::jsonb ? {caller}::text, FALSE)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
+                        WHERE jsonb_typeof(reader) <> 'string'
+                    )
+                ELSE FALSE END
+         )",
+        repo_owner_key = owner_key_case_sql("d.owner_did"),
     )
 }
 
@@ -3891,7 +3909,7 @@ impl Db {
         // `z...` interchangeable while `did:gitlawb:z...` / `did:web:z...` stay
         // distinct — the old LIKE '%:' || $1 || '%' was too broad (issue #124 P2).
         let owner_key = normalize_owner_key(owner_did);
-        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS);
+        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS, "$1", "$2");
         let row = sqlx::query(&sql)
             .bind(owner_key)
             .bind(name)
@@ -3906,7 +3924,8 @@ impl Db {
         owner_did: &str,
         name: &str,
     ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>> {
-        let canonical = canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"));
+        let canonical =
+            canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"), "$1", "$2");
         // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
         let sql = format!(
             "SELECT repo.*, (
@@ -4454,29 +4473,15 @@ impl Db {
                  d.default_branch, d.created_at, d.updated_at, d.disk_path,
                  d.forked_from, d.machine_id
              FROM deduped d
-             LEFT JOIN LATERAL (
-                 SELECT reader_dids FROM visibility_rules v
-                 WHERE v.repo_id = d.id AND v.path_glob ~ '{root}'
-                 ORDER BY v.path_glob DESC LIMIT 1
-             ) root_rule ON TRUE
-             WHERE (
-                 ($2::text IS NOT NULL AND ({key}) = $2)
-                 OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
-                    WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
-                    WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
-                        COALESCE(root_rule.reader_dids::jsonb ? $3::text, FALSE)
-                        AND NOT EXISTS (
-                            SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
-                            WHERE jsonb_typeof(reader) <> 'string'
-                        )
-                    ELSE FALSE END
-             )
+             {root_join}
+             WHERE {root_read}
              AND ($4::text IS NULL OR (({key}) COLLATE \"C\", d.name COLLATE \"C\") > ($4, $5::text))
              ORDER BY ({key}) COLLATE \"C\", d.name COLLATE \"C\"
              LIMIT $6",
             Self::dedup_cte(),
             key = OWNER_KEY_CASE_SQL,
-            root = ROOT_GLOB_SQL_REGEX,
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$2", "$3"),
         );
         let rows = sqlx::query(&sql)
             .bind(None::<&str>)
@@ -5851,6 +5856,19 @@ impl Db {
         Ok((rows.into_iter().map(row_to_pr).collect(), has_more))
     }
 
+    /// The changelog's stable timestamp sort uses descending PR number for ties.
+    pub(crate) async fn list_changelog_prs(&self, repo_id: &str) -> Result<Vec<ChangelogPr>> {
+        Ok(sqlx::query_as(
+            "SELECT number,title,author_did,source_branch,target_branch,merged_by_did,
+                    merged_at,updated_at
+             FROM pull_requests WHERE repo_id=$1 AND status='merged'
+             ORDER BY number DESC",
+        )
+        .bind(repo_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn get_pr(&self, repo_id: &str, number: i64) -> Result<Option<PullRequest>> {
         let row = sqlx::query(
             "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
@@ -6805,51 +6823,6 @@ impl Db {
 
     // ── request-level surface (#26 Split PR 1 step 2) ────────────
 
-    /// Insert a `receive_pack_requests` row in state `received`. Step 2
-    /// calls this from the handler's intent path BEFORE
-    /// `smart_http::receive_pack` runs; a node crash after this point
-    /// and before the live outcomes commit leaves the row in
-    /// `received` and its children in `prepared`, which the reconcile
-    /// step (already on this branch) handles via on-disk SHA + reflog
-    /// proof.
-    ///
-    /// Prefer [`Db::insert_receive_pack_request_with_children`] for new
-    /// code: it writes the parent and all children in one transaction
-    /// so a refused pre-Git request cannot strand a payload-only
-    /// parent.
-    #[allow(dead_code)]
-    pub async fn insert_receive_pack_request(&self, req: &ReceivePackRequest) -> Result<()> {
-        sqlx::query(
-            r#"INSERT INTO receive_pack_requests
-               (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
-                state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
-                last_error, next_attempt_at, created_at, completed_at,
-                signature_header, signature_input, content_digest)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#,
-        )
-        .bind(&req.id)
-        .bind(&req.repo_id)
-        .bind(&req.pusher_did)
-        .bind(&req.node_did)
-        .bind(&req.request_bytes)
-        .bind(&req.request_bytes_hash)
-        .bind(&req.state)
-        .bind(req.git_exit_ok)
-        .bind(req.parsed_report.as_ref())
-        .bind(req.accepted_ordinal)
-        .bind(req.attempt_count)
-        .bind(req.last_error.as_deref())
-        .bind(req.next_attempt_at.as_deref())
-        .bind(&req.created_at)
-        .bind(req.completed_at.as_deref())
-        .bind(req.signature_header.as_deref())
-        .bind(req.signature_input.as_deref())
-        .bind(req.content_digest.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Atomic durable-intent write: parent request plus all ordered
     /// ref children in one transaction. Either all exist or none
     /// exist, so the reconcile/executor never sees a payload-only
@@ -6994,62 +6967,6 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(row_to_receive_pack_request))
-    }
-
-    /// `received → outcomes_committed`. The handler calls this once
-    /// per request, with the parsed report, the git exit, and the
-    /// ordinal of the first ref the report proves landed. The state
-    /// gate in the WHERE clause means a concurrent drain cannot
-    /// re-flip a row the handler is mid-update.
-    #[allow(dead_code)]
-    pub async fn mark_request_outcomes_committed(
-        &self,
-        request_id: &str,
-        git_exit_ok: bool,
-        parsed_report: &serde_json::Value,
-        accepted_ordinal: Option<i32>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = $3, parsed_report = $4,
-                   accepted_ordinal = $5
-               WHERE id = $1 AND state = $6"#,
-        )
-        .bind(request_id)
-        .bind(request_state::OUTCOMES_COMMITTED)
-        .bind(git_exit_ok)
-        .bind(parsed_report)
-        .bind(accepted_ordinal)
-        .bind(request_state::RECEIVED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// `received → rejected_at_git`. Step 2 calls this when git
-    /// returned non-zero with no parseable report. The children
-    /// stay in `prepared` and the reconcile step decides their
-    /// fate via on-disk SHA + reflog proof.
-    #[allow(dead_code)]
-    pub async fn mark_request_rejected_at_git(
-        &self,
-        request_id: &str,
-        last_error: Option<&str>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = FALSE, last_error = $3,
-                   completed_at = $4
-               WHERE id = $1 AND state = $5"#,
-        )
-        .bind(request_id)
-        .bind(request_state::REJECTED_AT_GIT)
-        .bind(last_error)
-        .bind(Utc::now().to_rfc3339())
-        .bind(request_state::RECEIVED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
     }
 
     /// Pre-git refusal after durable intent was written: atomically move the
@@ -7350,33 +7267,6 @@ impl Db {
         Ok(row.0)
     }
 
-    /// Backoff helper for the step-3 effect executor. Step 3
-    /// introduces the helper but does not call it; a future
-    /// refinement (per-attempt exponential backoff) will land the
-    /// call site. Pinning the contract here means the helper cannot
-    /// drift away from what the next slice will use.
-    #[allow(dead_code)] // call site lands in a follow-up; the helper signature is pinned here
-    pub async fn update_request_attempt(
-        &self,
-        request_id: &str,
-        attempt_count: i32,
-        next_attempt_at: &str,
-        last_error: &str,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET attempt_count = $2, next_attempt_at = $3, last_error = $4
-               WHERE id = $1"#,
-        )
-        .bind(request_id)
-        .bind(attempt_count)
-        .bind(next_attempt_at)
-        .bind(last_error)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// #26 Split PR 1 step 4 — bounded retirement. Deletes terminal
     /// `receive_pack_requests` rows whose `completed_at` is older
     /// than `older_than_iso`. Only `complete` and `rejected_at_git`
@@ -7478,43 +7368,10 @@ impl Db {
         Ok(res.rows_affected())
     }
 
-    /// Reconcile promotion of the request aggregate: `received` or
-    /// `rejected_at_git` → `outcomes_committed` with the normalized
-    /// accepted-ref outcome the executor consumes. Called by startup
-    /// reconcile after on-disk proof promotes children; without this
-    /// the child is `applied` but the parent can never schedule
-    /// effects. Returns rows affected (0 means the parent already
-    /// moved on — the caller must not treat that as success).
-    #[allow(dead_code)]
-    pub async fn promote_reconciled_request_outcomes(
-        &self,
-        request_id: &str,
-        git_exit_ok: bool,
-        parsed_report: &serde_json::Value,
-        accepted_ordinal: Option<i32>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = $3, parsed_report = $4,
-                   accepted_ordinal = $5
-               WHERE id = $1 AND state IN ($6, $7)"#,
-        )
-        .bind(request_id)
-        .bind(request_state::OUTCOMES_COMMITTED)
-        .bind(git_exit_ok)
-        .bind(parsed_report)
-        .bind(accepted_ordinal)
-        .bind(request_state::RECEIVED)
-        .bind(request_state::REJECTED_AT_GIT)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Idempotent version of promote_reconciled_request_outcomes that merges
-    /// later-page children into an already-executable parent without changing
-    /// the request's event identity. The first promotion sets both the report
-    /// and `accepted_ordinal` (min applied ordinal → push event id). Later
+    /// Promote the request aggregate and merge later-page children into an
+    /// already-executable parent without changing the request's event identity.
+    /// The first promotion sets both the report and `accepted_ordinal`
+    /// (min applied ordinal → push event id). Later
     /// pages only widen `parsed_report.ref_results` to the superset; the
     /// stored `accepted_ordinal` is preserved so the `(request_id,
     /// accepted_ordinal)` event key never rewrites after effects have used it.
@@ -7978,39 +7835,6 @@ impl Db {
         Ok(res.rows_affected())
     }
 
-    /// Per-ref variant of [`mark_pending_ref_transitions_uncertain`]:
-    /// flip to `uncertain` only the rows whose `ref_name` is in
-    /// `ref_names`. Used by the live handler for refs that are not
-    /// mentioned in the report-status output and need reconcile to
-    /// sort out which actually landed.
-    #[allow(dead_code)]
-    pub async fn mark_pending_ref_transitions_uncertain_for_names(
-        &self,
-        request_id: &str,
-        ref_names: &[&str],
-    ) -> Result<u64> {
-        if ref_names.is_empty() {
-            return Ok(0);
-        }
-        // P2 (reviewer-2 round 4): `cancelled_at` is reserved for rows
-        // that were *decided* not to land. An uncertain row is by
-        // definition undecided, so leave `cancelled_at` null and let
-        // any audit reason about it from `created_at`.
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1
-               WHERE request_id = $2 AND state IN ($3, $4) AND ref_name = ANY($5)"#,
-        )
-        .bind(pending_state::UNCERTAIN)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .bind(pending_state::APPLIED)
-        .bind(ref_names)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Count the `applied` rows remaining in the table. Used by the
     /// startup drain to decide whether the residual pass has work
     /// left or whether the backlog was fully consumed.
@@ -8237,27 +8061,6 @@ impl Db {
         Ok(row.map(|r| r.get::<String, _>("id")))
     }
 
-    /// Delete only `applied` rows for a `request_id` after their
-    /// durable effects have completed. `uncertain` rows are
-    /// reconciliation evidence and must survive live completion;
-    /// deleting them before startup reconcile runs loses landed-
-    /// but-unreported refs on mixed/partial reports.
-    #[allow(dead_code)]
-    pub async fn delete_pending_ref_transitions_by_request_id(
-        &self,
-        request_id: &str,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"DELETE FROM pending_ref_transitions
-               WHERE request_id = $1 AND state = $2"#,
-        )
-        .bind(request_id)
-        .bind(pending_state::APPLIED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Delete specific applied children by id after their effects
     /// complete. Preserves uncertain/cancelled siblings.
     pub async fn delete_pending_ref_transitions_by_ids(&self, ids: &[String]) -> Result<u64> {
@@ -8324,26 +8127,6 @@ impl Db {
         .bind(pending_state::UNCERTAIN)
         .bind(request_id)
         .bind(pending_state::PREPARED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Flip every `uncertain` row for a `request_id` to `cancelled`.
-    /// Called after the reconcile step has confirmed none of the refs
-    /// landed on disk (all rows still have state `uncertain`).
-    #[allow(dead_code)]
-    pub async fn mark_uncertain_rows_cancelled(&self, request_id: &str) -> Result<u64> {
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, cancelled_at = $2
-               WHERE request_id = $3 AND state = $4"#,
-        )
-        .bind(pending_state::CANCELLED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::UNCERTAIN)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
@@ -8685,22 +8468,6 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(res.rows_affected())
-    }
-
-    /// Enqueue a marker tombstone. Idempotent. Used by tests/direct calls;
-    /// production purge enqueues atomically inside `purge_terminal_batch`.
-    #[allow(dead_code)]
-    pub async fn enqueue_marker_cleanup(&self, request_id: &str, repo_id: &str) -> Result<()> {
-        sqlx::query(
-            r#"INSERT INTO marker_cleanup_queue (request_id, repo_id, attempts, created_at, last_error)
-               VALUES ($1,$2,0,$3,NULL) ON CONFLICT (request_id) DO NOTHING"#,
-        )
-        .bind(request_id)
-        .bind(repo_id)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn list_marker_cleanup_due(&self, limit: i64) -> Result<Vec<MarkerCleanup>> {
@@ -10392,21 +10159,7 @@ impl Db {
         Ok(row.map(|r| r.get("recipients_tag")))
     }
 
-    /// Every pinned object this node ADVERTISES (`GET /api/v1/ipfs/pins`).
-    ///
-    /// #218: the contract is "every row that has something to advertise". A
-    /// row is surfaced as a local pin only when `local_ipfs_provenance` is
-    /// set AND the stored `cid` parses as a raw CIDv1; legacy rows (v35
-    /// left them unproven) and non-CIDv1 `cid` values stay hidden until the
-    /// sweep re-derives them. A row with `cid IS NULL` and `pinata_cid` set
-    /// is surfaced as a Pinata-only pin so the handler can project
-    /// `effective_cid = pinata_cid`. A row with both columns NULL has
-    /// nothing to serve and is dropped. A corrupt `cid` column surfaces as
-    /// a decode error through `?` instead of being silently misread as a
-    /// Pinata-only row — the previous `try_get().ok()` conflated the two.
-    /// The handler at `api/ipfs.rs::list_pins` is the seam that decides
-    /// what to do with a legacy-shape row (it hands it to the resolver and
-    /// the resolver 404s on mismatch, the documented #173 U4 behavior).
+    /// The underlying pin inventory, independent of read authorization.
     pub async fn list_pinned_cids(&self) -> Result<Vec<PinnedCidRecord>> {
         let rows = sqlx::query(
             "SELECT sha256_hex, cid, pinned_at, pinata_cid, local_ipfs_provenance
@@ -10414,6 +10167,47 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
+        Self::decode_pinned_cids(rows)
+    }
+
+    /// List a pin only if at least one recorded source is readable at root.
+    /// Sources retain their exact repo IDs, but the canonical survivor supplies
+    /// the read policy. Neither a quarantined source nor survivor can qualify.
+    /// Missing provenance does not grant access or trigger a resolver scan.
+    pub async fn list_readable_pinned_cids(&self, caller: &str) -> Result<Vec<PinnedCidRecord>> {
+        let source_owner = owner_key_case_sql("src.owner_did");
+        let canonical = canonical_repo_sql(
+            "id, owner_did, is_public, quarantined",
+            &format!("({source_owner})"),
+            "src.name",
+        );
+        let sql = format!(
+            "WITH readable AS (
+                 SELECT src.id FROM repos src
+                 JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+                 {root_join}
+                 WHERE NOT src.quarantined AND {root_read}
+             )
+             SELECT p.sha256_hex, p.cid, p.pinned_at, p.pinata_cid, p.local_ipfs_provenance
+             FROM pinned_cids p
+             WHERE p.repo_id IN (SELECT id FROM readable)
+                OR EXISTS (
+                    SELECT 1 FROM pin_repo_sources s JOIN readable d ON d.id = s.repo_id
+                    WHERE s.sha256_hex = p.sha256_hex
+                )
+             ORDER BY p.pinned_at DESC",
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$1", "$2"),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(normalize_owner_key(caller))
+            .bind(caller)
+            .fetch_all(&self.pool)
+            .await?;
+        Self::decode_pinned_cids(rows)
+    }
+
+    fn decode_pinned_cids(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<PinnedCidRecord>> {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // `try_get::<Option<String>>` maps only SQL NULL to None (a
@@ -11451,26 +11245,36 @@ impl Db {
     pub async fn list_arweave_anchors(
         &self,
         repo: Option<&str>,
+        caller: &str,
         limit: i64,
     ) -> Result<Vec<ArweaveAnchor>> {
-        let rows = if let Some(repo) = repo {
-            sqlx::query(
-                "SELECT id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at
-                 FROM arweave_anchors WHERE repo=$1 ORDER BY anchored_at DESC LIMIT $2",
-            )
+        let anchor_owner = owner_key_case_sql("a.owner_did");
+        let slug_owner = owner_key_case_sql("split_part(a.repo, '/', 1)");
+        let canonical = canonical_repo_sql(
+            "id, owner_did, is_public, quarantined",
+            &format!("({anchor_owner})"),
+            "substr(a.repo, strpos(a.repo, '/') + 1)",
+        );
+        let sql = format!(
+            "SELECT a.id, a.repo, a.owner_did, a.ref_name, a.old_sha, a.new_sha, a.cid,
+                    a.irys_tx_id, a.arweave_url, a.node_did, a.anchored_at
+             FROM arweave_anchors a
+             JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+             {root_join}
+             WHERE ($1::text IS NULL OR a.repo = $1)
+               AND strpos(a.repo, '/') > 0 AND ({slug_owner}) = ({anchor_owner})
+               AND {root_read}
+             ORDER BY a.anchored_at DESC, a.id DESC LIMIT $4",
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$2", "$3"),
+        );
+        let rows = sqlx::query(&sql)
             .bind(repo)
+            .bind(normalize_owner_key(caller))
+            .bind(caller)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at
-                 FROM arweave_anchors ORDER BY anchored_at DESC LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -12799,17 +12603,6 @@ impl Db {
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get::<i64, _>("cnt"))
-    }
-
-    /// Check whether a specific agent has starred a repo.
-    #[allow(dead_code)]
-    pub async fn is_starred(&self, repo_id: &str, agent_did: &str) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM repo_stars WHERE repo_id = $1 AND agent_did = $2")
-            .bind(repo_id)
-            .bind(agent_did)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.is_some())
     }
 }
 

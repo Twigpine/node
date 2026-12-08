@@ -506,7 +506,7 @@ pub fn build_router(state: AppState) -> Router {
     // `/api/v1/ipfs/pins` (pin listing): now carries `optional_signature` only
     // (#121). The handler rejects requests without a verified `AuthenticatedDid`
     // with 401. It does NOT carry the CID flood brake — `list_pins` is a single
-    // `list_pinned_cids()` call, no walk, and routing pins through the resolver's
+    // database query, no walk, and routing pins through the resolver's
     // bucket would let `/ipfs/{cid}` traffic exhaust the bucket and 429 the
     // pins endpoint, or let signed pin polling exhaust the bucket for legitimate
     // CID reads. The two surfaces have separate availability contracts.
@@ -610,9 +610,16 @@ pub fn build_router(state: AppState) -> Router {
             auth::optional_signature,
         ));
 
-    // ── Profile routes (write — require HTTP Signature) ─────────────────
+    let profile_write_limiter = rate_limit::RateLimiter::new_bounded(
+        state.config.rate_limit_max_requests as usize,
+        std::time::Duration::from_secs(state.config.rate_limit_window_secs),
+        10_000,
+    );
     let profile_write_routes = add_auth_layers(
-        Router::new().route("/api/v1/profile", axum::routing::put(profiles::set_profile)),
+        Router::new()
+            .route("/api/v1/profile", axum::routing::put(profiles::set_profile))
+            .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
+            .layer(axum::Extension(profile_write_limiter)),
         state.clone(),
         auth::SignatureBodyLimit::standard(),
     )
@@ -2381,6 +2388,229 @@ mod tests {
             forked_from: None,
             machine_id: None,
         }
+    }
+
+    async fn signed_stale_metadata_listing(
+        router: &Router,
+        key: &twigpine_core::identity::Keypair,
+        path: &str,
+    ) -> serde_json::Value {
+        let signature = twigpine_core::http_sig::sign_request(key, "GET", path, b"");
+        let request = Request::builder()
+            .uri(path)
+            .header("content-digest", signature.content_digest)
+            .header("signature-input", signature.signature_input)
+            .header("signature", signature.signature)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[sqlx::test]
+    async fn stale_metadata_pins_require_a_readable_recorded_source(pool: PgPool) {
+        use crate::db::VisibilityMode;
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let reader = Keypair::generate();
+        let outsider = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let repo = seed_repo_inline(&owner_did, "old-pins");
+        let public = seed_repo_inline(&owner_did, "public-pins");
+        db.create_repo(&repo).await.unwrap();
+        db.create_repo(&public).await.unwrap();
+
+        for oid in ["local", "shared"] {
+            db.record_pinned_cid_with_source(
+                oid,
+                twigpine_core::cid::Cid::from_git_object_bytes(oid.as_bytes()).as_str(),
+                &repo.id,
+            )
+            .await
+            .unwrap();
+        }
+        db.record_pin_source("shared", &public.id).await.unwrap();
+        db.record_pinata_cid("pinata", "provider", "provider", Some(&repo.id), i64::MAX)
+            .await
+            .unwrap();
+        db.record_pinned_cid("legacy", "legacy-provider", Some(&repo.id))
+            .await
+            .unwrap();
+        db.record_pinned_cid("secondary-only", "secondary-provider", None)
+            .await
+            .unwrap();
+        db.record_pin_source("secondary-only", &public.id)
+            .await
+            .unwrap();
+
+        let router = build_router(state);
+        let path = "/api/v1/ipfs/pins";
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &outsider, path).await["count"],
+            5
+        );
+
+        db.set_visibility_rule(
+            &repo.id,
+            "/",
+            VisibilityMode::A,
+            &[reader.did().to_string()],
+            &owner_did,
+        )
+        .await
+        .unwrap();
+        db.record_pinned_cid("source-less", "source-less-provider", None)
+            .await
+            .unwrap();
+        db.record_pinned_cid("missing-source", "missing-provider", Some("deleted-repo"))
+            .await
+            .unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        let mut visible: Vec<_> = response["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pin| pin["sha256_hex"].as_str().unwrap())
+            .collect();
+        visible.sort_unstable();
+        assert_eq!(visible, ["secondary-only", "shared"]);
+        assert_eq!(response["count"], 2);
+        for allowed in [&owner, &reader] {
+            assert_eq!(
+                signed_stale_metadata_listing(&router, allowed, path).await["count"],
+                5
+            );
+        }
+        db.set_repo_quarantine(&repo.id, true).await.unwrap();
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &owner, path).await["count"],
+            2
+        );
+    }
+
+    #[sqlx::test]
+    async fn stale_metadata_pins_use_canonical_repo_policy_for_mirror_sources(pool: PgPool) {
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let owner_key = crate::db::normalize_owner_key(&owner_did);
+        let outsider = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let mut canonical = seed_repo_inline(&owner_did, "mirror-pins");
+        let mirror_id = format!("{owner_key}/{}", canonical.name);
+        db.upsert_mirror_repo(owner_key, &canonical.name, "/srv/mirror", None, false)
+            .await
+            .unwrap();
+        db.record_pinned_cid("first-pinner", "legacy-first", Some(&mirror_id))
+            .await
+            .unwrap();
+        db.record_pinned_cid("later-source", "legacy-later", None)
+            .await
+            .unwrap();
+        db.record_pin_source("later-source", &mirror_id)
+            .await
+            .unwrap();
+
+        let router = build_router(state);
+        let path = "/api/v1/ipfs/pins";
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &outsider, path).await["count"],
+            2
+        );
+
+        canonical.is_public = false;
+        db.create_repo(&canonical).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response, serde_json::json!({ "pins": [], "count": 0 }));
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &owner, path).await["count"],
+            2
+        );
+
+        db.set_repo_quarantine(&canonical.id, true).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &owner, path).await;
+        assert_eq!(response, serde_json::json!({ "pins": [], "count": 0 }));
+    }
+
+    #[sqlx::test]
+    async fn stale_metadata_anchors_filter_before_limit(pool: PgPool) {
+        use crate::db::{RecordAnchorInput, VisibilityMode};
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let owner_key = crate::db::normalize_owner_key(&owner_did);
+        let outsider = Keypair::generate();
+        let reader = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let public = seed_repo_inline(&owner_did, "public-anchors");
+        let repo = seed_repo_inline(&owner_did, "old-anchors");
+        db.create_repo(&public).await.unwrap();
+        db.create_repo(&repo).await.unwrap();
+        let public_slug = format!("{owner_key}/{}", public.name);
+        let repo_slug = format!("{owner_key}/{}", repo.name);
+        let orphan_slug = format!("{owner_key}/missing");
+        let other_key = Keypair::generate().did().to_string();
+        let seed = |slug, did, tx| RecordAnchorInput {
+            repo: slug,
+            owner_did: did,
+            ref_name: "refs/heads/main",
+            old_sha: "old",
+            new_sha: "new",
+            cid: Some("anchor-cid"),
+            irys_tx_id: tx,
+            arweave_url: "https://arweave.net/test",
+            node_did: "did:key:zNODE",
+        };
+        db.record_arweave_anchor(&seed(&public_slug, &owner_did, "public"))
+            .await
+            .unwrap();
+        db.record_arweave_anchor(&seed(&repo_slug, &owner_did, "stale"))
+            .await
+            .unwrap();
+        let router = build_router(state);
+        let path = "/api/v1/arweave/anchors?limit=1";
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "stale");
+
+        db.set_visibility_rule(
+            &repo.id,
+            "/",
+            VisibilityMode::B,
+            &[reader.did().to_string()],
+            &owner_did,
+        )
+        .await
+        .unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "public");
+
+        db.record_arweave_anchor(&seed(&orphan_slug, &owner_did, "orphan"))
+            .await
+            .unwrap();
+        db.record_arweave_anchor(&seed(&public_slug, &other_key, "owner-mismatch"))
+            .await
+            .unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "public");
+        assert_eq!(response["count"], 1);
+        for allowed in [&owner, &reader] {
+            let response = signed_stale_metadata_listing(&router, allowed, path).await;
+            assert_eq!(response["anchors"][0]["irys_tx_id"], "stale");
+        }
+        db.set_repo_quarantine(&repo.id, true).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &owner, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "public");
     }
 
     /// Unsigned scoped anchor request → 401, identical to the global anchor

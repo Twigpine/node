@@ -745,6 +745,23 @@ pub(crate) fn sanitize_node_msg(s: &str) -> String {
         .collect()
 }
 
+/// Render JSON without terminal controls while preserving its decoded values.
+pub(crate) fn terminal_json(value: &Value) -> serde_json::Result<String> {
+    use std::fmt::Write;
+    use twigpine_core::sanitize::is_bidi_format;
+
+    let json = serde_json::to_string_pretty(value)?;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if (c.is_control() && c != '\n') || is_bidi_format(c) {
+            write!(out, "\\u{:04x}", u32::from(c)).expect("writing to a String cannot fail");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// Read a JSON response, surfacing a node denial/error instead of parsing it as
 /// the requested resource. On a non-2xx status it returns an `Err` carrying the
 /// node's sanitized `message` plus the status; on success it parses the
@@ -797,7 +814,7 @@ pub(crate) async fn read_json(resp: reqwest::Response, what: &str) -> Result<Val
     decode_success_json(resp, what, API_JSON_BODY_CAP).await
 }
 
-/// Test helper for the signed read call sites: true when the request's signature
+/// Test helper for signed requests: true when the request's signature
 /// verifies over the target the server actually received. A signed target that
 /// differs from the wire target (an unencoded non-ASCII query value that reqwest
 /// then percent-encodes, say) makes the node 401 the request.
@@ -826,7 +843,7 @@ pub(crate) fn signature_binds_wire_target(req: &mockito::Request) -> bool {
         return false;
     };
     let mut values = HashMap::new();
-    values.insert("@method".to_string(), "GET".to_string());
+    values.insert("@method".to_string(), req.method().to_string());
     values.insert("@path".to_string(), req.path_and_query().to_string());
     values.insert("content-digest".to_string(), digest);
     let params = input.strip_prefix("sig1=").unwrap_or(&input);
