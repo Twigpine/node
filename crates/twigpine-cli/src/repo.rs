@@ -262,12 +262,7 @@ pub async fn run(args: RepoArgs) -> Result<()> {
     }
 }
 
-/// Derive the short DID key segment from a keypair, or fall back to the node's DID.
-/// Resolve the owner short-DID for a bare repo name from the LOCAL identity.
-/// Never falls back to the node's own DID (that produced bogus "owned by the
-/// node" results for repos that don't exist) — if there's no local identity the
-/// caller must pass an explicit `owner/name`.
-async fn resolve_owner_did(_node: &str, dir: Option<&std::path::Path>) -> Result<String> {
+fn resolve_owner_did(dir: Option<&std::path::Path>) -> Result<String> {
     Ok(resolve_owner_keypair(dir)?.did().method_id().to_string())
 }
 
@@ -478,14 +473,7 @@ async fn cmd_clone(name: String, node: String, dir: Option<PathBuf>) -> Result<(
     // Owner is taken from an explicit `owner/name`, else the LOCAL identity —
     // never the node's own DID. A missing repo then surfaces as the helper's
     // clear 404 rather than a clone under an invented owner.
-    let (did, repo_name) = if let Some((owner, rest)) = name.split_once('/') {
-        (owner.to_string(), rest.to_string())
-    } else {
-        // Bare name: derive the SHORT owner key via the same helper the other
-        // commands use, so the URL is `gitlawb://z6Mk.../name` — not the full
-        // `did:key:z6Mk...` form, whose colons in the authority break the helper.
-        (resolve_owner_did(&node, dir.as_deref()).await?, name)
-    };
+    let (did, repo_name) = resolve_owner_repo_pair(&name, dir.as_deref())?;
     let url = format!("gitlawb://{did}/{repo_name}");
     println!("  cloning {url}");
     let status = std::process::Command::new("git")
@@ -509,13 +497,7 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     // work anonymously).
     let client = NodeClient::new(&node, load_keypair_from_dir(dir.as_deref()).ok());
 
-    let (owner, name) = if repo.contains('/') {
-        let (o, n) = repo.split_once('/').unwrap();
-        (o.to_string(), n.to_string())
-    } else {
-        let short = resolve_owner_did(&node, dir.as_deref()).await?;
-        (short, repo)
-    };
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let resp = client
         .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}"))
@@ -681,13 +663,7 @@ pub(crate) async fn cmd_commits(
     };
     let client = NodeClient::new(&node, keypair);
 
-    let (owner, name) = if repo.contains('/') {
-        let (o, n) = repo.split_once('/').unwrap();
-        (o.to_string(), n.to_string())
-    } else {
-        let short = resolve_owner_did(&node, dir.as_deref()).await?;
-        (short, repo)
-    };
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     // Signed as sent, so encode here: reqwest would otherwise percent-encode a
     // non-ASCII branch after signing and the node would reject the signature.
@@ -771,16 +747,15 @@ pub(crate) fn split_owner_repo(repo: &str) -> Option<(&str, &str)> {
     repo.split_once('/')
 }
 
-/// Returns (owner, repo_name) — if repo contains '/', splits on it; otherwise uses caller's DID.
-pub(crate) async fn resolve_owner_repo_pair(
+/// Split an explicit owner/name, or resolve a bare name using only the local identity.
+pub(crate) fn resolve_owner_repo_pair(
     repo: &str,
-    node: &str,
     dir: Option<&std::path::Path>,
 ) -> Result<(String, String)> {
     if let Some((o, r)) = split_owner_repo(repo) {
         Ok((o.to_string(), r.to_string()))
     } else {
-        let owner = resolve_owner_did(node, dir).await?;
+        let owner = resolve_owner_did(dir)?;
         Ok((owner, repo.to_string()))
     }
 }
@@ -792,7 +767,7 @@ async fn cmd_label_add(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let body = serde_json::to_vec(&serde_json::json!({ "label": label }))?;
@@ -818,7 +793,7 @@ async fn cmd_label_remove(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let resp = client
@@ -833,7 +808,7 @@ async fn cmd_label_remove(
 }
 
 async fn cmd_label_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     // Read-visibility-gated like the sibling read surfaces (replicas, protected
     // branches): sign when an identity is available so a private-repo owner can
     // read their own labels, while public repos stay anonymously listable.
@@ -889,7 +864,7 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
     let my_did = keypair.did().to_string();
     let my_short = my_did.split(':').next_back().unwrap_or(&my_did).to_string();
 
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     // Sign with the loaded identity so the read-visibility-gated protected-branch
     // fetch below works on the owner's own private repos.
     let client = NodeClient::new(&node, Some(keypair));
@@ -981,13 +956,11 @@ mod tests {
         std::fs::write(dir.path().join("identity.pem"), pem.as_bytes()).unwrap();
     }
 
-    #[tokio::test]
-    async fn test_resolve_owner_did_uses_keypair() {
+    #[test]
+    fn test_resolve_owner_did_uses_keypair() {
         let dir = TempDir::new().unwrap();
         write_identity(&dir);
-        let owner = resolve_owner_did("http://unused", Some(dir.path()))
-            .await
-            .unwrap();
+        let owner = resolve_owner_did(Some(dir.path())).unwrap();
         // Should be the key segment of a did:key DID — starts with 'z'
         assert!(owner.starts_with('z'));
         assert!(!owner.contains(':'));
@@ -2354,12 +2327,10 @@ mod vet_merge_deny_arms {
     // No local identity must hard-error, never fall back to the node's own DID.
     // (Load-bearing: #113's pre-merge resolve_owner_did returned Ok via a node
     // fetch here; a reintroduced fallback makes this go red.)
-    #[tokio::test]
-    async fn resolve_owner_did_no_identity_errors_not_fallback() {
+    #[test]
+    fn resolve_owner_did_no_identity_errors_not_fallback() {
         let empty = TempDir::new().unwrap(); // no identity.pem written
-        let err = resolve_owner_did("http://unused.invalid", Some(empty.path()))
-            .await
-            .unwrap_err();
+        let err = resolve_owner_did(Some(empty.path())).unwrap_err();
         assert!(
             err.to_string()
                 .contains("no local identity to resolve the repo owner"),
