@@ -22,9 +22,13 @@ use chrono::{DateTime, Utc};
 use tracing::{error, info, warn};
 use twigpine_core::identity::Keypair;
 
-use crate::config::Config;
 use crate::db::Db;
 use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
+use crate::resolver_policy::Denial;
+
+const MAX_WITHHELD_PATHS_JSON_BYTES: usize = 1024 * 1024;
+const MAX_ICAPTCHA_PROOF_JSON_BYTES: usize = 16 * 1024;
+const MAX_REPLICATION_LIST_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,15 +145,9 @@ fn blobs_needing_replication(
 /// Start the background sync worker. Returns immediately; the worker runs
 /// as a detached tokio task that exits cleanly when `shutdown_rx` flips
 /// to `true`.
-pub fn start(
-    db: Arc<Db>,
-    config: Arc<Config>,
-    keypair: Arc<Keypair>,
-    repo_store: crate::git::repo_store::RepoStore,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) {
+pub fn start(state: crate::state::AppState, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     tokio::spawn(async move {
-        run(db, config, keypair, repo_store, &mut shutdown_rx).await;
+        run(state, &mut shutdown_rx).await;
     });
 }
 
@@ -181,13 +179,7 @@ fn build_sync_http_client_with(
         .expect("failed to build sync HTTP client")
 }
 
-async fn run(
-    db: Arc<Db>,
-    config: Arc<Config>,
-    keypair: Arc<Keypair>,
-    repo_store: crate::git::repo_store::RepoStore,
-    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
-) {
+async fn run(state: crate::state::AppState, shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
     let machine_id = std::env::var("FLY_MACHINE_ID").ok();
     let client = build_sync_http_client();
     let git_source = GitSource::production();
@@ -197,13 +189,10 @@ async fn run(
         tokio::select! {
             _ = interval.tick() => {
                 process_batch(
-                    &db,
-                    &config,
-                    &keypair,
+                    &state,
                     machine_id.as_deref(),
                     &client,
                     &git_source,
-                    &repo_store,
                 )
                 .await;
             }
@@ -522,10 +511,15 @@ impl NetworkGit {
             }
             None
         } else {
-            let addrs = resolver
-                .resolve_host(&host)
-                .await
-                .map_err(|d| anyhow::anyhow!("peer host {host} refused: {d}"))?;
+            let addrs = resolver.resolve_host(&host).await.map_err(|denial| {
+                let message = format!("peer host {host} refused: {denial}");
+                match denial {
+                    Denial::Deadline | Denial::LookupError => SyncDeferred(message).into(),
+                    Denial::NonPublic | Denial::Empty | Denial::TooMany => {
+                        anyhow::Error::msg(message)
+                    }
+                }
+            })?;
             Some(resolve_pin(&host, port, addrs))
         };
 
@@ -630,15 +624,61 @@ pub(crate) async fn sync_origin_row_verdict(
     Ok((verdict, mirror_state))
 }
 
+fn mirror_origin_row(state: &crate::db::MirrorOriginState) -> Option<&crate::db::MirrorOriginRow> {
+    match state {
+        crate::db::MirrorOriginState::Unpinned(row)
+        | crate::db::MirrorOriginState::Pinned(row, _) => Some(row),
+        _ => None,
+    }
+}
+
+fn mirror_disk_path<'a>(
+    row: Option<&'a crate::db::MirrorOriginRow>,
+    canonical: &'a Path,
+) -> &'a Path {
+    row.map(|row| Path::new(&row.disk_path))
+        .filter(|path| path.symlink_metadata().is_ok())
+        .unwrap_or(canonical)
+}
+
+async fn lock_sync_publication(
+    state: &crate::state::AppState,
+    owner: &str,
+    repo: &str,
+    first_sync: bool,
+) -> anyhow::Result<(
+    crate::state::RepoWriteLease,
+    crate::git::repo_store::RepoLockGuard,
+)> {
+    use anyhow::Context as _;
+    let key = crate::state::repo_identity_key(owner, repo);
+    let lease = state
+        .repo_write_leases
+        .try_acquire(&key)
+        .await
+        .context("repo write lease is busy")?;
+    // First publication also excludes canonical create/fork, whose owner
+    // spelling can differ from the bare-owner mirror's writer key.
+    let store = &state.repo_store;
+    let write_lock = if first_sync {
+        store
+            .try_lock_repo_with_namespace(owner, &crate::db::canonical_did(owner), repo)
+            .await?
+    } else {
+        store.try_lock_repo(owner, repo).await?
+    }
+    .context("repo advisory lock is busy")?;
+    Ok((lease, write_lock))
+}
+
 async fn process_batch(
-    db: &Db,
-    config: &Config,
-    keypair: &Keypair,
+    state: &crate::state::AppState,
     machine_id: Option<&str>,
     client: &reqwest::Client,
     git_source: &GitSource,
-    repo_store: &crate::git::repo_store::RepoStore,
 ) {
+    let db = &state.db;
+    let config = &state.config;
     let items = match db.dequeue_pending_syncs(10).await {
         Ok(v) => v,
         Err(e) => {
@@ -715,15 +755,8 @@ async fn process_batch(
                 continue;
             }
         };
-        let mirror_row = match &mirror_state {
-            crate::db::MirrorOriginState::Unpinned(row) => Some(row),
-            crate::db::MirrorOriginState::Pinned(row, _) => Some(row),
-            _ => None,
-        };
-        let recorded_path = mirror_row
-            .map(|row| PathBuf::from(&row.disk_path))
-            .filter(|path| path.symlink_metadata().is_ok());
-        let local_path = recorded_path.unwrap_or_else(|| canonical_local_path.clone());
+        let mirror_row = mirror_origin_row(&mirror_state);
+        let local_path = mirror_disk_path(mirror_row, &canonical_local_path);
         let registration_id = mirror_row
             .map(|row| row.id.clone())
             .unwrap_or_else(|| canonical_repo_slug.clone());
@@ -794,7 +827,7 @@ async fn process_batch(
             }
             continue;
         }
-        match crate::git::repo_store::path_within_root(&local_path, &config.repos_dir) {
+        match crate::git::repo_store::path_within_root(local_path, &config.repos_dir) {
             crate::git::repo_store::Containment::Contained => {}
             crate::git::repo_store::Containment::Outside => {
                 warn!(
@@ -842,246 +875,220 @@ async fn process_batch(
             }
         };
 
-        let withheld = fetch_withheld(client, &origin_url, owner_short, repo_name).await;
-        // Freeze the first-sync decision made by authorization. A path that
-        // appears while the peer is being contacted must not turn this item
-        // into a fetch into whoever won that race; the staged-clone install
-        // re-authorizes under the repo namespace lock before it can land.
+        let mut withheld = fetch_withheld(client, &origin_url, owner_short, repo_name).await;
+        // A path that appears during peer contact must not turn a first clone
+        // into a fetch into the newly installed live repo.
         let exists = local_path.exists() && !first_sync;
-        let lookup_unknown = withheld.is_none();
-        // Only probe the on-disk promisor state when the lookup is unknown and the
-        // repo already exists — the sole case where it changes the resolved mode.
-        let promisor = if lookup_unknown && exists {
-            let local_str = local_path.to_str().unwrap_or(".");
-            existing_promisor_state(local_str).await
-        } else {
-            PromisorProbe::NotPromisor
-        };
-        let mode = resolve_mirror_mode(withheld, exists, promisor);
-        // Surface the case where an unknown withheld-paths lookup kept (or, on an
-        // indeterminate probe, defensively applied) promisor mode instead of
-        // downgrading to a full clone. Derived from the resolved mode so it cannot
-        // drift from resolve_mirror_mode's preserve branch.
-        if lookup_unknown && mode == MirrorMode::Promisor {
-            warn!(
-                repo = %item.repo,
-                origin = %origin_url,
-                "withheld-paths lookup unavailable; using promisor mirror mode to avoid an unsafe full-clone downgrade"
-            );
-        }
-
         let staging_path = owner_dir.join(format!(".{repo_name}.sync-{}.git", item.id));
-        if !exists && staging_path.exists() {
-            if let Err(e) = remove_staging_path(&staging_path) {
-                warn!(id = %item.id, repo = %item.repo, path = %staging_path.display(), err = %e, "cannot clear stale mirror staging; leaving the sync row pending");
-                crate::metrics::record_sync_processed("deferred");
-                continue;
-            }
-        }
-        let result = if exists {
-            fetch_repo(&local_path, &net, mode).await
-        } else {
-            clone_repo(&net, &staging_path, mode).await
-        };
-
-        match result {
-            Ok(()) => {
-                info!(repo = %item.repo, origin = %origin_url, "synced repo from peer");
-                // iCaptcha propagation gate: on a first-time mirror, re-verify the
-                // proof the repo was created with (fetched from the origin) before
-                // admitting it. A node that enforces iCaptcha quarantines a mirror
-                // it cannot validate — kept on disk but hidden from serve/clone and
-                // listings until an operator releases it. Re-syncs of an already
-                // admitted repo keep their prior decision (upsert preserves it).
-                //
-                // "First-time" is keyed on DB-row absence because admission is a
-                // registration decision. On a DB lookup error, default to running
-                // the gate (fail toward quarantine, never silently admit).
-                let is_new_in_db = db
-                    .get_repo(owner_short, repo_name)
-                    .await
-                    .map(|r| r.is_none())
-                    .unwrap_or(true);
-                let quarantined = if is_new_in_db {
-                    let proof =
-                        fetch_icaptcha_proof(client, &origin_url, owner_short, repo_name).await;
-                    match crate::icaptcha::admit_mirror(db, proof.as_deref(), owner_short).await {
-                        crate::icaptcha::MirrorAdmission::Admit => false,
-                        crate::icaptcha::MirrorAdmission::Quarantine(reason) => {
-                            warn!(
-                                repo = %item.repo, origin = %origin_url, reason,
-                                "quarantining mirrored repo: failed iCaptcha propagation gate"
-                            );
-                            true
-                        }
-                    }
-                } else {
-                    false
-                };
-                // A first sync authorized while the namespace looked empty has
-                // to re-prove that decision under the same advisory lock
-                // create_repo holds. The lock key uses the full did:key spelling
-                // because that is the owner spelling canonical creation locks;
-                // the mirror path itself keeps the normalized bare-owner form.
-                let _first_sync_lock = if first_sync {
-                    let lock_owner = crate::db::canonical_did(owner_short);
-                    match repo_store
-                        .lock_repo_blocking(lock_owner.as_ref(), repo_name)
-                        .await
-                    {
-                        Ok(Some(guard)) => Some(guard),
-                        Ok(None) => {
-                            warn!(repo = %item.repo, "repo namespace is busy before first mirror registration; leaving the sync row pending");
-                            let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(repo = %item.repo, err = %e, "cannot lock repo namespace before first mirror registration; leaving the sync row pending");
-                            let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                if first_sync {
-                    let recheck =
-                        sync_origin_row_verdict(db, owner_short, repo_name, &item.node_did).await;
-                    match recheck {
-                        Ok((SyncOriginRowVerdict::FirstSync, _)) if !local_path.exists() => {}
-                        Ok((SyncOriginRowVerdict::PinnedOrigin, _)) if !local_path.exists() => {}
-                        Ok((SyncOriginRowVerdict::PinnedOrigin, _)) => {
-                            warn!(repo = %item.repo, path = %local_path.display(), "mirror completed concurrently before staged clone installation; leaving the sync row pending");
-                            let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
-                            continue;
-                        }
-                        Ok((SyncOriginRowVerdict::FirstSync, _)) => {
-                            warn!(repo = %item.repo, path = %local_path.display(), "unproven mirror path appeared under the namespace lock; rejecting first sync");
-                            let _ = remove_staging_path(&staging_path);
-                            let _ = db.mark_sync_failed(&item.id).await;
-                            crate::metrics::record_sync_processed("rejected");
-                            continue;
-                        }
-                        Ok((SyncOriginRowVerdict::Denied(reason), _)) => {
-                            warn!(id = %item.id, repo = %item.repo, node_did = %item.node_did, reason, "sync origin authorization changed before registration");
-                            let _ = remove_staging_path(&staging_path);
-                            let _ = db.mark_sync_failed(&item.id).await;
-                            crate::metrics::record_sync_processed("rejected");
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(id = %item.id, repo = %item.repo, err = %e, "cannot re-read sync origin authorization under the namespace lock; leaving the sync row pending");
-                            let _ = remove_staging_path(&staging_path);
-                            crate::metrics::record_sync_processed("deferred");
-                            continue;
-                        }
-                    }
-                }
-                // Install the staged clone before registering it, still under
-                // the namespace lock, so a registered row always names an
-                // installed directory.
-                if !exists {
-                    if local_path.exists() {
-                        warn!(repo = %item.repo, path = %local_path.display(), "mirror path appeared before staged clone installation; leaving the sync row pending");
-                        let _ = remove_staging_path(&staging_path);
-                        crate::metrics::record_sync_processed("deferred");
-                        continue;
-                    }
-                    if let Err(e) = std::fs::rename(&staging_path, &local_path) {
-                        warn!(repo = %item.repo, path = %local_path.display(), err = %e, "failed to install staged mirror clone; leaving the sync row pending");
-                        let _ = remove_staging_path(&staging_path);
-                        crate::metrics::record_sync_processed("deferred");
-                        continue;
-                    }
-                }
-                // Register in DB so git smart HTTP can serve the mirrored repo
-                if let Err(e) = db
-                    .upsert_mirror_repo_with_origin_id(
-                        &registration_id,
-                        local_path.to_str().unwrap_or(""),
-                        machine_id,
-                        quarantined,
-                        Some(&item.node_did),
-                    )
-                    .await
-                {
-                    warn!(repo = %item.repo, err = %e, "failed to register mirror repo; leaving the sync row pending");
-                    if !exists {
-                        // An installed directory with no row would read as an
-                        // unproven path to the retry's first-sync check.
-                        let _ = remove_staging_path(&local_path);
-                    }
+        let mut quarantined = false;
+        if !exists {
+            if staging_path.exists() {
+                if let Err(e) = remove_staging_path(&staging_path) {
+                    warn!(id = %item.id, repo = %item.repo, path = %staging_path.display(), err = %e, "cannot clear stale mirror staging; leaving the sync row pending");
                     crate::metrics::record_sync_processed("deferred");
                     continue;
                 }
-                drop(_first_sync_lock);
-                // The lag is push-to-visible: sample at registration, before
-                // the encrypted-blob tail and mark_sync_done. A quarantined
-                // mirror is admitted but withheld from readers, so it reports
-                // no visibility lag. The gate reads the PERSISTED flag, not the
-                // attempt-local one: on a re-sync `quarantined` is false while
-                // `upsert_mirror_repo` preserves an existing quarantine, and
-                // sampling then would record visibility the readers still deny.
-                let withheld = db
-                    .is_repo_quarantined(&registration_id)
-                    .await
-                    .unwrap_or(true);
-                observe_sync_lag_if_outcome_visible(
-                    &local_path,
-                    &item,
-                    withheld,
-                    crate::metrics::observe_sync_lag,
-                )
-                .await;
-                // Option B2: carry the encrypted withheld-blob envelopes too, so an
-                // authorized reader can recover private content from this mirror if
-                // the origin dies. `registration_id` is the id the mirror
-                // registration wrote or updated (the local repo_id).
-                replicate_encrypted_blobs(
-                    client,
-                    &origin_url,
-                    owner_short,
-                    repo_name,
-                    db,
-                    &registration_id,
-                    &config.ipfs_api,
-                )
-                .await;
-                let _ = db.mark_sync_done(&item.id).await;
-                crate::metrics::record_sync_processed("done");
-
-                // Tell the origin we now host a replica so its replica_count
-                // reflects reality. Best-effort: idempotent on the origin and
-                // never fails the sync.
-                register_replica_with_origin(
-                    client,
-                    keypair,
-                    config.public_url.as_deref(),
-                    &origin_url,
-                    owner_short,
-                    repo_name,
-                )
-                .await;
             }
+            let mode = resolve_mirror_mode(withheld.take(), false, PromisorProbe::NotPromisor);
+            if let Err(e) = clone_repo(&net, &staging_path, mode).await {
+                let _ = remove_staging_path(&staging_path);
+                handle_sync_item_error(db, &item, &origin_url, e).await;
+                continue;
+            }
+
+            // Admission is only persisted on insert. Do peer HTTP work
+            // before acquiring the live-repo locks.
+            if db
+                .get_repo(owner_short, repo_name)
+                .await
+                .map(|r| r.is_none())
+                .unwrap_or(true)
+            {
+                let proof = fetch_icaptcha_proof(client, &origin_url, owner_short, repo_name).await;
+                if let crate::icaptcha::MirrorAdmission::Quarantine(reason) =
+                    crate::icaptcha::admit_mirror(db, proof.as_deref(), owner_short).await
+                {
+                    warn!(repo = %item.repo, origin = %origin_url, reason, "quarantining mirrored repo: failed iCaptcha propagation gate");
+                    quarantined = true;
+                }
+            }
+        }
+
+        let writer_owner = mirror_row.map_or(owner_short, |row| row.owner_did.as_str());
+        let (lease, write_lock) = match lock_sync_publication(
+            state,
+            writer_owner,
+            repo_name,
+            first_sync,
+        )
+        .await
+        {
+            Ok(guards) => guards,
             Err(e) => {
+                warn!(repo = %item.repo, err = %e, "cannot lock mirror publication; leaving the sync row pending");
                 if !exists {
                     let _ = remove_staging_path(&staging_path);
                 }
-                // Prune vs terminal classification lives in
-                // `handle_sync_item_error` (defer = stays pending for the
-                // next tick; anything else = failed).
-                handle_sync_item_error(db, &item, &origin_url, e).await;
+                crate::metrics::record_sync_processed("deferred");
+                continue;
             }
+        };
+
+        let published = async {
+            let current_state = match sync_origin_row_verdict(db, owner_short, repo_name, &item.node_did).await {
+                Ok((SyncOriginRowVerdict::Denied(reason), _)) => {
+                    warn!(repo = %item.repo, reason, "sync origin authorization changed before publication");
+                    let _ = db.mark_sync_failed(&item.id).await;
+                    crate::metrics::record_sync_processed("rejected");
+                    return false;
+                }
+                Ok((_, current_state)) => current_state,
+                Err(e) => {
+                    warn!(repo = %item.repo, err = %e, "cannot re-read sync origin authorization; leaving the sync row pending");
+                    crate::metrics::record_sync_processed("deferred");
+                    return false;
+                }
+            };
+            let current_row = mirror_origin_row(&current_state);
+            if current_row != mirror_row || mirror_disk_path(current_row, &canonical_local_path) != local_path {
+                warn!(repo = %item.repo, "mirror owner or path changed before publication; leaving the sync row pending");
+                crate::metrics::record_sync_processed("deferred");
+                return false;
+            }
+            if first_sync && local_path.exists() {
+                warn!(repo = %item.repo, "unproven mirror path appeared before publication; rejecting first sync");
+                let _ = db.mark_sync_failed(&item.id).await;
+                crate::metrics::record_sync_processed("rejected");
+                return false;
+            }
+            if local_path.exists() != exists {
+                warn!(repo = %item.repo, "mirror presence changed before publication; leaving the sync row pending");
+                crate::metrics::record_sync_processed("deferred");
+                return false;
+            }
+
+            if exists {
+                let lookup_unknown = withheld.is_none();
+                let promisor = if lookup_unknown {
+                    existing_promisor_state(local_path.to_str().unwrap_or(".")).await
+                } else {
+                    PromisorProbe::NotPromisor
+                };
+                let mode = resolve_mirror_mode(withheld, true, promisor);
+                if lookup_unknown && mode == MirrorMode::Promisor {
+                    warn!(
+                        repo = %item.repo,
+                        origin = %origin_url,
+                        "withheld-paths lookup unavailable; using promisor mirror mode to avoid an unsafe full-clone downgrade"
+                    );
+                }
+                if let Err(e) = fetch_repo(local_path, &net, mode).await {
+                    handle_sync_item_error(db, &item, &origin_url, e).await;
+                    return false;
+                }
+            } else if let Err(e) = std::fs::rename(&staging_path, local_path) {
+                warn!(repo = %item.repo, path = %local_path.display(), err = %e, "failed to install staged mirror clone; leaving the sync row pending");
+                crate::metrics::record_sync_processed("deferred");
+                return false;
+            }
+
+            if let Err(e) = db
+                .upsert_mirror_repo_with_origin_id(
+                    &registration_id,
+                    local_path.to_str().unwrap_or(""),
+                    machine_id,
+                    quarantined,
+                    Some(&item.node_did),
+                )
+                .await
+            {
+                warn!(repo = %item.repo, err = %e, "failed to register mirror repo; leaving the sync row pending");
+                if !exists {
+                    let _ = remove_staging_path(local_path);
+                }
+                crate::metrics::record_sync_processed("deferred");
+                return false;
+            }
+            true
         }
+        .await;
+        write_lock.release().await;
+        drop(lease);
+        if !published {
+            if !exists {
+                let _ = remove_staging_path(&staging_path);
+            }
+            continue;
+        }
+
+        info!(repo = %item.repo, origin = %origin_url, "synced repo from peer");
+        // Sample visibility at registration, before the replication tail.
+        // Re-sync preserves the persisted quarantine flag.
+        let withheld = db
+            .is_repo_quarantined(&registration_id)
+            .await
+            .unwrap_or(true);
+        observe_sync_lag_if_outcome_visible(
+            local_path,
+            &item,
+            withheld,
+            crate::metrics::observe_sync_lag,
+        )
+        .await;
+        replicate_encrypted_blobs(
+            client,
+            &origin_url,
+            owner_short,
+            repo_name,
+            db,
+            &registration_id,
+            &config.ipfs_api,
+        )
+        .await;
+        let _ = db.mark_sync_done(&item.id).await;
+        crate::metrics::record_sync_processed("done");
+
+        register_replica_with_origin(
+            client,
+            &state.node_keypair,
+            config.public_url.as_deref(),
+            &origin_url,
+            owner_short,
+            repo_name,
+        )
+        .await;
     }
 }
 
+async fn read_peer_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= max_bytes as u64),
+        "peer JSON exceeds the {max_bytes} byte ceiling"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= max_bytes - body.len(),
+            "peer JSON exceeds the {max_bytes} byte ceiling"
+        );
+        let needed = body.len() + chunk.len();
+        if needed > body.capacity() {
+            let capacity = body.capacity().saturating_mul(2).max(needed).min(max_bytes);
+            body.reserve_exact(capacity - body.len());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
 /// Query the origin's anonymous `withheld-paths` endpoint. Returns the withheld
-/// glob list on a 2xx, or `None` on any non-success / network / parse error
-/// (treated as "unknown" by `resolve_mirror_mode`).
+/// glob list on a valid, in-budget 2xx response, or `None` (treated as "unknown"
+/// by `resolve_mirror_mode`).
 async fn fetch_withheld(
     client: &reqwest::Client,
     origin_url: &str,
@@ -1093,7 +1100,9 @@ async fn fetch_withheld(
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = read_peer_json(resp, MAX_WITHHELD_PATHS_JSON_BYTES)
+        .await
+        .ok()?;
     let globs = body
         .get("withheld")?
         .as_array()?
@@ -1104,8 +1113,8 @@ async fn fetch_withheld(
 }
 
 /// Fetch the iCaptcha proof token the origin recorded for this repo, used by the
-/// mirror-admission gate. Returns `None` on any non-success / network / parse
-/// error, or when the origin has no proof for the repo (treated as "no proof" by
+/// mirror-admission gate. Returns `None` on any failed or oversized response,
+/// or when the origin has no proof for the repo (treated as "no proof" by
 /// `icaptcha::admit_mirror`, which quarantines in enforce mode).
 async fn fetch_icaptcha_proof(
     client: &reqwest::Client,
@@ -1118,7 +1127,9 @@ async fn fetch_icaptcha_proof(
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = read_peer_json(resp, MAX_ICAPTCHA_PROOF_JSON_BYTES)
+        .await
+        .ok()?;
     body.get("proof")?.as_str().map(str::to_string)
 }
 
@@ -1225,10 +1236,12 @@ async fn replicate_encrypted_blobs(
             return;
         }
     };
-    let parsed: ReplicateResponse = match resp.json().await {
+    let parsed: ReplicateResponse = match read_peer_json(resp, MAX_REPLICATION_LIST_JSON_BYTES)
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
-            warn!(repo = %repo, err = %e, "failed to parse encrypted-blobs/replicate response");
+            warn!(repo = %repo, err = %e, "failed to decode encrypted-blobs/replicate response");
             return;
         }
     };
@@ -1789,7 +1802,7 @@ impl std::fmt::Display for PruneFailed {
 impl std::error::Error for PruneFailed {}
 
 /// Marker for a failure a retry can clear that is not a prune: a transient
-/// origin transfer, `git --version` read, or local mirror config write.
+/// DNS lookup, origin transfer, `git --version` read, or local mirror config write.
 /// Handled like [`PruneFailed`]: the row stays `pending`.
 #[derive(Debug)]
 struct SyncDeferred(String);
@@ -2074,6 +2087,90 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn peer_metadata_withheld_rejects_oversize_but_accepts_at_limit() {
+        let client = reqwest::Client::new();
+        let mut peer = mockito::Server::new_async().await;
+        for (len, expected) in [
+            (1024 * 1024, Some(vec!["/secret/**".to_string()])),
+            (1024 * 1024 + 1, None),
+        ] {
+            let mut body = br#"{"withheld":["/secret/**"]}"#.to_vec();
+            body.resize(len, b' ');
+            let mock = peer
+                .mock("GET", "/api/v1/repos/o/r/withheld-paths")
+                .with_status(200)
+                .with_body(body)
+                .create_async()
+                .await;
+            assert_eq!(
+                fetch_withheld(&client, &peer.url(), "o", "r").await,
+                expected,
+                "withheld-paths response of {len} bytes"
+            );
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_metadata_proof_rejects_oversize_chunked_body() {
+        let mut peer = mockito::Server::new_async().await;
+        let mock = peer
+            .mock("GET", "/api/v1/repos/o/r/icaptcha-proof")
+            .with_status(200)
+            .with_chunked_body(|w| {
+                w.write_all(br#"{"proof":"token"}"#)?;
+                for _ in 0..4 {
+                    w.write_all(&[b' '; 4096])?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let result = fetch_icaptcha_proof(&reqwest::Client::new(), &peer.url(), "o", "r").await;
+        mock.assert_async().await;
+        assert!(result.is_none(), "oversized proof response was accepted");
+    }
+
+    #[sqlx::test]
+    async fn peer_metadata_replication_rejects_oversize_listing(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let mut peer = mockito::Server::new_async().await;
+        let mut body = serde_json::json!({
+            "blobs": [{
+                "oid": "blob",
+                "cid": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        body.resize(16 * 1024 * 1024 + 1, b' ');
+        let advert = peer
+            .mock("GET", "/api/v1/repos/o/r/encrypted-blobs/replicate")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let cat = peer
+            .mock("POST", mockito::Matcher::Regex("^/api/v0/cat".to_string()))
+            .with_status(500)
+            .expect(0)
+            .create_async()
+            .await;
+        replicate_encrypted_blobs(
+            &reqwest::Client::new(),
+            &peer.url(),
+            "o",
+            "r",
+            &state.db,
+            "unused-repo-id",
+            &peer.url(),
+        )
+        .await;
+        advert.assert_async().await;
+        cat.assert_async().await;
+    }
 
     #[test]
     fn resolve_promisor_when_withheld_nonempty() {
@@ -2808,18 +2905,9 @@ mod tests {
         client: &reqwest::Client,
         git_source: &GitSource,
     ) {
-        let mut cfg = (*state.config).clone();
-        cfg.repos_dir = repos_dir.to_path_buf();
-        process_batch(
-            &state.db,
-            &cfg,
-            &Keypair::generate(),
-            None,
-            client,
-            git_source,
-            &state.repo_store,
-        )
-        .await;
+        let mut state = state.clone();
+        Arc::make_mut(&mut state.config).repos_dir = repos_dir.to_path_buf();
+        process_batch(&state, None, client, git_source).await;
     }
 
     /// Use a rooted path without a Windows drive prefix in the remote fixture.
@@ -3079,6 +3167,90 @@ mod tests {
             vec!["hello.git".to_string()],
             "a successful first sync must not leave staging debris"
         );
+    }
+
+    async fn publication_fixture(pool: PgPool) -> (crate::state::AppState, TempDir, TempDir) {
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(home.path().to_path_buf(), pool.clone());
+        let (remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, &peer_url).await;
+        enqueue(&state.db, "z6Mkfoo/hello", did).await;
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
+        sqlx::query("UPDATE sync_queue SET status = 'pending'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        (state, home, remote)
+    }
+
+    #[sqlx::test]
+    async fn sync_publication_existing_fetch_waits_for_writer_lock(pool: PgPool) {
+        let (state, home, _remote) = publication_fixture(pool.clone()).await;
+        let row = state
+            .db
+            .get_repo("z6Mkfoo", "hello")
+            .await
+            .unwrap()
+            .unwrap();
+        let writer = state
+            .repo_store
+            .acquire_write(&row.owner_did, &row.name)
+            .await
+            .unwrap();
+        let mirror = home.path().join("z6Mkfoo/hello.git");
+        assert_eq!(writer.path(), mirror);
+        assert_eq!(Path::new(&row.disk_path), mirror);
+        let local_ref = "refs/heads/local-write";
+        g(&["update-ref", local_ref, "HEAD"], &mirror);
+        let tip = rev_parse(&mirror, local_ref);
+        let original_config = std::fs::read(mirror.join("config")).unwrap();
+
+        run_batch(&state, home.path()).await;
+
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "pending");
+        assert_eq!(
+            std::fs::read(mirror.join("config")).unwrap(),
+            original_config
+        );
+        assert_eq!(rev_parse(&mirror, local_ref), tip);
+        let _ = writer.release(false).await;
+
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
+        assert_eq!(mirror_ref_tip(&mirror, local_ref).await, TipProbe::Absent);
+    }
+
+    #[sqlx::test]
+    async fn sync_publication_staged_repair_waits_for_writer_lease(pool: PgPool) {
+        let (state, home, _remote) = publication_fixture(pool.clone()).await;
+        let row = state
+            .db
+            .get_repo("z6Mkfoo", "hello")
+            .await
+            .unwrap()
+            .unwrap();
+        let mirror = PathBuf::from(row.disk_path);
+        std::fs::remove_dir_all(&mirror).unwrap();
+        let key = crate::state::repo_identity_key(&row.owner_did, &row.name);
+        let lease = state
+            .repo_write_leases
+            .acquire(&key, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        run_batch(&state, home.path()).await;
+
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "pending");
+        assert!(dir_entries(mirror.parent().unwrap()).is_empty());
+        drop(lease);
+
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
+        assert!(mirror.is_dir());
     }
 
     // ── canonical containment before the git call (issue #272) ───────────────
@@ -6147,6 +6319,102 @@ git "$@"
 
         assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "pending");
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    }
+
+    async fn process_resolver_failure(
+        pool: PgPool,
+        resolver: crate::resolver_policy::ResolverPolicy,
+        expected_status: &str,
+    ) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, "http://origin.example").await;
+        enqueue(&state.db, repo, did).await;
+
+        let (fixture, _) = bare_remote(&[("hello.txt", b"hello\n")]);
+        let bin = home.path().join("git-under-test");
+        let clone_attempted = home.path().join("clone-attempted");
+        write_fake_git(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "git version 2.40.0"; exit 0; fi
+if [ "$1" = "clone" ]; then
+    touch '{}'
+    for last; do :; done
+    exec git -c protocol.file.allow=always clone --mirror -- '{}' "$last"
+fi
+exec git "$@"
+"#,
+                clone_attempted.display(),
+                fixture.path().join("bare.git").display(),
+            ),
+        );
+        let git_bin = bin.to_str().unwrap().to_string();
+        let (http_resolver, http_lookups) = loopback_resolver();
+        let client = build_sync_http_client_with(http_resolver);
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &client,
+            &GitSource::Hardened {
+                resolver,
+                git_bin: git_bin.clone(),
+            },
+        )
+        .await;
+        assert_eq!(http_lookups.load(Ordering::SeqCst), 0);
+        assert!(!clone_attempted.exists());
+        assert_eq!(sync_status(&pool, repo).await, expected_status);
+
+        let (resolver, recovery_lookups) = answering(&["93.184.216.34"]);
+        run_batch_with(
+            &state,
+            &repos_dir,
+            &client,
+            &GitSource::Hardened { resolver, git_bin },
+        )
+        .await;
+        if expected_status == "pending" {
+            assert_eq!(recovery_lookups.load(Ordering::SeqCst), 1);
+            assert!(clone_attempted.exists());
+            assert_eq!(sync_status(&pool, repo).await, "done");
+        } else {
+            assert_eq!(recovery_lookups.load(Ordering::SeqCst), 0);
+            assert!(!clone_attempted.exists());
+            assert_eq!(sync_status(&pool, repo).await, "failed");
+        }
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_deadline_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(std::future::pending()),
+            Duration::from_millis(1),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_lookup_error_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(async { Err(std::io::Error::other("lookup unavailable")) }),
+            Duration::from_secs(5),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_non_public_is_terminal(pool: PgPool) {
+        let (resolver, lookups) = loopback_resolver();
+        process_resolver_failure(pool, resolver, "failed").await;
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
     }
 
     /// The HTTP client dials an IP literal without the resolver policy, so a
