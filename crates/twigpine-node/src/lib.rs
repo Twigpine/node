@@ -828,13 +828,10 @@ pub async fn run() -> Result<()> {
 
     // Publish our DID record to the Kademlia DHT shortly after startup
     if let Some(p2p) = &state.p2p {
-        let did_record = p2p::DidRecord {
-            did: node_did.to_string(),
-            http_url: config.public_url.clone().unwrap_or_default(),
-            peer_id: p2p.local_peer_id.to_string(),
-            p2p_port: config.p2p_port,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        };
+        let record_did = node_did.to_string();
+        let record_url = config.public_url.clone().unwrap_or_default();
+        let record_peer = p2p.local_peer_id.to_string();
+        let record_port = config.p2p_port;
         let p2p_clone = Arc::clone(p2p);
         let mut shutdown_rx = state.subscribe_shutdown();
         tokio::spawn(async move {
@@ -843,6 +840,15 @@ pub async fn run() -> Result<()> {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
                 _ = shutdown_rx.changed() => return,
             }
+            // Stamp the record when it is sent, not when it was queued, so the
+            // delay does not make it look older than what peers already hold.
+            let did_record = p2p::DidRecord {
+                did: record_did,
+                http_url: record_url,
+                peer_id: record_peer,
+                p2p_port: record_port,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            };
             p2p_clone.put_did(did_record).await;
             info!("DID record published to Kademlia DHT");
         });

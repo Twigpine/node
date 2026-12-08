@@ -26465,6 +26465,43 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn resolve_dht_hit_with_non_public_http_url_returns_a_miss(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zPrivateDhtHit";
+        let mut rx = controlled_p2p(&mut state, 1);
+        let answerer = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(crate::p2p::P2pCommand::GetDid { reply, permit, .. }) => {
+                    reply
+                        .send(crate::p2p::did_lookups::DidOutcome::Found(
+                            crate::p2p::DidRecord {
+                                did: did.to_string(),
+                                http_url: "http://127.0.0.1:7545".into(),
+                                peer_id: "12D3KooWResolvePeer".into(),
+                                p2p_port: 9443,
+                                timestamp: "2026-01-02T03:04:05Z".into(),
+                            },
+                        ))
+                        .unwrap();
+                    drop(permit);
+                }
+                other => panic!("expected GetDid, got {other:?}"),
+            }
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert!(body["http_url"].is_null());
+        assert!(body["source"].is_null());
+        answerer.await.unwrap();
+    }
+
+    #[sqlx::test]
     async fn resolve_dht_miss_with_p2p_enabled_returns_the_existing_not_found_body(pool: PgPool) {
         let mut state = test_state(pool).await;
         enable_xff_test_proxy(&mut state);
