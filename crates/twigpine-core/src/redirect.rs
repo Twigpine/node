@@ -34,33 +34,19 @@
 /// too or it permits one hop fewer than it says.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// Follow a redirect only when it stays on the origin that issued it AND re-issues
-/// the identical request-target.
+/// Follow a redirect only when it stays on the origin that issued it and
+/// re-issues the identical request-target.
 ///
-/// `Policy::none()` would have been the simpler answer, but one same-origin redirect
-/// shape is legitimate here: a node fronted by a proxy that upgrades http to https,
-/// or otherwise re-issues the same path and query, so the policy is scoped rather
-/// than switched off.
+/// `Policy::none()` would have been the simpler answer, but a node fronted by a
+/// proxy can upgrade HTTP to HTTPS while preserving the request-target.
 ///
 /// Path and query must match exactly, and that is the request-target clause rather
 /// than an origin one. `@path` is signed as the client sent it and verified as the
 /// node received it, so a hop that rewrites either half leaves a signature covering
 /// a target nobody asked for and the node answers 401. Refusing the hop turns a
-/// confusing 401 into the 3xx that names what actually happened. One policy covers
-/// signed and unsigned callers alike, for the same reason the predicate is shared:
-/// two rules would drift.
-///
-/// The clause pins `@path`, and only `@path`. A Twigpine signature also covers
-/// `@method` and `content-digest`, and both of those are still open on a followed
-/// hop: on a 301, 302 or 303, reqwest 0.12.28 delegates to tower-http's
-/// `FollowRedirect`, which rewrites a POST to a GET and empties the body
-/// (tower-http-0.6.8 `src/follow_redirect/mod.rs:273-285`), while its
-/// `drop_payload_headers` removes only `Content-Type`, `Content-Length`,
-/// `Content-Encoding` and `Transfer-Encoding`. So `Signature`, `Signature-Input` and
-/// `Content-Digest` ride along on a request that no longer has the method or the body
-/// they were computed over. Only 307 and 308 preserve both. This predicate returning
-/// true therefore makes a GET-shaped hop safe to replay against the node's verifier
-/// and says nothing about a bodied one: a signed write must not rely on it alone.
+/// confusing 401 into the 3xx that names what actually happened. This URL check
+/// covers signed and unsigned callers alike. For signed writes, also apply
+/// [`signed_write_redirect_refusal`] to protect `@method` and `content-digest`.
 ///
 /// `Url::query` is `None` for `/a` and `Some("")` for `/a?`, and those are two
 /// different request-targets on the node side too, so the comparison is strict and
@@ -81,6 +67,19 @@ pub fn may_follow(previous: &url::Url, next: &url::Url) -> bool {
     let same_target = next.path() == previous.path() && next.query() == previous.query();
     let downgraded = previous.scheme() == "https" && next.scheme() != "https";
     same_origin && same_target && !downgraded
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "refusing HTTP {0} redirect for a signed write; use the final node URL or a 307/308 redirect"
+)]
+pub struct SignedWriteRedirectRefusal(u16);
+
+/// Refuse redirect statuses that can rewrite a write's method or discard its
+/// body while retaining the signature headers. Reqwest's policy attempt exposes
+/// the status but not the method, so clients apply this only to signed writes.
+pub fn signed_write_redirect_refusal(status: u16) -> Option<SignedWriteRedirectRefusal> {
+    matches!(status, 301..=303).then_some(SignedWriteRedirectRefusal(status))
 }
 
 #[cfg(test)]

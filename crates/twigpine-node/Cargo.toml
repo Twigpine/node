@@ -60,7 +60,8 @@ uuid = { workspace = true }
 url = { workspace = true }
 percent-encoding = { workspace = true }
 axum = { version = "0.8", features = ["http1", "http2", "json", "ws"] }
-async-graphql = { version = "7", features = ["chrono", "uuid", "tracing"] }
+# Require resolvers to map raw errors instead of exposing their Display text via `?`.
+async-graphql = { version = "7", features = ["chrono", "uuid", "tracing", "custom-error-conversion"] }
 async-graphql-axum = "7"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = "0.5"

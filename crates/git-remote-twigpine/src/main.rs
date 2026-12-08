@@ -304,7 +304,8 @@ fn handle_connect<R: Read>(
     }
 
     // A loopback node must never be proxied; see build_http_client.
-    let client = build_http_client(!is_insecure_remote(repo_base) && is_http(repo_base))?;
+    let bypass_proxy = !is_insecure_remote(repo_base) && is_http(repo_base);
+    let client = build_http_client(bypass_proxy)?;
 
     // ── Phase 1: ref advertisement (GET /info/refs?service=<service>) ─────────
     //
@@ -398,9 +399,17 @@ fn handle_connect<R: Read>(
     //    the report-status response, so EOF cannot delimit the request (#369).
 
     let post_url = format!("{}/{}", repo_base, service);
+    let pack_client = PackClient {
+        normal: &client,
+        signed: signing_key
+            .map(|key| {
+                build_http_client_with_policy(bypass_proxy, true).map(|client| (key, client))
+            })
+            .transpose()?,
+    };
 
     if service == "git-upload-pack" {
-        return negotiate_upload_pack(&client, &post_url, service, signing_key, stdin, &mut stdout);
+        return negotiate_upload_pack(&pack_client, &post_url, service, stdin, &mut stdout);
     }
 
     let request_body = read_receive_pack_request(stdin)?;
@@ -412,14 +421,7 @@ fn handle_connect<R: Read>(
         return Ok(());
     }
 
-    post_pack_round(
-        &client,
-        &post_url,
-        service,
-        signing_key,
-        request_body,
-        &mut stdout,
-    )
+    post_pack_round(&pack_client, &post_url, service, request_body, &mut stdout)
 }
 
 // ── HTTP client ───────────────────────────────────────────────────────────────
@@ -448,6 +450,13 @@ const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// local node is never legitimately reached through a proxy, so this refuses one
 /// rather than trying to reimplement `NO_PROXY` parsing.
 fn build_http_client(bypass_proxy: bool) -> Result<reqwest::blocking::Client> {
+    build_http_client_with_policy(bypass_proxy, false)
+}
+
+fn build_http_client_with_policy(
+    bypass_proxy: bool,
+    signed_write: bool,
+) -> Result<reqwest::blocking::Client> {
     let builder = reqwest::blocking::Client::builder();
     let builder = if bypass_proxy {
         builder.no_proxy()
@@ -456,15 +465,17 @@ fn build_http_client(bypass_proxy: bool) -> Result<reqwest::blocking::Client> {
     };
     Ok(builder
         .timeout(HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(same_origin_redirect))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            same_origin_redirect(attempt, signed_write)
+        }))
         .build()?)
 }
 
 /// Refuse any redirect that leaves the issuing origin or rewrites the request-target,
 /// and bound the chain.
 ///
-/// Refusal is `stop`, not `error`: the 3xx comes back as an ordinary response and
-/// the caller reports it through the status path it already has.
+/// Origin, target and chain refusals return the original 3xx. A redirect that
+/// could rewrite a signed POST fails with a reason.
 ///
 /// `Policy::custom` replaces reqwest's built-in limit, so the chain bound is
 /// restated. It is not what makes the request finite (`HTTP_TIMEOUT` covers the whole
@@ -472,7 +483,10 @@ fn build_http_client(bypass_proxy: bool) -> Result<reqwest::blocking::Client> {
 /// per round trip until that timeout. `>` and not `>=` because reqwest pushes the
 /// redirecting URL onto `previous` before consulting the policy, which is how
 /// `Policy::limited` reads the same counter.
-fn same_origin_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+fn same_origin_redirect(
+    attempt: reqwest::redirect::Attempt<'_>,
+    signed_write: bool,
+) -> reqwest::redirect::Action {
     let Some(previous) = attempt.previous().last() else {
         // Unreachable through reqwest, which pushes the redirecting URL first, but
         // the safe reading of "cannot prove same-origin" is to refuse.
@@ -481,11 +495,16 @@ fn same_origin_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::red
     if attempt.previous().len() > twigpine_core::redirect::MAX_REDIRECTS {
         return attempt.stop();
     }
-    if twigpine_core::redirect::may_follow(previous, attempt.url()) {
-        attempt.follow()
-    } else {
-        attempt.stop()
+    if !twigpine_core::redirect::may_follow(previous, attempt.url()) {
+        return attempt.stop();
     }
+    if let Some(reason) = signed_write
+        .then_some(attempt.status().as_u16())
+        .and_then(twigpine_core::redirect::signed_write_redirect_refusal)
+    {
+        return attempt.error(reason);
+    }
+    attempt.follow()
 }
 
 // ── Smart-protocol request builders ───────────────────────────────────────────
@@ -1004,25 +1023,34 @@ fn read_receive_pack_request<R: Read>(stdin: &mut R) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+struct PackClient<'a> {
+    normal: &'a reqwest::blocking::Client,
+    signed: Option<(&'a Keypair, reqwest::blocking::Client)>,
+}
+
 /// POST one self-contained stateless-RPC request body and stream the response to
-/// `stdout`. Signs the request when `signing_key` is present, so every round of a
+/// `stdout`. Signs the request when an identity is present, so every round of a
 /// private-repo fetch carries the caller's signature (the node visibility-gates
 /// each POST at "/"). A non-2xx status surfaces through the sanitized error path
 /// rather than being rendered as an empty or successful fetch (INV-6/INV-8).
 fn post_pack_round(
-    client: &reqwest::blocking::Client,
+    client: &PackClient<'_>,
     post_url: &str,
     service: &str,
-    signing_key: Option<&Keypair>,
     body: Vec<u8>,
     stdout: &mut impl Write,
 ) -> Result<()> {
     tracing::debug!("POST {post_url} ({} bytes)", body.len());
-    let req = build_pack_post_request(client, post_url, service, &body, signing_key);
+    let (signing_key, post_client) = match &client.signed {
+        Some((key, signed_client)) => (Some(*key), signed_client),
+        None => (None, client.normal),
+    };
+    let req = build_pack_post_request(client.normal, post_url, service, &body, signing_key);
     // Attach the body after signing so the bytes are moved, not cloned.
     let resp = req
         .body(body)
-        .send()
+        .build()
+        .and_then(|req| post_client.execute(req))
         .with_context(|| format!("POST {post_url}"))?;
 
     if !resp.status().is_success() {
@@ -1054,10 +1082,9 @@ fn post_pack_round(
 /// in the body would truncate the negotiation, so each body carries exactly one
 /// terminator.
 fn negotiate_upload_pack<R: Read>(
-    client: &reqwest::blocking::Client,
+    client: &PackClient<'_>,
     post_url: &str,
     service: &str,
-    signing_key: Option<&Keypair>,
     stdin: &mut R,
     stdout: &mut impl Write,
 ) -> Result<()> {
@@ -1073,7 +1100,7 @@ fn negotiate_upload_pack<R: Read>(
         RoundEnd::Done => {
             let mut body = wants;
             body.extend_from_slice(b"0009done\n");
-            return post_pack_round(client, post_url, service, signing_key, body, stdout);
+            return post_pack_round(client, post_url, service, body, stdout);
         }
         // Normal: the want section ended with its flush; negotiate the haves.
         // (An empty want block here is a flush-only opener and falls through to
@@ -1127,7 +1154,7 @@ fn negotiate_upload_pack<R: Read>(
             RoundEnd::Eof => return Ok(()),
         };
 
-        post_pack_round(client, post_url, service, signing_key, body, stdout)?;
+        post_pack_round(client, post_url, service, body, stdout)?;
 
         if final_round {
             return Ok(());
@@ -1705,6 +1732,69 @@ mod tests {
             308,
             "the pack POST stops at the redirect too"
         );
+    }
+
+    #[test]
+    fn signed_pack_redirects_preserve_method_and_body_or_stop() {
+        let kp = Keypair::generate();
+        let did = kp.did().to_string();
+        let owner = did.trim_start_matches("did:key:");
+        let mut node = mockito::Server::new();
+        for (service, body) in [
+            ("git-receive-pack", b"0000".as_slice()),
+            ("git-upload-pack", b"0009done\n".as_slice()),
+        ] {
+            for status in [301, 302, 303, 307, 308] {
+                let repo_path = format!("/{owner}/{status}");
+                let refs_path = format!("{repo_path}/info/refs?service={service}");
+                let pack_path = format!("{repo_path}/{service}");
+                let follow = matches!(status, 307 | 308);
+                let anonymous = (service == "git-upload-pack").then(|| {
+                    node.mock("GET", refs_path.as_str())
+                        .match_header("signature-input", mockito::Matcher::Missing)
+                        .with_status(404)
+                        .create()
+                });
+                let refs = node
+                    .mock("GET", refs_path.as_str())
+                    .match_header("signature-input", mockito::Matcher::Any)
+                    .with_status(200)
+                    .create();
+                let pack = node
+                    .mock("POST", pack_path.as_str())
+                    .match_body(body.to_vec())
+                    .match_header("signature-input", mockito::Matcher::Any)
+                    .match_header("signature", mockito::Matcher::Any)
+                    .match_header("content-digest", mockito::Matcher::Any)
+                    .with_status(status)
+                    .with_header("location", &pack_path)
+                    .expect(1 + usize::from(follow) * twigpine_core::redirect::MAX_REDIRECTS)
+                    .create();
+                let rewritten = node
+                    .mock("GET", pack_path.as_str())
+                    .with_status(200)
+                    .expect(0)
+                    .create();
+
+                let repo_base = format!("{}{repo_path}", node.url());
+                let result =
+                    handle_connect(&repo_base, service, Some(&kp), &mut io::Cursor::new(body));
+
+                rewritten.assert();
+                pack.assert();
+                refs.assert();
+                if let Some(anonymous) = anonymous {
+                    anonymous.assert();
+                }
+                let error = format!("{:#}", result.unwrap_err());
+                let expected = if follow {
+                    status.to_string()
+                } else {
+                    format!("HTTP {status} redirect for a signed write")
+                };
+                assert!(error.contains(&expected), "{error}");
+            }
+        }
     }
 
     /// A same-origin hop that REWRITES the request-target is refused, even though the
