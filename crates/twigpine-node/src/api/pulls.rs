@@ -283,7 +283,9 @@ pub async fn merge_pr(
         .map_err(|e| crate::api::repos::acquire_write_app_error(&e, &name))?;
     // Once Git starts, a disconnected client must not cancel publication or
     // leave the PR row open after its target has advanced.
-    tokio::spawn(merge_locked(state, record, pr, auth.0, guard))
+    let tasks = state.pr_merge_tasks.clone();
+    tasks
+        .spawn(merge_locked(state, record, pr, auth.0, guard))
         .await
         .map_err(|err| AppError::Internal(err.into()))?
 }
@@ -364,12 +366,9 @@ async fn merge_locked(
         .await?;
     let _ = state.db.touch_repo(&record.id).await;
 
-    webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
+    webhooks::fire_tracked_pr_merge(
+        &state,
         &record.id,
-        "pull_request.merged",
         serde_json::json!({
             "event": "pull_request.merged",
             "repository": { "id": record.id, "name": record.name, "owner_did": record.owner_did },
@@ -1230,6 +1229,100 @@ mod merge_rollback_tests {
         let stored = state.db.get_pr(&repo.id, 1).await.unwrap().unwrap();
         assert_eq!(stored.status, "merged");
         assert_eq!(stored.head_commit.as_deref(), Some(source_tip.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn shutdown_drains_landed_merge_and_webhook_after_handler_cancellation(pool: PgPool) {
+        use std::{sync::Arc, time::Duration};
+
+        let disk = tempfile::tempdir().unwrap();
+        let (mut state, repo, main_tip, source_tip) =
+            stalled_merge_fixture(pool, disk.path(), "[ \"$1\" = update-ref ]", true).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.http_client = Arc::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .resolve("webhook.example", addr)
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+        );
+        state
+            .db
+            .create_webhook(&crate::db::Webhook {
+                id: Uuid::new_v4().to_string(),
+                repo_id: repo.id.clone(),
+                url: format!("http://webhook.example:{}", addr.port()),
+                secret: None,
+                events: vec!["pull_request.merged".into()],
+                created_by_did: MERGE_OWNER.into(),
+                created_at: Utc::now().to_rfc3339(),
+                active: true,
+            })
+            .await
+            .unwrap();
+
+        let (delivery_tx, mut deliveries) = tokio::sync::mpsc::channel(1);
+        let respond = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let respond = respond.clone();
+                move |Json(payload): Json<serde_json::Value>| {
+                    let respond = respond.clone();
+                    let delivery_tx = delivery_tx.clone();
+                    async move {
+                        delivery_tx.send(payload).await.unwrap();
+                        respond.notified().await;
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+        let webhook_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let handler = tokio::spawn(call_merge(state.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !disk.path().join("git-pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fake git never advanced the target ref");
+        let landed = git(
+            std::path::Path::new(&repo.disk_path),
+            &["rev-parse", "main"],
+        );
+        assert_ne!(landed, main_tip);
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            state.db.get_pr(&repo.id, 1).await.unwrap().unwrap().status,
+            "open"
+        );
+
+        let drain = crate::drain_pr_merges(&state.pr_merge_tasks, Duration::ZERO);
+        tokio::pin!(drain);
+        let payload = tokio::select! {
+            () = &mut drain => panic!("shutdown finished before webhook delivery"),
+            result = tokio::time::timeout(Duration::from_secs(10), deliveries.recv()) => {
+                result.expect("no merge webhook arrived").unwrap()
+            }
+        };
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert_eq!(payload["event"], "pull_request.merged");
+        assert_eq!(payload["merge_sha"], landed);
+        let stored = state.db.get_pr(&repo.id, 1).await.unwrap().unwrap();
+        assert_eq!(stored.status, "merged");
+        assert_eq!(stored.head_commit.as_deref(), Some(source_tip.as_str()));
+        respond.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("shutdown did not finish after webhook delivery");
+        assert_git_reaped(disk.path());
+        webhook_server.abort();
     }
 
     /// A definite publish refusal must discard the landed local tree and

@@ -403,9 +403,8 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_METRICS_ADDR", default_value = "")]
     pub metrics_addr: String,
 
-    /// Shutdown grace setting, in seconds. Currently not enforced: the value
-    /// is logged at startup and axum drains in-flight requests on the shutdown
-    /// signal with no upper bound. Default: 30s.
+    /// Seconds before logging that PR merge finalization is delaying shutdown.
+    /// Axum and PR merges continue draining rather than aborting. Default: 30s.
     #[arg(long, env = "TWIGPINE_SHUTDOWN_GRACE_SECS", default_value_t = 30)]
     pub shutdown_grace_secs: u64,
 
