@@ -238,20 +238,22 @@ fn resolve_origin_url(peers: &[crate::db::PeerRecord], node_did: &str) -> Option
 /// older peers and clock-skewed peers must not create fabricated observations.
 const MAX_SYNC_LAG_OBSERVATION: Duration = Duration::from_secs(86_400);
 
-fn sync_lag_from_origin_timestamp(
-    origin_timestamp: Option<&str>,
-    visible_at: DateTime<Utc>,
-) -> Option<Duration> {
-    let origin = DateTime::parse_from_rfc3339(origin_timestamp?).ok()?;
-    let lag = visible_at
-        .signed_duration_since(origin.with_timezone(&Utc))
-        .to_std()
-        .ok()?;
+fn sync_lag_from_datetime(origin: DateTime<Utc>, visible_at: DateTime<Utc>) -> Option<Duration> {
+    let lag = visible_at.signed_duration_since(origin).to_std().ok()?;
     // The origin timestamp is unauthenticated input from a known-but-not-proofed
     // peer: an absurd age (a 1970 date, a stale clock) would park a fabricated
     // observation in the histogram's tail buckets, so past a day the value is
     // ignored rather than sampled.
     (lag <= MAX_SYNC_LAG_OBSERVATION).then_some(lag)
+}
+
+#[cfg(test)]
+fn sync_lag_from_origin_timestamp(
+    origin_timestamp: Option<&str>,
+    visible_at: DateTime<Utc>,
+) -> Option<Duration> {
+    let origin = DateTime::parse_from_rfc3339(origin_timestamp?).ok()?;
+    sync_lag_from_datetime(origin.with_timezone(&Utc), visible_at)
 }
 
 enum GitSource {
@@ -640,7 +642,7 @@ pub(crate) async fn sync_origin_row_verdict(
     Ok((verdict, mirror_state))
 }
 
-const SYNC_LAG_PAGE_SIZE: i64 = 256;
+const MAX_SYNC_LAG_PROBES_PER_TARGET: usize = 64;
 const SYNC_SETTLE_CHUNK_SIZE: i64 = 1000;
 
 struct CoalescedSyncGroup {
@@ -659,22 +661,73 @@ fn record_sync_processed_many(status: &str, count: usize) {
     }
 }
 
+async fn settle_sync_rows(
+    db: &Db,
+    repos: &[&str],
+    repo_label: &str,
+    node_did: &str,
+    attempt_ts: &str,
+    db_status: &str,
+    metric_status: Option<&str>,
+) {
+    let outcome = db
+        .settle_attempted_sync_rows(
+            repos,
+            node_did,
+            attempt_ts,
+            db_status,
+            SYNC_SETTLE_CHUNK_SIZE,
+        )
+        .await;
+    if let Some(metric) = metric_status {
+        record_sync_processed_many(
+            metric,
+            usize::try_from(outcome.settled).unwrap_or(usize::MAX),
+        );
+    }
+    if let Some(err) = outcome.error {
+        warn!(
+            repo = %repo_label,
+            node_did = %node_did,
+            status = db_status,
+            settled = outcome.settled,
+            err = %err,
+            "sync row settlement incomplete; remaining rows stay pending for retry"
+        );
+    }
+}
+
 fn sync_staging_path(owner_dir: &Path, repo_name: &str, node_did: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let origin_tag = hex::encode(&Sha256::digest(node_did.as_bytes())[..8]);
     owner_dir.join(format!(".{repo_name}.sync-{origin_tag}.git"))
 }
 
-/// Remove any crash-stale staging directories for `repo_name` inside
-/// `owner_dir` before starting a first-sync clone. Matches both deterministic
-/// target-derived staging paths (`.{repo_name}.sync-<origin_tag>.git`) and
-/// legacy per-row UUID staging paths (`.{repo_name}.sync-<uuid>.git`), while
-/// leaving sibling repositories untouched (staging tags never contain `.`).
-fn remove_stale_staging_paths(owner_dir: &Path, repo_name: &str) -> std::io::Result<()> {
+/// Remove crash-stale staging directories for `repo_name` inside `owner_dir`
+/// before starting a first-sync clone. Always clears the deterministic target
+/// `staging_path` first (which works even in write+execute-only `0300` owner
+/// directories where directory listing is denied), then sweeps any legacy
+/// per-row UUID staging paths (`.{repo_name}.sync-<tag>.git`) when `owner_dir`
+/// is listable, leaving sibling repositories untouched.
+fn remove_stale_staging_paths(
+    owner_dir: &Path,
+    repo_name: &str,
+    staging_path: &Path,
+) -> std::io::Result<()> {
+    remove_staging_path(staging_path)?;
     let prefix = format!(".{repo_name}.sync-");
     let entries = match std::fs::read_dir(owner_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            warn!(
+                repo = %repo_name,
+                path = %owner_dir.display(),
+                err = %e,
+                "owner directory is not listable; skipped legacy staging sweep after clearing deterministic staging path"
+            );
+            return Ok(());
+        }
         Err(e) => return Err(e),
     };
     for entry in entries {
@@ -752,15 +805,16 @@ async fn process_batch(
             Some(url) => url,
             None => {
                 warn!(node_did = %target.node_did, repo = %target.repo, count = row_count, "no peer URL found for sync origin — skipping");
-                let _ = db
-                    .settle_attempted_sync_rows(
-                        &[target.repo.as_str()],
-                        &target.node_did,
-                        &attempt_ts,
-                        "failed",
-                        SYNC_SETTLE_CHUNK_SIZE,
-                    )
-                    .await;
+                settle_sync_rows(
+                    db,
+                    &[target.repo.as_str()],
+                    &target.repo,
+                    &target.node_did,
+                    &attempt_ts,
+                    "failed",
+                    None,
+                )
+                .await;
                 continue;
             }
         };
@@ -777,16 +831,16 @@ async fn process_batch(
             Ok(pair) => pair,
             Err(e) => {
                 warn!(repo = %target.repo, count = row_count, err = %e, "sync target has an invalid repo slug, skipping");
-                let _ = db
-                    .settle_attempted_sync_rows(
-                        &[target.repo.as_str()],
-                        &target.node_did,
-                        &attempt_ts,
-                        "failed",
-                        SYNC_SETTLE_CHUNK_SIZE,
-                    )
-                    .await;
-                record_sync_processed_many("rejected", row_count);
+                settle_sync_rows(
+                    db,
+                    &[target.repo.as_str()],
+                    &target.repo,
+                    &target.node_did,
+                    &attempt_ts,
+                    "failed",
+                    Some("rejected"),
+                )
+                .await;
                 continue;
             }
         };
@@ -869,16 +923,16 @@ async fn process_batch(
             // network-indistinguishable denial would require attacker-controlled
             // decoy fetches and would break the pre-contact authorization boundary.
             warn!(repo = %canonical_repo_slug, node_did = %node_did, count = item_count, reason, "rejecting unauthorized sync origin");
-            let _ = db
-                .settle_attempted_sync_rows(
-                    &raw_repos,
-                    node_did,
-                    &attempt_ts,
-                    "failed",
-                    SYNC_SETTLE_CHUNK_SIZE,
-                )
-                .await;
-            record_sync_processed_many("rejected", item_count);
+            settle_sync_rows(
+                db,
+                &raw_repos,
+                canonical_repo_slug,
+                node_did,
+                &attempt_ts,
+                "failed",
+                Some("rejected"),
+            )
+            .await;
             continue;
         }
 
@@ -923,16 +977,16 @@ async fn process_batch(
                 permanent, "cannot create the owner directory for a mirror"
             );
             if permanent {
-                let _ = db
-                    .settle_attempted_sync_rows(
-                        &raw_repos,
-                        node_did,
-                        &attempt_ts,
-                        "failed",
-                        SYNC_SETTLE_CHUNK_SIZE,
-                    )
-                    .await;
-                record_sync_processed_many("rejected", item_count);
+                settle_sync_rows(
+                    db,
+                    &raw_repos,
+                    canonical_repo_slug,
+                    node_did,
+                    &attempt_ts,
+                    "failed",
+                    Some("rejected"),
+                )
+                .await;
             } else {
                 record_sync_processed_many("deferred", item_count);
             }
@@ -945,16 +999,16 @@ async fn process_batch(
                     repo = %canonical_repo_slug, count = item_count, path = %local_path.display(),
                     "mirror path resolves outside repos_dir, skipping"
                 );
-                let _ = db
-                    .settle_attempted_sync_rows(
-                        &raw_repos,
-                        node_did,
-                        &attempt_ts,
-                        "failed",
-                        SYNC_SETTLE_CHUNK_SIZE,
-                    )
-                    .await;
-                record_sync_processed_many("rejected", item_count);
+                settle_sync_rows(
+                    db,
+                    &raw_repos,
+                    canonical_repo_slug,
+                    node_did,
+                    &attempt_ts,
+                    "failed",
+                    Some("rejected"),
+                )
+                .await;
                 continue;
             }
             crate::git::repo_store::Containment::IoError(e) => {
@@ -1024,8 +1078,8 @@ async fn process_batch(
 
         let staging_path = sync_staging_path(&owner_dir, repo_name, node_did);
         if !exists {
-            if let Err(e) = remove_stale_staging_paths(&owner_dir, repo_name) {
-                warn!(repo = %canonical_repo_slug, count = item_count, path = %owner_dir.display(), err = %e, "cannot clear stale mirror staging; leaving sync rows pending");
+            if let Err(e) = remove_stale_staging_paths(&owner_dir, repo_name, &staging_path) {
+                warn!(repo = %canonical_repo_slug, count = item_count, path = %staging_path.display(), err = %e, "cannot clear stale mirror staging; leaving sync rows pending");
                 record_sync_processed_many("deferred", item_count);
                 continue;
             }
@@ -1113,31 +1167,31 @@ async fn process_batch(
                         Ok((SyncOriginRowVerdict::FirstSync, _)) => {
                             warn!(repo = %canonical_repo_slug, count = item_count, path = %local_path.display(), "unproven mirror path appeared under the namespace lock; rejecting first sync");
                             let _ = remove_staging_path(&staging_path);
-                            let _ = db
-                                .settle_attempted_sync_rows(
-                                    &raw_repos,
-                                    node_did,
-                                    &attempt_ts,
-                                    "failed",
-                                    SYNC_SETTLE_CHUNK_SIZE,
-                                )
-                                .await;
-                            record_sync_processed_many("rejected", item_count);
+                            settle_sync_rows(
+                                db,
+                                &raw_repos,
+                                canonical_repo_slug,
+                                node_did,
+                                &attempt_ts,
+                                "failed",
+                                Some("rejected"),
+                            )
+                            .await;
                             continue;
                         }
                         Ok((SyncOriginRowVerdict::Denied(reason), _)) => {
                             warn!(repo = %canonical_repo_slug, node_did = %node_did, count = item_count, reason, "sync origin authorization changed before registration");
                             let _ = remove_staging_path(&staging_path);
-                            let _ = db
-                                .settle_attempted_sync_rows(
-                                    &raw_repos,
-                                    node_did,
-                                    &attempt_ts,
-                                    "failed",
-                                    SYNC_SETTLE_CHUNK_SIZE,
-                                )
-                                .await;
-                            record_sync_processed_many("rejected", item_count);
+                            settle_sync_rows(
+                                db,
+                                &raw_repos,
+                                canonical_repo_slug,
+                                node_did,
+                                &attempt_ts,
+                                "failed",
+                                Some("rejected"),
+                            )
+                            .await;
                             continue;
                         }
                         Err(e) => {
@@ -1204,7 +1258,7 @@ async fn process_batch(
                     node_did,
                     &attempt_ts,
                     withheld,
-                    SYNC_LAG_PAGE_SIZE,
+                    MAX_SYNC_LAG_PROBES_PER_TARGET,
                     crate::metrics::observe_sync_lag,
                 )
                 .await;
@@ -1222,16 +1276,16 @@ async fn process_batch(
                     &config.ipfs_api,
                 )
                 .await;
-                let _ = db
-                    .settle_attempted_sync_rows(
-                        &raw_repos,
-                        node_did,
-                        &attempt_ts,
-                        "done",
-                        SYNC_SETTLE_CHUNK_SIZE,
-                    )
-                    .await;
-                record_sync_processed_many("done", item_count);
+                settle_sync_rows(
+                    db,
+                    &raw_repos,
+                    canonical_repo_slug,
+                    node_did,
+                    &attempt_ts,
+                    "done",
+                    Some("done"),
+                )
+                .await;
 
                 // Tell the origin we now host a replica so its replica_count
                 // reflects reality. Best-effort: idempotent on the origin and
@@ -1509,11 +1563,13 @@ async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
     git_output(net.command(), args).await
 }
 
-/// Observe `gitlawb_sync_lag_seconds` for a coalesced target by keyset-paging
-/// its distinct `(ref_name, new_sha)` candidates from `sync_queue` in bounded
-/// `page_size` chunks. Because candidates arrive ordered by `(ref_name, new_sha)`
-/// and grouped in SQL, each `ref_name` is probed at most once with O(1) probe
-/// state and each distinct visible `(ref_name, new_sha)` is sampled at most once.
+/// Observe `gitlawb_sync_lag_seconds` for a coalesced target via a single
+/// streaming SQL scan of distinct `(ref_name, new_sha)` candidates whose
+/// `origin_timestamp` falls within the usable lag window. Probes at most
+/// `max_probes` distinct `ref_name`s per target so a giant multi-ref push
+/// cannot stall replication, settlement, or later targets in the same batch;
+/// all rows for the target are still settled regardless of this observability
+/// cap.
 #[allow(clippy::too_many_arguments)]
 async fn observe_sync_lag_for_target(
     db: &Db,
@@ -1522,60 +1578,61 @@ async fn observe_sync_lag_for_target(
     node_did: &str,
     attempt_ts: &str,
     withheld: bool,
-    page_size: i64,
+    max_probes: usize,
     mut observe: impl FnMut(Duration),
 ) {
-    if withheld || repos.is_empty() || page_size <= 0 {
+    use futures::TryStreamExt;
+    if withheld || repos.is_empty() || max_probes == 0 {
         return;
     }
     let now = Utc::now();
-    let mut cursor: Option<(String, String)> = None;
+    let max_lag = chrono::Duration::from_std(MAX_SYNC_LAG_OBSERVATION)
+        .expect("MAX_SYNC_LAG_OBSERVATION fits in chrono::Duration");
+    let min_origin_ts = now - max_lag;
     let mut last_probe: Option<(String, TipProbe)> = None;
+    let mut probes_used = 0usize;
+    let mut stream = std::pin::pin!(db.stream_sync_lag_candidates(
+        repos,
+        node_did,
+        attempt_ts,
+        min_origin_ts,
+        now,
+    ));
     loop {
-        let after = cursor.as_ref().map(|(r, s)| (r.as_str(), s.as_str()));
-        let page = match db
-            .list_sync_lag_candidates_page(repos, node_did, attempt_ts, after, page_size)
-            .await
-        {
-            Ok(page) => page,
+        let candidate = match stream.try_next().await {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => break,
             Err(e) => {
-                warn!(node_did = %node_did, err = %e, "failed to load sync lag candidates");
-                return;
+                warn!(node_did = %node_did, err = %e, "failed to stream sync lag candidates");
+                break;
             }
         };
-        if page.is_empty() {
+        let same_ref = last_probe
+            .as_ref()
+            .is_some_and(|(r, _)| r == &candidate.ref_name);
+        if !same_ref && probes_used >= max_probes {
             break;
         }
-        for candidate in &page {
-            let Some(lag) =
-                sync_lag_from_origin_timestamp(Some(candidate.origin_timestamp.as_str()), now)
-            else {
-                continue;
-            };
-            let probe = match &last_probe {
-                Some((ref_name, probe)) if ref_name == &candidate.ref_name => probe,
-                _ => {
-                    let tip = mirror_ref_tip(local_path, &candidate.ref_name).await;
-                    last_probe = Some((candidate.ref_name.clone(), tip));
-                    &last_probe.as_ref().expect("just inserted").1
-                }
-            };
-            let outcome_visible = match probe {
-                TipProbe::Tip(sha) => sha == &candidate.new_sha,
-                // `new_sha` is the all-zero sentinel on a delete row: the queued
-                // outcome is visible only once the mirror proves the ref is gone.
-                TipProbe::Absent => candidate.new_sha.bytes().all(|b| b == b'0'),
-                TipProbe::Unknown => false,
-            };
-            if outcome_visible {
-                observe(lag);
-            }
-        }
-        if (page.len() as i64) < page_size {
-            break;
-        }
-        if let Some(last) = page.last() {
-            cursor = Some((last.ref_name.clone(), last.new_sha.clone()));
+        let Some(lag) = sync_lag_from_datetime(candidate.origin_timestamp, now) else {
+            continue;
+        };
+        let probe = if same_ref {
+            &last_probe.as_ref().expect("same_ref implies Some").1
+        } else {
+            let tip = mirror_ref_tip(local_path, &candidate.ref_name).await;
+            probes_used += 1;
+            last_probe = Some((candidate.ref_name, tip));
+            &last_probe.as_ref().expect("just inserted").1
+        };
+        let outcome_visible = match probe {
+            TipProbe::Tip(sha) => sha == &candidate.new_sha,
+            // `new_sha` is the all-zero sentinel on a delete row: the queued
+            // outcome is visible only once the mirror proves the ref is gone.
+            TipProbe::Absent => candidate.new_sha.bytes().all(|b| b == b'0'),
+            TipProbe::Unknown => false,
+        };
+        if outcome_visible {
+            observe(lag);
         }
     }
 }
@@ -2050,16 +2107,16 @@ async fn handle_sync_target_error(
         }
         SyncErrorDisposition::Fail => {
             warn!(repo = %group.canonical_repo_slug, origin = %group.origin_url, count = group.row_count, err = %err, "repo sync failed");
-            let _ = db
-                .settle_attempted_sync_rows(
-                    raw_repos,
-                    &group.node_did,
-                    attempt_ts,
-                    "failed",
-                    SYNC_SETTLE_CHUNK_SIZE,
-                )
-                .await;
-            record_sync_processed_many("failed", group.row_count);
+            settle_sync_rows(
+                db,
+                raw_repos,
+                &group.canonical_repo_slug,
+                &group.node_did,
+                attempt_ts,
+                "failed",
+                Some("failed"),
+            )
+            .await;
         }
     }
 }
@@ -6902,15 +6959,20 @@ exec git "$@"
 
         let did = "did:key:z6MkOrigin";
         let ts = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let stale_ts = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        let future_ts = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let rows: Vec<(&str, &str, Option<&str>)> = vec![
             // Superseded main commit -> must not be observed.
             ("refs/heads/main", &old_main, Some(ts.as_str())),
-            // Untimestamped duplicate of current main -> must not mask next row.
+            // Stale (>24h), future, and untimestamped duplicates of current main
+            // must be filtered out before collapsing so the fresh sample survives.
+            ("refs/heads/main", &new_main, Some(stale_ts.as_str())),
+            ("refs/heads/main", &new_main, Some(future_ts.as_str())),
             ("refs/heads/main", &new_main, None),
             // Visible current main (enqueued twice) -> observed once.
             ("refs/heads/main", &new_main, Some(ts.as_str())),
             ("refs/heads/main", &new_main, Some(ts.as_str())),
-            // Distinct visible refs across multiple pages (page_size = 2).
+            // Distinct visible refs.
             ("refs/heads/feat", &feat_sha, Some(ts.as_str())),
             ("refs/heads/release", &release_sha, Some(ts.as_str())),
         ];
@@ -6932,14 +6994,33 @@ exec git "$@"
             did,
             &batch.attempt_ts,
             false,
-            2,
+            MAX_SYNC_LAG_PROBES_PER_TARGET,
             |d| observed.push(d),
         )
         .await;
         assert_eq!(
             observed.len(),
             3,
-            "expected one lag sample per distinct visible (ref, sha) across pages, got {observed:?}"
+            "expected one lag sample per distinct visible (ref, sha) even with stale/future/null duplicates, got {observed:?}"
+        );
+
+        // Probe cap bounds per-target git rev-parse work (2 distinct refs out of 3).
+        let mut capped = Vec::new();
+        observe_sync_lag_for_target(
+            &state.db,
+            &repo,
+            &["z6Mkfoo/hello"],
+            did,
+            &batch.attempt_ts,
+            false,
+            2,
+            |d| capped.push(d),
+        )
+        .await;
+        assert_eq!(
+            capped.len(),
+            2,
+            "max_probes = 2 must cap distinct-ref probes per target, got {capped:?}"
         );
 
         let mut withheld_observed = Vec::new();
@@ -6950,11 +7031,48 @@ exec git "$@"
             did,
             &batch.attempt_ts,
             true,
-            2,
+            MAX_SYNC_LAG_PROBES_PER_TARGET,
             |d| withheld_observed.push(d),
         )
         .await;
         assert!(withheld_observed.is_empty());
+    }
+
+    /// A write+execute-only (`0300`) owner directory does not allow `read_dir`
+    /// listing, but still permits removing the known deterministic staging path
+    /// and installing the mirror clone.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn process_batch_installs_first_sync_in_non_listable_owner_dir(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        let owner_dir = repos_dir.join("z6Mkfoo");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+
+        let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, &peer_url).await;
+        enqueue(&state.db, "z6Mkfoo/hello", did).await;
+
+        let stale = sync_staging_path(&owner_dir, "hello", did);
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("partial"), b"stale\n").unwrap();
+
+        // Make owner_dir write+execute only (non-listable).
+        std::fs::set_permissions(&owner_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(
+            std::fs::read_dir(&owner_dir).is_err(),
+            "owner_dir must be non-listable for this test to prove the 0300 path"
+        );
+
+        run_batch(&state, &repos_dir).await;
+
+        std::fs::set_permissions(&owner_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
+        assert!(owner_dir.join("hello.git").is_dir());
+        assert!(!stale.exists());
     }
 
     /// Crash-stale staging directories for any row in a multi-row first-sync

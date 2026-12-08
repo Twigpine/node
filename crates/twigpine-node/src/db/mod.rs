@@ -5221,7 +5221,13 @@ pub struct DequeuedSyncTargets {
 pub struct SyncLagCandidate {
     pub ref_name: String,
     pub new_sha: String,
-    pub origin_timestamp: String,
+    pub origin_timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub struct SyncSettlement {
+    pub settled: u64,
+    pub error: Option<anyhow::Error>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5492,61 +5498,59 @@ impl Db {
         })
     }
 
-    /// Keyset-paged distinct `(ref_name, new_sha)` lag candidates for a
-    /// stamped sync batch. Excludes rows without `origin_timestamp` so
-    /// untimestamped duplicates never mask timestamped ones, and groups by
-    /// `(ref_name, new_sha)` in SQL so duplicate notifications collapse before
-    /// crossing the wire. Ordered by `(ref_name ASC, new_sha ASC)` so callers
-    /// can probe each `ref_name` once with O(1) state.
-    pub async fn list_sync_lag_candidates_page(
-        &self,
-        repos: &[&str],
-        node_did: &str,
-        attempt_ts: &str,
-        after: Option<(&str, &str)>,
-        limit: i64,
-    ) -> Result<Vec<SyncLagCandidate>> {
-        if repos.is_empty() || limit <= 0 {
-            return Ok(Vec::new());
-        }
-        let (after_ref, after_sha) = match after {
-            Some((r, s)) => (Some(r), Some(s)),
-            None => (None, None),
-        };
-        let rows = sqlx::query(
-            "SELECT ref_name, new_sha, MIN(origin_timestamp) AS origin_timestamp
+    /// Stream distinct `(ref_name, new_sha)` lag candidates with usable
+    /// timestamps in `[min_origin_ts, max_origin_ts]` for a stamped sync batch.
+    ///
+    /// Executes a single SQL scan and streams rows in O(1) Rust memory.
+    /// Malformed, stale, and future timestamps are filtered out before
+    /// `GROUP BY ref_name, new_sha` so an unusable duplicate never masks a
+    /// usable notification for the same ref/SHA. Ordered by
+    /// `(ref_name ASC, new_sha ASC)` so callers can probe each `ref_name` once
+    /// with O(1) probe state and stop early when a per-target probe budget is
+    /// reached.
+    pub fn stream_sync_lag_candidates<'a>(
+        &'a self,
+        repos: &'a [&'a str],
+        node_did: &'a str,
+        attempt_ts: &'a str,
+        min_origin_ts: DateTime<Utc>,
+        max_origin_ts: DateTime<Utc>,
+    ) -> impl futures::Stream<Item = Result<SyncLagCandidate>> + 'a {
+        use futures::TryStreamExt;
+        sqlx::query(
+            "SELECT ref_name, new_sha, MIN(origin_timestamp::timestamptz) AS origin_timestamp
              FROM sync_queue
              WHERE status = 'pending'
                AND repo = ANY($1)
                AND node_did = $2
                AND attempted_at = $3
                AND origin_timestamp IS NOT NULL
-               AND ($4::TEXT IS NULL OR (ref_name, new_sha) > ($4::TEXT, $5::TEXT))
+               AND pg_input_is_valid(origin_timestamp, 'timestamptz')
+               AND origin_timestamp::timestamptz >= $4
+               AND origin_timestamp::timestamptz <= $5
              GROUP BY ref_name, new_sha
-             ORDER BY ref_name ASC, new_sha ASC
-             LIMIT $6",
+             ORDER BY ref_name ASC, new_sha ASC",
         )
         .bind(repos)
         .bind(node_did)
         .bind(attempt_ts)
-        .bind(after_ref)
-        .bind(after_sha)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| SyncLagCandidate {
-                ref_name: r.get("ref_name"),
-                new_sha: r.get("new_sha"),
-                origin_timestamp: r.get("origin_timestamp"),
-            })
-            .collect())
+        .bind(min_origin_ts)
+        .bind(max_origin_ts)
+        .fetch(&self.pool)
+        .map_ok(|r| SyncLagCandidate {
+            ref_name: r.get("ref_name"),
+            new_sha: r.get("new_sha"),
+            origin_timestamp: r.get("origin_timestamp"),
+        })
+        .map_err(anyhow::Error::from)
     }
 
     /// Settle all `pending` rows for `(repos, node_did, attempt_ts)` to
     /// `status` (`"done"` or `"failed"`) in bounded SQL chunks so neither Rust
     /// memory nor single-statement update size grows with backlog depth.
+    /// Always returns the exact number of rows committed before completion or
+    /// error so callers never drop partial progress or double-count unsettled
+    /// rows on retry.
     pub async fn settle_attempted_sync_rows(
         &self,
         repos: &[&str],
@@ -5554,14 +5558,17 @@ impl Db {
         attempt_ts: &str,
         status: &str,
         chunk_limit: i64,
-    ) -> Result<u64> {
+    ) -> SyncSettlement {
         if repos.is_empty() || chunk_limit <= 0 {
-            return Ok(0);
+            return SyncSettlement {
+                settled: 0,
+                error: None,
+            };
         }
         let processed_at = Utc::now().to_rfc3339();
-        let mut total = 0u64;
+        let mut settled = 0u64;
         loop {
-            let res = sqlx::query(
+            match sqlx::query(
                 "UPDATE sync_queue
                  SET status = $1, processed_at = $2
                  WHERE status = 'pending'
@@ -5581,14 +5588,26 @@ impl Db {
             .bind(attempt_ts)
             .bind(chunk_limit)
             .execute(&self.pool)
-            .await?;
-            let n = res.rows_affected();
-            total += n;
-            if n == 0 {
-                break;
+            .await
+            {
+                Ok(res) => {
+                    let n = res.rows_affected();
+                    settled += n;
+                    if n == 0 {
+                        return SyncSettlement {
+                            settled,
+                            error: None,
+                        };
+                    }
+                }
+                Err(e) => {
+                    return SyncSettlement {
+                        settled,
+                        error: Some(e.into()),
+                    };
+                }
             }
         }
-        Ok(total)
     }
 
     pub async fn mark_sync_done(&self, id: &str) -> Result<()> {
@@ -15777,12 +15796,12 @@ mod migration_tests {
         .await
         .unwrap();
 
-        let settled = db
+        let settlement = db
             .settle_attempted_sync_rows(&["z6Mkfoo/burst"], origin_a, &all.attempt_ts, "done", 4)
-            .await
-            .unwrap();
+            .await;
+        assert!(settlement.error.is_none());
         assert_eq!(
-            settled, 15,
+            settlement.settled, 15,
             "chunked settlement must settle all 15 stamped rows and leave concurrent enqueue pending"
         );
         let remaining_burst: i64 = sqlx::query_scalar(
@@ -15793,6 +15812,68 @@ mod migration_tests {
         .await
         .unwrap();
         assert_eq!(remaining_burst, 1);
+
+        // Partial chunked settlement: if a later chunk errors after an earlier
+        // chunk committed, `SyncSettlement` must preserve the exact committed
+        // count alongside the error while leaving remaining rows pending.
+        for i in 0..6 {
+            db.enqueue_sync(
+                "z6Mkfoo/partial",
+                origin_a,
+                &format!("refs/heads/p{i}"),
+                &"5".repeat(40),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let partial_batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        sqlx::query(
+            "CREATE OR REPLACE FUNCTION fail_second_sync_chunk() RETURNS trigger AS $$
+             BEGIN
+               IF NEW.repo = 'z6Mkfoo/partial' AND NEW.status = 'done' THEN
+                 IF (SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkfoo/partial' AND status = 'done') >= 4 THEN
+                   RAISE EXCEPTION 'simulated chunk failure';
+                 END IF;
+               END IF;
+               RETURN NEW;
+             END;
+             $$ LANGUAGE plpgsql",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER trg_fail_second_sync_chunk
+             BEFORE UPDATE ON sync_queue
+             FOR EACH ROW EXECUTE FUNCTION fail_second_sync_chunk()",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let partial = db
+            .settle_attempted_sync_rows(
+                &["z6Mkfoo/partial"],
+                origin_a,
+                &partial_batch.attempt_ts,
+                "done",
+                4,
+            )
+            .await;
+        assert_eq!(
+            partial.settled, 4,
+            "first committed chunk must be reported even when second chunk fails"
+        );
+        assert!(partial.error.is_some());
+        let still_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sync_queue WHERE repo = 'z6Mkfoo/partial' AND status = 'pending'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(still_pending, 2);
     }
 
     /// Migration v32 makes pinned_cids.cid nullable so record_pinata_cid can
