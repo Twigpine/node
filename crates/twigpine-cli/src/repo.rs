@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use twigpine_core::identity::Keypair;
 
 use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
@@ -267,11 +268,13 @@ pub async fn run(args: RepoArgs) -> Result<()> {
 /// node" results for repos that don't exist) — if there's no local identity the
 /// caller must pass an explicit `owner/name`.
 async fn resolve_owner_did(_node: &str, dir: Option<&std::path::Path>) -> Result<String> {
-    let kp = load_keypair_from_dir(dir).context(
+    Ok(resolve_owner_keypair(dir)?.did().method_id().to_string())
+}
+
+fn resolve_owner_keypair(dir: Option<&std::path::Path>) -> Result<Keypair> {
+    load_keypair_from_dir(dir).context(
         "no local identity to resolve the repo owner — pass `owner/name`, or run `twigpine identity new`",
-    )?;
-    let did = kp.did().to_string();
-    Ok(did.split(':').next_back().unwrap_or(&did).to_string())
+    )
 }
 
 /// Fetch `GET /` from the node and return the `web_url` if the node advertises one.
@@ -443,11 +446,13 @@ async fn cmd_create(
 }
 
 async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
-    let owner = resolve_owner_did(&node, dir.as_deref()).await?;
-    let client = NodeClient::new(&node, None);
+    let keypair = resolve_owner_keypair(dir.as_deref())?;
+    let did = keypair.did();
+    let owner = did.method_id();
+    let client = NodeClient::new(&node, Some(keypair));
 
     let url = format!("/api/v1/repos?owner={owner}");
-    let repos = crate::http::read_json(client.get(&url).await?, "list repos").await?;
+    let repos = crate::http::read_json(client.get_signed(&url).await?, "list repos").await?;
     let repos = repos.as_array().context("expected array")?;
 
     if repos.is_empty() {
@@ -754,13 +759,17 @@ async fn cmd_fork(
     Ok(())
 }
 
+pub(crate) fn split_owner_repo(repo: &str) -> Option<(&str, &str)> {
+    repo.split_once('/')
+}
+
 /// Returns (owner, repo_name) — if repo contains '/', splits on it; otherwise uses caller's DID.
 pub(crate) async fn resolve_owner_repo_pair(
     repo: &str,
     node: &str,
     dir: Option<&std::path::Path>,
 ) -> Result<(String, String)> {
-    if let Some((o, r)) = repo.split_once('/') {
+    if let Some((o, r)) = split_owner_repo(repo) {
         Ok((o.to_string(), r.to_string()))
     } else {
         let owner = resolve_owner_did(node, dir).await?;

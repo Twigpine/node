@@ -57,16 +57,6 @@ pub enum GateClass {
     SignerSelfGate,
 }
 
-impl GateClass {
-    pub fn expected_status(self) -> u16 {
-        match self {
-            GateClass::OwnerGate | GateClass::MultiPrincipalGate | GateClass::SignerSelfGate => 403,
-            GateClass::ReadGate => 404,
-            GateClass::SignatureRequired => 401,
-        }
-    }
-}
-
 /// An authorizing principal (arm) of a multi-principal 403 gate. Each maps to a
 /// distinct fixture identity in `probe.rs` so reverting one arm cannot silently
 /// re-collapse onto another (the original bug seeded `author == owner`).
