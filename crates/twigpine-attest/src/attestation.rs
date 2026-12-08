@@ -94,8 +94,9 @@ impl Attestation {
     }
 
     /// Verify the signature and check that `cert_hash` matches
-    /// `expected_cert_hash`. Returns the recovered verifying key so the caller
-    /// can check it against an allowlist.
+    /// `expected_cert_hash`. The verifying key comes from the attestation and
+    /// this check alone does not establish trust in the signer. Use
+    /// [`crate::Registry::verify`] to enforce a trusted-signer allowlist.
     pub fn verify_signature(&self, expected_cert_hash: [u8; 32]) -> Result<VerifyingKey> {
         let expected_hex = hex::encode(expected_cert_hash);
         if self.cert_hash != expected_hex {

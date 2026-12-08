@@ -67,9 +67,11 @@ const CONVERTED_IN_186: &[&str] = &[
     "issue.rs",
     "mcp.rs",
     "model.rs",
+    "node.rs",
     "peer.rs",
     "pr.rs",
     "protect.rs",
+    "quickstart.rs",
     "register.rs",
     "repo.rs",
     "star.rs",
@@ -78,6 +80,7 @@ const CONVERTED_IN_186: &[&str] = &[
     "task.rs",
     "visibility.rs",
     "webhook.rs",
+    "whoami.rs",
 ];
 
 /// Derive the converted-handler surface: every `src/*.rs` that references

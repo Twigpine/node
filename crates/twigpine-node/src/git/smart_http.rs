@@ -935,6 +935,51 @@ fn pkt_line(data: &str) -> Vec<u8> {
     format!("{len:04x}{data}").into_bytes()
 }
 
+/// An empty band-1 packet, which git's side-band demuxer reads and discards.
+/// It is the frame `git receive-pack` itself sends for `receive.keepAlive`.
+pub const SIDEBAND_KEEPALIVE: &[u8] = b"0005\x01";
+
+/// Largest payload a `side-band` packet carries after its band byte: that
+/// capability caps a packet at 1000 bytes, `side-band-64k` at 65520.
+const SIDEBAND_MAX_PAYLOAD: usize = 1000 - 4 - 1;
+
+/// Whether a receive-pack request negotiated `side-band` or `side-band-64k`,
+/// read off the capability list git attaches to its first command (after any
+/// `shallow` lines). A body with no capability list negotiated neither.
+pub fn requests_sideband(body: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(len) = body
+        .get(pos..pos + 4)
+        .and_then(|hdr| std::str::from_utf8(hdr).ok())
+        .and_then(|hdr| usize::from_str_radix(hdr, 16).ok())
+    {
+        let Some(line) = (len >= 4).then(|| body.get(pos + 4..pos + len)).flatten() else {
+            return false;
+        };
+        if let Some(nul) = line.iter().position(|&b| b == 0) {
+            return line[nul + 1..]
+                .split(u8::is_ascii_whitespace)
+                .any(|cap| cap == b"side-band-64k" || cap == b"side-band");
+        }
+        pos += len;
+    }
+    false
+}
+
+/// A band-3 packet carrying `message`, which git prints as `remote: <message>`
+/// and fails the push on. Cut to fit the smaller `side-band` packet limit.
+pub fn sideband_error(message: &str) -> Vec<u8> {
+    let mut end = message.len().min(SIDEBAND_MAX_PAYLOAD);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let payload = &message.as_bytes()[..end];
+    let mut packet = format!("{:04x}", payload.len() + 5).into_bytes();
+    packet.push(3);
+    packet.extend_from_slice(payload);
+    packet
+}
+
 /// Run `rev-list --objects --all` under `timeout` and return the reachable object
 /// ids minus the withheld blobs. Runs under [`drive_git_child`] (async, with the
 /// `tokio::time::timeout` + `process_group(0)` + [`KillGroupOnDrop`] teardown), so a
@@ -3271,5 +3316,71 @@ mod tests {
         // NAK with no following pack is a negotiation round.
         let nak_only = pkt_line("NAK\n");
         assert!(!response_served_pack(&nak_only));
+    }
+
+    fn command_pkt(line: &str) -> Vec<u8> {
+        format!("{:04x}{line}", line.len() + 4).into_bytes()
+    }
+
+    const OIDS: &str =
+        "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111";
+
+    #[test]
+    fn requests_sideband_reads_the_first_commands_capabilities() {
+        for caps in ["report-status side-band-64k", "side-band report-status"] {
+            let mut body = command_pkt(&format!("{OIDS} refs/heads/main\0{caps}"));
+            body.extend_from_slice(b"0000");
+            assert!(requests_sideband(&body), "{caps:?} negotiates a side band");
+        }
+
+        let mut plain = command_pkt(&format!("{OIDS} refs/heads/main\0report-status"));
+        plain.extend_from_slice(b"0000");
+        assert!(!requests_sideband(&plain), "no side-band capability");
+
+        let mut no_caps = command_pkt(&format!("{OIDS} refs/heads/main"));
+        no_caps.extend_from_slice(b"0000");
+        assert!(!requests_sideband(&no_caps), "no capability list at all");
+
+        let mut lookalike = command_pkt(&format!("{OIDS} refs/heads/main\0side-band-64kx"));
+        lookalike.extend_from_slice(b"0000");
+        assert!(
+            !requests_sideband(&lookalike),
+            "capabilities match whole words"
+        );
+
+        for malformed in [&b""[..], b"0000", b"zzzz", b"0003", b"00ffshort"] {
+            assert!(!requests_sideband(malformed), "{malformed:?}");
+        }
+    }
+
+    /// A shallow client sends `shallow` lines before its commands, and the
+    /// capability list rides the first command, not the first pkt-line.
+    #[test]
+    fn requests_sideband_looks_past_shallow_lines() {
+        let mut body = command_pkt("shallow 2222222222222222222222222222222222222222\n");
+        body.extend(command_pkt(&format!(
+            "{OIDS} refs/heads/main\0report-status side-band-64k"
+        )));
+        body.extend_from_slice(b"0000");
+        assert!(requests_sideband(&body));
+    }
+
+    #[test]
+    fn sideband_error_frames_a_band_3_packet_within_the_side_band_limit() {
+        assert_eq!(sideband_error("boom"), b"0009\x03boom");
+
+        let long = "é".repeat(600);
+        let packet = sideband_error(&long);
+        assert!(
+            packet.len() <= 1000,
+            "side-band caps a packet at 1000 bytes"
+        );
+        let len = usize::from_str_radix(std::str::from_utf8(&packet[..4]).unwrap(), 16).unwrap();
+        assert_eq!(len, packet.len(), "the header counts the whole packet");
+        assert_eq!(packet[4], 3);
+        assert!(
+            std::str::from_utf8(&packet[5..]).is_ok(),
+            "the cut lands on a char boundary"
+        );
     }
 }

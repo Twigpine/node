@@ -144,7 +144,7 @@ fn vector_attestation_verifies_through_the_public_api() {
     assert_eq!(recovered.to_bytes(), sk.verifying_key().to_bytes());
 
     // And through a registry, with the convenience method.
-    let reg = Registry::new();
+    let reg = Registry::new([EXPECTED_SIGNER_DID.to_owned()]);
     let verified = back.verify_attestations(&reg).unwrap();
     assert_eq!(verified.len(), 1);
     assert_eq!(verified[0].cert_hash, EXPECTED_CERT_HASH_HEX);

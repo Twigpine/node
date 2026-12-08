@@ -928,7 +928,10 @@ fn walk_tree_oids_inner(
     Ok(())
 }
 fn blob_paths(repo_path: &Path, git_bin: &str, timeout: Duration) -> Result<Vec<ObjectPath>> {
-    let deadline = Instant::now() + timeout;
+    blob_paths_until(repo_path, git_bin, Instant::now() + timeout)
+}
+
+fn blob_paths_until(repo_path: &Path, git_bin: &str, deadline: Instant) -> Result<Vec<ObjectPath>> {
     let mut out = object_paths(repo_path, git_bin, deadline, false)?.blobs;
     let mut budget = WalkBudget::unbounded();
     let nc = non_commit_ref_sets(repo_path, git_bin, deadline, &mut budget)?;
@@ -1654,9 +1657,7 @@ pub fn withheld_blob_oids_bounded(
     caller: Option<&str>,
 ) -> Result<HashSet<String>> {
     let pairs = blob_paths(repo_path, git_bin, timeout)?;
-    Ok(withheld_from_pairs(
-        &pairs, rules, is_public, owner_did, caller,
-    ))
+    withheld_from_pairs(&pairs, rules, is_public, owner_did, caller, None)
 }
 
 /// THE visibility decision for one `blob_paths` pair, for BOTH of that walk's
@@ -1803,9 +1804,7 @@ pub fn withheld_object_oids_bounded_from(
     assert_all_refs_are_commits(repo_path, git_bin, deadline)?;
     let history = object_paths_from(repo_path, git_bin, deadline, true, roots)?;
     let pairs: Vec<_> = history.blobs.into_iter().chain(history.trees).collect();
-    Ok(withheld_from_pairs(
-        &pairs, rules, is_public, owner_did, caller,
-    ))
+    withheld_from_pairs(&pairs, rules, is_public, owner_did, caller, None)
 }
 
 /// [`withheld_object_oids_bounded`] with the test walk budget.
@@ -1839,10 +1838,12 @@ fn withheld_from_pairs(
     is_public: bool,
     owner_did: &str,
     caller: Option<&str>,
-) -> HashSet<String> {
+    deadline: Option<Instant>,
+) -> Result<HashSet<String>> {
     let mut denied: HashSet<String> = HashSet::new();
     let mut allowed: HashSet<String> = HashSet::new();
     for (oid, path) in pairs {
+        check_walk_deadline(deadline)?;
         match pair_decision(path, rules, is_public, owner_did, caller) {
             Decision::Deny => {
                 denied.insert(oid.clone());
@@ -1852,7 +1853,21 @@ fn withheld_from_pairs(
             }
         }
     }
-    denied.difference(&allowed).cloned().collect()
+    let mut withheld = HashSet::new();
+    for oid in denied {
+        check_walk_deadline(deadline)?;
+        if !allowed.contains(&oid) {
+            withheld.insert(oid);
+        }
+    }
+    Ok(withheld)
+}
+
+fn check_walk_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(crate::git::smart_http::GitServiceTimeout.into());
+    }
+    Ok(())
 }
 
 /// True if any rule scopes a sub-path of the repo (i.e. is not the whole-repo
@@ -3009,8 +3024,8 @@ pub fn withheld_blob_recipients(
     withheld_blob_recipients_bounded(repo_path, "git", WALK_TIMEOUT, rules, is_public, owner_did)
 }
 
-/// [`withheld_blob_recipients`] with an injectable `git_bin` and walk `timeout`, for
-/// the receive-pack encrypt-then-pin path.
+/// [`withheld_blob_recipients`] with an injectable `git_bin` and one `timeout` for
+/// both the history walk and the receive-pack recipient mapping.
 pub fn withheld_blob_recipients_bounded(
     repo_path: &Path,
     git_bin: &str,
@@ -3019,9 +3034,10 @@ pub fn withheld_blob_recipients_bounded(
     is_public: bool,
     owner_did: &str,
 ) -> Result<HashMap<String, BTreeSet<String>>> {
-    // One history walk feeds both the withheld set and the recipient mapping.
-    let pairs = blob_paths(repo_path, git_bin, timeout)?;
-    Ok(recipients_from_pairs(&pairs, rules, is_public, owner_did))
+    let deadline = Instant::now() + timeout;
+    check_walk_deadline(Some(deadline))?;
+    let pairs = blob_paths_until(repo_path, git_bin, deadline)?;
+    recipients_from_pairs_with_deadline(&pairs, rules, is_public, owner_did, Some(deadline))
 }
 
 /// Withheld-to-recipients mapping over an explicit pair listing: the same
@@ -3038,24 +3054,41 @@ pub(crate) fn recipients_from_pairs(
     is_public: bool,
     owner_did: &str,
 ) -> HashMap<String, BTreeSet<String>> {
-    let withheld = withheld_from_pairs(pairs, rules, is_public, owner_did, None);
+    recipients_from_pairs_with_deadline(pairs, rules, is_public, owner_did, None)
+        .expect("recipient mapping without a deadline cannot time out")
+}
+
+fn recipients_from_pairs_with_deadline(
+    pairs: &[(String, String)],
+    rules: &[VisibilityRule],
+    is_public: bool,
+    owner_did: &str,
+    deadline: Option<Instant>,
+) -> Result<HashMap<String, BTreeSet<String>>> {
+    check_walk_deadline(deadline)?;
+    let withheld = withheld_from_pairs(pairs, rules, is_public, owner_did, None, deadline)?;
     if withheld.is_empty() {
-        return HashMap::new();
+        check_walk_deadline(deadline)?;
+        return Ok(HashMap::new());
     }
     let mut candidates: BTreeSet<String> = BTreeSet::new();
     for r in rules {
+        check_walk_deadline(deadline)?;
         for d in &r.reader_dids {
+            check_walk_deadline(deadline)?;
             candidates.insert(d.clone());
         }
     }
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
     for (oid, path) in pairs {
+        check_walk_deadline(deadline)?;
         if !withheld.contains(oid) {
             continue;
         }
         let entry = out.entry(oid.clone()).or_default();
         entry.insert(owner_did.to_string());
         for did in &candidates {
+            check_walk_deadline(deadline)?;
             // Same shared per-pair policy as the deny/allow gates (round-8 P1):
             // an empty-path (phase-2, unclassifiable) blob grants a recovery
             // copy to the owner only, never to a rule's named reader whose
@@ -3065,7 +3098,8 @@ pub(crate) fn recipients_from_pairs(
             }
         }
     }
-    out
+    check_walk_deadline(deadline)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -5005,6 +5039,47 @@ esac\n";
         assert!(
             !map.contains_key(&public_oid),
             "public blob is not encrypted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn withheld_recipients_time_out_after_a_successful_walk_with_blobs() {
+        assert_withheld_recipients_time_out_after_walk("printf '%040d blob\\n' 1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn withheld_recipients_time_out_after_a_successful_empty_walk() {
+        assert_withheld_recipients_time_out_after_walk(":");
+    }
+
+    #[cfg(unix)]
+    fn assert_withheld_recipients_time_out_after_walk(list_ref: &str) {
+        let tmp = TempDir::new().unwrap();
+        // The last Git child completes successfully only when the watchdog signals it.
+        let git_bin = write_fake_git(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nlog) exit 0;;\nfor-each-ref)\n  trap 'echo done > walked; exit 0' TERM\n  {list_ref}\n  sleep 30 &\n  wait;;\n*) exit 1;;\nesac\n"
+            ),
+        );
+        let result = withheld_blob_recipients_bounded(
+            tmp.path(),
+            &git_bin,
+            SH_STARTUP_HEADROOM,
+            &[rule("/secret/**", &["did:key:zReader"])],
+            true,
+            OWNER,
+        );
+        assert!(
+            tmp.path().join("walked").exists(),
+            "Git walk did not finish"
+        );
+        let error = result.expect_err("an expired walk must not return a recipient map");
+        assert!(
+            error.is::<crate::git::smart_http::GitServiceTimeout>(),
+            "{error:#}"
         );
     }
 
