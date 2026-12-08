@@ -184,6 +184,7 @@ async fn replication_withheld_set_capped(
 /// Always walks (there is no no-git arm), so the whole blocking scan runs under
 /// one `git_encrypt_semaphore` admission permit (#174 F4): see
 /// `acquire_scan_permit` for the defer rationale and the honest residuals.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn fail_closed_full_scan_objects(
     encrypt_sem: std::sync::Arc<tokio::sync::Semaphore>,
@@ -1963,6 +1964,74 @@ async fn drain_refresh_state(ctx: &EncryptTaskCtx) -> DrainRefresh {
     DrainRefresh::Failed
 }
 
+/// Resolve the fail-closed replicable object set for a push or coalesced drain
+/// (#225). Runs the shared `withheld -> candidates -> full_scan-vs-delta`
+/// pipeline so the receive-pack tail, coalesced drain, and Pinata re-derivation
+/// cannot drift on visibility filtering.
+///
+/// Returns `None` when the repo is not announceable under the supplied rules
+/// snapshot, when the withheld walk fails/panics, or when `cap` expires before
+/// the walk completes (fail closed). Returns `Some(objects)` once the withheld
+/// walk succeeds; `objects` is filtered via `fail_closed_full_scan_objects_capped`
+/// on full-scan fallback (or `force_full_scan`) and via `replicable_objects` on
+/// the delta path.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_replication_object_list(
+    encrypt_sem: Arc<tokio::sync::Semaphore>,
+    disk_path: std::path::PathBuf,
+    new_tips: Vec<String>,
+    old_tips: Vec<String>,
+    rules_opt: Option<Vec<crate::db::VisibilityRule>>,
+    is_public: bool,
+    owner_did: String,
+    git_bin: String,
+    timeout: std::time::Duration,
+    force_full_scan: bool,
+    cap: Option<std::time::Instant>,
+) -> Option<Vec<String>> {
+    let (_announce, withheld) = replication_withheld_set_capped(
+        encrypt_sem.clone(),
+        rules_opt.clone(),
+        &owner_did,
+        is_public,
+        disk_path.clone(),
+        git_bin.clone(),
+        timeout,
+        cap,
+        new_tips.clone(),
+    )
+    .await;
+    let withheld_set = withheld?;
+    let pin_set = crate::git::push_delta::resolve_candidates_for_push_capped(
+        encrypt_sem.clone(),
+        disk_path.clone(),
+        new_tips,
+        old_tips,
+        git_bin.clone(),
+        timeout,
+        force_full_scan,
+        cap,
+    )
+    .await;
+    let objects = if pin_set.full_scan {
+        fail_closed_full_scan_objects_capped(
+            encrypt_sem,
+            disk_path,
+            rules_opt.unwrap_or_default(),
+            is_public,
+            owner_did,
+            pin_set.candidates,
+            git_bin,
+            timeout,
+            cap,
+        )
+        .await
+    } else {
+        crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
+    };
+    Some(objects)
+}
+
 /// Resolve a coalesced-drain iteration's replicable object list. Re-fetches the
 /// repo record and visibility rules FRESH — rules tightened between the coalesced
 /// push and its drain must be honored, fail closed: a newly-withheld blob is not
@@ -2036,54 +2105,27 @@ async fn resolve_drain_object_list(
         // empty delta and would pin nothing (the F5 silent loss again).
         crate::state::PendingWork::FullScan => (Vec::new(), Vec::new(), true),
     };
-    let (_announce, withheld) = replication_withheld_set_capped(
-        ctx.encrypt_sem.clone(),
-        rules_opt.clone(),
-        &record.owner_did,
-        record.is_public,
-        ctx.repo_path.clone(),
-        ctx.git_bin.clone(),
-        ctx.git_timeout,
-        None,
-        // The drained tips may already be off every ref; classify them too.
-        new_tips.clone(),
-    )
-    .await;
-    let withheld_set = match withheld {
-        Some(w) => w,
-        None => {
-            tracing::info!(
-                repo = %ctx.repo_id,
-                "coalesced drain: repo is not announceable under current rules; \
-                 pinning nothing (fail closed)"
-            );
-            return None;
-        }
-    };
-    let pin_set = crate::git::push_delta::resolve_candidates_for_push(
+    let Some(object_list) = resolve_replication_object_list(
         ctx.encrypt_sem.clone(),
         ctx.repo_path.clone(),
         new_tips,
         old_tips,
+        rules_opt.clone(),
+        record.is_public,
+        record.owner_did.clone(),
         ctx.git_bin.clone(),
         ctx.git_timeout,
         force_full_scan,
+        None,
     )
-    .await;
-    let object_list = if pin_set.full_scan {
-        fail_closed_full_scan_objects(
-            ctx.encrypt_sem.clone(),
-            ctx.repo_path.clone(),
-            rules_opt.clone().unwrap_or_default(),
-            record.is_public,
-            record.owner_did.clone(),
-            pin_set.candidates,
-            ctx.git_bin.clone(),
-            ctx.git_timeout,
-        )
-        .await
-    } else {
-        crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
+    .await
+    else {
+        tracing::info!(
+            repo = %ctx.repo_id,
+            "coalesced drain: repo is not announceable under current rules; \
+             pinning nothing (fail closed)"
+        );
+        return None;
     };
     // record.id, never ctx.repo_id: the record above is re-fetched fresh by
     // owner/name, and a delete+re-create between spawn and drain gives the row a
@@ -2137,61 +2179,30 @@ async fn pinata_object_list_for_refs(
         .map(|(_, _, new)| new.clone())
         .filter(|s| !is_zero_oid(s))
         .collect();
-    // The candidates come from these tips, so the walk classifies their history
-    // even if a later push has moved the refs off them.
-    let (_announce, withheld) = replication_withheld_set_capped(
-        encrypt_sem.clone(),
-        rules_opt.clone(),
-        &owner_did,
-        is_public,
-        disk_path.clone(),
-        git_bin.clone(),
-        timeout,
-        cap,
-        new_tips.clone(),
-    )
-    .await;
-    // Not announceable, or the withheld walk failed or ran out of time: replicate
-    // nothing (fail closed), mirroring the receive-pack tail's `withheld == None`
-    // handling. The announce decision is deliberately not returned: the worker
-    // settles it before taking the pin permit (#287), so a re-derivation that
-    // fails here can cost this push its pins but never its announcements.
-    let withheld_set = match withheld {
-        Some(w) => w,
-        None => return Vec::new(),
-    };
     let old_tips: Vec<String> = ref_updates
         .iter()
         .map(|(_, old, _)| old.clone())
         .filter(|s| !is_zero_oid(s))
         .collect();
-    let pin_set = crate::git::push_delta::resolve_candidates_for_push_capped(
-        encrypt_sem.clone(),
-        disk_path.clone(),
+    // Not announceable, or the withheld walk failed or ran out of time: replicate
+    // nothing (fail closed). The announce decision is deliberately not returned:
+    // the worker settles it before taking the pin permit (#287), so a re-derivation
+    // that fails here can cost this push its pins but never its announcements.
+    resolve_replication_object_list(
+        encrypt_sem,
+        disk_path,
         new_tips,
         old_tips,
-        git_bin.clone(),
+        rules_opt,
+        is_public,
+        owner_did,
+        git_bin,
         timeout,
         false,
         cap,
     )
-    .await;
-    if pin_set.full_scan {
-        fail_closed_full_scan_objects_capped(
-            encrypt_sem,
-            disk_path,
-            rules_opt.unwrap_or_default(),
-            is_public,
-            owner_did,
-            pin_set.candidates,
-            git_bin,
-            timeout,
-            cap,
-        )
-        .await
-    } else {
-        crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
-    }
+    .await
+    .unwrap_or_default()
 }
 
 /// The pin/encrypt pipeline shared by the snapshot iteration and the
@@ -4963,48 +4974,9 @@ pub(crate) async fn post_receive_replication_tail(
     // task drains its tips). Its verdict is handed to the Pinata worker as
     // `announce_verdict` below; a coalesced push has no walk here and its worker
     // runs one (#287).
-    let withheld = if coalesced || !announce_at_root {
+    let derived = if coalesced || !announce_at_root {
         None
     } else {
-        replication_withheld_set_capped(
-            state.git_encrypt_semaphore.clone(),
-            rules_opt.clone(),
-            &record.owner_did,
-            record.is_public,
-            disk_path.clone(),
-            state.git_bin.clone(),
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            None,
-            // Candidates below come from this push's tips; walk them too.
-            ref_updates
-                .iter()
-                .map(|u| u.new_sha.clone())
-                .filter(|s| !is_zero_oid(s))
-                .collect(),
-        )
-        .await
-        .1
-    };
-
-    // The announce verdict this push hands its Pinata worker (#287). An admitted push
-    // already knows it: its own walk ran above, and a failed walk means no announce
-    // (#174 F2b). A coalesced push never walked, so `None` tells the worker to run
-    // that walk itself, without holding a pin permit. Taken here, before `withheld`
-    // is consumed below.
-    let announce_verdict = if coalesced {
-        None
-    } else {
-        Some(announce_at_root && withheld.is_some())
-    };
-
-    // Resolve the per-push pin candidate set once, off the async worker, then
-    // filter to what may actually replicate. Delta path: the reachable-only
-    // `withheld` set suffices (delta objects are reachable). Full-scan path: the
-    // candidate set can include dangling blobs the withheld set never classified,
-    // so fail closed — replicate a blob only if it is reachable AND
-    // visibility-allowed (#99). Only computed when something will actually
-    // replicate; every degraded path logs rather than failing silently.
-    let object_list: Vec<String> = if let Some(withheld_set) = withheld {
         let new_tips: Vec<String> = ref_updates
             .iter()
             .map(|u| u.new_sha.clone())
@@ -5015,34 +4987,33 @@ pub(crate) async fn post_receive_replication_tail(
             .map(|u| u.old_sha.clone())
             .filter(|s| !is_zero_oid(s))
             .collect();
-        let pin_set = crate::git::push_delta::resolve_candidates_for_push(
+        resolve_replication_object_list(
             state.git_encrypt_semaphore.clone(),
             disk_path.clone(),
             new_tips,
             old_tips,
+            rules_opt.clone(),
+            record.is_public,
+            record.owner_did.clone(),
             state.git_bin.clone(),
             std::time::Duration::from_secs(state.config.git_service_timeout_secs),
             false,
+            None,
         )
-        .await;
-        if pin_set.full_scan {
-            fail_closed_full_scan_objects(
-                state.git_encrypt_semaphore.clone(),
-                disk_path.clone(),
-                rules_opt.clone().unwrap_or_default(),
-                record.is_public,
-                record.owner_did.clone(),
-                pin_set.candidates,
-                state.git_bin.clone(),
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            )
-            .await
-        } else {
-            crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
-        }
-    } else {
-        Vec::new()
+        .await
     };
+
+    // The announce verdict this push hands its Pinata worker (#287). An admitted push
+    // already knows it: its own walk ran above, and a failed walk means no announce
+    // (#174 F2b). A coalesced push never walked, so `None` tells the worker to run
+    // that walk itself, without holding a pin permit.
+    let announce_verdict = if coalesced {
+        None
+    } else {
+        Some(announce_at_root && derived.is_some())
+    };
+
+    let object_list: Vec<String> = derived.unwrap_or_default();
 
     // Pin new git objects to the local IPFS node (no-op if ipfs_api is empty).
     // Skipped entirely when the public cannot read the repo (no key was taken).
@@ -23429,6 +23400,204 @@ exit 0
             out.is_ok(),
             "an unconfigured IPFS pin must not wait on an exhausted pin pool"
         );
+    }
+
+    /// #225: `resolve_replication_object_list` is the single fail-closed filter
+    /// behind `resolve_drain_object_list`, `pinata_object_list_for_refs`, and
+    /// the receive-pack tail. Verify both the delta path and the full-scan path
+    /// withhold restricted/dangling blobs and that drain and Pinata produce the
+    /// exact same object set.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn issue_225_shared_replication_filter_matches_across_delta_and_full_scan(
+        pool: sqlx::PgPool,
+    ) {
+        use std::collections::HashSet;
+
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let base = u5_commit_file(repo.path(), "public.txt", "hello\n");
+        let pushed = u5_commit_file(repo.path(), "secret/s.txt", "classified\n");
+        let public_blob = u5_git(repo.path(), &["rev-parse", &format!("{base}:public.txt")]);
+        let secret_blob = u5_git(
+            repo.path(),
+            &["rev-parse", &format!("{pushed}:secret/s.txt")],
+        );
+        // Write a dangling blob not referenced by any ref; full-scan must fail closed on it.
+        let scratch = tempfile::TempDir::new().unwrap();
+        let dangling_src = scratch.path().join("dangling.txt");
+        std::fs::write(&dangling_src, "unreferenced-secret\n").unwrap();
+        let dangling_blob = u5_git(
+            repo.path(),
+            &["hash-object", "-w", dangling_src.to_str().unwrap()],
+        );
+
+        let (state, rec) = f2a_state(pool, "git", "z6i225shared", "r1", true).await;
+        let rules = state.db.list_visibility_rules(&rec.id).await.unwrap();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let ctx = u5_ctx(&state, &rec, repo.path().to_path_buf(), "git", sem.clone());
+
+        // Delta path: shared helper, Pinata wrapper, and drain wrapper all agree.
+        let shared_delta: HashSet<String> = resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![pushed.clone()],
+            vec![base.clone()],
+            Some(rules.clone()),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            None,
+        )
+        .await
+        .expect("public repo resolves delta")
+        .into_iter()
+        .collect();
+        let pinata_delta: HashSet<String> = pinata_object_list_for_refs(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            &[("refs/heads/main".to_string(), base.clone(), pushed.clone())],
+            Some(rules.clone()),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .await
+        .into_iter()
+        .collect();
+        let (_id, drain_delta_vec, _rules, _pub) = resolve_drain_object_list(
+            &ctx,
+            crate::state::PendingWork::Tips(vec![(base.clone(), pushed.clone())]),
+        )
+        .await
+        .expect("public repo drains delta");
+        let drain_delta: HashSet<String> = drain_delta_vec.into_iter().collect();
+
+        assert_eq!(shared_delta, pinata_delta);
+        assert_eq!(shared_delta, drain_delta);
+        assert!(shared_delta.contains(&pushed));
+        assert!(!shared_delta.contains(&secret_blob));
+        assert!(!shared_delta.contains(&dangling_blob));
+
+        // Full-scan path: forced full scan and non-commit-tip fallback both fail closed
+        // on the withheld blob and the dangling blob while keeping the public blob.
+        let shared_full: HashSet<String> = resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![],
+            vec![],
+            Some(rules.clone()),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            true,
+            None,
+        )
+        .await
+        .expect("public repo resolves full scan")
+        .into_iter()
+        .collect();
+        let pinata_full: HashSet<String> = pinata_object_list_for_refs(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            // Passing a blob OID as a ref tip forces resolve_candidates_for_push_capped
+            // into its full-scan fallback without mutating global env vars.
+            &[(
+                "refs/tags/blob-tip".to_string(),
+                "0".repeat(40),
+                public_blob.clone(),
+            )],
+            Some(rules),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .await
+        .into_iter()
+        .collect();
+        let (_id, drain_full_vec, _rules, _pub) =
+            resolve_drain_object_list(&ctx, crate::state::PendingWork::FullScan)
+                .await
+                .expect("public repo drains full scan");
+        let drain_full: HashSet<String> = drain_full_vec.into_iter().collect();
+
+        assert_eq!(shared_full, pinata_full);
+        assert_eq!(shared_full, drain_full);
+        assert!(shared_full.contains(&public_blob));
+        assert!(!shared_full.contains(&secret_blob));
+        assert!(!shared_full.contains(&dangling_blob));
+    }
+
+    /// #225: `resolve_replication_object_list` fails closed (`None`) when rules
+    /// are missing (mirror/DB error), the repo is private, or the pin deadline
+    /// has already passed before the withheld walk starts.
+    #[tokio::test]
+    async fn issue_225_shared_replication_filter_fails_closed() {
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let tip = u5_commit_file(repo.path(), "secret/s.txt", "classified\n");
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+
+        // Missing rules snapshot (e.g. mirror row or failed DB lookup).
+        assert!(resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![tip.clone()],
+            vec![],
+            None,
+            true,
+            OWNER_DID.to_string(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            None,
+        )
+        .await
+        .is_none());
+
+        // Private repo with no public-root override.
+        assert!(resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![tip.clone()],
+            vec![],
+            Some(vec![]),
+            false,
+            OWNER_DID.to_string(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            None,
+        )
+        .await
+        .is_none());
+
+        // Expired deadline with a path-scoped rule fails closed without running git.
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(resolve_replication_object_list(
+            sem,
+            repo.path().to_path_buf(),
+            vec![tip],
+            vec![],
+            Some(vec![vis_rule("/secret/**", &[])]),
+            true,
+            OWNER_DID.to_string(),
+            "/nonexistent/git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            Some(expired),
+        )
+        .await
+        .is_none());
     }
 }
 
