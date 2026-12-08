@@ -610,9 +610,16 @@ pub fn build_router(state: AppState) -> Router {
             auth::optional_signature,
         ));
 
-    // ── Profile routes (write — require HTTP Signature) ─────────────────
+    let profile_write_limiter = rate_limit::RateLimiter::new_bounded(
+        state.config.rate_limit_max_requests as usize,
+        std::time::Duration::from_secs(state.config.rate_limit_window_secs),
+        10_000,
+    );
     let profile_write_routes = add_auth_layers(
-        Router::new().route("/api/v1/profile", axum::routing::put(profiles::set_profile)),
+        Router::new()
+            .route("/api/v1/profile", axum::routing::put(profiles::set_profile))
+            .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
+            .layer(axum::Extension(profile_write_limiter)),
         state.clone(),
         auth::SignatureBodyLimit::standard(),
     )
