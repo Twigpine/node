@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack, ObjectFormat};
+use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
 
@@ -184,6 +185,7 @@ async fn replication_withheld_set_capped(
 /// Always walks (there is no no-git arm), so the whole blocking scan runs under
 /// one `git_encrypt_semaphore` admission permit (#174 F4): see
 /// `acquire_scan_permit` for the defer rationale and the honest residuals.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn fail_closed_full_scan_objects(
     encrypt_sem: std::sync::Arc<tokio::sync::Semaphore>,
@@ -1564,6 +1566,7 @@ async fn withheld_recipients_gated(
 /// (#174 F5).
 struct EncryptTaskCtx {
     ipfs_api: String,
+    pin_backend: Box<dyn PinningBackend>,
     repo_path: std::path::PathBuf,
     db: Arc<crate::db::Db>,
     repo_id: String,
@@ -1677,6 +1680,7 @@ pub(crate) async fn run_encrypt_pin_task_for_test_with_irys(
     irys_url: String,
 ) {
     let ctx = EncryptTaskCtx {
+        pin_backend: Box::new(crate::ipfs_pin::KuboBackend::new(ipfs_api.clone())),
         ipfs_api,
         repo_path: disk_path,
         db: state.db.clone(),
@@ -1963,6 +1967,74 @@ async fn drain_refresh_state(ctx: &EncryptTaskCtx) -> DrainRefresh {
     DrainRefresh::Failed
 }
 
+/// Resolve the fail-closed replicable object set for a push or coalesced drain
+/// (#225). Runs the shared `withheld -> candidates -> full_scan-vs-delta`
+/// pipeline so the receive-pack tail, coalesced drain, and Pinata re-derivation
+/// cannot drift on visibility filtering.
+///
+/// Returns `None` when the repo is not announceable under the supplied rules
+/// snapshot, when the withheld walk fails/panics, or when `cap` expires before
+/// the walk completes (fail closed). Returns `Some(objects)` once the withheld
+/// walk succeeds; `objects` is filtered via `fail_closed_full_scan_objects_capped`
+/// on full-scan fallback (or `force_full_scan`) and via `replicable_objects` on
+/// the delta path.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_replication_object_list(
+    encrypt_sem: Arc<tokio::sync::Semaphore>,
+    disk_path: std::path::PathBuf,
+    new_tips: Vec<String>,
+    old_tips: Vec<String>,
+    rules_opt: Option<Vec<crate::db::VisibilityRule>>,
+    is_public: bool,
+    owner_did: String,
+    git_bin: String,
+    timeout: std::time::Duration,
+    force_full_scan: bool,
+    cap: Option<std::time::Instant>,
+) -> Option<Vec<String>> {
+    let (_announce, withheld) = replication_withheld_set_capped(
+        encrypt_sem.clone(),
+        rules_opt.clone(),
+        &owner_did,
+        is_public,
+        disk_path.clone(),
+        git_bin.clone(),
+        timeout,
+        cap,
+        new_tips.clone(),
+    )
+    .await;
+    let withheld_set = withheld?;
+    let pin_set = crate::git::push_delta::resolve_candidates_for_push_capped(
+        encrypt_sem.clone(),
+        disk_path.clone(),
+        new_tips,
+        old_tips,
+        git_bin.clone(),
+        timeout,
+        force_full_scan,
+        cap,
+    )
+    .await;
+    let objects = if pin_set.full_scan {
+        fail_closed_full_scan_objects_capped(
+            encrypt_sem,
+            disk_path,
+            rules_opt.unwrap_or_default(),
+            is_public,
+            owner_did,
+            pin_set.candidates,
+            git_bin,
+            timeout,
+            cap,
+        )
+        .await
+    } else {
+        crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
+    };
+    Some(objects)
+}
+
 /// Resolve a coalesced-drain iteration's replicable object list. Re-fetches the
 /// repo record and visibility rules FRESH — rules tightened between the coalesced
 /// push and its drain must be honored, fail closed: a newly-withheld blob is not
@@ -2036,54 +2108,27 @@ async fn resolve_drain_object_list(
         // empty delta and would pin nothing (the F5 silent loss again).
         crate::state::PendingWork::FullScan => (Vec::new(), Vec::new(), true),
     };
-    let (_announce, withheld) = replication_withheld_set_capped(
-        ctx.encrypt_sem.clone(),
-        rules_opt.clone(),
-        &record.owner_did,
-        record.is_public,
-        ctx.repo_path.clone(),
-        ctx.git_bin.clone(),
-        ctx.git_timeout,
-        None,
-        // The drained tips may already be off every ref; classify them too.
-        new_tips.clone(),
-    )
-    .await;
-    let withheld_set = match withheld {
-        Some(w) => w,
-        None => {
-            tracing::info!(
-                repo = %ctx.repo_id,
-                "coalesced drain: repo is not announceable under current rules; \
-                 pinning nothing (fail closed)"
-            );
-            return None;
-        }
-    };
-    let pin_set = crate::git::push_delta::resolve_candidates_for_push(
+    let Some(object_list) = resolve_replication_object_list(
         ctx.encrypt_sem.clone(),
         ctx.repo_path.clone(),
         new_tips,
         old_tips,
+        rules_opt.clone(),
+        record.is_public,
+        record.owner_did.clone(),
         ctx.git_bin.clone(),
         ctx.git_timeout,
         force_full_scan,
+        None,
     )
-    .await;
-    let object_list = if pin_set.full_scan {
-        fail_closed_full_scan_objects(
-            ctx.encrypt_sem.clone(),
-            ctx.repo_path.clone(),
-            rules_opt.clone().unwrap_or_default(),
-            record.is_public,
-            record.owner_did.clone(),
-            pin_set.candidates,
-            ctx.git_bin.clone(),
-            ctx.git_timeout,
-        )
-        .await
-    } else {
-        crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
+    .await
+    else {
+        tracing::info!(
+            repo = %ctx.repo_id,
+            "coalesced drain: repo is not announceable under current rules; \
+             pinning nothing (fail closed)"
+        );
+        return None;
     };
     // record.id, never ctx.repo_id: the record above is re-fetched fresh by
     // owner/name, and a delete+re-create between spawn and drain gives the row a
@@ -2137,61 +2182,30 @@ async fn pinata_object_list_for_refs(
         .map(|(_, _, new)| new.clone())
         .filter(|s| !is_zero_oid(s))
         .collect();
-    // The candidates come from these tips, so the walk classifies their history
-    // even if a later push has moved the refs off them.
-    let (_announce, withheld) = replication_withheld_set_capped(
-        encrypt_sem.clone(),
-        rules_opt.clone(),
-        &owner_did,
-        is_public,
-        disk_path.clone(),
-        git_bin.clone(),
-        timeout,
-        cap,
-        new_tips.clone(),
-    )
-    .await;
-    // Not announceable, or the withheld walk failed or ran out of time: replicate
-    // nothing (fail closed), mirroring the receive-pack tail's `withheld == None`
-    // handling. The announce decision is deliberately not returned: the worker
-    // settles it before taking the pin permit (#287), so a re-derivation that
-    // fails here can cost this push its pins but never its announcements.
-    let withheld_set = match withheld {
-        Some(w) => w,
-        None => return Vec::new(),
-    };
     let old_tips: Vec<String> = ref_updates
         .iter()
         .map(|(_, old, _)| old.clone())
         .filter(|s| !is_zero_oid(s))
         .collect();
-    let pin_set = crate::git::push_delta::resolve_candidates_for_push_capped(
-        encrypt_sem.clone(),
-        disk_path.clone(),
+    // Not announceable, or the withheld walk failed or ran out of time: replicate
+    // nothing (fail closed). The announce decision is deliberately not returned:
+    // the worker settles it before taking the pin permit (#287), so a re-derivation
+    // that fails here can cost this push its pins but never its announcements.
+    resolve_replication_object_list(
+        encrypt_sem,
+        disk_path,
         new_tips,
         old_tips,
-        git_bin.clone(),
+        rules_opt,
+        is_public,
+        owner_did,
+        git_bin,
         timeout,
         false,
         cap,
     )
-    .await;
-    if pin_set.full_scan {
-        fail_closed_full_scan_objects_capped(
-            encrypt_sem,
-            disk_path,
-            rules_opt.unwrap_or_default(),
-            is_public,
-            owner_did,
-            pin_set.candidates,
-            git_bin,
-            timeout,
-            cap,
-        )
-        .await
-    } else {
-        crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
-    }
+    .await
+    .unwrap_or_default()
 }
 
 /// The pin/encrypt pipeline shared by the snapshot iteration and the
@@ -2224,7 +2238,7 @@ async fn pinata_object_list_for_refs(
 #[allow(clippy::too_many_arguments)]
 async fn pin_new_objects_gated(
     pin_sem: &Arc<tokio::sync::Semaphore>,
-    ipfs_api: &str,
+    backend: &dyn PinningBackend,
     repo_path: &std::path::Path,
     git_bin: &str,
     git_timeout: std::time::Duration,
@@ -2232,7 +2246,7 @@ async fn pin_new_objects_gated(
     db: &Arc<crate::db::Db>,
     repo_id: &str,
     batch_budget: std::time::Duration,
-) -> crate::ipfs_pin::PinBatchOutcome {
+) -> PinBatchOutcome {
     // Nothing to pin: answer before taking a permit (#174 F2b). The permit bounds how
     // many pin loops run concurrently, and an empty list does no pinning, so parking
     // here would spend a global pin slot on no work. The pool DEFERS rather
@@ -2240,29 +2254,26 @@ async fn pin_new_objects_gated(
     // shape for a push whose walk failed or that may replicate nothing. An empty
     // `ipfs_api` is the same case: the loop would return without pinning anything,
     // and it is the stock configuration, so every push on such a node would park.
-    if object_list.is_empty() || ipfs_api.is_empty() {
-        return crate::ipfs_pin::PinBatchOutcome {
-            confirmed: Vec::new(),
-            last_attempted: None,
-        };
+    if object_list.is_empty() || !backend.is_enabled() {
+        return PinBatchOutcome::default();
     }
     let _permit = pin_sem
         .clone()
         .acquire_owned()
         .await
         .expect("pin_semaphore is never closed");
-    crate::ipfs_pin::pin_new_objects(
-        ipfs_api,
-        repo_path,
-        git_bin,
-        git_timeout,
-        object_list,
-        db,
-        repo_id,
-        batch_budget,
-        None,
-    )
-    .await
+    backend
+        .pin_batch(PinBatch {
+            repo_path,
+            git_bin,
+            git_timeout,
+            object_list,
+            db,
+            repo_id,
+            batch_budget,
+            fence: None,
+        })
+        .await
 }
 
 /// `repo_id` is passed explicitly rather than read from `ctx` so the two callers
@@ -2278,7 +2289,7 @@ async fn pin_and_encrypt_objects(
 ) {
     let pinned = pin_new_objects_gated(
         &ctx.pin_sem,
-        &ctx.ipfs_api,
+        ctx.pin_backend.as_ref(),
         &ctx.repo_path,
         // The literal, not `ctx.git_bin`: that knob is the WALK binary, and tests point
         // it at a fake that answers `rev-list` and friends. Routing the pin path's
@@ -3111,6 +3122,109 @@ async fn notify_peer_of_refs(
         unfederated: failed.into_iter().map(str::to_string).collect(),
         last_reason,
     }
+}
+
+/// Layer on the `git-receive-pack` mount in `server.rs`. A push answers only once its lock wait, refresh, git run and publish have
+/// all finished, and a proxy that closes idle connections (Fly's
+/// `idle_timeout`) cuts it off long before those budgets run out (#299). So
+/// when the client negotiated a side band, a push still running after
+/// `git_write_keepalive_secs` commits to 200 and streams keepalive packets
+/// until it finishes; see [`keep_push_alive`].
+pub async fn keep_receive_pack_alive(
+    State(state): State<AppState>,
+    parts: axum::http::request::Parts,
+    body: Bytes,
+    next: axum::middleware::Next,
+) -> Response {
+    let keepalive = smart_http::requests_sideband(&body)
+        .then(|| std::time::Duration::from_secs(state.config.git_write_keepalive_secs));
+    let push = next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(body),
+    ));
+    match keepalive {
+        Some(interval) => keep_push_alive(push, interval).await,
+        None => push.await,
+    }
+}
+
+/// Runs `push`, returning its response unchanged if it finishes within
+/// `interval`. Otherwise answers 200 at once and streams
+/// [`smart_http::SIDEBAND_KEEPALIVE`] every `interval` until it does, then the
+/// push's own body, or its error on band 3 if it failed.
+///
+/// The push future rides the response body rather than a spawned task, so a
+/// client that disconnects drops it exactly as it dropped the handler before:
+/// the write guard, lease and admission permits keep their disconnect paths.
+async fn keep_push_alive<F>(push: F, interval: std::time::Duration) -> Response
+where
+    F: Future<Output = Response> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+
+    let mut push = Box::pin(push);
+    tokio::select! {
+        biased;
+        response = &mut push => return response,
+        () = tokio::time::sleep(interval) => {}
+    }
+
+    // The first tick fires immediately: a keepalive goes out with the headers.
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let frames = stream::unfold(Some((push, ticks)), |pending| async move {
+        let (mut push, mut ticks) = pending?;
+        tokio::select! {
+            biased;
+            response = &mut push => Some((
+                Ok::<_, std::convert::Infallible>(late_push_outcome(response).await),
+                None,
+            )),
+            _ = ticks.tick() => Some((
+                Ok(Bytes::from_static(smart_http::SIDEBAND_KEEPALIVE)),
+                Some((push, ticks)),
+            )),
+        }
+    });
+
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        axum::body::Body::from_stream(frames),
+    )
+        .into_response()
+}
+
+/// The bytes that end a push whose 200 already went out: its body when it
+/// succeeded, otherwise its status and message on band 3, since the status
+/// line can no longer say it failed.
+async fn late_push_outcome(response: Response) -> Bytes {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    if status.is_success() {
+        if let Ok(body) = body {
+            return body;
+        }
+    }
+    let message = body
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("push failed")
+                .to_string()
+        });
+    Bytes::from(smart_http::sideband_error(&format!(
+        "{message} (HTTP {})",
+        status.as_u16()
+    )))
 }
 
 /// POST /:owner/:repo.git/git-receive-pack  (AUTH REQUIRED — enforced by middleware)
@@ -4963,48 +5077,9 @@ pub(crate) async fn post_receive_replication_tail(
     // task drains its tips). Its verdict is handed to the Pinata worker as
     // `announce_verdict` below; a coalesced push has no walk here and its worker
     // runs one (#287).
-    let withheld = if coalesced || !announce_at_root {
+    let derived = if coalesced || !announce_at_root {
         None
     } else {
-        replication_withheld_set_capped(
-            state.git_encrypt_semaphore.clone(),
-            rules_opt.clone(),
-            &record.owner_did,
-            record.is_public,
-            disk_path.clone(),
-            state.git_bin.clone(),
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            None,
-            // Candidates below come from this push's tips; walk them too.
-            ref_updates
-                .iter()
-                .map(|u| u.new_sha.clone())
-                .filter(|s| !is_zero_oid(s))
-                .collect(),
-        )
-        .await
-        .1
-    };
-
-    // The announce verdict this push hands its Pinata worker (#287). An admitted push
-    // already knows it: its own walk ran above, and a failed walk means no announce
-    // (#174 F2b). A coalesced push never walked, so `None` tells the worker to run
-    // that walk itself, without holding a pin permit. Taken here, before `withheld`
-    // is consumed below.
-    let announce_verdict = if coalesced {
-        None
-    } else {
-        Some(announce_at_root && withheld.is_some())
-    };
-
-    // Resolve the per-push pin candidate set once, off the async worker, then
-    // filter to what may actually replicate. Delta path: the reachable-only
-    // `withheld` set suffices (delta objects are reachable). Full-scan path: the
-    // candidate set can include dangling blobs the withheld set never classified,
-    // so fail closed — replicate a blob only if it is reachable AND
-    // visibility-allowed (#99). Only computed when something will actually
-    // replicate; every degraded path logs rather than failing silently.
-    let object_list: Vec<String> = if let Some(withheld_set) = withheld {
         let new_tips: Vec<String> = ref_updates
             .iter()
             .map(|u| u.new_sha.clone())
@@ -5015,34 +5090,33 @@ pub(crate) async fn post_receive_replication_tail(
             .map(|u| u.old_sha.clone())
             .filter(|s| !is_zero_oid(s))
             .collect();
-        let pin_set = crate::git::push_delta::resolve_candidates_for_push(
+        resolve_replication_object_list(
             state.git_encrypt_semaphore.clone(),
             disk_path.clone(),
             new_tips,
             old_tips,
+            rules_opt.clone(),
+            record.is_public,
+            record.owner_did.clone(),
             state.git_bin.clone(),
             std::time::Duration::from_secs(state.config.git_service_timeout_secs),
             false,
+            None,
         )
-        .await;
-        if pin_set.full_scan {
-            fail_closed_full_scan_objects(
-                state.git_encrypt_semaphore.clone(),
-                disk_path.clone(),
-                rules_opt.clone().unwrap_or_default(),
-                record.is_public,
-                record.owner_did.clone(),
-                pin_set.candidates,
-                state.git_bin.clone(),
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            )
-            .await
-        } else {
-            crate::git::visibility_pack::replicable_objects(pin_set.candidates, &withheld_set)
-        }
-    } else {
-        Vec::new()
+        .await
     };
+
+    // The announce verdict this push hands its Pinata worker (#287). An admitted push
+    // already knows it: its own walk ran above, and a failed walk means no announce
+    // (#174 F2b). A coalesced push never walked, so `None` tells the worker to run
+    // that walk itself, without holding a pin permit.
+    let announce_verdict = if coalesced {
+        None
+    } else {
+        Some(announce_at_root && derived.is_some())
+    };
+
+    let object_list: Vec<String> = derived.unwrap_or_default();
 
     // Pin new git objects to the local IPFS node (no-op if ipfs_api is empty).
     // Skipped entirely when the public cannot read the repo (no key was taken).
@@ -5067,9 +5141,11 @@ pub(crate) async fn post_receive_replication_tail(
     // dropping the guard instead would discard that work with a warn (the F5 loss
     // class again), and the two are indistinguishable from outside (Drop removes
     // the key whenever the guard is still armed).
+    let backends = PushBackends::from_config(&state.config);
     if let Some(inflight_guard) = inflight {
         let ctx = EncryptTaskCtx {
             ipfs_api: state.config.ipfs_api.clone(),
+            pin_backend: backends.recovery,
             repo_path: disk_path.clone(),
             db: state.db.clone(),
             repo_id: record.id.clone(),
@@ -5111,8 +5187,7 @@ pub(crate) async fn post_receive_replication_tail(
     // slot frees (see `pinata_object_list_for_refs`); the MB-scale OID list is never
     // held by a parked task.
     tokio::spawn(run_pinata_task(PinataTaskCtx {
-        pinata_jwt: state.config.pinata_jwt.clone(),
-        pinata_upload_url: state.config.pinata_upload_url.clone(),
+        pin_backend: backends.announcement,
         repo_path: disk_path,
         db: state.db.clone(),
         repo_id: record.id.clone(),
@@ -5154,8 +5229,7 @@ pub(crate) async fn post_receive_replication_tail(
 /// (ref tuples, the rules snapshot, handles), never the push's object list, so a
 /// task parked on the pin pool retains O(ref tuples) memory (#174 F2 / KTD-3).
 struct PinataTaskCtx {
-    pinata_jwt: String,
-    pinata_upload_url: String,
+    pin_backend: Box<dyn PinningBackend>,
     repo_path: std::path::PathBuf,
     db: Arc<crate::db::Db>,
     repo_id: String,
@@ -5353,10 +5427,10 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
     // A deletion-only push has no new tip to pin from, so it takes no pin permit
     // and walks nothing; only the full-scan kill switch still scans for it.
     let has_pin_work = !new_tips.is_empty() || crate::git::push_delta::force_full_scan();
-    let pinned = if announce && !ctx.pinata_jwt.is_empty() && has_pin_work {
+    let pinned = if announce && ctx.pin_backend.is_enabled() && has_pin_work {
         pin_to_pinata_under_permit(&ctx).await
     } else {
-        crate::ipfs_pin::PinBatchOutcome::default()
+        PinBatchOutcome::default()
     };
 
     if !pinned.confirmed.is_empty() {
@@ -5388,7 +5462,7 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
 /// whole hold runs under one deadline of `batch_budget` from acquire (#287), so a
 /// push whose re-derivation outlasts that budget pins nothing here and announces
 /// with no CID; the reconciliation sweep, when enabled, is what pins it later.
-async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::PinBatchOutcome {
+async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> PinBatchOutcome {
     let _pin_permit = ctx
         .pin_sem
         .clone()
@@ -5398,7 +5472,7 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
     // One deadline for the permit's whole hold: the scan-pool wait and the
     // re-derivation's walks, then the upload loop gets what is left.
     let deadline = std::time::Instant::now() + ctx.batch_budget;
-    let empty = crate::ipfs_pin::PinBatchOutcome::default;
+    let empty = PinBatchOutcome::default;
     let derived = tokio::time::timeout_at(
         deadline.into(),
         pinata_object_list_for_refs(
@@ -5427,23 +5501,20 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
     // What is left of the deadline. The loop's own `batch_budget_gate` starts no
     // upload with less than `PIN_READ_FLOOR` of it left.
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    crate::pinata::pin_new_objects(
-        ctx.operator_client,
-        &ctx.pinata_upload_url,
-        &ctx.pinata_jwt,
-        &ctx.repo_path,
-        // The literal, not `git_bin`: tests point that at a fake walk git, and
-        // this read must run the real one.
-        "git",
-        ctx.git_timeout,
-        object_list,
-        &ctx.db,
-        &ctx.repo_id,
-        remaining,
-        // Push path: no sweep-style batch snapshot to fence (see PolicyFence's doc).
-        None,
-    )
-    .await
+    ctx.pin_backend
+        .pin_batch(PinBatch {
+            repo_path: &ctx.repo_path,
+            // This read must run real git, not the test-injectable walk binary.
+            git_bin: "git",
+            git_timeout: ctx.git_timeout,
+            object_list,
+            db: &ctx.db,
+            repo_id: &ctx.repo_id,
+            batch_budget: remaining,
+            // The push path has no sweep-style batch snapshot to fence.
+            fence: None,
+        })
+        .await
 }
 
 /// GET /api/v1/repos/{owner}/{repo}/refs
@@ -13587,6 +13658,257 @@ mod tests {
         );
     }
 
+    fn plain_response(body: &'static [u8]) -> Response {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        use http_body_util::BodyExt;
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// A push that finishes inside the interval keeps its own status: the
+    /// early 4xx/503 answers clients and tests read are untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_beats_the_keepalive_keeps_its_own_response() {
+        use axum::response::IntoResponse;
+
+        let interval = std::time::Duration::from_secs(15);
+        let shed = keep_push_alive(
+            async { AppError::Overloaded("git service at capacity".into()).into_response() },
+            interval,
+        )
+        .await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(shed.headers().contains_key("retry-after"));
+
+        let quick = keep_push_alive(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+                plain_response(b"0000")
+            },
+            interval,
+        )
+        .await;
+        assert_eq!(body_bytes(quick).await, b"0000", "no keepalive was due");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_push_streams_keepalives_then_its_body() {
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+            plain_response(b"0022\x01unpack ok\nok refs/heads/main\n0000")
+        };
+        let response = keep_push_alive(push, std::time::Duration::from_secs(15)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/x-git-receive-pack-result"
+        );
+
+        // Committed at 15s with a keepalive, then one at 30s and 45s, then the
+        // report at 50s.
+        let keepalive = smart_http::SIDEBAND_KEEPALIVE;
+        let expected = [
+            keepalive,
+            keepalive,
+            keepalive,
+            b"0022\x01unpack ok\nok refs/heads/main\n0000",
+        ]
+        .concat();
+        assert_eq!(body_bytes(response).await, expected);
+    }
+
+    /// Once the 200 is out the status line cannot carry a failure, so the
+    /// push's error goes on band 3, which git prints as `remote: <message>` and
+    /// fails the push on.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_fails_after_the_commit_reports_on_band_3() {
+        use axum::response::IntoResponse;
+
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            AppError::Overloaded("git service at capacity, retry shortly".into()).into_response()
+        };
+        let response = keep_push_alive(push, std::time::Duration::from_secs(15)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = [
+            smart_http::SIDEBAND_KEEPALIVE,
+            &smart_http::sideband_error("git service at capacity, retry shortly (HTTP 503)"),
+        ]
+        .concat();
+        assert_eq!(body_bytes(response).await, expected);
+    }
+
+    /// #299 through the route as `server.rs` mounts it: a push stuck behind
+    /// another holder's write lock answers 200 once a keepalive is due and keeps
+    /// sending them, then git's report once the lock frees. Before, the push
+    /// stayed silent for the whole wait, which is what an edge proxy's idle
+    /// timer closes.
+    ///
+    /// MUTATION (RED): drop the `keep_receive_pack_alive` layer and nothing
+    /// answers while the lock is held, so the bound below fails.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn receive_pack_streams_keepalives_while_waiting_on_the_write_lock(pool: sqlx::PgPool) {
+        use crate::git::repo_store::advisory_lock_key;
+        use axum::extract::ConnectInfo;
+        use http_body_util::BodyExt;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        const REPORT: &[u8] = b"0022\x01unpack ok\nok refs/heads/main\n0000";
+        let owner = "z6keepalive";
+        let name = "ka1";
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Drains the request so the handler's stdin write cannot EPIPE, then
+        // reports the ref applied.
+        let git_bin = write_fake_git(
+            tmp.path(),
+            "#!/bin/sh\ncat >/dev/null\nprintf '0022\\001unpack ok\\nok refs/heads/main\\n0000'\nexit 0\n",
+        );
+        // The push spawns git after the 200 is out, where an ETXTBSY exec race
+        // could only surface as a band-3 error. Settle it here first.
+        for attempt in 1..=12u64 {
+            match std::process::Command::new(&git_bin)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                }
+                other => {
+                    other.expect("the fake git runs");
+                    break;
+                }
+            }
+        }
+
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.git_bin = git_bin;
+        state.repo_store = crate::git::repo_store::RepoStore::new(
+            repos_dir.path().to_path_buf(),
+            None,
+            crate::git::repo_store::build_lock_pool(&pool, 4, std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(300),
+        );
+        let mut cfg = (*state.config).clone();
+        cfg.enforce_owner_push = false;
+        cfg.git_write_keepalive_secs = 1;
+        state.config = std::sync::Arc::new(cfg);
+        state
+            .db
+            .upsert_mirror_repo(owner, name, "/tmp/z6keepalive-ka1", None, false)
+            .await
+            .unwrap();
+        let server = include_str!("../server.rs");
+        let mount = server
+            .find("\"/{owner}/{repo}/git-receive-pack\"")
+            .map(|at| &server[at..])
+            .and_then(|tail| tail.find(".layer(DefaultBodyLimit").map(|end| &tail[..end]))
+            .expect("server.rs mounts git-receive-pack");
+        assert!(
+            mount.contains("post(repos::git_receive_pack)")
+                && mount.contains("repos::keep_receive_pack_alive"),
+            "the push mount must keep the keepalive layer:\n{mount}"
+        );
+        let app = axum::Router::new()
+            .route(
+                "/{owner}/{repo}/git-receive-pack",
+                axum::routing::post(git_receive_pack).layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    keep_receive_pack_alive,
+                )),
+            )
+            .with_state(state.clone());
+
+        let key = advisory_lock_key(&owner.replace([':', '/'], "_"), name);
+        let mut lock_conn = pool.acquire().await.expect("a connection for the lock");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(key)
+            .execute(&mut *lock_conn)
+            .await
+            .expect("hold the write lock on another session");
+
+        let line = format!(
+            "{ZERO_SHA} {} refs/heads/main\0report-status side-band-64k",
+            "1".repeat(40)
+        );
+        let mut request = axum::http::Request::post(format!("/{owner}/{name}/git-receive-pack"))
+            .body(axum::body::Body::from(format!(
+                "{:04x}{line}0000",
+                line.len() + 4
+            )))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::auth::AuthenticatedDid(
+                "did:key:z6keepalive".to_string(),
+            ));
+        request.extensions_mut().insert(ConnectInfo(
+            "203.0.113.84:5000".parse::<SocketAddr>().unwrap(),
+        ));
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.oneshot(request))
+                .await
+                .expect("a push waiting on the lock must answer once a keepalive is due")
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut body = response.into_body();
+        for nth in ["first", "second"] {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), body.frame())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("the {nth} keepalive must arrive while the lock is held")
+                })
+                .expect("the body is still open")
+                .expect("keepalive frames do not error")
+                .into_data()
+                .expect("a data frame");
+            assert_eq!(&frame[..], smart_http::SIDEBAND_KEEPALIVE, "{nth} frame");
+        }
+        assert!(
+            !write_lock_is_takeable(&pool, key).await,
+            "the keepalives went out while the other holder still had the lock"
+        );
+
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(key)
+            .execute(&mut *lock_conn)
+            .await
+            .unwrap();
+        let rest = tokio::time::timeout(std::time::Duration::from_secs(60), body.collect())
+            .await
+            .expect("the push finishes once the lock frees")
+            .unwrap()
+            .to_bytes();
+        let keepalives = rest
+            .strip_suffix(REPORT)
+            .unwrap_or_else(|| panic!("the stream must end with git's report; got {rest:?}"));
+        assert!(
+            keepalives
+                .chunks(smart_http::SIDEBAND_KEEPALIVE.len())
+                .all(|frame| frame == smart_http::SIDEBAND_KEEPALIVE),
+            "only keepalives precede the report; got {rest:?}"
+        );
+        assert_eq!(
+            state.repo_store.tigris_upload_site_reached(),
+            1,
+            "the push ran to its publish after the stream committed"
+        );
+    }
+
     /// Durable intent is wired at the handler boundary: a successful
     /// receive-pack leaves a request row, exactly one child carrying the
     /// pusher DID, and a versioned proof record.
@@ -14131,7 +14453,7 @@ mod tests {
             std::time::Duration::from_millis(500),
             pin_new_objects_gated(
                 &pin_sem,
-                ipfs_api,
+                &crate::ipfs_pin::KuboBackend::new(ipfs_api),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -14153,7 +14475,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             pin_new_objects_gated(
                 &pin_sem,
-                ipfs_api,
+                &crate::ipfs_pin::KuboBackend::new(ipfs_api),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -14226,7 +14548,7 @@ mod tests {
             std::time::Duration::from_secs(150),
             pin_new_objects_gated(
                 &pin_sem,
-                &server.url(),
+                &crate::ipfs_pin::KuboBackend::new(server.url()),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -14282,7 +14604,7 @@ mod tests {
             pin_new_objects_gated(
                 &pin_sem,
                 // Non-empty, so only the empty list can be what takes no permit.
-                "http://127.0.0.1:1",
+                &crate::ipfs_pin::KuboBackend::new("http://127.0.0.1:1"),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -15631,6 +15953,7 @@ mod tests {
     ) -> EncryptTaskCtx {
         EncryptTaskCtx {
             ipfs_api: String::new(),
+            pin_backend: Box::new(crate::ipfs_pin::KuboBackend::new("")),
             repo_path,
             db: state.db.clone(),
             repo_id: rec.id.clone(),
@@ -20068,10 +20391,9 @@ exit 0
         }
     }
 
-    // /graphql/ws (subscriptions) is deliberately mounted AFTER the write brake
-    // layer, so it must stay unbraked even when the write bucket is exhausted.
+    // /graphql/ws has its own upgrade budget, independent of the write bucket.
     #[sqlx::test]
-    async fn graphql_ws_is_not_braked(pool: sqlx::PgPool) {
+    async fn graphql_ws_does_not_share_the_write_brake(pool: sqlx::PgPool) {
         use axum::body::Body;
         use axum::http::{Method, StatusCode};
         use std::net::SocketAddr;
@@ -22517,8 +22839,7 @@ exit 0
         batch_budget: std::time::Duration,
     ) -> PinataTaskCtx {
         PinataTaskCtx {
-            pinata_jwt: state.config.pinata_jwt.clone(),
-            pinata_upload_url: state.config.pinata_upload_url.clone(),
+            pin_backend: PushBackends::announcement(&state.config),
             repo_path: repo_path.to_path_buf(),
             db: state.db.clone(),
             repo_id: rec.id.clone(),
@@ -23414,7 +23735,7 @@ exit 0
             std::time::Duration::from_secs(2),
             pin_new_objects_gated(
                 &pin_sem,
-                "",
+                &crate::ipfs_pin::KuboBackend::new(""),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -23429,6 +23750,204 @@ exit 0
             out.is_ok(),
             "an unconfigured IPFS pin must not wait on an exhausted pin pool"
         );
+    }
+
+    /// #225: `resolve_replication_object_list` is the single fail-closed filter
+    /// behind `resolve_drain_object_list`, `pinata_object_list_for_refs`, and
+    /// the receive-pack tail. Verify both the delta path and the full-scan path
+    /// withhold restricted/dangling blobs and that drain and Pinata produce the
+    /// exact same object set.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn issue_225_shared_replication_filter_matches_across_delta_and_full_scan(
+        pool: sqlx::PgPool,
+    ) {
+        use std::collections::HashSet;
+
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let base = u5_commit_file(repo.path(), "public.txt", "hello\n");
+        let pushed = u5_commit_file(repo.path(), "secret/s.txt", "classified\n");
+        let public_blob = u5_git(repo.path(), &["rev-parse", &format!("{base}:public.txt")]);
+        let secret_blob = u5_git(
+            repo.path(),
+            &["rev-parse", &format!("{pushed}:secret/s.txt")],
+        );
+        // Write a dangling blob not referenced by any ref; full-scan must fail closed on it.
+        let scratch = tempfile::TempDir::new().unwrap();
+        let dangling_src = scratch.path().join("dangling.txt");
+        std::fs::write(&dangling_src, "unreferenced-secret\n").unwrap();
+        let dangling_blob = u5_git(
+            repo.path(),
+            &["hash-object", "-w", dangling_src.to_str().unwrap()],
+        );
+
+        let (state, rec) = f2a_state(pool, "git", "z6i225shared", "r1", true).await;
+        let rules = state.db.list_visibility_rules(&rec.id).await.unwrap();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let ctx = u5_ctx(&state, &rec, repo.path().to_path_buf(), "git", sem.clone());
+
+        // Delta path: shared helper, Pinata wrapper, and drain wrapper all agree.
+        let shared_delta: HashSet<String> = resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![pushed.clone()],
+            vec![base.clone()],
+            Some(rules.clone()),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            None,
+        )
+        .await
+        .expect("public repo resolves delta")
+        .into_iter()
+        .collect();
+        let pinata_delta: HashSet<String> = pinata_object_list_for_refs(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            &[("refs/heads/main".to_string(), base.clone(), pushed.clone())],
+            Some(rules.clone()),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .await
+        .into_iter()
+        .collect();
+        let (_id, drain_delta_vec, _rules, _pub) = resolve_drain_object_list(
+            &ctx,
+            crate::state::PendingWork::Tips(vec![(base.clone(), pushed.clone())]),
+        )
+        .await
+        .expect("public repo drains delta");
+        let drain_delta: HashSet<String> = drain_delta_vec.into_iter().collect();
+
+        assert_eq!(shared_delta, pinata_delta);
+        assert_eq!(shared_delta, drain_delta);
+        assert!(shared_delta.contains(&pushed));
+        assert!(!shared_delta.contains(&secret_blob));
+        assert!(!shared_delta.contains(&dangling_blob));
+
+        // Full-scan path: forced full scan and non-commit-tip fallback both fail closed
+        // on the withheld blob and the dangling blob while keeping the public blob.
+        let shared_full: HashSet<String> = resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![],
+            vec![],
+            Some(rules.clone()),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            true,
+            None,
+        )
+        .await
+        .expect("public repo resolves full scan")
+        .into_iter()
+        .collect();
+        let pinata_full: HashSet<String> = pinata_object_list_for_refs(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            // Passing a blob OID as a ref tip forces resolve_candidates_for_push_capped
+            // into its full-scan fallback without mutating global env vars.
+            &[(
+                "refs/tags/blob-tip".to_string(),
+                "0".repeat(40),
+                public_blob.clone(),
+            )],
+            Some(rules),
+            true,
+            rec.owner_did.clone(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .await
+        .into_iter()
+        .collect();
+        let (_id, drain_full_vec, _rules, _pub) =
+            resolve_drain_object_list(&ctx, crate::state::PendingWork::FullScan)
+                .await
+                .expect("public repo drains full scan");
+        let drain_full: HashSet<String> = drain_full_vec.into_iter().collect();
+
+        assert_eq!(shared_full, pinata_full);
+        assert_eq!(shared_full, drain_full);
+        assert!(shared_full.contains(&public_blob));
+        assert!(!shared_full.contains(&secret_blob));
+        assert!(!shared_full.contains(&dangling_blob));
+    }
+
+    /// #225: `resolve_replication_object_list` fails closed (`None`) when rules
+    /// are missing (mirror/DB error), the repo is private, or the pin deadline
+    /// has already passed before the withheld walk starts.
+    #[tokio::test]
+    async fn issue_225_shared_replication_filter_fails_closed() {
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let tip = u5_commit_file(repo.path(), "secret/s.txt", "classified\n");
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+
+        // Missing rules snapshot (e.g. mirror row or failed DB lookup).
+        assert!(resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![tip.clone()],
+            vec![],
+            None,
+            true,
+            OWNER_DID.to_string(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            None,
+        )
+        .await
+        .is_none());
+
+        // Private repo with no public-root override.
+        assert!(resolve_replication_object_list(
+            sem.clone(),
+            repo.path().to_path_buf(),
+            vec![tip.clone()],
+            vec![],
+            Some(vec![]),
+            false,
+            OWNER_DID.to_string(),
+            "git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            None,
+        )
+        .await
+        .is_none());
+
+        // Expired deadline with a path-scoped rule fails closed without running git.
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(resolve_replication_object_list(
+            sem,
+            repo.path().to_path_buf(),
+            vec![tip],
+            vec![],
+            Some(vec![vis_rule("/secret/**", &[])]),
+            true,
+            OWNER_DID.to_string(),
+            "/nonexistent/git".to_string(),
+            std::time::Duration::from_secs(60),
+            false,
+            Some(expired),
+        )
+        .await
+        .is_none());
     }
 }
 

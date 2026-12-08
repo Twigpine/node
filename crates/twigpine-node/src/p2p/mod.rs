@@ -3968,18 +3968,31 @@ fn create_scratch_key_file(
     dir: &KeyDirHandle,
 ) -> std::io::Result<(std::ffi::OsString, pin::Pinned<std::fs::File>)> {
     let pid = std::process::id();
+    probe_key_name(
+        |attempt| format!(".p2p.key.{pid}.{attempt}.tmp").into(),
+        |name| dir.create_scratch(name),
+    )?
+    .ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("no free scratch key file name in {}", dir.path.display()),
+        )
+    })
+}
+
+fn probe_key_name<T>(
+    mut name_for_attempt: impl FnMut(u32) -> std::ffi::OsString,
+    mut try_name: impl FnMut(&std::ffi::OsStr) -> std::io::Result<T>,
+) -> std::io::Result<Option<(std::ffi::OsString, T)>> {
     for attempt in 0..64u32 {
-        let scratch_name = std::ffi::OsString::from(format!(".p2p.key.{pid}.{attempt}.tmp"));
-        match dir.create_scratch(&scratch_name) {
-            Ok(file) => return Ok((scratch_name, file)),
+        let name = name_for_attempt(attempt);
+        match try_name(&name) {
+            Ok(value) => return Ok(Some((name, value))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("no free scratch key file name in {}", dir.path.display()),
-    ))
+    Ok(None)
 }
 
 fn fill_and_publish(
@@ -4621,6 +4634,49 @@ mod tests {
     use super::*;
 
     type RefUpdateMutationCase = (&'static str, fn(&mut RefUpdateEvent), &'static str);
+
+    #[test]
+    fn key_name_probe_retries_collisions_and_stops_at_the_bound() {
+        use std::io::ErrorKind;
+
+        let mut attempts = 0;
+        let result = probe_key_name(
+            |attempt| attempt.to_string().into(),
+            |_| {
+                attempts += 1;
+                Err::<(), _>(ErrorKind::AlreadyExists.into())
+            },
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(attempts, 64);
+
+        let result = probe_key_name(
+            |attempt| attempt.to_string().into(),
+            |name| match name.to_str().unwrap() {
+                "0" => Err(ErrorKind::AlreadyExists.into()),
+                "1" => Ok(7),
+                _ => panic!("probed past the first available name"),
+            },
+        )
+        .unwrap();
+        assert_eq!(result, Some(("1".into(), 7)));
+    }
+
+    #[test]
+    fn key_name_probe_returns_the_first_non_collision_error() {
+        use std::io::ErrorKind;
+
+        let err = probe_key_name(
+            |attempt| {
+                assert_eq!(attempt, 0);
+                "candidate".into()
+            },
+            |_| Err::<(), _>(ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
 
     fn identify_address(peer_id: PeerId, octet: u8, port: u16) -> Multiaddr {
         format!("/ip4/192.0.2.{octet}/udp/{port}/quic-v1")

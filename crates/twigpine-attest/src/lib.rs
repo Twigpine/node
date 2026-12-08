@@ -57,12 +57,13 @@
 //!
 //! ## Verification
 //!
-//! [`Registry`] looks up a verifier by type discriminator. [`Policy`] decides
-//! what to do when no verifier matches: `AcceptKnown` (default) lets unknown
-//! types pass without trust; `RequireAll` enforces a per-repo allowlist while
-//! still letting unrelated attached attestations through unverified (so a
-//! third-party attachment cannot DoS the cert); `RejectUnknown` rejects
-//! anything unregistered.
+//! [`Registry`] requires an allowlist of signer DIDs from trusted
+//! configuration. It checks signer trust before looking up a verifier by type
+//! discriminator. `AcceptKnown` (default) lets unknown types from trusted
+//! signers pass without a payload check. `RequireAll` requires fully verified
+//! attestations for the configured types and skips verification errors so
+//! unrelated attachments cannot block the cert. `RejectUnknown` rejects
+//! unregistered types.
 //!
 //! ## Quick start
 //!
@@ -105,7 +106,8 @@
 //! let att = Attestation::sign(&sk, payload, env.cert_hash()?)?;
 //! env.attach(att);
 //!
-//! let mut registry = Registry::new().with_policy(Policy::RejectUnknown);
+//! let trusted_signer = "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z";
+//! let mut registry = Registry::new([trusted_signer.to_owned()]).with_policy(Policy::RejectUnknown);
 //! registry.register(ExecVerifier);
 //! let verified = env.verify_attestations(&registry)?;
 //! assert_eq!(verified[0].type_, "covenant/exec/v1");

@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::path::PathBuf;
 use twigpine_core::identity::Keypair;
 
-use crate::http::{path_segment, sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, path_segment, read_json, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 use crate::node_stake;
 
@@ -191,7 +193,9 @@ async fn try_get_json(client: &NodeClient, path: &str) -> Option<Value> {
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<Value>().await.ok()
+    decode_success_json(resp, path, API_JSON_BODY_CAP)
+        .await
+        .ok()
 }
 
 /// Outcome of fetching the IPFS pins panel for `twigpine node status`.
@@ -260,7 +264,7 @@ async fn fetch_pins(node: &str, auth: PinsAuth) -> PinsPanel {
     if !resp.status().is_success() {
         return PinsPanel::Unavailable;
     }
-    let Ok(body) = resp.json::<Value>().await else {
+    let Ok(body) = decode_success_json::<Value>(resp, "pins", API_JSON_BODY_CAP).await else {
         return PinsPanel::Unavailable;
     };
     let count = body["count"]
@@ -296,10 +300,7 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
         .get("/")
         .await
         .map_err(|e| anyhow::anyhow!("Cannot reach node at {node}: {e}"))?;
-    let info: Value = info_resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Invalid JSON from node: {e}"))?;
+    let info = read_json(info_resp, "node info").await?;
 
     let did = sanitize_node_msg(info["did"].as_str().unwrap_or("unknown"));
     let version = sanitize_node_msg(info["version"].as_str().unwrap_or("unknown"));
@@ -446,10 +447,7 @@ async fn cmd_trust(did: String, node: String) -> Result<()> {
         anyhow::bail!("trust query failed ({status}) for {did}");
     }
 
-    let trust: Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Invalid JSON response: {e}"))?;
+    let trust: Value = decode_success_json(resp, "trust", API_JSON_BODY_CAP).await?;
 
     let score = trust["trust_score"].as_f64().unwrap_or(0.0);
     let level = sanitize_node_msg(trust["level"].as_str().unwrap_or("unknown"));
@@ -465,13 +463,11 @@ async fn cmd_trust(did: String, node: String) -> Result<()> {
 
 async fn cmd_resolve(did: String, node: String) -> Result<()> {
     let client = NodeClient::new(&node, None);
-    let info: Value = client
+    let resp = client
         .get("/")
         .await
-        .map_err(|e| anyhow::anyhow!("Cannot reach node at {node}: {e}"))?
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Invalid JSON from node: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Cannot reach node at {node}: {e}"))?;
+    let info = read_json(resp, "node info").await?;
 
     let node_did = info["did"].as_str().unwrap_or("unknown");
 
@@ -529,6 +525,21 @@ async fn cmd_resolve(did: String, node: String) -> Result<()> {
 mod tests {
     use super::*;
     use twigpine_core::identity::Keypair;
+
+    #[tokio::test]
+    async fn bounded_success_body_rejects_oversized_node_json() {
+        let mut server = mockito::Server::new_async().await;
+        let body = format!(r#"{{"version":"{}"}}"#, "x".repeat(API_JSON_BODY_CAP));
+        let mock = server
+            .mock("GET", "/")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), None);
+        assert!(try_get_json(&client, "/").await.is_none());
+        mock.assert_async().await;
+    }
 
     #[tokio::test]
     async fn test_fetch_pins_keyed_happy_signs_and_returns_pins() {
