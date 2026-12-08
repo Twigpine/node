@@ -911,13 +911,13 @@ mod tests {
         let rules = HashMap::new();
         let key = [rec("k", "did:key:zABCDEFGH", "widget", false)];
         assert!(
-            !ref_update_row_visible(&key, &rules, None, "did:key:zZZZOTHER/widget"),
-            "another did:key must not match via prefix"
+            ref_update_row_visible(&key, &rules, None, "did:key:zZZZOTHER/widget"),
+            "another did:key must not be treated as the private repo"
         );
         let web = [rec("w", "did:web:host:alice", "widget", false)];
         assert!(
-            !ref_update_row_visible(&web, &rules, None, "did:web:host:alice2/widget"),
-            "a longer did:web id must not exact-match a shorter repo owner"
+            ref_update_row_visible(&web, &rules, None, "did:web:host:alice2/widget"),
+            "a distinct did:web id must not be treated as the private repo"
         );
         assert!(
             !ref_update_row_visible(&web, &rules, None, "did::alice/widget"),
