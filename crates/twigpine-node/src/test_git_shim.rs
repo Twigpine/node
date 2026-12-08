@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 /// can terminate it without depending on a shell or descendant process support.
 #[allow(dead_code)]
 pub(crate) enum Behavior<'a> {
-    Delay(u64),
+    GateType,
     Hang,
     HangOid(&'a str),
     HangRepo(&'a str),
@@ -65,9 +65,12 @@ pub(crate) fn create(name: &str, behavior: Behavior<'_>) -> GitShim {
         .expect("Git fixture instance");
     let file_name = format!("git-shim{}", std::env::consts::EXE_SUFFIX);
     let executable = directory.path().join(&file_name);
-    std::fs::copy(compiled.path().join(file_name), &executable).expect("copy native Git fixture");
+    // A concurrent fork can inherit a writable descriptor from a copy and make exec
+    // fail with ETXTBSY. Link the already-closed executable instead.
+    std::fs::hard_link(compiled.path().join(file_name), &executable)
+        .expect("link native Git fixture");
     let config = match behavior {
-        Behavior::Delay(milliseconds) => format!("delay\n{milliseconds}"),
+        Behavior::GateType => "gate-type\n".to_owned(),
         Behavior::Hang => "hang\n".to_owned(),
         Behavior::HangOid(oid) => format!("hang-oid\n{oid}"),
         Behavior::HangRepo(repo) => format!("hang-repo\n{repo}"),

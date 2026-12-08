@@ -12613,13 +12613,11 @@ mod tests {
     /// U4 scenario 12 (#173, F4): the repair's object read is SYNCHRONOUS `git cat-file`,
     /// so running it inline parks the async worker for as long as git takes, up to the
     /// whole `git_service_timeout_secs` budget on a wedged read, and the sweep does this
-    /// per legacy row starting at boot. A slow git stand-in makes that observable: a
-    /// concurrent 20ms ticker cannot tick at all while the only worker thread is blocked,
-    /// and ticks freely once the read is on the blocking pool. RED before the
-    /// `spawn_blocking` (0 ticks).
+    /// per legacy row starting at boot. The type probe waits for a release that only
+    /// the test's current-thread runtime can send. An inline read cannot get that
+    /// release before its watchdog kills Git.
     #[sqlx::test]
     async fn repair_object_read_does_not_block_the_async_worker(pool: PgPool) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use twigpine_core::identity::Keypair;
         let owner = Keypair::generate();
         let owner_did = owner.did().to_string();
@@ -12635,40 +12633,38 @@ mod tests {
         state.db.create_repo(&repo).await.expect("seed repo");
         seed_legacy_pin(&pool, &bare, &fx.public_oid, Some(&repo.id)).await;
 
-        // A git that takes 300ms per invocation (the read makes two: type, then content).
-        let slow_git = git_shim::create(
-            &format!("gl-slow-git-{short}"),
-            git_shim::Behavior::Delay(300),
+        let git_bin = git_shim::create(
+            &format!("gl-gated-git-{short}"),
+            git_shim::Behavior::GateType,
         );
-
-        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
-        let ticker = {
-            let ticks = ticks.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    ticks.fetch_add(1, Ordering::Relaxed);
-                }
+        let (entered, release) = (
+            git_bin.with_file_name("entered"),
+            git_bin.with_file_name("release"),
+        );
+        let release_probe = async {
+            poll_until(Duration::from_secs(30), || async {
+                entered.is_file().then_some(())
             })
+            .await
+            .expect("Git entered the gated type probe");
+            std::fs::write(release, b"").expect("release the type probe");
         };
 
-        let stats = crate::ipfs_pin::sweep_legacy_provider_cids(
+        let mut traversal = Default::default();
+        let sweep = crate::ipfs_pin::sweep_legacy_provider_cids(
             std::path::Path::new("/tmp"),
-            slow_git.to_str().unwrap(),
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+            git_bin.to_str().unwrap(),
+            Duration::from_secs(30),
             16,
             std::time::Duration::ZERO,
             &state.db,
-            &mut Default::default(),
-        )
-        .await;
-        ticker.abort();
+            &mut traversal,
+        );
+        let (stats, ()) = tokio::join!(sweep, release_probe);
 
-        assert_eq!(stats.repaired, 1, "the slow git still repairs the row");
-        assert!(
-            ticks.load(Ordering::Relaxed) >= 5,
-            "the runtime kept running other tasks during the blocking git read (ticks: {})",
-            ticks.load(Ordering::Relaxed)
+        assert_eq!(
+            stats.repaired, 1,
+            "the runtime released Git while the type probe was still waiting"
         );
     }
 
@@ -13596,9 +13592,9 @@ mod tests {
     ///
     /// Two source-less legacy rows, one warm candidate holding both objects, and a `git`
     /// stand-in that wedges on the FIRST row's object and answers the second's for real.
-    /// With `git_timeout` at 4s the row slice is 1s, so the wedged row costs a quarter of
-    /// the pass budget and the second row still probes with a live deadline. RED before
-    /// the slice: the first row burns all 4s and the second is never repaired.
+    /// The shim outlasts the entire pass budget. Its watchdog spends only the first
+    /// row's slice, and the healthy row still gets its own slice. Without the slice,
+    /// the first row spends the pass budget and the second is never repaired.
     #[sqlx::test]
     async fn sweep_discovery_hung_candidate_does_not_starve_later_rows(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -13635,7 +13631,7 @@ mod tests {
             crate::ipfs_pin::sweep_legacy_provider_cids_once(
                 std::path::Path::new("/tmp"),
                 git_bin.to_str().unwrap(),
-                std::time::Duration::from_secs(4),
+                std::time::Duration::from_secs(20),
                 16,
                 &state.db,
                 &mut Default::default(),
@@ -13646,6 +13642,10 @@ mod tests {
         .expect("the pass succeeds");
 
         assert_eq!(stats.scanned, 2, "both rows are walked in the one pass");
+        assert!(
+            git_bin.with_file_name("hung").is_file(),
+            "the first probe reached the hang, rather than just failing to start"
+        );
         assert_eq!(
             stored_pin(&pool, &live_oid).await.0,
             live_raw,
@@ -14520,7 +14520,7 @@ mod tests {
         let slug = owner_did.replace([':', '/'], "_");
         let short = owner_did.split(':').next_back().unwrap().to_string();
         let state = test_state(pool.clone()).await;
-        let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+        let git_timeout = Duration::from_secs(600);
         let cap = crate::ipfs_pin::MAX_LEGACY_DISCOVERY_PROBES;
 
         let fx = seed_cid_repos(&slug, &short, &["alisrc"]);
@@ -14546,15 +14546,14 @@ mod tests {
         let (first_raw, first_provider) = seed_legacy_pin(&pool, &src, &first_row, None).await;
         seed_legacy_pin(&pool, &src, &second_row, None).await;
 
-        let log = std::env::temp_dir().join(format!("gl-ali-log-{short}"));
-        let _ = std::fs::remove_file(&log);
+        let log_dir = tempfile::tempdir().expect("probe log directory");
+        let log = log_dir.path().join("probes");
         let git_bin = git_shim::create(
             &format!("gl-ali-git-{short}"),
             git_shim::Behavior::LogTypes(&log),
         );
 
-        let mut traversal = crate::ipfs_pin::DiscoveryTraversalState::default();
-        for _ in 0..2 {
+        let traverse = async |traversal: &mut crate::ipfs_pin::DiscoveryTraversalState| {
             tokio::time::timeout(
                 std::time::Duration::from_secs(180),
                 crate::ipfs_pin::sweep_legacy_provider_cids(
@@ -14564,28 +14563,23 @@ mod tests {
                     1,
                     std::time::Duration::ZERO,
                     &state.db,
-                    &mut traversal,
+                    traversal,
                 ),
             )
             .await
             .expect("the traversal terminates");
-        }
+        };
 
+        let mut traversal = crate::ipfs_pin::DiscoveryTraversalState::default();
+        traverse(&mut traversal).await;
         assert_eq!(
             stored_pin(&pool, &first_row).await.0,
-            first_raw,
-            "the first row's holder is in the second window, which it only reaches if \
-             both rows moved through the windows together"
+            first_provider,
+            "the first window does not contain the holder"
         );
-        assert_ne!(
-            first_raw, first_provider,
-            "control: the repaired key really differs from the seeded legacy one"
-        );
-
         // The invocation log proves the shared window rather than inferring it: inside
-        // one traversal both oids must have been probed against the same repos.
+        // the first traversal both oids must have been probed against the same repos.
         let text = std::fs::read_to_string(&log).expect("the shim logged its probes");
-        let _ = std::fs::remove_file(&log);
         let repos_for = |oid: &str| -> Vec<String> {
             let mut v: Vec<String> = text
                 .lines()
@@ -14620,6 +14614,18 @@ mod tests {
                  advancement would have handed the second row a different window"
             );
         }
+
+        traverse(&mut traversal).await;
+        assert_eq!(
+            stored_pin(&pool, &first_row).await.0,
+            first_raw,
+            "the first row's holder is in the second window, which it only reaches if \
+             both rows moved through the windows together"
+        );
+        assert_ne!(
+            first_raw, first_provider,
+            "control: the repaired key really differs from the seeded legacy one"
+        );
     }
 
     /// F5 scenario 9 (#173 round 13): the dead-read cap PAUSES a run, and the re-arm is
