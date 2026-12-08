@@ -664,11 +664,13 @@ fn sync_staging_path(owner_dir: &Path, repo_name: &str, node_did: &str) -> PathB
 }
 
 /// Remove crash-stale staging directories for `repo_name` inside `owner_dir`
-/// before starting a first-sync clone. Always clears the deterministic target
-/// `staging_path` first (which works even in write+execute-only `0300` owner
-/// directories where directory listing is denied), then sweeps any legacy
-/// per-row UUID staging paths (`.{repo_name}.sync-<tag>.git`) when `owner_dir`
-/// is listable, leaving sibling repositories untouched.
+/// before starting a first-sync clone. Clearing the deterministic target
+/// `staging_path` is mandatory (and works even in write+execute-only `0300`
+/// owner directories where listing is denied), since the clone writes there.
+/// The sweep of legacy per-row staging paths (`.{repo_name}.sync-<tag>.git`)
+/// is best-effort: those paths never receive the clone, so a listing or
+/// removal failure is logged and skipped rather than deferring the sync.
+/// Sibling repositories' staging paths are left untouched.
 fn remove_stale_staging_paths(
     owner_dir: &Path,
     repo_name: &str,
@@ -679,19 +681,24 @@ fn remove_stale_staging_paths(
     let entries = match std::fs::read_dir(owner_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(e) => {
             warn!(
                 repo = %repo_name,
                 path = %owner_dir.display(),
                 err = %e,
-                "owner directory is not listable; skipped legacy staging sweep after clearing deterministic staging path"
+                "cannot list owner directory; skipped legacy staging sweep after clearing deterministic staging path"
             );
             return Ok(());
         }
-        Err(e) => return Err(e),
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(repo = %repo_name, path = %owner_dir.display(), err = %e, "legacy staging sweep stopped early");
+                break;
+            }
+        };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -701,7 +708,9 @@ fn remove_stale_staging_paths(
             .and_then(|rest| rest.strip_suffix(".git"))
         {
             if !tag.is_empty() && !tag.contains('.') {
-                remove_staging_path(&entry.path())?;
+                if let Err(e) = remove_staging_path(&entry.path()) {
+                    warn!(repo = %repo_name, path = %entry.path().display(), err = %e, "cannot remove legacy staging path; continuing");
+                }
             }
         }
     }
@@ -7796,10 +7805,10 @@ exec git "$@"
         let batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
         assert_eq!(batch.targets.len(), 1);
 
-        // Regression for `AND attempted_at = $3` in `stream_sync_lag_candidates`:
+        // Regression for `AND attempted_at <= $3` in `stream_sync_lag_candidates`:
         // rows for the same `(repo, node_did)` that are unstamped (enqueued
-        // concurrently after dequeue) or stamped by a different attempt must
-        // NOT leak into this batch's lag observation.
+        // concurrently after dequeue) or stamped by a later attempt must NOT
+        // leak into this batch's lag observation.
         g(
             &["update-ref", "refs/heads/concurrent-visible", &release_sha],
             &repo,
@@ -7826,7 +7835,7 @@ exec git "$@"
             .unwrap();
         sqlx::query(
             "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, cid, origin_timestamp, status, enqueued_at, attempted_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, $6, 'pending', $7, '2026-01-01T00:00:00Z')",
+             VALUES ($1, $2, $3, $4, $5, NULL, $6, 'pending', $7, $8)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind("z6Mkfoo/hello")
@@ -7835,6 +7844,7 @@ exec git "$@"
         .bind(&release_sha)
         .bind(&ts)
         .bind(&enqueued_at)
+        .bind((chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339())
         .execute(&pool)
         .await
         .unwrap();
@@ -8040,6 +8050,49 @@ exec git "$@"
         assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
         assert!(owner_dir.join("hello.git").is_dir());
         assert!(!stale.exists());
+    }
+
+    /// A legacy staging entry that cannot be removed must not block a first
+    /// sync once the deterministic staging path is clear: the clone never
+    /// writes there, so the legacy sweep is best-effort.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn process_batch_installs_first_sync_past_an_unremovable_legacy_staging_entry(
+        pool: PgPool,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        let owner_dir = repos_dir.join("z6Mkfoo");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+
+        let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
+        let did = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, did, &peer_url).await;
+        enqueue(&state.db, "z6Mkfoo/hello", did).await;
+
+        // `remove_dir_all` fails on the file inside a read+execute-only child.
+        let legacy = owner_dir.join(".hello.sync-legacy.git");
+        let locked = legacy.join("objects");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("pack"), b"stale\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::create_dir(locked.join("probe")).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            panic!("this test needs a user the mode bits actually restrict; run it unprivileged");
+        }
+
+        run_batch(&state, &repos_dir).await;
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
+        assert!(owner_dir.join("hello.git").is_dir());
+        assert!(!sync_staging_path(&owner_dir, "hello", did).exists());
+        assert!(
+            legacy.exists(),
+            "the unremovable legacy entry is left in place"
+        );
     }
 
     /// Crash-stale staging directories for any row in a multi-row first-sync
