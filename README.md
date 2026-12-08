@@ -546,7 +546,7 @@ Use a dedicated low-balance operator wallet. Do not use a treasury wallet as the
 
 ## Building from source
 
-Requires Rust 1.91+, PostgreSQL 16+, and Git 2.37+ (64-bit Linux or macOS for running `twigpine-node`; peer sync and upstream mirroring enforce Git 2.37+ for `http.curloptResolve` DNS pinning, and promisor sync's `--filter=blob:limit=10g` requires 64-bit `unsigned long` parsing, which Windows and 32-bit platforms reject regardless of Git version). The Docker image (`debian:bookworm-slim`) bundles Git 2.39+.
+Requires Rust 1.91+.
 
 ```bash
 cargo build --release -p twigpine-node -p twigpine-cli -p git-remote-twigpine
@@ -559,6 +559,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Running `twigpine-node` needs PostgreSQL 16+ and, outside Docker, Git 2.37+ on 64-bit Linux or macOS. Peer sync and upstream mirroring check `git --version` and need 2.37+ for `http.curloptResolve` DNS pinning; promisor sync's `--filter=blob:limit=10g` needs a 64-bit `unsigned long`, so Windows and 32-bit platforms reject it regardless of Git version. The Docker image (`debian:bookworm-slim`) bundles Git 2.39+.
 
 Run the node from source:
 
