@@ -22,7 +22,7 @@ pub struct PrArgs {
 pub enum PrCmd {
     /// Create a pull request
     Create {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// Source branch (the branch with your changes)
         #[arg(long)]
@@ -36,7 +36,7 @@ pub enum PrCmd {
         /// PR body/description
         #[arg(long, short)]
         body: Option<String>,
-        /// Repo owner DID short key (defaults to your DID — use when opening a PR on another user's repo)
+        /// Repo owner DID short key for a bare repository name
         #[arg(long)]
         owner: Option<String>,
         #[arg(
@@ -50,7 +50,7 @@ pub enum PrCmd {
     },
     /// List pull requests for a repo
     List {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         #[arg(
             long,
@@ -63,7 +63,7 @@ pub enum PrCmd {
     },
     /// Show a pull request
     View {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// PR number
         number: u64,
@@ -78,7 +78,7 @@ pub enum PrCmd {
     },
     /// Show the diff for a pull request
     Diff {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// PR number
         number: u64,
@@ -93,7 +93,7 @@ pub enum PrCmd {
     },
     /// Merge a pull request
     Merge {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// PR number
         number: u64,
@@ -108,7 +108,7 @@ pub enum PrCmd {
     },
     /// Review a pull request
     Review {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// PR number
         number: u64,
@@ -129,7 +129,7 @@ pub enum PrCmd {
     },
     /// Post a comment on a pull request
     Comment {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// PR number
         number: u64,
@@ -147,7 +147,7 @@ pub enum PrCmd {
     },
     /// List comments on a pull request
     Comments {
-        /// Repository name
+        /// Repository name or owner/repo
         repo: String,
         /// PR number
         number: u64,
@@ -247,12 +247,20 @@ fn owner_from_remote_url(url: &str) -> Option<String> {
 fn pr_client(
     node: &str,
     keypair: Keypair,
-    owner: &str,
     repo: &str,
+    default_owner: impl FnOnce(&Keypair) -> String,
 ) -> Result<(NodeClient, String)> {
+    let fallback;
+    let (owner, name) = match crate::repo::split_owner_repo(repo) {
+        Some(target) => target,
+        None => {
+            fallback = default_owner(&keypair);
+            (fallback.as_str(), repo)
+        }
+    };
     // URL parsers normalize standalone dot segments even when percent-encoded.
     anyhow::ensure!(
-        !matches!(owner, "." | "..") && !matches!(repo, "." | ".."),
+        !matches!(owner, "." | "..") && !matches!(name, "." | ".."),
         "PR owner and repository must not be '.' or '..'"
     );
     let node = url::Url::parse(node).context("invalid PR node URL")?;
@@ -264,7 +272,7 @@ fn pr_client(
         "{}/api/v1/repos/{}/{}/pulls",
         node.path().trim_end_matches('/'),
         urlencoding::encode(owner),
-        urlencoding::encode(repo),
+        urlencoding::encode(name),
     );
     // Include the node's mount path in the target NodeClient signs.
     let client = NodeClient::new(&node[..url::Position::BeforePath], Some(keypair));
@@ -283,11 +291,11 @@ async fn cmd_create(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    // Priority: --owner flag > git remote origin > caller's own DID
-    let owner = owner_override
-        .or_else(detect_remote_owner)
-        .unwrap_or_else(|| resolve_owner(&keypair));
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, |keypair| {
+        owner_override
+            .or_else(detect_remote_owner)
+            .unwrap_or_else(|| resolve_owner(keypair))
+    })?;
 
     let payload = serde_json::to_vec(&serde_json::json!({
         "title": title,
@@ -312,8 +320,7 @@ async fn cmd_create(
 
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let resp =
         crate::http::read_json(client.get_maybe_signed(&pulls).await?, "pull requests").await?;
@@ -352,11 +359,15 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
 async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
-    let pull = format!("{pulls}/{number}");
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
-    let pr = crate::http::read_json(client.get_maybe_signed(&pull).await?, "pull request").await?;
+    let pr = crate::http::read_json(
+        client
+            .get_maybe_signed(&format!("{pulls}/{number}"))
+            .await?,
+        "pull request",
+    )
+    .await?;
 
     let title = one_line(pr["title"].as_str().unwrap_or("?"));
     let status = one_line(pr["status"].as_str().unwrap_or("?"));
@@ -378,7 +389,9 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
     // above has already printed, so a bare `?` here leaves a half-rendered PR and
     // skips the comments below it. Mirrors `twigpine status`'s unavailable-section line.
     let reviews = match crate::http::read_json(
-        client.get_maybe_signed(&format!("{pull}/reviews")).await?,
+        client
+            .get_maybe_signed(&format!("{pulls}/{number}/reviews"))
+            .await?,
         "reviews",
     )
     .await
@@ -414,7 +427,9 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
 
     // Show comments
     let comments = match crate::http::read_json(
-        client.get_maybe_signed(&format!("{pull}/comments")).await?,
+        client
+            .get_maybe_signed(&format!("{pulls}/{number}/comments"))
+            .await?,
         "comments",
     )
     .await
@@ -449,8 +464,7 @@ async fn cmd_view(repo: String, number: u64, node: String, dir: Option<PathBuf>)
 
 async fn cmd_diff(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let resp = crate::http::read_json(
         client
@@ -471,8 +485,7 @@ async fn cmd_diff(repo: String, number: u64, node: String, dir: Option<PathBuf>)
 
 async fn cmd_merge(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let body = serde_json::to_vec(&serde_json::json!({}))?;
     let resp = client
@@ -496,8 +509,7 @@ async fn cmd_review(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let payload = serde_json::to_vec(&serde_json::json!({
         "status": status,
@@ -527,8 +539,7 @@ async fn cmd_comment(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let payload = serde_json::to_vec(&serde_json::json!({ "body": body }))?;
     let resp = client
@@ -543,8 +554,7 @@ async fn cmd_comment(
 
 async fn cmd_comments(repo: String, number: u64, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let owner = resolve_owner(&keypair);
-    let (client, pulls) = pr_client(&node, keypair, &owner, &repo)?;
+    let (client, pulls) = pr_client(&node, keypair, &repo, resolve_owner)?;
 
     let resp = crate::http::read_json(
         client
@@ -676,8 +686,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A repo argument carrying `/` must stay one path segment on the signed
-    /// request, not retarget it to a different endpoint.
+    /// After splitting owner/repo, the repo must stay one signed path segment.
     #[tokio::test]
     async fn test_cmd_list_encodes_the_repo_segment() {
         let dir = TempDir::new().unwrap();
@@ -685,12 +694,7 @@ mod tests {
 
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(
-                    r"^/api/v1/repos/[^/]+/myrepo%2Fhooks%3Fx%3D/pulls$".to_string(),
-                ),
-            )
+            .mock("GET", "/api/v1/repos/z6MkOther/myrepo%2Fhooks%3Fx%3D/pulls")
             .match_request(crate::http::signature_binds_wire_target)
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -700,7 +704,7 @@ mod tests {
             .await;
 
         cmd_list(
-            "myrepo/hooks?x=".to_string(),
+            "z6MkOther/myrepo/hooks?x=".to_string(),
             server.url(),
             Some(dir.path().to_path_buf()),
         )
@@ -718,7 +722,7 @@ mod tests {
         let m = server
             .mock(
                 "POST",
-                "/api/v1/repos/team%20caf%C3%A9/demo%3Frepo%23%25%2Fnotes/pulls",
+                "/api/v1/repos/team%20caf%C3%A9/demo%3Frepo%23%25/pulls",
             )
             .match_request(crate::http::signature_binds_wire_target)
             .with_status(200)
@@ -727,7 +731,7 @@ mod tests {
             .await;
 
         cmd_create(
-            "demo?repo#%/notes".to_string(),
+            "demo?repo#%".to_string(),
             "feat/demo".to_string(),
             "main".to_string(),
             "My PR".to_string(),
@@ -743,14 +747,9 @@ mod tests {
 
     #[test]
     fn test_pr_client_rejects_dot_segments() {
-        for (owner, repo) in [
-            (".", "repo"),
-            ("..", "repo"),
-            ("owner", "."),
-            ("owner", ".."),
-        ] {
+        for repo in ["./repo", "../repo", "owner/.", "owner/..", ".", ".."] {
             let keypair = Keypair::generate();
-            assert!(pr_client("https://node.twigpine.com", keypair, owner, repo).is_err());
+            assert!(pr_client("https://node.twigpine.com", keypair, repo, resolve_owner).is_err());
         }
     }
 
@@ -765,7 +764,7 @@ mod tests {
         let m = server
             .mock(
                 "POST",
-                format!("/mount/api/v1/repos/{owner}/demo%20repo/pulls/3/merge").as_str(),
+                format!("/mount/api/v1/repos/{owner}/demo%20repo%2Fnotes/pulls/3/merge").as_str(),
             )
             .match_request(crate::http::signature_binds_wire_target)
             .with_status(200)
@@ -774,7 +773,7 @@ mod tests {
             .await;
 
         cmd_merge(
-            "demo repo".to_string(),
+            format!("{owner}/demo repo/notes"),
             3,
             format!("{}/mount", server.url()),
             Some(dir.path().to_path_buf()),
