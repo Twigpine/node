@@ -1210,9 +1210,8 @@ pub async fn get_tree(
 }
 
 /// The tree listing at `tree_path` in the served head, read under
-/// [`run_repo_git_read`]. A git read past the deadline is a 504. Any other
-/// failure (no commit yet, a path git cannot list, an unreadable repo) is an
-/// empty listing, as it was before the reads were bounded.
+/// [`run_repo_git_read`]. An absent archive or an unborn head yields an empty
+/// listing. Git failures are reported as 500, or 504 at the read deadline.
 async fn read_head_tree(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -1229,21 +1228,20 @@ async fn read_head_tree(
         record,
         "tree",
         move |git_bin, path, deadline| {
-            let listing = store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
-                .and_then(|head| match head {
-                    Some(head) => store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline),
-                    None => Ok(Vec::new()),
-                });
-            match listing {
-                Ok(entries) => Ok(entries),
-                Err(e) if e.is::<smart_http::GitServiceTimeout>() => {
-                    Err(git_read_app_error(&e, &repo))
-                }
-                Err(e) => {
-                    tracing::warn!(repo = %repo, err = %format!("{e:#}"), "tree read failed; listing empty");
-                    Ok(Vec::new())
-                }
+            let fail = |e: anyhow::Error| git_read_app_error(&e, &repo);
+            // Acquire can return a path for a repo with no local or stored copy.
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(fail(e.into())),
             }
+            let Some(head) =
+                store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
+                    .map_err(fail)?
+            else {
+                return Ok(Vec::new());
+            };
+            store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline).map_err(fail)
         },
     )
     .await
@@ -25041,6 +25039,10 @@ mod commits_tags_tests {
         let (status, _, body) = get(&fx, "files", "tree/src").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(entry_paths(&body), ["lib.rs"]);
+
+        let (status, _, body) = get(&fx, "files", "tree/src/").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["lib.rs"]);
     }
 
     #[sqlx::test]
@@ -25067,10 +25069,76 @@ mod commits_tags_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(entry_paths(&body).is_empty(), "{body}");
 
+        let (status, _, body) = get(&fx, "files", "tree/README.md").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+
         fx.repo("unborn", true).await;
         let (status, _, body) = get(&fx, "unborn", "tree").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_of_a_gitlink_is_empty(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("submodule", true).await;
+        let target = tempfile::TempDir::new().unwrap();
+        git_at(target.path(), &["init", "-q", "-b", "main"], T0);
+        let commit = commit_at(target.path(), "submodule target", T0);
+        git_at(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},mods"),
+            ],
+            T0,
+        );
+        commit_at(&dir, "add submodule", T0 + 1);
+
+        let (status, _, body) = get(&fx, "submodule", "tree/mods").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_listing_propagates_git_errors_for_root_and_subtree(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        let head = git_at(&dir, &["rev-parse", "HEAD^{commit}"], T0);
+        let tree = git_at(&dir, &["rev-parse", "HEAD^{tree}"], T0);
+        let object = dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(object, b"corrupt loose tree").unwrap();
+        assert_eq!(git_at(&dir, &["rev-parse", "HEAD^{commit}"], T0), head);
+
+        let (root_status, _, root_body) = get(&fx, "files", "tree").await;
+        let (subtree_status, _, subtree_body) = get(&fx, "files", "tree/src").await;
+        assert_eq!(
+            [root_status, subtree_status],
+            [StatusCode::INTERNAL_SERVER_ERROR; 2],
+            "root: {root_body}; subtree: {subtree_body}"
+        );
+        for body in [root_body, subtree_body] {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error": "git_error", "message": "git read failed"})
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn tree_listing_propagates_git_errors_from_head_resolution(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        std::fs::write(dir.join(".git/refs/heads/main"), b"bad ref\n").unwrap();
+
+        let (status, _, body) = get(&fx, "files", "tree").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     }
 
     #[sqlx::test]
