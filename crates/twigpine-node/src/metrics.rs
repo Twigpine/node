@@ -3,8 +3,8 @@
 //! Exposes a small, deliberately conservative set of counters and histograms
 //! that cover the questions an operator actually asks of a live node:
 //!
-//!   * is push traffic flowing? — `gitlawb_pushes_total`
-//!   * is fetch traffic flowing? — `gitlawb_fetches_total`
+//!   * is push traffic flowing? — `gitlawb_pushes_total{repo}`
+//!   * is fetch traffic flowing? — `gitlawb_fetches_total{repo}`
 //!   * how long do successful push and fetch operations take? —
 //!     `gitlawb_push_duration_seconds` / `gitlawb_fetch_duration_seconds`
 //!   * are signature checks passing or failing? —
@@ -30,25 +30,71 @@
 //!     `gitlawb_reconciliation_gaps_found_total` /
 //!     `gitlawb_reconciliation_gaps_filled_total`
 //!
+//! Push and fetch counters each track the first 256 distinct repos until
+//! restart and aggregate all later repos under `repo="other"`.
+//!
 //! All metrics live in a single process-wide registry initialized by
 //! [`init`]. Increment helpers (`record_push`, `record_auth_failure`, ...)
 //! are no-ops until [`init`] has been called, so unit tests and benchmarks
 //! that don't go through `main()` don't need to do anything special.
 //!
 //! The endpoint is opt-in via `TWIGPINE_METRICS_ADDR`; if unset, no listener
-//! is bound and no exposition happens. Increments are atomic and effectively
-//! free.
+//! is bound and no exposition happens.
 //!
 //! Follow-ups (not in this module):
 //!   * per-peer p2p counters
 //!   * ipfs / pinata counters
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use prometheus::{
     Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry, TextEncoder,
 };
+
+const MAX_REPO_LABELS: usize = 256;
+const OTHER_REPO_LABEL: &str = "other";
+
+#[derive(Debug)]
+struct RepoCounter {
+    counters: IntCounterVec,
+    admitted: Mutex<HashMap<String, IntCounter>>,
+}
+
+impl RepoCounter {
+    fn register(registry: &Registry, name: &str, help: &str) -> Self {
+        let counters =
+            IntCounterVec::new(Opts::new(name, help), &["repo"]).expect("repo counter definition");
+        registry
+            .register(Box::new(counters.clone()))
+            .expect("register repo counter");
+        Self {
+            counters,
+            admitted: Mutex::default(),
+        }
+    }
+
+    fn increment(&self, repo: &str) {
+        if repo != OTHER_REPO_LABEL {
+            let mut admitted = self.admitted.lock().expect("repo counter lock");
+            if let Some(counter) = admitted.get(repo) {
+                counter.inc();
+                return;
+            }
+            if admitted.len() < MAX_REPO_LABELS {
+                let counter = self.counters.with_label_values(&[repo]);
+                counter.inc();
+                admitted.insert(repo.to_owned(), counter);
+                return;
+            }
+        }
+        self.counters.with_label_values(&[OTHER_REPO_LABEL]).inc();
+    }
+}
 
 /// The single, process-wide metrics registry. Initialized by [`init`].
 /// Wrapped in `OnceLock` so unit tests can run without going through
@@ -56,8 +102,8 @@ use prometheus::{
 /// registry as a silent no-op.
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static INFO: OnceLock<IntGaugeVec> = OnceLock::new();
-static PUSHES: OnceLock<IntCounterVec> = OnceLock::new();
-static FETCHES: OnceLock<IntCounterVec> = OnceLock::new();
+static PUSHES: OnceLock<RepoCounter> = OnceLock::new();
+static FETCHES: OnceLock<RepoCounter> = OnceLock::new();
 static AUTH_SUCCESSES: OnceLock<IntCounterVec> = OnceLock::new();
 static AUTH_FAILURES: OnceLock<IntCounterVec> = OnceLock::new();
 static SIGNATURE_LEDGER: OnceLock<IntCounterVec> = OnceLock::new();
@@ -119,30 +165,18 @@ fn init_inner(version: &str, node_did: &str) {
     info.with_label_values(&[version, node_did]).set(1);
     INFO.set(info).expect("set INFO once");
 
-    let pushes = IntCounterVec::new(
-        Opts::new(
-            "gitlawb_pushes_total",
-            "Total successful git push (receive-pack) completions",
-        ),
-        &["repo"],
-    )
-    .expect("gitlawb_pushes_total definition");
-    registry
-        .register(Box::new(pushes.clone()))
-        .expect("register gitlawb_pushes_total");
+    let pushes = RepoCounter::register(
+        &registry,
+        "gitlawb_pushes_total",
+        "Total successful git push (receive-pack) completions",
+    );
     PUSHES.set(pushes).expect("set PUSHES once");
 
-    let fetches = IntCounterVec::new(
-        Opts::new(
-            "gitlawb_fetches_total",
-            "Total successful git fetch (upload-pack) completions",
-        ),
-        &["repo"],
-    )
-    .expect("gitlawb_fetches_total definition");
-    registry
-        .register(Box::new(fetches.clone()))
-        .expect("register gitlawb_fetches_total");
+    let fetches = RepoCounter::register(
+        &registry,
+        "gitlawb_fetches_total",
+        "Total successful git fetch (upload-pack) completions",
+    );
     FETCHES.set(fetches).expect("set FETCHES once");
 
     let push_duration = Histogram::with_opts(
@@ -366,19 +400,18 @@ fn init_inner(version: &str, node_did: &str) {
         .expect("set REGISTRY once (init must be called exactly once)");
 }
 
-/// Record one successful push (receive-pack completion). Labelled with
-/// the repo in the form `owner_short/repo_name`. No-op if `init` was
-/// never called (e.g. inside a unit test that doesn't go through main).
+/// Record one successful push (receive-pack completion) by repo ID.
+/// No-op if `init` was never called.
 pub fn record_push(repo: &str) {
     if let Some(c) = PUSHES.get() {
-        c.with_label_values(&[repo]).inc();
+        c.increment(repo);
     }
 }
 
 /// Record one successful fetch (upload-pack completion).
 pub fn record_fetch(repo: &str) {
     if let Some(c) = FETCHES.get() {
-        c.with_label_values(&[repo]).inc();
+        c.increment(repo);
     }
 }
 
@@ -403,14 +436,19 @@ fn observe_duration(histogram: &OnceLock<Histogram>, duration: Duration) {
     }
 }
 
-/// Test-only: current `gitlawb_fetches_total` value for `repo` (0 if the registry
-/// is not initialized). Lets api-layer tests assert the completed-fetch count with
-/// a unique label instead of scraping the encoded text.
+/// Test-only: current dedicated `gitlawb_fetches_total` value for `repo`,
+/// or 0 if the repo hasn't been admitted.
 #[cfg(test)]
 pub fn fetch_count_for_test(repo: &str) -> u64 {
     FETCHES
         .get()
-        .map(|c| c.with_label_values(&[repo]).get())
+        .and_then(|c| {
+            c.admitted
+                .lock()
+                .expect("repo counter lock")
+                .get(repo)
+                .map(IntCounter::get)
+        })
         .unwrap_or(0)
 }
 
@@ -594,6 +632,51 @@ pub fn encode() -> Result<String, prometheus::Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn repo_counters_bound_labels_and_count_overflow() {
+        if !crate::isolated_child::in_child() {
+            crate::isolated_child::run_isolated(
+                "metrics::tests::repo_counters_bound_labels_and_count_overflow",
+                &[],
+            );
+            return;
+        }
+
+        init("0.0.0-test", "did:key:test");
+        let series = [
+            ("gitlawb_fetches_total", record_fetch as fn(&str), "fetch"),
+            ("gitlawb_pushes_total", record_push as fn(&str), "push"),
+        ];
+        for (_, record, prefix) in series {
+            record("other");
+            for i in 0..288 {
+                record(&format!("{prefix}/repo-{i}"));
+            }
+            record(&format!("{prefix}/repo-0"));
+            record(&format!("{prefix}/repo-287"));
+        }
+
+        let body = encode().expect("encode repo counters");
+        assert_eq!(
+            series.map(|(metric, _, _)| {
+                body.lines()
+                    .filter(|line| line.starts_with(&format!("{metric}{{")))
+                    .count()
+            }),
+            [257, 257]
+        );
+        for (metric, _, prefix) in series {
+            for (repo, count) in [
+                (format!("{prefix}/repo-0"), 2),
+                (format!("{prefix}/repo-255"), 1),
+                ("other".to_owned(), 34),
+            ] {
+                let sample = format!("{metric}{{repo=\"{repo}\"}} {count}");
+                assert!(body.lines().any(|line| line == sample), "missing {sample}");
+            }
+        }
+    }
+
     // Note: cargo runs tests in a binary in parallel via threads, and several
     // tests here call init(). init() is guarded by std::sync::Once, so concurrent
     // callers run the body exactly once and never race on the OnceLock setters
@@ -608,11 +691,7 @@ mod tests {
         // called by another test, the no-op branch still leaves the
         // registry usable.
         init("0.0.0-test", "did:key:test");
-        PUSHES
-            .get()
-            .expect("PUSHES set after init")
-            .with_label_values(&["alice/repo"])
-            .inc();
+        record_push("alice/repo");
         observe_push_duration(Duration::from_millis(42));
         observe_fetch_duration(Duration::from_millis(24));
         record_reconciliation_gaps_found(7);
