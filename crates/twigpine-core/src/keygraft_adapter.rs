@@ -41,6 +41,13 @@ pub fn resolve_did(
 /// Fails closed if the identity is revoked, if `alg_tag` is unknown/unsupported,
 /// if `require_qr` is true and the algorithm is classical, or if no key of that
 /// algorithm in the current key set verifies `sig_bytes`.
+///
+/// `state` is fork memory for identity logs, not for artifacts. `keygraft`
+/// records each `(did, seq)` it sees only after the whole log verifies and any
+/// required anchor is present, so it advances on a valid log even when the
+/// artifact signature then fails. Only the DID's own keys can produce a valid
+/// log, so a bad artifact cannot write anything into `state`. The cheap
+/// algorithm, policy and length checks run first and leave `state` untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_artifact_signature(
     did: &Did,
@@ -268,5 +275,38 @@ mod tests {
 
         let changed = b"POST /v1/repo/push\ncontent-digest: sha-256=:abd:";
         assert_bad_signature(verify_pq(&mut fx, changed, &valid));
+    }
+
+    #[test]
+    fn verifier_state_tracks_the_log_not_the_artifact() {
+        let backend = AwsLcBackend;
+        let mut fx = fixture(&backend);
+        let check = |fx: &mut Fixture, state: &mut keygraft::state::InMemoryState, sig: &[u8]| {
+            verify_artifact_signature(
+                &fx.did,
+                &mut fx.store,
+                &[],
+                Some(state),
+                1_700_000_010,
+                &VerifierConfig::default(),
+                &AwsLcBackend,
+                "ml-dsa-65",
+                ARTIFACT,
+                sig,
+                true,
+            )
+        };
+
+        // A valid log is remembered even though the artifact signature fails.
+        let mut state = keygraft::state::InMemoryState::new();
+        let zeros = vec![0u8; Algorithm::MlDsa65.signature_len()];
+        assert_bad_signature(check(&mut fx, &mut state, &zeros));
+        assert!(state.iter_first_seen().count() > 0);
+        assert_eq!(state.forked_identities().count(), 0);
+
+        // A malformed signature is refused before the log is read.
+        let mut untouched = keygraft::state::InMemoryState::new();
+        assert!(check(&mut fx, &mut untouched, &[0u8; 3]).is_err());
+        assert_eq!(untouched.iter_first_seen().count(), 0);
     }
 }
