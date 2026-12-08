@@ -409,10 +409,7 @@ pub struct AppState {
     /// own: a clone fetches one envelope per withheld blob, so sharing the hourly
     /// `/ipfs` bucket would cut a large clone off partway through.
     pub encrypted_blob_rate_limiter: RateLimiter,
-    /// The `git` executable the served-git withheld-blob walk spawns. Production is
-    /// `"git"` (resolved via PATH); injectable so a fake `git` can drive the walk's
-    /// process-group teardown in handler tests without mutating the process-global
-    /// PATH (#174).
+    /// Git executable from `TWIGPINE_GIT_BIN`, defaulting to `git` on PATH.
     pub git_bin: String,
     /// Content-addressed model block store. `None` unless model hosting is
     /// enabled, so every read site must handle the flag-off shape.

@@ -871,7 +871,7 @@ impl RepoStore {
     /// production caller keeps the upload inside its lock.
     #[cfg(test)]
     pub async fn init(&self, owner_did: &str, repo_name: &str) -> Result<PathBuf> {
-        let (path, upload) = self.init_handle(owner_did, repo_name).await?;
+        let (path, upload) = self.init_handle("git", owner_did, repo_name).await?;
         drop(upload);
         Ok(path)
     }
@@ -880,12 +880,13 @@ impl RepoStore {
     /// callers holding a lock can keep the upload inside the lock's lifetime.
     pub async fn init_handle(
         &self,
+        git_bin: &str,
         owner_did: &str,
         repo_name: &str,
     ) -> Result<(PathBuf, Option<tokio::task::JoinHandle<Result<()>>>)> {
         let (owner_slug, local_path) = self.local_path(owner_did, repo_name)?;
 
-        store::init_bare(&local_path).context("initializing bare repo")?;
+        store::init_bare_with_git(git_bin, &local_path).context("initializing bare repo")?;
 
         // A fresh repo is a confirmed tree by the same rule as the swap: nothing
         // has ever been published from it, so a marker a deleted predecessor left

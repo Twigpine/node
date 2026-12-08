@@ -344,7 +344,7 @@ pub async fn create_repo(
 
     let (disk_path, create_upload) = state
         .repo_store
-        .init_handle(&owner_did, &req.name)
+        .init_handle(&state.git_bin, &owner_did, &req.name)
         .await
         .map_err(|e| {
             // `{:#}` walks the anyhow chain to the leaf cause; the other git
@@ -19647,6 +19647,51 @@ exit 0
             dir.exists(),
             "on-disk dir present after an uncontended create"
         );
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn create_repo_uses_configured_git_for_initialization(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        let temp = tempfile::tempdir().unwrap();
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(temp.path().join("repos"), pool);
+        let fake_git = temp.path().join("configured-git");
+        crate::test_support::write_fake_git(
+            &fake_git,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/git-calls\"\nexec git \"$@\"\n",
+        );
+        state.git_bin = fake_git.to_str().unwrap().to_owned();
+
+        let created = super::create_repo(
+            axum::extract::State(state),
+            axum::Extension(crate::auth::AuthenticatedDid(
+                "did:key:z6MkCreateConfiguredGit".to_string(),
+            )),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: "configured-git".to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.0, StatusCode::CREATED);
+
+        let calls = std::fs::read_to_string(temp.path().join("git-calls")).unwrap();
+        assert!(
+            calls.lines().any(|line| line.starts_with("init --bare ")),
+            "configured Git never ran bare init; calls: {calls}"
+        );
+        assert!(calls
+            .lines()
+            .any(|line| line == "config core.logAllRefUpdates always"));
+        for (key, value) in crate::git::store::HIDDEN_REFS {
+            let expected = format!("config --add {key} {value}");
+            assert!(calls.lines().any(|line| line == expected));
+        }
     }
 
     // ── U3/R2/R4: fork tail, guarded span, publish only after durability ─────

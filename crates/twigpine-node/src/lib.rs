@@ -143,6 +143,15 @@ pub async fn run() -> Result<()> {
         return run_admin_command(command, &config).await;
     }
 
+    let git_bin = twigpine_core::legacy_env::read("GIT_BIN")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("TWIGPINE_GIT_BIN must be valid UTF-8"))
+        })
+        .transpose()?
+        .unwrap_or_else(|| "git".to_string());
+
     // Merge the embedded seed list of public network nodes into the runtime
     // bootstrap peers. Operators can opt out via TWIGPINE_BOOTSTRAP_DISABLE_SEEDS.
     bootstrap::merge_seeds(&mut config);
@@ -680,7 +689,7 @@ pub async fn run() -> Result<()> {
             std::time::Duration::from_secs(3600),
             200_000,
         ),
-        git_bin: "git".to_string(),
+        git_bin,
         block_store,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.model_download_permits.max(1),
