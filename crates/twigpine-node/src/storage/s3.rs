@@ -24,8 +24,8 @@ use futures::stream::try_unfold;
 use tracing::{debug, info, warn};
 
 use crate::git::publish::{
-    DispatchKnowledge, PublishAttemptId, UploadError, UploadPrecondition, UploadReceipt,
-    ATTEMPT_METADATA_KEY,
+    DispatchKnowledge, PublishAttemptId, PublishStage, PublishStageCell, UploadError,
+    UploadPrecondition, UploadReceipt, ATTEMPT_METADATA_KEY,
 };
 
 use super::{validate_key, BlobStore, BlobStream, DeleteOutcome, ObjectMeta};
@@ -80,6 +80,11 @@ fn validate_s3_region(conf: &aws_sdk_s3::Config, bucket: &str) -> Result<()> {
 pub struct S3BlobStore {
     s3: S3Client,
     bucket: String,
+    /// Whole-operation wall-clock bound applied to metadata and upload calls
+    /// (`head`, `put_conditional`, `delete_if_match`), but deliberately NOT to
+    /// streaming `get_stream`, which is governed by `connect_timeout` plus the
+    /// caller's per-call / per-chunk `stall_timeout`.
+    operation_timeout: Option<Duration>,
 }
 
 impl S3BlobStore {
@@ -92,18 +97,35 @@ impl S3BlobStore {
         operation_timeout: Duration,
     ) -> Result<Self> {
         let shared = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-        let mut builder = aws_sdk_s3::config::Builder::from(&shared);
+        Self::from_sdk_config(
+            &shared,
+            bucket,
+            endpoint,
+            force_path_style,
+            operation_timeout,
+        )
+    }
+
+    fn from_sdk_config(
+        shared: &aws_config::SdkConfig,
+        bucket: &str,
+        endpoint: Option<String>,
+        force_path_style: bool,
+        operation_timeout: Duration,
+    ) -> Result<Self> {
+        let mut builder = aws_sdk_s3::config::Builder::from(shared);
         if let Some(ep) = endpoint {
             builder = builder.endpoint_url(ep);
         }
         if force_path_style {
             builder = builder.force_path_style(true);
         }
-        // Bound connection setup and whole-operation wall-clock duration so a
-        // wedged endpoint cannot hang indefinitely.
+        // Bound TCP/TLS connect setup globally; whole-operation timeouts are
+        // applied per-operation on HEAD/PUT/DELETE so streaming GETs remain
+        // governed by the configured `stall_timeout` (e.g.
+        // `TWIGPINE_GIT_ACQUIRE_TIMEOUT_SECS`) and byte cap.
         let timeouts = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
             .connect_timeout(Duration::from_secs(10))
-            .operation_timeout(operation_timeout)
             .build();
         builder = builder.timeout_config(timeouts);
         let conf = builder.build();
@@ -116,6 +138,17 @@ impl S3BlobStore {
         Ok(Self {
             s3,
             bucket: bucket.to_string(),
+            operation_timeout: Some(operation_timeout),
+        })
+    }
+
+    fn op_timeout_override(&self) -> Option<aws_sdk_s3::config::Builder> {
+        self.operation_timeout.map(|timeout| {
+            aws_sdk_s3::config::Builder::new().timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .operation_timeout(timeout)
+                    .build(),
+            )
         })
     }
 
@@ -141,6 +174,7 @@ impl S3BlobStore {
         Self {
             s3: S3Client::from_conf(config),
             bucket: bucket.to_string(),
+            operation_timeout: None,
         }
     }
 }
@@ -164,7 +198,7 @@ impl BlobStore for S3BlobStore {
                 if e.as_service_error().is_some_and(|e| e.is_no_such_key()) {
                     return Ok(None);
                 }
-                return Err(anyhow::anyhow!("S3 GET {key}: {e}"));
+                return Err(anyhow::Error::new(e).context(format!("S3 GET {key}")));
             }
             Err(_) => {
                 anyhow::bail!("S3 GET {key}: no response within {stall_timeout:?}");
@@ -195,6 +229,7 @@ impl BlobStore for S3BlobStore {
         body: Bytes,
         precondition: UploadPrecondition,
         attempt: &PublishAttemptId,
+        stage: Option<&PublishStageCell>,
     ) -> std::result::Result<UploadReceipt, UploadError> {
         if let Err(e) = validate_key(key) {
             return Err(UploadError::NotPublished(e));
@@ -217,7 +252,19 @@ impl BlobStore for S3BlobStore {
             UploadPrecondition::Unconditional => {}
         }
 
-        match req.send().await {
+        // From HERE the HTTP request may reach S3 even if this future is
+        // dropped before a response arrives.
+        if let Some(stage) = stage {
+            stage.set(PublishStage::PutDispatched {
+                attempt: attempt.clone(),
+            });
+        }
+
+        let res = match self.op_timeout_override() {
+            Some(ov) => req.customize().config_override(ov).send().await,
+            None => req.send().await,
+        };
+        match res {
             Ok(out) => {
                 let etag = out.e_tag().map(str::to_string);
                 debug!(key = %key, size, attempt = %attempt, "S3 PUT succeeded");
@@ -272,14 +319,12 @@ impl BlobStore for S3BlobStore {
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
         validate_key(key)?;
-        match self
-            .s3
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-        {
+        let req = self.s3.head_object().bucket(&self.bucket).key(key);
+        let res = match self.op_timeout_override() {
+            Some(ov) => req.customize().config_override(ov).send().await,
+            None => req.send().await,
+        };
+        match res {
             Ok(out) => {
                 let etag = out.e_tag().map(str::to_string);
                 let attempt = out
@@ -296,7 +341,7 @@ impl BlobStore for S3BlobStore {
                 if e.as_service_error().is_some_and(|e| e.is_not_found()) {
                     Ok(None)
                 } else {
-                    Err(anyhow::anyhow!("S3 HEAD {key}: {e}"))
+                    Err(anyhow::Error::new(e).context(format!("S3 HEAD {key}")))
                 }
             }
         }
@@ -312,11 +357,20 @@ impl BlobStore for S3BlobStore {
         if let Some(etag) = expected_etag {
             req = req.if_match(etag);
         }
-        match req.send().await {
+        let res = match self.op_timeout_override() {
+            Some(ov) => req.customize().config_override(ov).send().await,
+            None => req.send().await,
+        };
+        match res {
             Ok(_) => Ok(DeleteOutcome::Deleted),
             Err(e) => {
                 let status = e.raw_response().map(|raw| raw.status().as_u16());
-                if matches!(status, Some(412) | Some(409)) {
+                // Only HTTP 412 proves a conditional `If-Match` fence failed
+                // because the object's generation changed. HTTP 409 (e.g.
+                // `OperationAborted` from a transient conflicting operation)
+                // must remain an error so callers like fork compensation
+                // recheck generation and retry instead of abandoning cleanup.
+                if expected_etag.is_some() && status == Some(412) {
                     return Ok(DeleteOutcome::PreconditionLost);
                 }
                 // Only treat 404 as Absent when S3 specifically identifies the
@@ -327,7 +381,7 @@ impl BlobStore for S3BlobStore {
                 if status == Some(404) && ProvideErrorMetadata::code(&e) == Some("NoSuchKey") {
                     return Ok(DeleteOutcome::Absent);
                 }
-                Err(anyhow::anyhow!("S3 DELETE {key}: {e}"))
+                Err(anyhow::Error::new(e).context(format!("S3 DELETE {key}")))
             }
         }
     }
@@ -340,17 +394,202 @@ mod tests {
     use futures::FutureExt;
 
     #[test]
-    fn validate_s3_region_fails_closed_when_missing() {
-        let missing = aws_sdk_s3::Config::builder()
-            .behavior_version_latest()
+    fn from_sdk_config_validates_region_and_fails_closed_when_missing() {
+        let missing = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
             .build();
-        assert!(validate_s3_region(&missing, "test-bucket").is_err());
+        let err = S3BlobStore::from_sdk_config(
+            &missing,
+            "test-bucket",
+            None,
+            false,
+            Duration::from_secs(30),
+        )
+        .err()
+        .expect("S3BlobStore constructor must fail closed when no AWS region is resolved");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("test-bucket") && msg.contains("AWS_REGION"),
+            "unexpected region error: {msg}"
+        );
 
-        let present = aws_sdk_s3::Config::builder()
+        let present = aws_config::SdkConfig::builder()
             .region(aws_sdk_s3::config::Region::new("auto"))
-            .behavior_version_latest()
+            .behavior_version(aws_config::BehaviorVersion::latest())
             .build();
-        assert!(validate_s3_region(&present, "test-bucket").is_ok());
+        let store = S3BlobStore::from_sdk_config(
+            &present,
+            "test-bucket",
+            None,
+            false,
+            Duration::from_secs(30),
+        )
+        .expect("S3BlobStore constructor should succeed when region is present");
+        assert_eq!(store.backend_name(), "s3");
+    }
+
+    #[tokio::test]
+    async fn get_stream_error_preserves_sdk_error_source() {
+        let mut server = mockito::Server::new_async().await;
+        let store = S3BlobStore::for_testing_with_endpoint("test-bucket", &server.url());
+        let key = "repos/v1/alice/error-source.tar.zst";
+
+        let _fail = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(500)
+            .with_header("content-type", "application/xml")
+            .with_body("<Error><Code>InternalError</Code><Message>boom</Message></Error>")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = match store.get_stream(key, Duration::from_secs(5)).await {
+            Ok(_) => panic!("500 on GET must return an error"),
+            Err(err) => err,
+        };
+        assert!(
+            err.downcast_ref::<aws_sdk_s3::error::SdkError<
+                aws_sdk_s3::operation::get_object::GetObjectError,
+            >>()
+            .is_some(),
+            "S3 GET error must preserve underlying SdkError source chain, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_stream_and_streaming_download_are_not_clipped_by_operation_timeout() {
+        use axum::response::IntoResponse;
+        use futures::StreamExt;
+
+        let payload = b"slow-but-progressing-archive-payload";
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any(move |method: axum::http::Method| async move {
+                // Delay response headers longer than `operation_timeout` (120ms),
+                // but well inside `stall_timeout` (500ms).
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if method == axum::http::Method::HEAD {
+                    return (
+                        axum::http::StatusCode::OK,
+                        [("etag", "\"e1\""), ("content-length", "36")],
+                    )
+                        .into_response();
+                }
+                let chunks: Vec<Bytes> = payload.chunks(9).map(Bytes::copy_from_slice).collect();
+                let stream =
+                    futures::stream::unfold((chunks, 0usize), |(chunks, idx)| async move {
+                        if idx >= chunks.len() {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let chunk = chunks[idx].clone();
+                        Some((Ok::<_, io::Error>(chunk), (chunks, idx + 1)))
+                    });
+                (
+                    axum::http::StatusCode::OK,
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sdk = aws_config::SdkConfig::builder()
+            .region(aws_sdk_s3::config::Region::new("auto"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let store = S3BlobStore::from_sdk_config(
+            &sdk,
+            "test-bucket",
+            Some(endpoint),
+            true,
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        let key = "repos/v1/alice/slow-stream.tar.zst";
+
+        // Metadata HEAD still enforces the 120ms operation_timeout and aborts.
+        assert!(
+            store.head(key).await.is_err(),
+            "HEAD must still be bounded by operation_timeout"
+        );
+
+        // Streaming GET honors stall_timeout (500ms) even though headers (200ms)
+        // and total body stream (~380ms) both exceed operation_timeout (120ms).
+        let mut stream = store
+            .get_stream(key, Duration::from_millis(500))
+            .await
+            .expect("GET must not be clipped by operation_timeout")
+            .expect("object present");
+        let mut received = Vec::new();
+        while let Some(chunk) = stream.body.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received, payload);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_if_match_treats_only_412_as_precondition_lost_and_errors_on_409() {
+        let mut server = mockito::Server::new_async().await;
+        let store = S3BlobStore::for_testing_with_endpoint("test-bucket", &server.url());
+        let key = "repos/v1/alice/del-conflict.tar.zst";
+
+        // 412 with expected_etag -> PreconditionLost.
+        let _m412 = server
+            .mock("DELETE", mockito::Matcher::Any)
+            .with_status(412)
+            .with_header("content-type", "application/xml")
+            .with_body("<Error><Code>PreconditionFailed</Code><Message>mismatch</Message></Error>")
+            .expect(1)
+            .create_async()
+            .await;
+        assert_eq!(
+            store
+                .delete_if_match(key, Some("\"etag-1\""))
+                .await
+                .unwrap(),
+            DeleteOutcome::PreconditionLost
+        );
+
+        // 409 OperationAborted with expected_etag -> Err so fork compensation retries.
+        let _m409 = server
+            .mock("DELETE", mockito::Matcher::Any)
+            .with_status(409)
+            .with_header("content-type", "application/xml")
+            .with_body("<Error><Code>OperationAborted</Code><Message>conflict</Message></Error>")
+            .expect(1)
+            .create_async()
+            .await;
+        assert!(
+            store
+                .delete_if_match(key, Some("\"etag-1\""))
+                .await
+                .is_err(),
+            "transient 409 on conditional DELETE must error so callers re-HEAD and retry"
+        );
+
+        // Unconditional DELETE getting 412 or 409 must also error, never PreconditionLost.
+        let _m412_uncond = server
+            .mock("DELETE", mockito::Matcher::Any)
+            .with_status(412)
+            .with_body("unexpected 412")
+            .expect(1)
+            .create_async()
+            .await;
+        assert!(
+            store.delete_if_match(key, None).await.is_err(),
+            "412 on unconditional DELETE must error"
+        );
     }
 
     #[tokio::test]
@@ -378,6 +617,7 @@ mod tests {
                 Bytes::from_static(b"data"),
                 UploadPrecondition::IfMatch("\"etag-1\"".into()),
                 &attempt,
+                None,
             )
             .await
             .unwrap_err();
@@ -401,6 +641,7 @@ mod tests {
                 Bytes::from_static(b"data"),
                 UploadPrecondition::IfMatch("\"etag-1\"".into()),
                 &attempt,
+                None,
             )
             .await
             .unwrap_err();
@@ -426,6 +667,7 @@ mod tests {
                 Bytes::from_static(b"data"),
                 UploadPrecondition::Unconditional,
                 &attempt,
+                None,
             )
             .await
             .unwrap_err();
@@ -509,21 +751,16 @@ mod tests {
     /// Resolve probe configuration.
     ///
     /// Returns `Ok(None)` when `TWIGPINE_TIGRIS_PROBE` is not `"1"` (probe not
-    /// requested). When explicitly enabled (`TWIGPINE_TIGRIS_PROBE=1`), missing
-    /// credentials or bucket return `Err` so a misconfigured live probe fails
-    /// loudly instead of silently reporting success. Custom endpoint overrides
+    /// requested). When explicitly enabled (`TWIGPINE_TIGRIS_PROBE=1`), a
+    /// missing bucket returns `Err` so a misconfigured live probe fails loudly
+    /// instead of silently reporting success. Credentials are resolved through
+    /// the SDK's default chain (supporting both env vars and shared AWS
+    /// profiles), matching daemon startup. Custom endpoint overrides
     /// (`TWIGPINE_S3_ENDPOINT` / `AWS_ENDPOINT_URL_S3`) are optional so plain
     /// AWS S3 endpoints work via the SDK's default resolver.
     fn probe_env() -> Result<Option<ProbeEnv>, String> {
         if probe_setting("TIGRIS_PROBE").as_deref() != Some("1") {
             return Ok(None);
-        }
-        for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
-            if std::env::var(name).is_err() {
-                return Err(format!(
-                    "TWIGPINE_TIGRIS_PROBE=1 but required env {name} is unset"
-                ));
-            }
         }
         let Some(bucket) = probe_setting("S3_BUCKET").or_else(|| probe_setting("TIGRIS_BUCKET"))
         else {
@@ -679,10 +916,10 @@ mod tests {
         }
 
         match conditional_delete(s3, bucket, key, &etag_old).await? {
-            Some(412) | Some(409) => {}
+            Some(412) => {}
             Some(status) => {
                 return Err(format!(
-                    "stale If-Match DELETE must be refused with 412 or 409, \
+                    "stale If-Match DELETE must be refused with 412, \
                      endpoint answered {status}"
                 ));
             }
@@ -752,6 +989,12 @@ mod tests {
     /// Probe the REAL S3-compatible endpoint for BOTH conditional PUT
     /// (`If-Match`, `If-None-Match: *`) AND conditional DELETE (`If-Match`)
     /// semantics required by the release and cleanup fences.
+    ///
+    /// On Tigris, bucket placement matters: Tigris supports conditional
+    /// operations only on Single-region and Multi-region buckets. Global and
+    /// Dual-region buckets evaluate conditional writes against stale
+    /// cross-region state, turning the fence into a silent no-op. Point the
+    /// probe at a throwaway bucket of the same placement type production uses.
     ///
     /// Ignored by default and gated on `TWIGPINE_TIGRIS_PROBE=1`. Run with:
     /// `TWIGPINE_TIGRIS_PROBE=1 cargo test -p twigpine-node --lib

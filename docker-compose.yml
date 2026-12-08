@@ -71,8 +71,10 @@ services:
       TWIGPINE_S3_BUCKET: ${TWIGPINE_S3_BUCKET:-${GITLAWB_S3_BUCKET:-}}
       TWIGPINE_S3_ENDPOINT: ${TWIGPINE_S3_ENDPOINT:-${GITLAWB_S3_ENDPOINT:-}}
       TWIGPINE_S3_FORCE_PATH_STYLE: ${TWIGPINE_S3_FORCE_PATH_STYLE:-${GITLAWB_S3_FORCE_PATH_STYLE:-false}}
-      # For fs storage in Compose, point TWIGPINE_STORAGE_FS_DIR under /data
-      # (mounted on gitlawb-data above) or add a dedicated volume mount.
+      # For fs storage in Compose, pre-create a directory inside a mounted
+      # volume (e.g. /data/archives under gitlawb-data above, or a dedicated
+      # volume mount) and point TWIGPINE_STORAGE_FS_DIR at it; startup fails
+      # closed if the directory does not exist.
       TWIGPINE_STORAGE_FS_DIR: ${TWIGPINE_STORAGE_FS_DIR:-${GITLAWB_STORAGE_FS_DIR:-}}
       TWIGPINE_TIGRIS_BUCKET: ${TWIGPINE_TIGRIS_BUCKET:-${GITLAWB_TIGRIS_BUCKET:-}}
       TWIGPINE_MAX_TIGRIS_ARCHIVE_BYTES: ${TWIGPINE_MAX_TIGRIS_ARCHIVE_BYTES:-${GITLAWB_MAX_TIGRIS_ARCHIVE_BYTES:-2147483648}}

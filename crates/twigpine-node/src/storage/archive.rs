@@ -333,17 +333,19 @@ impl RepoArchive {
     ) -> std::result::Result<UploadReceipt, UploadError> {
         let key = Self::repo_key(owner_slug, repo_name);
 
-        // From HERE the bytes may reach the store. Everything downstream that
-        // could destroy state has to treat this stage as "maybe published".
-        if let Some(stage) = stage {
-            stage.set(PublishStage::PutDispatched {
-                attempt: attempt.clone(),
-            });
-        }
-
+        // Delegate marking `PutDispatched` to the backend so each store flips
+        // the stage only at its true commit boundary (before network send on
+        // S3; immediately before `rename` on filesystem storage). Cancellation
+        // or timeout before that point remains `PreparingArchive`.
         match self
             .store
-            .put_conditional(&key, Bytes::from(archive_bytes), precondition, &attempt)
+            .put_conditional(
+                &key,
+                Bytes::from(archive_bytes),
+                precondition,
+                &attempt,
+                stage,
+            )
             .await
         {
             Ok(receipt) => {

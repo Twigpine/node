@@ -1087,7 +1087,9 @@ fn build_ip_limiter(var: &str, default: usize, label: &str) -> rate_limit::RateL
 /// Build the configured durable repo-archive storage layer, failing closed on
 /// misconfiguration so neither daemon startup nor admin commands silently
 /// degrade to local-only mode.
-async fn init_repo_archive(config: &Config) -> Result<Option<crate::storage::archive::RepoArchive>> {
+async fn init_repo_archive(
+    config: &Config,
+) -> Result<Option<crate::storage::archive::RepoArchive>> {
     crate::storage::build(config)
         .await
         .context("repo object storage failed to initialize")
@@ -3426,5 +3428,78 @@ mod degraded_lifecycle_tests {
             .expect("degraded server must exit promptly on shutdown")
             .expect("degraded task did not panic")
             .expect("degraded server exited cleanly");
+    }
+
+    #[tokio::test]
+    async fn init_repo_archive_fails_closed_on_storage_error() {
+        use clap::Parser;
+
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend = "s3".to_string();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir.clear();
+        let err = crate::init_repo_archive(&cfg)
+            .await
+            .err()
+            .expect("daemon startup archive init must fail closed on storage::build error");
+        assert!(
+            format!("{err:#}").contains("repo object storage failed to initialize"),
+            "unexpected error: {err:#}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("unmounted-fs-root");
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend = "fs".to_string();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir = missing.to_str().unwrap().to_string();
+        assert!(
+            crate::init_repo_archive(&cfg).await.is_err(),
+            "missing fs root must fail closed in init_repo_archive"
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_quarantined_repo_uses_pluggable_storage_and_fails_closed() {
+        use clap::Parser;
+
+        let cmd = crate::config::Command::RecoverQuarantinedRepo {
+            owner_did: "did:key:z6MkRecover".to_string(),
+            repo_name: "demo".to_string(),
+        };
+
+        // No storage configured -> refuses cleanly.
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend.clear();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir.clear();
+        let err = crate::run_admin_command(cmd.clone(), &cfg)
+            .await
+            .expect_err("recovery without configured storage must fail closed");
+        assert!(
+            format!("{err:#}").contains("requires configured repo object storage"),
+            "unexpected error: {err:#}"
+        );
+
+        // Configured fs storage passes storage init without requiring tigris_bucket,
+        // only failing afterward on the intentionally invalid database_url.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend.clear();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir = dir.path().to_str().unwrap().to_string();
+        cfg.database_url = "not-a-valid-postgres-url".to_string();
+        let err = crate::run_admin_command(cmd, &cfg)
+            .await
+            .expect_err("invalid database_url should fail after storage init");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("repo object storage") && !msg.contains("Tigris"),
+            "fs storage must be accepted by recover-quarantined-repo; got: {msg}"
+        );
     }
 }

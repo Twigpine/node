@@ -7,9 +7,10 @@
 //!     `DeleteObject` (`If-Match`) (e.g., AWS S3, or Tigris / S3-compatible
 //!     endpoints verified with the live conditional-operations probe). Selected
 //!     automatically when a bucket is set.
-//!   - [`fs::FsBlobStore`] — a local or mounted directory with single-file
-//!     atomic publication, generation-specific ETags, cross-process OS file
-//!     locking, and ancestor directory fsyncs; for self-hosters and tests.
+//!   - [`fs::FsBlobStore`] — a pre-existing local or mounted directory with
+//!     single-file atomic publication, generation-specific ETags, cross-process
+//!     OS file locking, and directory-chain fsyncs up to the storage root; for
+//!     self-hosters and tests.
 //!
 //! Higher layers ([`archive::RepoArchive`]) compose a bare repo into a single
 //! `repos/v1/{slug}/{repo}.tar.zst` object on top of whichever backend is
@@ -30,7 +31,9 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 use crate::config::Config;
-use crate::git::publish::{PublishAttemptId, UploadError, UploadPrecondition, UploadReceipt};
+use crate::git::publish::{
+    PublishAttemptId, PublishStageCell, UploadError, UploadPrecondition, UploadReceipt,
+};
 
 pub mod archive;
 pub mod fs;
@@ -104,6 +107,12 @@ pub trait BlobStore: Send + Sync {
 
     /// Store an object fenced by `precondition` and stamped with `attempt`.
     ///
+    /// When `stage` is provided, the backend must transition it to
+    /// [`crate::git::publish::PublishStage::PutDispatched`] only once the write
+    /// can actually land (immediately before sending the HTTP request for S3;
+    /// immediately before `rename` for the filesystem backend) so cancellation
+    /// or timeout before the commit boundary stays a definite non-publication.
+    ///
     /// Backends must classify failures conservatively via [`UploadError`]:
     /// destructive callers rely on [`UploadError::proves_not_published`] only
     /// returning `true` when the store definitely did not commit the write.
@@ -113,6 +122,7 @@ pub trait BlobStore: Send + Sync {
         body: Bytes,
         precondition: UploadPrecondition,
         attempt: &PublishAttemptId,
+        stage: Option<&PublishStageCell>,
     ) -> std::result::Result<UploadReceipt, UploadError>;
 
     /// Fetch object metadata without downloading the full payload. Returns
@@ -183,7 +193,8 @@ pub async fn build(config: &Config) -> Result<Option<Arc<dyn BlobStore>>> {
                 anyhow::bail!("storage backend=fs but TWIGPINE_STORAGE_FS_DIR is empty");
             }
             let s = fs::FsBlobStore::new(&config.storage_fs_dir)
-                .context("initializing filesystem storage")?;
+                .context("initializing filesystem storage")?
+                .with_lock_timeout(Duration::from_secs(config.git_acquire_timeout_secs));
             info!(dir = %config.storage_fs_dir, backend = "fs", "object storage enabled");
             Ok(Some(Arc::new(s) as Arc<dyn BlobStore>))
         }
@@ -218,14 +229,6 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Deterministic content-hash ETag formatted like a quoted S3 ETag.
-/// Used in tests to assert the legacy unframed-file ETag fallback.
-#[cfg(test)]
-pub(crate) fn content_sha256_etag(body: &[u8]) -> String {
-    let digest = Sha256::digest(body);
-    format!("\"{}\"", hex::encode(digest))
 }
 
 /// Mint a generation-specific ETag for a framed publication so two distinct
@@ -278,9 +281,9 @@ pub(crate) fn encode_framed_blob(
 
 /// Parse a framed blob header from a buffer prefix.
 ///
-/// Returns `Ok(None)` when the bytes do not start with [`BLOB_FRAME_MAGIC`]
-/// (an unframed legacy object). Returns `Ok(Some((header, payload_offset)))`
-/// when a valid frame header is present.
+/// Returns `Ok(None)` when the bytes do not start with [`BLOB_FRAME_MAGIC`].
+/// Returns `Ok(Some((header, payload_offset)))` when a valid frame header is
+/// present.
 pub(crate) fn parse_framed_prefix(bytes: &[u8]) -> Result<Option<(BlobFrameHeader, usize)>> {
     if !bytes.starts_with(BLOB_FRAME_MAGIC) {
         return Ok(None);
@@ -402,6 +405,44 @@ mod tests {
         let mut cfg = clean_storage_config();
         cfg.storage_backend = "fs".to_string();
         assert!(build(&cfg).await.is_err());
+
+        // Legacy TWIGPINE_TIGRIS_BUCKET fallback must select s3 (never degrade
+        // to local-only Ok(None)) both in auto-detect and explicit backend=s3.
+        let mut cfg = clean_storage_config();
+        cfg.tigris_bucket = "legacy-tigris-bucket".to_string();
+        match build(&cfg).await {
+            Ok(Some(store)) => assert_eq!(store.backend_name(), "s3"),
+            Ok(None) => panic!("legacy tigris_bucket must select s3, not local-only Ok(None)"),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("legacy-tigris-bucket"),
+                    "legacy tigris_bucket must reach S3 init for that bucket, got: {msg}"
+                );
+            }
+        }
+
+        let mut cfg = clean_storage_config();
+        cfg.storage_backend = "s3".to_string();
+        cfg.tigris_bucket = "legacy-explicit-bucket".to_string();
+        match build(&cfg).await {
+            Ok(Some(store)) => assert_eq!(store.backend_name(), "s3"),
+            Ok(None) => panic!("explicit s3 with tigris_bucket must not return Ok(None)"),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("legacy-explicit-bucket"),
+                    "explicit s3 must honor tigris_bucket fallback, got: {msg}"
+                );
+            }
+        }
+
+        // Missing fs storage root must fail closed instead of creating it.
+        let missing_dir = dir.path().join("does-not-exist");
+        let mut cfg = clean_storage_config();
+        cfg.storage_fs_dir = missing_dir.to_str().unwrap().to_string();
+        assert!(build(&cfg).await.is_err());
+        assert!(!missing_dir.exists());
 
         // Unknown backend fails closed.
         let mut cfg = clean_storage_config();

@@ -29,7 +29,7 @@
 //! supplies its own failure classifier and surfaces these types through
 //! [`crate::storage::archive::RepoArchive`].
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A durable identity for ONE publish attempt.
 ///
@@ -200,8 +200,8 @@ impl PublishStage {
 /// `std::sync::Mutex` rather than an async lock on purpose: every write is a
 /// field assignment with no await inside, and the reader that matters most runs
 /// inside a `Drop` impl, where an async lock cannot be awaited at all.
-#[derive(Debug)]
-pub struct PublishStageCell(Mutex<PublishStage>);
+#[derive(Clone, Debug)]
+pub struct PublishStageCell(Arc<Mutex<PublishStage>>);
 
 impl PublishStageCell {
     pub fn new() -> Self {
@@ -209,7 +209,7 @@ impl PublishStageCell {
     }
 
     pub fn seeded(stage: PublishStage) -> Self {
-        Self(Mutex::new(stage))
+        Self(Arc::new(Mutex::new(stage)))
     }
 
     pub fn set(&self, stage: PublishStage) {

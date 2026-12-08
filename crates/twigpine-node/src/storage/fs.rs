@@ -1,48 +1,54 @@
 //! Local filesystem blob backend.
 //!
-//! Stores each object as a single self-contained framed file under a configured
-//! root directory (`TPBLOB01` magic + JSON metadata `{etag, attempt, size}` +
-//! raw bytes). Because metadata and payload live in one file published via one
-//! atomic `rename(2)`, there is no two-file sidecar/blob crash window where an
-//! updated ETag can be observed alongside stale payload bytes.
+//! Stores each object as a single self-contained framed file under a
+//! pre-existing configured root directory (`TPBLOB01` magic + JSON metadata
+//! `{etag, attempt, size}` + raw bytes). Because metadata and payload live in
+//! one file published via one atomic `rename(2)`, there is no two-file
+//! sidecar/blob crash window where an updated ETag can be observed alongside
+//! stale payload bytes.
 //!
 //! ## On-disk layout, fencing, permissions, and durability guarantees
+//! - **Pre-existing root (fail-closed mount guard):** [`FsBlobStore::new`]
+//!   requires the configured storage root directory to already exist and
+//!   refuses to create it. Operators should point `TWIGPINE_STORAGE_FS_DIR` at
+//!   a pre-created directory inside the mounted volume so an unmounted volume
+//!   fails startup instead of silently publishing to local disk or making
+//!   `purge-spam` treat unmounted archives as absent.
 //! - **Disjoint, case-safe layout:** Canonical blobs are stored at
 //!   `<root>/blobs/<sha256(key)[0..2]>/<sha256(key)>.blob`, per-key lock files
 //!   at `<root>/.locks/<sha256(key)>.lock`, and staged temporary writes at
 //!   `<root>/.tmp/<uuid>.tmp-put`. Hashing keys to lowercase hex keeps distinct
 //!   keys on distinct files even on case-insensitive filesystems (e.g. `Demo`
 //!   vs `demo`) and keeps internal lock/temp directories disjoint from every
-//!   valid [`BlobStore`] key. Pre-existing unframed files placed directly at
-//!   `<root>/<key>` remain transparently readable (with exact-case matching)
-//!   and migrate cleanly to canonical storage on overwrite.
+//!   valid [`BlobStore`] key.
 //! - **Generation-specific ETags:** Every framed publication mints a fresh
 //!   generation ETag on the blocking writer thread (writing header + payload
 //!   without copying the archive body) so two distinct attempts carrying
-//!   identical payload bytes never share an ETag. Legacy unframed files fall
-//!   back to content SHA-256.
-//! - **Cross-process, cancellation-aware exclusion:** Every conditional write,
-//!   conditional delete, and metadata read synchronizes on the key's lockfile
-//!   under `<root>/.locks/` via non-blocking OS file locks
-//!   (`std::fs::File::try_lock` / `try_lock_shared`: `flock(2)` on Unix,
-//!   `LockFileEx` on Windows) retried on the async runtime, so a timed-out or
-//!   cancelled caller never strands a blocking worker thread. Once acquired,
-//!   the lock is held across condition validation, `rename`/`unlink`, and
-//!   directory fsyncs.
+//!   identical payload bytes never share an ETag.
+//! - **Cross-process, bounded, cancellation-aware exclusion:** Every
+//!   conditional write, conditional delete, and metadata/stream read
+//!   synchronizes on the key's lockfile under `<root>/.locks/` via non-blocking
+//!   OS file locks (`std::fs::File::try_lock` / `try_lock_shared`: `flock(2)`
+//!   on Unix, `LockFileEx` on Windows) retried on the async runtime under a
+//!   bounded wait deadline, so a timed-out or cancelled caller never hangs or
+//!   strands a blocking worker thread. Once acquired, the lock is held across
+//!   condition validation, `rename`/`unlink`, and directory fsyncs.
 //! - **Owner-only file permissions:** On Unix, staged archive files and lock
 //!   files are created exclusively with mode `0600` (and internal directories
 //!   with `0700`) so private or withheld repository archives are never
-//!   world-readable. Operators importing pre-existing files or sharing a mount
-//!   across nodes must ensure the storage directory and files are owned and
-//!   accessible only by the node service user.
-//! - **Full ancestor directory fsync:** Newly created and existing directories
-//!   from the leaf up through the storage root are fsynced bottom-up before
-//!   returning receipts, returning `head` metadata or absence, or acknowledging
-//!   deletion.
+//!   world-readable. Operators sharing a mount across nodes must ensure the
+//!   storage directory and files are owned and accessible only by the node
+//!   service user.
+//! - **Directory-chain fsync up to root:** Internal directories and shard
+//!   directories from the leaf up through the storage root are fsynced
+//!   bottom-up before returning receipts, returning `head` metadata or absence,
+//!   or acknowledging deletion. Directories above the pre-existing root are not
+//!   opened so search-only (`0711`) ancestors remain supported.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -51,7 +57,10 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
 
-use crate::git::publish::{PublishAttemptId, UploadError, UploadPrecondition, UploadReceipt};
+use crate::git::publish::{
+    PublishAttemptId, PublishStage, PublishStageCell, UploadError, UploadPrecondition,
+    UploadReceipt,
+};
 
 use super::{
     encode_framed_header, generation_etag, parse_framed_prefix, validate_key, BlobStore,
@@ -65,6 +74,10 @@ const TMP_DIR_NAME: &str = ".tmp";
 
 /// Retry interval when polling non-blocking OS file locks from async tasks.
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Default deadline for acquiring a per-key OS file lock when not overridden
+/// by [`FsBlobStore::with_lock_timeout`].
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Removes a staged temp file on drop unless disarmed after a successful rename.
 struct StagedFile {
@@ -95,19 +108,55 @@ impl Drop for StagedFile {
 #[cfg(test)]
 static SYNCED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// Test-only hook: when set, `fsync_dir_blocking` returns a simulated I/O error
-/// for matching directory paths so error-propagation paths can be proven.
+/// Test-only path-keyed fsync failure injection registry so parallel tests
+/// never overwrite or clear each other's registrations.
 #[cfg(test)]
-static FAIL_FSYNC_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+fn fail_fsync_dirs() -> &'static Mutex<std::collections::HashMap<PathBuf, usize>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+struct FailFsyncGuard {
+    dir: PathBuf,
+}
+
+#[cfg(test)]
+impl FailFsyncGuard {
+    fn register(dir: PathBuf) -> Self {
+        *fail_fsync_dirs()
+            .lock()
+            .expect("fail_fsync_dirs poisoned")
+            .entry(dir.clone())
+            .or_insert(0) += 1;
+        Self { dir }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailFsyncGuard {
+    fn drop(&mut self) {
+        let mut map = fail_fsync_dirs().lock().expect("fail_fsync_dirs poisoned");
+        if let Some(count) = map.get_mut(&self.dir) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.dir);
+            }
+        }
+    }
+}
 
 #[cfg(unix)]
 fn fsync_dir_blocking(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     {
-        if let Some(ref target) = *FAIL_FSYNC_DIR.lock().unwrap() {
-            if target == dir {
-                return Err(io::Error::other("injected directory fsync failure"));
-            }
+        if fail_fsync_dirs()
+            .lock()
+            .expect("fail_fsync_dirs poisoned")
+            .contains_key(dir)
+        {
+            return Err(io::Error::other("injected directory fsync failure"));
         }
         SYNCED.lock().unwrap().push(dir.to_path_buf());
     }
@@ -131,22 +180,54 @@ fn create_owner_only_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-/// Test-only hook: when set, `KeyFileLock::acquire_async` signals this oneshot
-/// when it first observes contention on the matching lock path, letting
-/// cancellation tests synchronize deterministically after staging finishes.
+/// Test-only path-keyed registry: when registered for a lock path,
+/// `KeyFileLock::acquire_async` fires the oneshot when it first observes
+/// contention on that path, letting tests synchronize deterministically after
+/// staging finishes without parallel tests colliding on a single global slot.
 #[cfg(test)]
-static LOCK_WAIT_SIGNAL: std::sync::Mutex<Option<(PathBuf, tokio::sync::oneshot::Sender<()>)>> =
-    std::sync::Mutex::new(None);
+fn lock_wait_signals(
+) -> &'static Mutex<std::collections::HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>> {
+    static REGISTRY: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, tokio::sync::oneshot::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+struct LockWaitSignalGuard {
+    lock_path: PathBuf,
+}
+
+#[cfg(test)]
+impl LockWaitSignalGuard {
+    fn register(lock_path: PathBuf) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        lock_wait_signals()
+            .lock()
+            .expect("lock_wait_signals poisoned")
+            .insert(lock_path.clone(), tx);
+        (Self { lock_path }, rx)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LockWaitSignalGuard {
+    fn drop(&mut self) {
+        lock_wait_signals()
+            .lock()
+            .expect("lock_wait_signals poisoned")
+            .remove(&self.lock_path);
+    }
+}
 
 #[cfg(test)]
 fn notify_lock_contended(lock_path: &Path) {
-    let mut guard = LOCK_WAIT_SIGNAL.lock().unwrap();
-    if let Some((target, _)) = guard.as_ref() {
-        if target == lock_path {
-            if let Some((_, tx)) = guard.take() {
-                let _ = tx.send(());
-            }
-        }
+    if let Some(tx) = lock_wait_signals()
+        .lock()
+        .expect("lock_wait_signals poisoned")
+        .remove(lock_path)
+    {
+        let _ = tx.send(());
     }
 }
 
@@ -162,18 +243,39 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-/// Ensure a directory exists with owner-only `0700` permissions on Unix.
-fn create_owner_only_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
+/// Ensure a single directory exists with owner-only `0700` permissions on Unix
+/// without creating missing parent directories.
+fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
+    let res = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(dir)
+        }
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let md = std::fs::metadata(dir)?;
+            if md.is_dir() {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "expected directory at {}, found non-directory",
+                        dir.display()
+                    ),
+                ))
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -192,21 +294,6 @@ fn dir_chain_to_root(leaf: &Path, root: &Path) -> Vec<PathBuf> {
         }
     }
     dirs
-}
-
-/// Parent directories above `dir` (deepest first), used on store initialization
-/// to persist the directory chain created for `root`.
-fn ancestor_parents(dir: &Path) -> Vec<PathBuf> {
-    dir.ancestors()
-        .map_while(|d| d.parent())
-        .map(|p| {
-            if p.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                p.to_path_buf()
-            }
-        })
-        .collect()
 }
 
 fn fsync_dir_chain_blocking(leaf: &Path, root: &Path) -> io::Result<()> {
@@ -285,6 +372,35 @@ impl KeyFileLock {
             tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
         }
     }
+
+    async fn acquire_async_with_timeout(
+        lock_path: PathBuf,
+        exclusive: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let display = lock_path.display().to_string();
+        tokio::time::timeout(timeout, Self::acquire_async(lock_path, exclusive))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("timed out after {timeout:?} waiting for fs lock {display}")
+            })?
+    }
+}
+
+/// Drops on cancellation of `FsBlobStore::put_conditional` while the rename
+/// blocking task is queued/running. Serializes against the blocking task's
+/// pre-rename check via the shared mutex so either:
+///   - cancellation won first -> the blocking task aborts before `rename` and
+///     leaves `PublishStage` at `PreparingArchive`, OR
+///   - the blocking task won first -> it sets `PublishStage::PutDispatched`
+///     before releasing the mutex, so the caller observing the stage after
+///     cancellation is guaranteed to see `PutDispatched`.
+struct AbortBeforeRename(Arc<Mutex<bool>>);
+
+impl Drop for AbortBeforeRename {
+    fn drop(&mut self) {
+        *self.0.lock().expect("fs commit gate poisoned") = true;
+    }
 }
 
 /// Parsed framing info for an open file positioned at the payload start.
@@ -293,11 +409,9 @@ struct OpenedBlob {
     meta: ObjectMeta,
 }
 
-/// Inspect an open file's header (if framed) and position the file cursor at
-/// the start of the payload bytes. For unframed legacy files, rewinds to 0 and
-/// derives the ETag from a streaming SHA-256 pass when `compute_legacy_etag` is
-/// true.
-fn inspect_open_blob(mut file: File, path: &Path, compute_legacy_etag: bool) -> Result<OpenedBlob> {
+/// Inspect an open framed canonical blob's header and position the file cursor
+/// at the start of the payload bytes.
+fn inspect_open_blob(mut file: File, path: &Path) -> Result<OpenedBlob> {
     let file_len = file
         .metadata()
         .with_context(|| format!("stat {}", path.display()))?
@@ -306,84 +420,54 @@ fn inspect_open_blob(mut file: File, path: &Path, compute_legacy_etag: bool) -> 
     let mut magic = [0u8; 8];
     let n = read_up_to(&mut file, &mut magic)
         .with_context(|| format!("reading magic from {}", path.display()))?;
-    if n == magic.len() && &magic == BLOB_FRAME_MAGIC {
-        let mut len_buf = [0u8; 4];
-        file.read_exact(&mut len_buf)
-            .with_context(|| format!("reading frame header length from {}", path.display()))?;
-        let header_len = u32::from_be_bytes(len_buf) as usize;
-        if header_len > MAX_BLOB_HEADER_LEN {
-            anyhow::bail!(
-                "corrupt framed blob {}: header length {header_len} exceeds {MAX_BLOB_HEADER_LEN}",
-                path.display()
-            );
-        }
-        let mut prefix = Vec::with_capacity(12 + header_len);
-        prefix.extend_from_slice(&magic);
-        prefix.extend_from_slice(&len_buf);
-        prefix.resize(12 + header_len, 0);
-        file.read_exact(&mut prefix[12..])
-            .with_context(|| format!("reading frame header from {}", path.display()))?;
-        let (header, payload_offset) =
-            parse_framed_prefix(&prefix)?.expect("magic already matched BLOB_FRAME_MAGIC");
-        let expected_file_len = (payload_offset as u64)
-            .checked_add(header.size)
-            .context("framed blob size overflow")?;
-        if file_len != expected_file_len {
-            anyhow::bail!(
-                "corrupt framed blob {}: file length {file_len} != expected {expected_file_len}",
-                path.display()
-            );
-        }
-        return Ok(OpenedBlob {
-            file,
-            meta: ObjectMeta {
-                size: header.size,
-                etag: Some(header.etag),
-                attempt: header.attempt,
-            },
-        });
+    if n != magic.len() || &magic != BLOB_FRAME_MAGIC {
+        anyhow::bail!("corrupt or unframed canonical blob {}", path.display());
     }
-
-    let etag = if compute_legacy_etag {
-        let mut hasher = Sha256::new();
-        hasher.update(&magic[..n]);
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let read = file
-                .read(&mut buf)
-                .with_context(|| format!("hashing legacy blob {}", path.display()))?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buf[..read]);
-        }
-        Some(format!("\"{}\"", hex::encode(hasher.finalize())))
-    } else {
-        None
-    };
-
-    file.seek(SeekFrom::Start(0))
-        .with_context(|| format!("seeking legacy blob {}", path.display()))?;
+    let mut len_buf = [0u8; 4];
+    file.read_exact(&mut len_buf)
+        .with_context(|| format!("reading frame header length from {}", path.display()))?;
+    let header_len = u32::from_be_bytes(len_buf) as usize;
+    if header_len > MAX_BLOB_HEADER_LEN {
+        anyhow::bail!(
+            "corrupt framed blob {}: header length {header_len} exceeds {MAX_BLOB_HEADER_LEN}",
+            path.display()
+        );
+    }
+    let mut prefix = Vec::with_capacity(12 + header_len);
+    prefix.extend_from_slice(&magic);
+    prefix.extend_from_slice(&len_buf);
+    prefix.resize(12 + header_len, 0);
+    file.read_exact(&mut prefix[12..])
+        .with_context(|| format!("reading frame header from {}", path.display()))?;
+    let (header, payload_offset) =
+        parse_framed_prefix(&prefix)?.expect("magic already matched BLOB_FRAME_MAGIC");
+    let expected_file_len = (payload_offset as u64)
+        .checked_add(header.size)
+        .context("framed blob size overflow")?;
+    if file_len != expected_file_len {
+        anyhow::bail!(
+            "corrupt framed blob {}: file length {file_len} != expected {expected_file_len}",
+            path.display()
+        );
+    }
     Ok(OpenedBlob {
         file,
         meta: ObjectMeta {
-            size: file_len,
-            etag,
-            attempt: None,
+            size: header.size,
+            etag: Some(header.etag),
+            attempt: header.attempt,
         },
     })
 }
 
-/// Read metadata for a single blob file without loading its payload into memory
-/// (unless it is an unframed legacy file, whose bytes are streamed through
-/// SHA-256 to derive its ETag).
+/// Read metadata for a single framed blob file without loading its payload.
 fn read_head_sync(path: &Path) -> Result<Option<ObjectMeta>> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
-    Ok(Some(inspect_open_blob(file, path, true)?.meta))
+    Ok(Some(inspect_open_blob(file, path)?.meta))
 }
 
 fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -399,110 +483,6 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-/// Resolve the existing parent directory for a legacy unframed path
-/// `<root>/<key>` using exact-case segment matching, even after the leaf file
-/// itself has been unlinked. Used so retries after a failed legacy-unlink
-/// directory sync can still fsync the legacy parent before confirming absence
-/// or removing a remaining canonical copy.
-fn resolve_legacy_parent_exact(root: &Path, key: &str) -> Result<Option<PathBuf>> {
-    validate_key(key)?;
-    let segments: Vec<&str> = key.split('/').collect();
-    let Some(&first) = segments.first() else {
-        return Ok(None);
-    };
-    if matches!(first, BLOBS_DIR_NAME | LOCKS_DIR_NAME | TMP_DIR_NAME) {
-        return Ok(None);
-    }
-    let mut cur = root.to_path_buf();
-    for seg in &segments[..segments.len() - 1] {
-        let entries = match std::fs::read_dir(&cur) {
-            Ok(rd) => rd,
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    || e.kind() == io::ErrorKind::NotADirectory =>
-            {
-                return Ok(None);
-            }
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("reading archive directory {}", cur.display()));
-            }
-        };
-        let mut matched_name = None;
-        for entry in entries {
-            let entry =
-                entry.with_context(|| format!("iterating archive directory {}", cur.display()))?;
-            let name = entry.file_name();
-            if name.to_str() == Some(*seg) {
-                matched_name = Some(name);
-                break;
-            }
-        }
-        let Some(exact_name) = matched_name else {
-            return Ok(None);
-        };
-        cur.push(exact_name);
-    }
-    if !cur.starts_with(root) {
-        anyhow::bail!("legacy blob parent escaped storage root: {key}");
-    }
-    match std::fs::metadata(&cur) {
-        Ok(md) if md.is_dir() => Ok(Some(cur)),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("stat legacy parent {}", cur.display())),
-    }
-}
-
-/// Resolve a pre-existing legacy unframed blob placed directly under
-/// `<root>/<key>`, checking each path segment against exact on-disk entry names
-/// so case-insensitive filesystems never alias distinct keys (e.g. `Demo` vs
-/// `demo`). Returns `Ok(None)` when absent, non-file, or under an internal
-/// top-level directory; propagates permission and I/O errors.
-fn resolve_legacy_path_exact(root: &Path, key: &str) -> Result<Option<PathBuf>> {
-    let Some(mut parent) = resolve_legacy_parent_exact(root, key)? else {
-        return Ok(None);
-    };
-    let Some(leaf) = key.rsplit('/').next() else {
-        return Ok(None);
-    };
-    let entries = match std::fs::read_dir(&parent) {
-        Ok(rd) => rd,
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::NotADirectory =>
-        {
-            return Ok(None);
-        }
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("reading archive directory {}", parent.display()));
-        }
-    };
-    let mut matched_name = None;
-    for entry in entries {
-        let entry =
-            entry.with_context(|| format!("iterating archive directory {}", parent.display()))?;
-        let name = entry.file_name();
-        if name.to_str() == Some(leaf) {
-            matched_name = Some(name);
-            break;
-        }
-    }
-    let Some(exact_name) = matched_name else {
-        return Ok(None);
-    };
-    parent.push(exact_name);
-    if !parent.starts_with(root) {
-        anyhow::bail!("legacy blob key escaped storage root: {key}");
-    }
-    match std::fs::metadata(&parent) {
-        Ok(md) if md.is_file() => Ok(Some(parent)),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("stat legacy blob {}", parent.display())),
-    }
-}
-
 fn key_hash(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
@@ -511,11 +491,36 @@ fn key_hash(key: &str) -> String {
 #[derive(Clone)]
 pub struct FsBlobStore {
     root: PathBuf,
+    lock_timeout: Duration,
 }
 
 impl FsBlobStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
+        // Fail closed when the configured root does not exist: creating it
+        // would silently publish to local disk when a shared volume is
+        // unmounted and let `purge-spam` mistake unmounted archives for absent.
+        match std::fs::metadata(&root) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                anyhow::bail!(
+                    "filesystem storage root {} exists but is not a directory",
+                    root.display()
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                anyhow::bail!(
+                    "filesystem storage root {} does not exist (refusing to create it; \
+                     pre-create a directory inside the mounted volume and point \
+                     TWIGPINE_STORAGE_FS_DIR at it)",
+                    root.display()
+                );
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspecting storage root {}", root.display()));
+            }
+        }
         let blobs_dir = root.join(BLOBS_DIR_NAME);
         let locks_dir = root.join(LOCKS_DIR_NAME);
         let tmp_dir = root.join(TMP_DIR_NAME);
@@ -524,11 +529,12 @@ impl FsBlobStore {
             ("lock", &locks_dir),
             ("temp", &tmp_dir),
         ] {
-            create_owner_only_dir(dir)
+            ensure_owner_only_dir(dir)
                 .with_context(|| format!("creating storage {label} dir {}", dir.display()))?;
         }
-        // Sync internal dirs, `root`, and every ancestor parent bottom-up so
-        // the storage directory hierarchy survives a crash (mirrors `blockstore/fs.rs`).
+        // Sync internal directories and `root` (their containing directory) so
+        // the internal layout survives a crash. Do not open ancestors above the
+        // already-provisioned `root`, which may be search-only (`0711`).
         for (label, dir) in [
             ("blobs", &blobs_dir),
             ("lock", &locks_dir),
@@ -539,11 +545,17 @@ impl FsBlobStore {
         }
         fsync_dir_blocking(&root)
             .with_context(|| format!("fsyncing storage root {}", root.display()))?;
-        for parent in ancestor_parents(&root) {
-            fsync_dir_blocking(&parent)
-                .with_context(|| format!("fsyncing storage root ancestor {}", parent.display()))?;
-        }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        })
+    }
+
+    /// Override the maximum time [`FsBlobStore`] operations wait to acquire a
+    /// per-key OS file lock before failing with a storage error.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
     }
 
     /// Resolve a validated blob key to its canonical hash-sharded path under
@@ -585,38 +597,22 @@ impl BlobStore for FsBlobStore {
         "fs"
     }
 
-    async fn get_stream(&self, key: &str, _stall_timeout: Duration) -> Result<Option<BlobStream>> {
+    async fn get_stream(&self, key: &str, stall_timeout: Duration) -> Result<Option<BlobStream>> {
         let canonical_path = self.canonical_path_for(key)?;
         let lock_path = self.lock_path_for(key);
-        let root = self.root.clone();
-        let key_owned = key.to_string();
 
-        // Hold the key's shared lock across the canonical lookup and legacy
-        // fallback open so a concurrent PUT migrating legacy -> canonical
-        // cannot cause a false `Ok(None)`. The lock drops as soon as the file
+        // Bound the shared lock wait by `stall_timeout` so a stalled writer
+        // cannot wedge readers indefinitely. The lock drops once the file
         // descriptor is open, before streaming begins.
-        let lock = KeyFileLock::acquire_async(lock_path, false).await?;
+        let lock = KeyFileLock::acquire_async_with_timeout(lock_path, false, stall_timeout).await?;
 
         let opened = tokio::task::spawn_blocking(move || -> Result<Option<OpenedBlob>> {
             let _lock = lock;
             match File::open(&canonical_path) {
-                Ok(f) => return inspect_open_blob(f, &canonical_path, false).map(Some),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e).with_context(|| format!("opening {}", canonical_path.display()));
-                }
+                Ok(f) => inspect_open_blob(f, &canonical_path).map(Some),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("opening {}", canonical_path.display())),
             }
-            if let Some(legacy_path) = resolve_legacy_path_exact(&root, &key_owned)? {
-                match File::open(&legacy_path) {
-                    Ok(f) => return inspect_open_blob(f, &legacy_path, false).map(Some),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("opening {}", legacy_path.display()));
-                    }
-                }
-            }
-            Ok(None)
         })
         .await
         .context("fs get_stream task panicked")??;
@@ -640,6 +636,7 @@ impl BlobStore for FsBlobStore {
         body: Bytes,
         precondition: UploadPrecondition,
         attempt: &PublishAttemptId,
+        stage: Option<&PublishStageCell>,
     ) -> std::result::Result<UploadReceipt, UploadError> {
         let canonical_path = self
             .canonical_path_for(key)
@@ -647,7 +644,6 @@ impl BlobStore for FsBlobStore {
         let tmp = self.temp_path();
         let lock_path = self.lock_path_for(key);
         let root = self.root.clone();
-        let key_owned = key.to_string();
         let attempt_owned = attempt.clone();
 
         // Stage the framed file on the blocking pool (hashing + writing header
@@ -684,13 +680,17 @@ impl BlobStore for FsBlobStore {
             UploadError::NotPublished(anyhow::Error::new(e).context("fs stage task panicked"))
         })??;
 
-        // Acquire cross-process exclusive lock with cancellation-aware
+        // Acquire cross-process exclusive lock with bounded, cancellation-aware
         // non-blocking polling so a cancelled/timed-out caller never strands a
-        // blocking worker. If dropped here, `staged`'s Drop removes the temp
-        // file automatically.
-        let lock = KeyFileLock::acquire_async(lock_path, true)
+        // blocking worker and leaves `PublishStage` before `PutDispatched`. If
+        // dropped here, `staged`'s Drop removes the temp file automatically.
+        let lock = KeyFileLock::acquire_async_with_timeout(lock_path, true, self.lock_timeout)
             .await
             .map_err(UploadError::NotPublished)?;
+
+        let commit_gate = Arc::new(Mutex::new(false));
+        let _abort_guard = AbortBeforeRename(Arc::clone(&commit_gate));
+        let stage_owned = stage.cloned();
 
         tokio::task::spawn_blocking(move || -> std::result::Result<UploadReceipt, UploadError> {
             let _lock = lock;
@@ -700,18 +700,8 @@ impl BlobStore for FsBlobStore {
                 .context("blob path has no parent")
                 .map_err(UploadError::NotPublished)?;
 
-            let legacy_path =
-                resolve_legacy_path_exact(&root, &key_owned).map_err(UploadError::NotPublished)?;
             if !matches!(precondition, UploadPrecondition::Unconditional) {
-                let canonical_current =
-                    read_head_sync(&canonical_path).map_err(UploadError::NotPublished)?;
-                let current = match canonical_current {
-                    Some(meta) => Some(meta),
-                    None => match legacy_path.as_deref() {
-                        Some(lp) => read_head_sync(lp).map_err(UploadError::NotPublished)?,
-                        None => None,
-                    },
-                };
+                let current = read_head_sync(&canonical_path).map_err(UploadError::NotPublished)?;
 
                 match &precondition {
                     UploadPrecondition::IfAbsent => {
@@ -730,9 +720,26 @@ impl BlobStore for FsBlobStore {
                 }
             }
 
-            create_owner_only_dir(canonical_parent)
+            ensure_owner_only_dir(canonical_parent)
                 .with_context(|| format!("creating {}", canonical_parent.display()))
                 .map_err(UploadError::NotPublished)?;
+
+            // Commit boundary: check whether the outer future already cancelled
+            // while this blocking task was queued, and if not, mark
+            // `PutDispatched` under the same mutex BEFORE calling `rename`.
+            {
+                let aborted = commit_gate.lock().expect("fs commit gate poisoned");
+                if *aborted {
+                    return Err(UploadError::NotPublished(anyhow::anyhow!(
+                        "fs publish cancelled before rename"
+                    )));
+                }
+                if let Some(ref stage) = stage_owned {
+                    stage.set(PublishStage::PutDispatched {
+                        attempt: attempt_owned.clone(),
+                    });
+                }
+            }
 
             // Atomic single-file swap: metadata and body become visible together.
             // On network filesystems (e.g. NFS) a rename RPC can commit on the
@@ -765,35 +772,6 @@ impl BlobStore for FsBlobStore {
                 });
             }
 
-            // If this key previously existed as a legacy unframed file under
-            // `<root>/<key>`, unlink it now that the canonical file is durable
-            // so a later delete cannot expose stale legacy bytes.
-            if let Some(lp) = legacy_path {
-                match std::fs::remove_file(&lp) {
-                    Ok(()) => {
-                        if let Some(lp_parent) = lp.parent() {
-                            if let Err(e) = fsync_dir_chain_blocking(lp_parent, &root) {
-                                return Err(UploadError::Ambiguous {
-                                    attempt: attempt_owned.clone(),
-                                    source: anyhow::Error::new(e).context(format!(
-                                        "fsyncing legacy directory chain for {}",
-                                        lp_parent.display()
-                                    )),
-                                });
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(UploadError::Ambiguous {
-                            attempt: attempt_owned.clone(),
-                            source: anyhow::Error::new(e)
-                                .context(format!("removing migrated legacy blob {}", lp.display())),
-                        });
-                    }
-                }
-            }
-
             Ok(UploadReceipt {
                 attempt: attempt_owned,
                 etag: Some(etag),
@@ -810,11 +788,11 @@ impl BlobStore for FsBlobStore {
         let canonical_path = self.canonical_path_for(key)?;
         let lock_path = self.lock_path_for(key);
         let root = self.root.clone();
-        let key_owned = key.to_string();
 
         // Synchronize with any in-flight writer/deleter holding an exclusive
-        // lock on the key lockfile (cancellation-aware).
-        let lock = KeyFileLock::acquire_async(lock_path, false).await?;
+        // lock on the key lockfile under a bounded deadline.
+        let lock =
+            KeyFileLock::acquire_async_with_timeout(lock_path, false, self.lock_timeout).await?;
 
         tokio::task::spawn_blocking(move || -> Result<Option<ObjectMeta>> {
             let _lock = lock;
@@ -834,23 +812,7 @@ impl BlobStore for FsBlobStore {
                     })?;
                     return Ok(Some(meta));
                 }
-            }
 
-            if let Some(legacy_path) = resolve_legacy_path_exact(&root, &key_owned)? {
-                if let Some(meta) = read_head_sync(&legacy_path)? {
-                    if let Some(lp_parent) = legacy_path.parent() {
-                        fsync_dir_chain_blocking(lp_parent, &root).with_context(|| {
-                            format!(
-                                "fsyncing legacy directory chain before head for {}",
-                                legacy_path.display()
-                            )
-                        })?;
-                    }
-                    return Ok(Some(meta));
-                }
-            }
-
-            if canonical_parent_exists {
                 // The shard directory exists and the file is absent: fsync the
                 // directory so a prior unlink whose dir sync failed is durably
                 // persisted before reporting absence (or keeps failing retries
@@ -859,18 +821,6 @@ impl BlobStore for FsBlobStore {
                     format!(
                         "fsyncing parent directory before confirming absence of {}",
                         canonical_path.display()
-                    )
-                })?;
-            }
-            if let Some(lp_parent) = resolve_legacy_parent_exact(&root, &key_owned)? {
-                // If a legacy parent directory exists on disk, retry its sync
-                // before confirming absence so a failed legacy-unlink dir sync
-                // cannot be bypassed on retry.
-                fsync_dir_blocking(&lp_parent).with_context(|| {
-                    format!(
-                        "fsyncing legacy parent directory {} before confirming absence of {}",
-                        lp_parent.display(),
-                        key_owned
                     )
                 })?;
             }
@@ -887,11 +837,10 @@ impl BlobStore for FsBlobStore {
     ) -> Result<DeleteOutcome> {
         let canonical_path = self.canonical_path_for(key)?;
         let lock_path = self.lock_path_for(key);
-        let root = self.root.clone();
-        let key_owned = key.to_string();
         let expected = expected_etag.map(str::to_string);
 
-        let lock = KeyFileLock::acquire_async(lock_path, true).await?;
+        let lock =
+            KeyFileLock::acquire_async_with_timeout(lock_path, true, self.lock_timeout).await?;
 
         tokio::task::spawn_blocking(move || -> Result<DeleteOutcome> {
             let _lock = lock;
@@ -903,13 +852,8 @@ impl BlobStore for FsBlobStore {
             } else {
                 None
             };
-            let legacy_path = resolve_legacy_path_exact(&root, &key_owned)?;
-            let legacy_meta = match legacy_path.as_deref() {
-                Some(lp) => read_head_sync(lp)?,
-                None => None,
-            };
 
-            let Some(effective) = canonical_meta.as_ref().or(legacy_meta.as_ref()) else {
+            let Some(effective) = canonical_meta else {
                 if canonical_parent_exists {
                     // Retry parent sync in case an earlier unlink failed its
                     // dir sync and left the removal unpersisted.
@@ -917,15 +861,6 @@ impl BlobStore for FsBlobStore {
                         format!(
                             "fsyncing parent directory before confirming absence of {}",
                             canonical_path.display()
-                        )
-                    })?;
-                }
-                if let Some(lp_parent) = resolve_legacy_parent_exact(&root, &key_owned)? {
-                    fsync_dir_blocking(&lp_parent).with_context(|| {
-                        format!(
-                            "fsyncing legacy parent directory {} before confirming absence of {}",
-                            lp_parent.display(),
-                            key_owned
                         )
                     })?;
                 }
@@ -938,59 +873,22 @@ impl BlobStore for FsBlobStore {
                 }
             }
 
-            // Remove any legacy copy BEFORE removing canonical so a crash
-            // mid-delete can never resurrect stale legacy bytes. If a legacy
-            // parent directory still exists without the leaf file (e.g. an
-            // earlier retry unlinked legacy and failed its dir sync), finish
-            // syncing that parent directory before touching canonical.
-            if let (Some(lp), Some(_)) = (legacy_path.as_deref(), legacy_meta.as_ref()) {
-                match std::fs::remove_file(lp) {
-                    Ok(()) => {
-                        if let Some(lp_parent) = lp.parent() {
-                            fsync_dir_blocking(lp_parent).with_context(|| {
-                                format!(
-                                    "unlinked legacy {}, but failed to fsync parent directory {}",
-                                    lp.display(),
-                                    lp_parent.display()
-                                )
-                            })?;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(e).with_context(|| format!("removing {}", lp.display()));
-                    }
+            match std::fs::remove_file(&canonical_path) {
+                Ok(()) => {
+                    fsync_dir_blocking(canonical_parent).with_context(|| {
+                        format!(
+                            "unlinked {}, but failed to fsync parent directory {}; deletion persistence is not confirmed",
+                            canonical_path.display(),
+                            canonical_parent.display()
+                        )
+                    })?;
                 }
-            } else if let Some(lp_parent) = resolve_legacy_parent_exact(&root, &key_owned)? {
-                fsync_dir_blocking(&lp_parent).with_context(|| {
-                    format!(
-                        "fsyncing legacy parent directory {} before deleting canonical {}",
-                        lp_parent.display(),
-                        canonical_path.display()
-                    )
-                })?;
-            }
-
-            if canonical_meta.is_some() {
-                match std::fs::remove_file(&canonical_path) {
-                    Ok(()) => {
-                        fsync_dir_blocking(canonical_parent).with_context(|| {
-                            format!(
-                                "unlinked {}, but failed to fsync parent directory {}; deletion persistence is not confirmed",
-                                canonical_path.display(),
-                                canonical_parent.display()
-                            )
-                        })?;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        if legacy_meta.is_none() {
-                            return Ok(DeleteOutcome::Absent);
-                        }
-                    }
-                    Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("removing {}", canonical_path.display()));
-                    }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(DeleteOutcome::Absent);
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("removing {}", canonical_path.display()));
                 }
             }
 
@@ -1004,7 +902,8 @@ impl BlobStore for FsBlobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::content_sha256_etag;
+    use crate::storage::archive::{RepoArchive, DEFAULT_MAX_ARCHIVE_BYTES};
+    use crate::storage::encode_framed_blob;
     use futures::StreamExt;
 
     async fn read_all(store: &FsBlobStore, key: &str) -> Result<Option<Bytes>> {
@@ -1039,7 +938,13 @@ mod tests {
         let attempt = PublishAttemptId::from_owned("attempt-1");
         let body = Bytes::from_static(b"hello archive");
         let receipt = store
-            .put_conditional(key, body.clone(), UploadPrecondition::IfAbsent, &attempt)
+            .put_conditional(
+                key,
+                body.clone(),
+                UploadPrecondition::IfAbsent,
+                &attempt,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(receipt.attempt, attempt);
@@ -1086,6 +991,7 @@ mod tests {
                 Bytes::from_static(b"secret"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("att-priv"),
+                None,
             )
             .await
             .unwrap();
@@ -1124,6 +1030,7 @@ mod tests {
                     payload.clone(),
                     UploadPrecondition::IfAbsent,
                     &PublishAttemptId::from_owned(format!("att-{i}")),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1165,7 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn distinct_case_keys_use_distinct_files_and_legacy_migration() {
+    async fn distinct_case_keys_use_distinct_canonical_files() {
         let dir = tempfile::tempdir().unwrap();
         let store = FsBlobStore::new(dir.path()).unwrap();
         let lower_key = "repos/v1/alice/demo.tar.zst";
@@ -1182,65 +1089,39 @@ mod tests {
             store.lock_path_for(upper_key)
         );
 
-        // Place a legacy unframed file at `<root>/repos/v1/alice/demo.tar.zst`.
-        let legacy_path = dir.path().join(lower_key);
-        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-        std::fs::write(&legacy_path, b"legacy-lower").unwrap();
-
-        // Exact-case matching: `demo.tar.zst` sees the legacy file; `Demo.tar.zst` does not.
-        let lower_meta = store.head(lower_key).await.unwrap().unwrap();
-        assert_eq!(
-            lower_meta.etag.as_deref(),
-            Some(content_sha256_etag(b"legacy-lower").as_str())
-        );
-        assert!(
-            store.head(upper_key).await.unwrap().is_none(),
-            "Demo.tar.zst must not alias legacy demo.tar.zst"
-        );
-        assert!(read_all(&store, upper_key).await.unwrap().is_none());
-
-        // Writing `Demo.tar.zst` leaves legacy `demo.tar.zst` untouched.
+        let r_lower = store
+            .put_conditional(
+                lower_key,
+                Bytes::from_static(b"lower-body"),
+                UploadPrecondition::IfAbsent,
+                &PublishAttemptId::from_owned("att-lower"),
+                None,
+            )
+            .await
+            .unwrap();
         store
             .put_conditional(
                 upper_key,
                 Bytes::from_static(b"upper-body"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("att-upper"),
+                None,
             )
             .await
             .unwrap();
+
+        assert_eq!(
+            read_all(&store, lower_key).await.unwrap().unwrap(),
+            Bytes::from_static(b"lower-body")
+        );
         assert_eq!(
             read_all(&store, upper_key).await.unwrap().unwrap(),
             Bytes::from_static(b"upper-body")
         );
-        assert_eq!(
-            read_all(&store, lower_key).await.unwrap().unwrap(),
-            Bytes::from_static(b"legacy-lower")
-        );
 
-        // Conditionally replacing legacy `demo.tar.zst` migrates it to canonical
-        // storage and removes the legacy file so a subsequent delete cannot
-        // resurrect stale legacy bytes.
-        let r_migrated = store
-            .put_conditional(
-                lower_key,
-                Bytes::from_static(b"migrated-lower"),
-                UploadPrecondition::IfMatch(lower_meta.etag.unwrap()),
-                &PublishAttemptId::from_owned("att-migrate"),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !legacy_path.exists(),
-            "migrated legacy file should be removed after canonical publish"
-        );
-        assert_eq!(
-            read_all(&store, lower_key).await.unwrap().unwrap(),
-            Bytes::from_static(b"migrated-lower")
-        );
         assert_eq!(
             store
-                .delete_if_match(lower_key, r_migrated.etag.as_deref())
+                .delete_if_match(lower_key, r_lower.etag.as_deref())
                 .await
                 .unwrap(),
             DeleteOutcome::Deleted
@@ -1264,12 +1145,15 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("blocker"), b"x").unwrap();
 
+        let stage = PublishStageCell::seeded(PublishStage::PreparingArchive);
+        let attempt = PublishAttemptId::from_owned("att-rename-fail");
         let err = store
             .put_conditional(
                 key,
                 Bytes::from_static(b"payload"),
                 UploadPrecondition::Unconditional,
-                &PublishAttemptId::from_owned("att-rename-fail"),
+                &attempt,
+                Some(&stage),
             )
             .await
             .unwrap_err();
@@ -1278,6 +1162,11 @@ mod tests {
             "rename error must return Ambiguous so callers reconcile rather than compensate, got: {err:?}"
         );
         assert!(!err.proves_not_published());
+        assert_eq!(
+            stage.get(),
+            PublishStage::PutDispatched { attempt },
+            "rename failure must have already marked PutDispatched before rename"
+        );
 
         let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(TMP_DIR_NAME))
             .unwrap()
@@ -1302,6 +1191,7 @@ mod tests {
                 payload.clone(),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("att-1"),
+                None,
             )
             .await
             .unwrap();
@@ -1313,6 +1203,7 @@ mod tests {
                 payload.clone(),
                 UploadPrecondition::IfMatch(e1.clone()),
                 &PublishAttemptId::from_owned("att-2"),
+                None,
             )
             .await
             .unwrap();
@@ -1328,6 +1219,7 @@ mod tests {
                 payload,
                 UploadPrecondition::IfMatch(e1.clone()),
                 &PublishAttemptId::from_owned("att-stale"),
+                None,
             )
             .await
             .unwrap_err();
@@ -1355,6 +1247,7 @@ mod tests {
                 Bytes::from_static(b"v1"),
                 UploadPrecondition::IfMatch("\"stale\"".into()),
                 &PublishAttemptId::new(),
+                None,
             )
             .await
             .unwrap_err();
@@ -1367,6 +1260,7 @@ mod tests {
                 Bytes::from_static(b"v1"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("a1"),
+                None,
             )
             .await
             .unwrap();
@@ -1378,6 +1272,7 @@ mod tests {
                 Bytes::from_static(b"v2"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("a2"),
+                None,
             )
             .await
             .unwrap_err();
@@ -1393,6 +1288,7 @@ mod tests {
                 Bytes::from_static(b"v2"),
                 UploadPrecondition::IfMatch(e1.clone()),
                 &PublishAttemptId::from_owned("a3"),
+                None,
             )
             .await
             .unwrap();
@@ -1421,6 +1317,7 @@ mod tests {
                 Bytes::from_static(b"durable"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("att-sync"),
+                None,
             )
             .await
             .unwrap();
@@ -1444,14 +1341,17 @@ mod tests {
             );
         }
 
-        // Inject dir fsync failure: head fails closed, delete unlinks and fails
-        // closed, and a follow-up head STILL fails instead of falsely reporting
-        // durable absence until the directory sync succeeds.
-        *FAIL_FSYNC_DIR.lock().unwrap() = Some(shard_dir);
-        let head_before_del = store.head(key).await;
-        let del_res = store.delete_if_match(key, None).await;
-        let head_after_failed_sync = store.head(key).await;
-        *FAIL_FSYNC_DIR.lock().unwrap() = None;
+        // Inject dir fsync failure scoped to this test's shard_dir: head fails
+        // closed, delete unlinks and fails closed, and a follow-up head STILL
+        // fails instead of falsely reporting durable absence until the
+        // directory sync succeeds.
+        let (head_before_del, del_res, head_after_failed_sync) = {
+            let _fail = FailFsyncGuard::register(shard_dir);
+            let head_before_del = store.head(key).await;
+            let del_res = store.delete_if_match(key, None).await;
+            let head_after_failed_sync = store.head(key).await;
+            (head_before_del, del_res, head_after_failed_sync)
+        };
 
         assert!(
             head_before_del.is_err(),
@@ -1468,51 +1368,6 @@ mod tests {
 
         // Once fsync recovers, head retries parent sync and confirms absence.
         assert!(store.head(key).await.unwrap().is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_legacy_unlink_dir_sync_is_retried_by_head_and_delete() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsBlobStore::new(dir.path()).unwrap();
-        let key = "repos/v1/legacy-sync/repo.tar.zst";
-        let legacy_path = dir.path().join(key);
-        let legacy_parent = legacy_path.parent().unwrap().to_path_buf();
-        std::fs::create_dir_all(&legacy_parent).unwrap();
-        std::fs::write(&legacy_path, b"legacy-bytes").unwrap();
-
-        // Inject dir fsync failure on the legacy parent: delete unlinks the
-        // legacy file, fails its dir sync, and follow-up head/delete retries
-        // must keep failing until the legacy parent sync succeeds.
-        *FAIL_FSYNC_DIR.lock().unwrap() = Some(legacy_parent.clone());
-        let first_del = store.delete_if_match(key, None).await;
-        let retry_head = store.head(key).await;
-        let retry_del = store.delete_if_match(key, None).await;
-        *FAIL_FSYNC_DIR.lock().unwrap() = None;
-
-        assert!(
-            first_del.is_err(),
-            "delete must fail when legacy parent dir sync fails"
-        );
-        assert!(
-            !legacy_path.exists(),
-            "legacy file was unlinked before dir sync failed"
-        );
-        assert!(
-            retry_head.is_err(),
-            "head must keep failing until legacy parent dir sync succeeds"
-        );
-        assert!(
-            retry_del.is_err(),
-            "delete retry must keep failing until legacy parent dir sync succeeds"
-        );
-
-        // Once fsync recovers, head and delete confirm absence durably.
-        assert!(store.head(key).await.unwrap().is_none());
-        assert_eq!(
-            store.delete_if_match(key, None).await.unwrap(),
-            DeleteOutcome::Absent
-        );
     }
 
     #[cfg(unix)]
@@ -1534,6 +1389,7 @@ mod tests {
                 Bytes::from_static(b"secret"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("att-perm"),
+                None,
             )
             .await
             .unwrap();
@@ -1570,29 +1426,33 @@ mod tests {
                 Bytes::from_static(b"v1"),
                 UploadPrecondition::IfAbsent,
                 &PublishAttemptId::from_owned("att-1"),
+                None,
             )
             .await
             .unwrap();
         let e1 = r1.etag.unwrap();
         let lock_path = store.lock_path_for(key);
 
-        // Hold an independent OS-level file lock (same mechanism a second process uses).
-        let external_lock = KeyFileLock::try_acquire_nb(&lock_path, true)
-            .unwrap()
-            .expect("lock uncontended");
+        // Hold an independent OS-level file lock (same mechanism a second
+        // process uses). Wait briefly rather than a single non-blocking try so
+        // an unrelated test's fork/exec window inheriting the prior lock fd
+        // cannot flake this test.
+        let external_lock = KeyFileLock::acquire_async(lock_path.clone(), true)
+            .await
+            .expect("acquire external lock");
 
         // 1. Wait deterministically until staging has completed and
         //    `put_conditional` has entered the contended lock-wait loop, then
         //    cancel it and verify its staged temp file is immediately removed.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        *LOCK_WAIT_SIGNAL.lock().unwrap() = Some((lock_path.clone(), tx));
         {
+            let (_guard, rx) = LockWaitSignalGuard::register(lock_path.clone());
             let cancel_attempt = PublishAttemptId::from_owned("att-cancel");
             let mut put_fut = Box::pin(store.put_conditional(
                 key,
                 Bytes::from_static(b"cancelled"),
                 UploadPrecondition::IfMatch(e1.clone()),
                 &cancel_attempt,
+                None,
             ));
             tokio::select! {
                 res = &mut put_fut => {
@@ -1600,6 +1460,9 @@ mod tests {
                 }
                 sig = rx => {
                     sig.expect("lock contention signal dropped");
+                }
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    panic!("timed out waiting for first waiter to reach lock contention");
                 }
             }
             // Dropping `put_fut` here cancels the lock wait and drops `StagedFile`.
@@ -1614,8 +1477,7 @@ mod tests {
         );
 
         // 2. Another waiter stays blocked while the OS lock is held, then succeeds once released.
-        let (tx2, rx2) = tokio::sync::oneshot::channel();
-        *LOCK_WAIT_SIGNAL.lock().unwrap() = Some((lock_path, tx2));
+        let (_guard2, rx2) = LockWaitSignalGuard::register(lock_path);
         let store_clone = store.clone();
         let mut put_task = tokio::spawn(async move {
             store_clone
@@ -1624,11 +1486,22 @@ mod tests {
                     Bytes::from_static(b"v2"),
                     UploadPrecondition::IfMatch(e1),
                     &PublishAttemptId::from_owned("att-2"),
+                    None,
                 )
                 .await
         });
 
-        rx2.await.expect("second waiter must reach lock contention");
+        tokio::select! {
+            sig = rx2 => {
+                sig.expect("second waiter must reach lock contention");
+            }
+            res = &mut put_task => {
+                panic!("second waiter exited before reaching lock contention: {res:?}");
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("timed out waiting for second waiter to reach lock contention");
+            }
+        }
         assert!(
             !put_task.is_finished(),
             "put_conditional must wait on the cross-process lock before checking/renaming"
@@ -1644,25 +1517,242 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_legacy_unframed_files_transparently() {
+    async fn precondition_is_checked_after_acquiring_key_lock() {
         let dir = tempfile::tempdir().unwrap();
         let store = FsBlobStore::new(dir.path()).unwrap();
-        let key = "repos/v1/legacy/repo.tar.zst";
-        let path = dir.path().join(key);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"legacy raw bytes").unwrap();
+        let key = "repos/v1/alice/precond-order.tar.zst";
 
-        let meta = store.head(key).await.unwrap().unwrap();
-        assert_eq!(meta.size, 16);
-        assert_eq!(
-            meta.etag.as_deref(),
-            Some(content_sha256_etag(b"legacy raw bytes").as_str())
+        let r1 = store
+            .put_conditional(
+                key,
+                Bytes::from_static(b"v1"),
+                UploadPrecondition::IfAbsent,
+                &PublishAttemptId::from_owned("att-1"),
+                None,
+            )
+            .await
+            .unwrap();
+        let e1 = r1.etag.unwrap();
+        let lock_path = store.lock_path_for(key);
+        let canonical = store.canonical_path_for(key).unwrap();
+
+        let external_lock = KeyFileLock::acquire_async(lock_path.clone(), true)
+            .await
+            .expect("acquire external lock");
+        let (_guard, rx) = LockWaitSignalGuard::register(lock_path);
+
+        let store_clone = store.clone();
+        let e1_clone = e1.clone();
+        let mut put_task = tokio::spawn(async move {
+            store_clone
+                .put_conditional(
+                    key,
+                    Bytes::from_static(b"stale-writer"),
+                    UploadPrecondition::IfMatch(e1_clone),
+                    &PublishAttemptId::from_owned("att-stale"),
+                    None,
+                )
+                .await
+        });
+
+        // Wait until the writer has finished staging and is blocked on the lock.
+        tokio::select! {
+            sig = rx => sig.expect("waiter reached lock"),
+            res = &mut put_task => panic!("waiter finished while lock was held: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out waiting for lock contention"),
+        }
+
+        // While holding the lock, advance the stored blob to a new generation
+        // (simulating the lock holder publishing before releasing).
+        let e2 = generation_etag(b"winner-v2");
+        let framed_v2 =
+            encode_framed_blob(b"winner-v2", e2.clone(), Some("att-winner".into())).unwrap();
+        let winner_tmp = dir.path().join(TMP_DIR_NAME).join("winner.tmp");
+        std::fs::write(&winner_tmp, &framed_v2).unwrap();
+        std::fs::rename(&winner_tmp, &canonical).unwrap();
+
+        drop(external_lock);
+        let err = put_task
+            .await
+            .unwrap()
+            .expect_err("waiter holding stale e1 must fail precondition once lock is acquired");
+        assert!(
+            matches!(err, UploadError::PreconditionLost { status: 412 }),
+            "expected PreconditionLost(412), got {err:?}"
         );
-        assert!(meta.attempt.is_none());
         assert_eq!(
             read_all(&store, key).await.unwrap().unwrap(),
-            Bytes::from_static(b"legacy raw bytes")
+            Bytes::from_static(b"winner-v2"),
+            "waiter must not overwrite winner-v2 after acquiring the lock"
         );
+    }
+
+    #[tokio::test]
+    async fn timeout_during_lock_wait_leaves_stage_before_put_dispatched() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repos_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsBlobStore::new(store_dir.path()).unwrap());
+        let archive = RepoArchive::new(
+            store.clone(),
+            DEFAULT_MAX_ARCHIVE_BYTES,
+            Duration::from_secs(30),
+        );
+
+        let owner_slug = "did_key_z6MkStageTest";
+        let repo_name = "demo";
+        let repo_path = repos_dir.path().join("demo.git");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        std::fs::write(repo_path.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let key = RepoArchive::repo_key(owner_slug, repo_name);
+        let lock_path = store.lock_path_for(&key);
+        let external_lock = KeyFileLock::acquire_async(lock_path.clone(), true)
+            .await
+            .expect("acquire external lock");
+        let (_guard, rx) = LockWaitSignalGuard::register(lock_path);
+
+        let stage = PublishStageCell::new();
+        let attempt = PublishAttemptId::from_owned("att-lock-timeout");
+        {
+            let mut upload = Box::pin(archive.upload_tracked(
+                owner_slug,
+                repo_name,
+                &repo_path,
+                UploadPrecondition::IfAbsent,
+                attempt,
+                Some(&stage),
+            ));
+            tokio::select! {
+                res = &mut upload => panic!("upload completed while key lock was held: {res:?}"),
+                sig = rx => sig.expect("upload reached lock wait"),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out waiting for lock contention"),
+            }
+            // Simulate bounded_transfer timing out and dropping the upload future
+            // while blocked on the key lock.
+        }
+
+        assert_eq!(
+            stage.get(),
+            PublishStage::PreparingArchive,
+            "timeout during fs lock wait must NOT mark PutDispatched"
+        );
+        assert!(
+            !stage.get().may_have_published(),
+            "stage must remain definitely not published before rename"
+        );
+
+        drop(external_lock);
+        assert!(
+            store.head(&key).await.unwrap().is_none(),
+            "cancelled fs upload must leave nothing stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_and_write_lock_waits_time_out_with_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBlobStore::new(dir.path())
+            .unwrap()
+            .with_lock_timeout(Duration::from_millis(80));
+        let key = "repos/v1/alice/locked-read.tar.zst";
+
+        store
+            .put_conditional(
+                key,
+                Bytes::from_static(b"existing"),
+                UploadPrecondition::IfAbsent,
+                &PublishAttemptId::from_owned("att-seed"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let lock_path = store.lock_path_for(key);
+        let _external_lock = KeyFileLock::acquire_async(lock_path, true)
+            .await
+            .expect("acquire external lock");
+
+        let head_err = store.head(key).await.expect_err(
+            "head must time out with storage error instead of hanging or returning None",
+        );
+        assert!(
+            head_err.to_string().contains("timed out"),
+            "unexpected head error: {head_err:#}"
+        );
+
+        let get_err = match store.get_stream(key, Duration::from_millis(80)).await {
+            Ok(_) => panic!("get_stream must time out with storage error instead of returning Ok"),
+            Err(err) => err,
+        };
+        assert!(
+            get_err.to_string().contains("timed out"),
+            "unexpected get_stream error: {get_err:#}"
+        );
+
+        let put_err = store
+            .put_conditional(
+                key,
+                Bytes::from_static(b"v2"),
+                UploadPrecondition::Unconditional,
+                &PublishAttemptId::from_owned("att-timeout"),
+                None,
+            )
+            .await
+            .expect_err("put_conditional must time out when exclusive lock stays held");
+        assert!(
+            matches!(put_err, UploadError::NotPublished(_)),
+            "lock-wait timeout before rename must classify as NotPublished, got {put_err:?}"
+        );
+    }
+
+    #[test]
+    fn new_fails_closed_when_root_is_missing_or_not_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("unmounted-volume-subdir");
+        let err = FsBlobStore::new(&missing)
+            .err()
+            .expect("missing root must fail closed");
+        assert!(
+            err.to_string().contains("does not exist"),
+            "expected missing-root error, got: {err:#}"
+        );
+        assert!(
+            !missing.exists(),
+            "FsBlobStore::new must not create a missing storage root"
+        );
+
+        let file_path = dir.path().join("not-a-dir");
+        std::fs::write(&file_path, b"x").unwrap();
+        let err = FsBlobStore::new(&file_path)
+            .err()
+            .expect("non-directory root must fail closed");
+        assert!(
+            err.to_string().contains("not a directory"),
+            "expected non-directory error, got: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_succeeds_under_search_only_ancestor_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().join("search-only-parent");
+        let root = ancestor.join("archives");
+        std::fs::create_dir_all(&root).unwrap();
+        // Search-only (0711): service can traverse into `archives`, cannot open
+        // `search-only-parent` for reading/fsyncing.
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o711)).unwrap();
+
+        let res = FsBlobStore::new(&root);
+
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        res.expect("FsBlobStore::new must not require read access to ancestors above root");
     }
 
     #[tokio::test]
@@ -1679,6 +1769,7 @@ mod tests {
                 Bytes::new(),
                 UploadPrecondition::Unconditional,
                 &PublishAttemptId::new(),
+                None,
             )
             .await
             .is_err());
@@ -1706,6 +1797,7 @@ mod tests {
                         payload,
                         UploadPrecondition::Unconditional,
                         &PublishAttemptId::from_owned(format!("att-{i}")),
+                        None,
                     )
                     .await
             }));
