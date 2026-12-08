@@ -683,9 +683,13 @@ impl AppState {
 /// parks on `git_encrypt_semaphore.acquire_owned().await` (which DEFERS when the pool
 /// is full rather than shedding — `2a54c15` kept it fail-closed so the withheld-blob
 /// recovery copy is never dropped). The semaphore caps *active* walks, but nothing
-/// capped how many detached tasks *spawn and park* on that await: N rapid pushes to a
-/// repo spawn N parked tasks, each holding cloned object lists/rules/paths/keys — an
-/// unbounded outstanding set.
+/// capped how many detached tasks *spawn and park* on that await: before this set, N
+/// rapid pushes to a repo spawned N parked tasks, an unbounded outstanding set.
+///
+/// A task waiting on the pin pool now retains only its bounded tip pairs and repo
+/// context, not ref names, rules or a resolved object list. The local IPFS path
+/// re-reads the repo row and visibility rules and resolves the queued tips only after
+/// `pin_semaphore` admission (#296).
 ///
 /// This tracks the repo keys with an in-flight encryption task. Before spawning, the
 /// handler calls [`try_begin`](Self::try_begin) with the push's (old, new) tip pairs:

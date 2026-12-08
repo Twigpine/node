@@ -15217,9 +15217,10 @@ mod tests {
     // The residual jatmn found is not the WALK (bounded by `git_encrypt_semaphore`,
     // proven by `encrypt_walk_defers_when_pool_exhausted` above) but the OUTER
     // `tokio::spawn` + its parked `acquire_owned().await` waiters: N rapid pushes to a
-    // repo spawn N tasks that each park holding cloned object lists/rules/keys — an
-    // unbounded outstanding set. U4 bounds it by coalescing per repo: before spawning,
-    // if a task for the repo is in flight, skip the duplicate. Crucially this DEFERS a
+    // repo spawned N tasks that each parked holding cloned object lists/rules/keys, an
+    // unbounded outstanding set (parked tasks now keep only tip pairs, #296). U4 bounds
+    // it by coalescing per repo: before spawning, if a task for the repo is in flight,
+    // skip the duplicate. Crucially this DEFERS a
     // duplicate walk (the newer push's objects are covered by the pending one) and does
     // NOT shed: dropping the job would leave any missing recovery copy to an eligible
     // sweep visit or a later admitted push's withheld-blob walk with local IPFS.
