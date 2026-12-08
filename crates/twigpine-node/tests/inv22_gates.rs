@@ -1165,3 +1165,56 @@ fn pinata_worker_runs_on_the_production_pin_budget() {
         "the push tail must bound the Pinata worker's pin permit hold by PIN_BATCH_BUDGET"
     );
 }
+
+/// #225: the replication object-set visibility filter (`withheld -> candidates ->
+/// full_scan-vs-delta`) must live in one shared helper (`resolve_replication_object_list`)
+/// in the production half of `api/repos.rs`. Re-inlining the candidate/full-scan/delta
+/// pipeline in `resolve_drain_object_list`, `pinata_object_list_for_refs`, or the
+/// receive-pack tail reopens fail-closed visibility drift between replication paths.
+#[test]
+fn issue_225_replication_object_filter_is_unified() {
+    let repos = src("api/repos.rs");
+    let production = repos
+        .split("\nmod tests {")
+        .next()
+        .expect("split always yields a first chunk");
+
+    assert_eq!(
+        production
+            .matches("crate::git::visibility_pack::replicable_objects(")
+            .count(),
+        1,
+        "#225 regression: replicable_objects must be called in one shared helper \
+         (resolve_replication_object_list) in production api/repos.rs"
+    );
+    assert_eq!(
+        production
+            .matches("crate::git::push_delta::resolve_candidates_for_push")
+            .count(),
+        1,
+        "#225 regression: resolve_candidates_for_push* must be called in one shared helper \
+         (resolve_replication_object_list) in production api/repos.rs"
+    );
+    // One `async fn fail_closed_full_scan_objects_capped(` definition + one call site
+    // inside `resolve_replication_object_list` + one test-only wrapper forwarding call.
+    let call_sites = production
+        .matches("fail_closed_full_scan_objects_capped(")
+        .count();
+    assert_eq!(
+        call_sites, 3,
+        "#225 regression: expected only the fn definition, test wrapper, and single \
+         resolve_replication_object_list call site for fail_closed_full_scan_objects_capped \
+         (found {call_sites})"
+    );
+    // One `async fn resolve_replication_object_list(` definition + three production callers:
+    // `resolve_drain_object_list`, `pinata_object_list_for_refs`, and `git_receive_pack`.
+    let helper_refs = production
+        .matches("resolve_replication_object_list(")
+        .count();
+    assert_eq!(
+        helper_refs, 4,
+        "#225 regression: resolve_drain_object_list, pinata_object_list_for_refs, and \
+         git_receive_pack must all delegate to resolve_replication_object_list \
+         (found {helper_refs} occurrences)"
+    );
+}
