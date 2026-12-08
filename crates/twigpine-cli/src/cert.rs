@@ -1040,8 +1040,8 @@ mod tests {
                 "pusher_evidence",
             ),
         ];
-        for (cert, token) in cases {
-            assert_eq!(pusher_attribution(&cert), token, "{cert}");
+        for (cert, expected) in cases {
+            assert_eq!(pusher_attribution(&cert), expected, "{cert}");
         }
     }
 
