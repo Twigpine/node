@@ -76,7 +76,9 @@ pub fn verify_artifact_signature(
         )));
     }
     for key in output.current_keys() {
-        if key.algorithm() == alg && backend.verify(key, message, sig_bytes).is_ok() {
+        // `verify` reports a mismatch as `Ok(false)`, not `Err`, so only an
+        // explicit `Ok(true)` counts as a verifying key.
+        if key.algorithm() == alg && matches!(backend.verify(key, message, sig_bytes), Ok(true)) {
             return Ok(output);
         }
     }
@@ -108,9 +110,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolves_did_and_verifies_pq_artifact_signature() {
-        let backend = AwsLcBackend;
+    /// A `did:key` whose binding log carries one Ed25519 and one ML-DSA-65
+    /// key, with the secret halves returned for signing artifacts.
+    struct Fixture {
+        did: Did,
+        store: MemStore,
+        ed_secret: Vec<u8>,
+        pq_secret: Vec<u8>,
+    }
+
+    fn fixture(backend: &AwsLcBackend) -> Fixture {
         let ed = backend.generate_keypair(Algorithm::Ed25519).unwrap();
         let pq = backend.generate_keypair(Algorithm::MlDsa65).unwrap();
         let next_ed = backend.generate_keypair(Algorithm::Ed25519).unwrap();
@@ -157,48 +166,77 @@ mod tests {
         let did: Did = root.as_str().parse().unwrap();
         assert!(did.is_did_key());
 
-        let mut store = MemStore(HashMap::from([(
+        let store = MemStore(HashMap::from([(
             did.as_str().to_owned(),
             vec![envelope.into_bytes()],
         )]));
 
-        let artifact = b"POST /v1/repo/push\ncontent-digest: sha-256=:abc:";
-        let pq_artifact_sig = backend
-            .sign(Algorithm::MlDsa65, &pq.secret_key, artifact)
-            .unwrap();
-        let ed_artifact_sig = backend
-            .sign(Algorithm::Ed25519, &ed.secret_key, artifact)
-            .unwrap();
+        Fixture {
+            did,
+            store,
+            ed_secret: ed.secret_key,
+            pq_secret: pq.secret_key,
+        }
+    }
 
-        // ML-DSA-65 artifact signature passes with require_qr = true
-        let out = verify_artifact_signature(
-            &did,
-            &mut store,
+    const ARTIFACT: &[u8] = b"POST /v1/repo/push\ncontent-digest: sha-256=:abc:";
+
+    fn verify_pq(
+        fx: &mut Fixture,
+        message: &[u8],
+        sig: &[u8],
+    ) -> Result<VerifyOutput, AdapterError> {
+        verify_artifact_signature(
+            &fx.did,
+            &mut fx.store,
             &[],
             None,
             1_700_000_010,
             &VerifierConfig::default(),
-            &backend,
+            &AwsLcBackend,
             "ml-dsa-65",
-            artifact,
-            &pq_artifact_sig,
+            message,
+            sig,
             true,
         )
-        .unwrap();
+    }
+
+    fn assert_bad_signature(result: Result<VerifyOutput, AdapterError>) {
+        match result {
+            Err(AdapterError::Verification(e)) => assert_eq!(e.code(), ErrorCode::BadSignature),
+            Err(other) => panic!("expected BadSignature, got {other:?}"),
+            Ok(_) => panic!("expected BadSignature, signature was accepted"),
+        }
+    }
+
+    #[test]
+    fn resolves_did_and_verifies_pq_artifact_signature() {
+        let backend = AwsLcBackend;
+        let mut fx = fixture(&backend);
+
+        let pq_artifact_sig = backend
+            .sign(Algorithm::MlDsa65, &fx.pq_secret, ARTIFACT)
+            .unwrap();
+        let ed_artifact_sig = backend
+            .sign(Algorithm::Ed25519, &fx.ed_secret, ARTIFACT)
+            .unwrap();
+
+        // ML-DSA-65 artifact signature passes with require_qr = true
+        let out = verify_pq(&mut fx, ARTIFACT, &pq_artifact_sig).unwrap();
         assert_eq!(out.current_keys().len(), 2);
         assert!(!out.revoked());
 
         // Classical Ed25519 artifact signature is rejected when require_qr = true
         let err = verify_artifact_signature(
-            &did,
-            &mut store,
+            &fx.did,
+            &mut fx.store,
             &[],
             None,
             1_700_000_010,
             &VerifierConfig::default(),
             &backend,
             "ed25519",
-            artifact,
+            ARTIFACT,
             &ed_artifact_sig,
             true,
         )
@@ -207,5 +245,28 @@ mod tests {
             err,
             AdapterError::Verification(e) if e.code() == ErrorCode::PolicyUnmet
         ));
+    }
+
+    // The backend reports a mismatch as Ok(false). Each case here has the
+    // right algorithm and length, so it reaches the verify loop and must be
+    // refused there rather than accepted because verify returned Ok.
+    #[test]
+    fn rejects_pq_artifact_signature_that_does_not_verify() {
+        let backend = AwsLcBackend;
+        let mut fx = fixture(&backend);
+        let valid = backend
+            .sign(Algorithm::MlDsa65, &fx.pq_secret, ARTIFACT)
+            .unwrap();
+        assert!(verify_pq(&mut fx, ARTIFACT, &valid).is_ok());
+
+        let zeros = vec![0u8; Algorithm::MlDsa65.signature_len()];
+        assert_bad_signature(verify_pq(&mut fx, ARTIFACT, &zeros));
+
+        let mut corrupted = valid.clone();
+        corrupted[0] ^= 0x01;
+        assert_bad_signature(verify_pq(&mut fx, ARTIFACT, &corrupted));
+
+        let changed = b"POST /v1/repo/push\ncontent-digest: sha-256=:abd:";
+        assert_bad_signature(verify_pq(&mut fx, changed, &valid));
     }
 }

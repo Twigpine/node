@@ -39,6 +39,9 @@ tokio = { workspace = true }
 # Not optional here: the redirect matrix must run under a bare
 # `cargo test -p twigpine-core`, with no feature selected.
 url = { workspace = true }
+# Same reason for the keygraft adapter tests; keep the version in step with
+# the optional dependency above.
+keygraft = "0.1.0"
 
 [features]
 redirect = ["dep:url"]
