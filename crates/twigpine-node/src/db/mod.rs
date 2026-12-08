@@ -5468,6 +5468,51 @@ impl Db {
         Ok(rows.into_iter().map(row_to_pr).collect())
     }
 
+    pub async fn list_prs_page(
+        &self,
+        repo_id: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<PullRequest>, bool)> {
+        if limit <= 0 {
+            return Ok((Vec::new(), false));
+        }
+        let fetch_limit = limit.saturating_add(1);
+        let mut rows =
+            match before {
+                Some(cursor) => sqlx::query(
+                    "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
+                            status,merged_by_did,merged_at,head_commit,created_at,updated_at
+                     FROM pull_requests
+                     WHERE repo_id=$1 AND number<$2
+                     ORDER BY number DESC
+                     LIMIT $3",
+                )
+                .bind(repo_id)
+                .bind(cursor)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?,
+                None => sqlx::query(
+                    "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
+                            status,merged_by_did,merged_at,head_commit,created_at,updated_at
+                     FROM pull_requests
+                     WHERE repo_id=$1
+                     ORDER BY number DESC
+                     LIMIT $2",
+                )
+                .bind(repo_id)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?,
+            };
+        let has_more = rows.len() > limit as usize;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        Ok((rows.into_iter().map(row_to_pr).collect(), has_more))
+    }
+
     pub async fn get_pr(&self, repo_id: &str, number: i64) -> Result<Option<PullRequest>> {
         let row = sqlx::query(
             "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
