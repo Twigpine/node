@@ -165,6 +165,12 @@ pub const DEFAULT_DELEGATION_EXPIRY_HOURS: u64 = 720;
 /// this bound (and `0`) before `cmd_delegate` runs.
 pub(crate) const MAX_EXPIRY_HOURS: u64 = 900_000_000;
 
+pub(crate) fn delegation_expiry(hours: i64) -> Result<chrono::DateTime<chrono::Utc>> {
+    chrono::Duration::try_hours(hours)
+        .and_then(|duration| chrono::Utc::now().checked_add_signed(duration))
+        .with_context(|| format!("expiry is out of range ({hours} hours)"))
+}
+
 pub async fn run(args: UcanArgs) -> Result<()> {
     match args.cmd {
         UcanCmd::Delegate {
@@ -739,11 +745,7 @@ async fn cmd_delegate(
         );
     }
 
-    let exp = expiry
-        .map(|h| -> Result<chrono::DateTime<chrono::Utc>> {
-            Ok(chrono::Utc::now() + chrono::Duration::hours(h as i64))
-        })
-        .transpose()?;
+    let exp = expiry.map(|h| delegation_expiry(h as i64)).transpose()?;
     let ucan = Ucan::issue(&keypair, audience, vec![Capability::new(&cap, &can)], exp)?;
     let encoded = ucan.encode()?;
 
@@ -2236,5 +2238,11 @@ mod chain_scope_tests {
         )
         .await
         .expect("a fetch wildcard is not push-class");
+    }
+
+    #[test]
+    fn delegation_expiry_rejects_overflow() {
+        assert!(delegation_expiry(i64::MAX).is_err());
+        assert!(delegation_expiry(3_000_000_000).is_err());
     }
 }

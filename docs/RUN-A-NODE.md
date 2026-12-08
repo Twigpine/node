@@ -110,6 +110,20 @@ Outbound requests to URLs other people choose (peer announce and ping, bootstrap
 
 The sync worker writes the same hardening into each peer mirror's own git config, so a later lazy fetch of a promisor mirror (for example a read of an object the peer withheld) stays pinned to the last checked addresses with proxy, redirect, credential and bundle channels off. If the peer legitimately moves to new addresses, that lazy fetch fails until the next sync refresh writes a fresh pin.
 
+### Public URL and signature binding
+
+A client can bind a request signature to the authority it is calling by covering `@authority`, the lowercase host and non-default port of the URL it dialed (HTTP defaults to port 80, HTTPS to 443). The node checks that value against its configured authorities, never against the request's `Host` header. A node refuses a signature whose signed authority is not in its accepted set. Nodes sharing an accepted authority can still replay signatures across nodes, even if they sit under different path prefixes.
+
+Set `TWIGPINE_PUBLIC_URL`, `TWIGPINE_SIGNATURE_AUTHORITIES`, or both to the `http://` or `https://` URLs clients actually use. If clients reach the node under more than one name (a custom domain and a `fly.dev` name, say), list additional URLs as comma-separated aliases. An alias list also works without a usable public URL:
+
+```bash
+TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
+```
+
+List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities. If neither setting supplies a usable authority, the node refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning when it starts.
+
+`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because current clients and nodes do not bind their signatures yet. Peer nodes are refused as well: with the flag on, announce and notify from a peer that does not cover `@authority` fail, so turning it on now cuts this node off from federation. With it on and no public URL or alias, the node refuses to start.
+
 ## 5. Verify
 
 ```bash
@@ -298,6 +312,36 @@ rotating the owner DID the repository is keyed on. Choose `--expiry` accordingly
 short lifetimes reissued often are safer than one long-lived grant.
 
 ---
+
+## Recover a local repository with no stored archive
+
+A disconnected first write after enabling Tigris can leave a local repository
+quarantined before any archive was uploaded. If there is no stored archive,
+the node refuses to serve or publish the quarantined tree.
+
+1. Stop the node and any other daemon using the same repository directory.
+   Locate a trusted, self-contained bare backup of the last good generation.
+   Verify its refs and objects before using it. Do not use the quarantined tree
+   as the backup.
+2. In the live repository's parent directory, stage a **copy** of the backup
+   as `.<repo>.git.recovery`. For example, for
+   `<repos-dir>/did_key_<key>/project.git`, stage `.project.git.recovery`
+   in that same `did_key_<key>` directory.
+3. With the node's normal database and Tigris settings, run:
+
+   ```sh
+   twigpine-node recover-quarantined-repo '<owner DID>' '<repo>' --repos-dir '<repos-dir>'
+   ```
+
+   The command takes the repository advisory lock and requires a no-attempt
+   quarantine and no stored archive. It moves the quarantined tree to
+   `.<repo>.git.quarantined-*/repo.git`, installs the staged copy, and clears
+   the marker. It does not upload anything. Restart the node after it succeeds.
+
+If there is no trusted backup, leave the tree quarantined. If installing the
+staged copy fails after the old tree has been moved, the preserved copy stays
+in the quarantine directory and the marker stays in place. Fix the staging
+problem and retry the command before restarting the node.
 
 ## Model hosting
 

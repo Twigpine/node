@@ -598,6 +598,17 @@ fn signature_rejection(resp: &reqwest::Response) -> Option<SignatureRejection> {
             "a rate limit on the node refused this request. The write did not happen; \
              re-signing will not help, so wait and try again"
         }
+        NodeDenial::AuthorityRequired => {
+            "this node requires the request signature to name the node it is for, and this \
+             build does not sign that yet. The request did not happen; ask the node operator \
+             whether the requirement is meant to be on. If so, use a client that supports \
+             @authority and a URL allowed by TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES"
+        }
+        NodeDenial::AuthorityUnconfigured => {
+            "the node has no configured authority to check the request signature against, so \
+             it refused the request. The request did not happen; ask the node operator to set \
+             TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES to a URL clients use"
+        }
     };
     Some(SignatureRejection { denial, hint })
 }
@@ -1212,6 +1223,21 @@ mod tests {
             !err.contains("already"),
             "must not claim the write was applied, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_signed_authority_denials_name_both_url_settings() {
+        for (status, code) in [
+            (400, "signature_authority_required"),
+            (500, "signature_authority_unconfigured"),
+        ] {
+            let (resp, _server) =
+                send_signed_once(status, &[("x-twigpine-error", code)], "{}").await;
+            let err = resp.expect_err("authority denial must surface").to_string();
+            assert!(err.contains(code), "{err}");
+            assert!(err.contains("TWIGPINE_PUBLIC_URL"), "{err}");
+            assert!(err.contains("TWIGPINE_SIGNATURE_AUTHORITIES"), "{err}");
+        }
     }
 
     #[tokio::test]
