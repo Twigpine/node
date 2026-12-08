@@ -9,7 +9,11 @@
 use anyhow::{Context, Result};
 use icaptcha_client::IcaptchaCfg;
 use serde_json::Value;
-use twigpine_core::http_sig::sign_request;
+use std::sync::atomic::{AtomicBool, Ordering};
+use twigpine_core::http_sig::{
+    may_refuse_authority_binding, refuses_authority_binding, sign_request, sign_request_for,
+    SignedHeaders,
+};
 use twigpine_core::identity::Keypair;
 use twigpine_core::node_denial::NodeDenial;
 use twigpine_core::redirect::SignedWriteRedirectRefusal;
@@ -37,6 +41,37 @@ const NODE_MSG_CHARS: usize = 200;
 /// Total request timeout: from the start of connecting through the end of the
 /// response body, so it bounds a slow download and not just a slow handshake.
 const TOTAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn with_signature(req: reqwest::RequestBuilder, signed: SignedHeaders) -> reqwest::RequestBuilder {
+    req.header("Content-Digest", signed.content_digest)
+        .header("Signature-Input", signed.signature_input)
+        .header("Signature", signed.signature)
+}
+
+/// `resp`, or `None` when it is a node refusing the `@authority` binding
+/// ([`refuses_authority_binding`]). The body is read only for a status that can
+/// mean that and only up to [`DENIAL_BODY_CAP`]; a body that was read goes back
+/// into the returned response with the status and headers, so the caller parses
+/// the answer as the node sent it.
+async fn unless_authority_refused(
+    resp: reqwest::Response,
+) -> reqwest::Result<Option<reqwest::Response>> {
+    let status = resp.status();
+    let small_body = matches!(resp.content_length(), Some(n) if n <= DENIAL_BODY_CAP as u64);
+    if !may_refuse_authority_binding(status.as_u16()) || !small_body {
+        return Ok(Some(resp));
+    }
+    let (version, headers) = (resp.version(), resp.headers().clone());
+    let body = resp.bytes().await?;
+    if refuses_authority_binding(status.as_u16(), &body) {
+        return Ok(None);
+    }
+    let mut rebuilt = http::Response::new(body);
+    *rebuilt.status_mut() = status;
+    *rebuilt.version_mut() = version;
+    *rebuilt.headers_mut() = headers;
+    Ok(Some(rebuilt.into()))
+}
 
 /// Whether `url` would send a signed request off this machine in cleartext.
 ///
@@ -214,6 +249,9 @@ pub struct NodeClient {
     signed_write: Option<reqwest::Client>,
     pub node_url: String,
     keypair: Option<Keypair>,
+    /// Whether signatures cover `@authority`. Cleared for the rest of this
+    /// client's life the first time the node refuses the binding.
+    bind_authority: AtomicBool,
 }
 
 impl NodeClient {
@@ -252,6 +290,7 @@ impl NodeClient {
             signed_write: keypair.as_ref().map(|_| build_client(true)),
             node_url,
             keypair,
+            bind_authority: AtomicBool::new(true),
         }
     }
 
@@ -283,14 +322,9 @@ impl NodeClient {
             .as_ref()
             .context("get_signed requires an identity keypair")?;
         ensure_signing_transport(&self.node_url, insecure_http_allowed())?;
-        let signed = sign_request(kp, "GET", path, b"");
-        let req = self
-            .inner
-            .get(&url)
-            .header("Content-Digest", signed.content_digest)
-            .header("Signature-Input", signed.signature_input)
-            .header("Signature", signed.signature);
-        req.send().await.with_context(|| format!("GET {url}"))
+        self.send_signed_request(kp, "GET", path, b"", || self.inner.get(&url))
+            .await
+            .with_context(|| format!("GET {url}"))
     }
 
     /// GET that signs when an identity keypair is present and falls back to an
@@ -302,15 +336,12 @@ impl NodeClient {
         if self.keypair.is_some() {
             ensure_signing_transport(&self.node_url, insecure_http_allowed())?;
         }
-        let mut req = self.inner.get(&url);
-        if let Some(kp) = &self.keypair {
-            let signed = sign_request(kp, "GET", path, b"");
-            req = req
-                .header("Content-Digest", signed.content_digest)
-                .header("Signature-Input", signed.signature_input)
-                .header("Signature", signed.signature);
-        }
-        req.send().await.with_context(|| format!("GET {url}"))
+        let build = || self.inner.get(&url);
+        let sent = match &self.keypair {
+            Some(kp) => self.send_signed_request(kp, "GET", path, b"", build).await,
+            None => build().send().await,
+        };
+        sent.with_context(|| format!("GET {url}"))
     }
 
     /// POST with JSON body + RFC 9421 signing + transparent iCaptcha solve/retry.
@@ -431,23 +462,25 @@ impl NodeClient {
             ensure_signing_transport(&self.node_url, insecure_http_allowed())?;
         }
         let client = self.signed_write.as_ref().unwrap_or(&self.inner);
-        let mut req = client
-            .request(method.parse().expect("valid HTTP method"), &url)
-            .header("Content-Type", "application/json")
-            .body(body.to_vec());
+        let build = || {
+            let req = client
+                .request(method.parse().expect("valid HTTP method"), &url)
+                .header("Content-Type", "application/json")
+                .body(body.to_vec());
+            match proof {
+                Some(p) => req.header(icaptcha_client::PROOF_HEADER, p),
+                None => req,
+            }
+        };
+        let sent = match &self.keypair {
+            Some(kp) => {
+                self.send_signed_request(kp, method, path, body, build)
+                    .await
+            }
+            None => build().send().await,
+        };
 
-        if let Some(kp) = &self.keypair {
-            let signed = sign_request(kp, method, path, body);
-            req = req
-                .header("Content-Digest", signed.content_digest)
-                .header("Signature-Input", signed.signature_input)
-                .header("Signature", signed.signature);
-        }
-        if let Some(p) = proof {
-            req = req.header(icaptcha_client::PROOF_HEADER, p);
-        }
-
-        req.send().await.map_err(|err| {
+        sent.map_err(|err| {
             let err = anyhow::Error::new(err);
             if let Some(refusal) = err
                 .chain()
@@ -457,6 +490,40 @@ impl NodeClient {
             }
             err.context(format!("{method} {url}"))
         })
+    }
+
+    /// Sign the request `build` makes and send it, covering `@authority` with
+    /// the authority of `node_url`, the URL the request is sent to.
+    ///
+    /// A node that predates `@authority`, or has no authority configured,
+    /// refuses a bound signature before it runs the request. Then the request is
+    /// sent once more signed without it, and later requests from this client
+    /// skip the binding. Any other answer is returned as the node sent it.
+    async fn send_signed_request(
+        &self,
+        kp: &Keypair,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        if self.bind_authority.load(Ordering::Relaxed) {
+            if let Ok(signed) = sign_request_for(kp, method, path, body, &self.node_url) {
+                let resp = with_signature(build(), signed).send().await?;
+                match unless_authority_refused(resp).await? {
+                    Some(resp) => return Ok(resp),
+                    None => {
+                        tracing::debug!(
+                            "node refused the @authority binding; resending without it"
+                        );
+                        self.bind_authority.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        with_signature(build(), sign_request(kp, method, path, body))
+            .send()
+            .await
     }
 
     /// If `headers` describe an iCaptcha 403, build the solve config (binding the
@@ -599,10 +666,10 @@ fn signature_rejection(resp: &reqwest::Response) -> Option<SignatureRejection> {
              re-signing will not help, so wait and try again"
         }
         NodeDenial::AuthorityRequired => {
-            "this node requires the request signature to name the node it is for, and this \
-             build does not sign that yet. The request did not happen; ask the node operator \
-             whether the requirement is meant to be on. If so, use a client that supports \
-             @authority and a URL allowed by TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES"
+            "this node requires the request signature to name the node it is for, and it did \
+             not accept the node URL this client signed for. The request did not happen; call \
+             the node at a URL allowed by TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES, \
+             or ask the node operator to add this one"
         }
         NodeDenial::AuthorityUnconfigured => {
             "the node has no configured authority to check the request signature against, so \
@@ -859,7 +926,7 @@ pub(crate) async fn read_json(resp: reqwest::Response, what: &str) -> Result<Val
 #[cfg(test)]
 pub(crate) fn signature_binds_wire_target(req: &mockito::Request) -> bool {
     use std::collections::HashMap;
-    use twigpine_core::http_sig::{build_signing_string, HttpSignature};
+    use twigpine_core::http_sig::{build_signing_string, HttpSignature, AUTHORITY_COMPONENT};
 
     let header = |name: &str| -> Option<String> {
         req.header(name)
@@ -884,6 +951,11 @@ pub(crate) fn signature_binds_wire_target(req: &mockito::Request) -> bool {
     values.insert("@method".to_string(), req.method().to_string());
     values.insert("@path".to_string(), req.path_and_query().to_string());
     values.insert("content-digest".to_string(), digest);
+    // The mock is reached at the URL the client signed for, so its `Host` is the
+    // authority a node configured with that URL would accept.
+    if let Some(host) = header("host") {
+        values.insert(AUTHORITY_COMPONENT.to_string(), host);
+    }
     let params = input.strip_prefix("sig1=").unwrap_or(&input);
     let components: Vec<&str> = sig.components.iter().map(String::as_str).collect();
     let Ok(signing_string) = build_signing_string(&components, params, &values) else {
@@ -1146,7 +1218,13 @@ mod tests {
         for (k, v) in headers {
             m = m.with_header(*k, v);
         }
-        let m = m.with_body(body).expect(1).create_async().await;
+        // A refusal of the `@authority` binding is resent once without it.
+        let hits = if refuses_authority_binding(status as u16, body.as_bytes()) {
+            2
+        } else {
+            1
+        };
+        let m = m.with_body(body).expect(hits).create_async().await;
         let client = NodeClient::new(server.url(), Some(test_keypair()));
         let resp = client.send_signed("POST", "/api/v1/repos", b"{}").await;
         m.assert_async().await;
@@ -1223,6 +1301,113 @@ mod tests {
             !err.contains("already"),
             "must not claim the write was applied, got: {err}"
         );
+    }
+
+    /// `Signature-Input` of a signature covering `@authority`, and of one without it.
+    const BOUND: &str = r#""content-digest" "@authority"\);"#;
+    const UNBOUND: &str = r#"^sig1=\("@method" "@path" "content-digest"\);"#;
+
+    fn signature_input(pattern: &str) -> mockito::Matcher {
+        mockito::Matcher::Regex(pattern.to_string())
+    }
+
+    #[tokio::test]
+    async fn signed_requests_cover_the_node_authority() {
+        let mut server = Server::new_async().await;
+        let get = server
+            .mock("GET", "/api/v1/x")
+            .match_header("signature-input", signature_input(BOUND))
+            .with_status(200)
+            .with_body("{}")
+            .expect(2)
+            .create_async()
+            .await;
+        let post = server
+            .mock("POST", "/api/v1/repos")
+            .match_header("signature-input", signature_input(BOUND))
+            .with_status(200)
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(test_keypair()));
+        assert_eq!(client.get_signed("/api/v1/x").await.unwrap().status(), 200);
+        assert_eq!(
+            client.get_maybe_signed("/api/v1/x").await.unwrap().status(),
+            200
+        );
+        assert_eq!(
+            client.post("/api/v1/repos", b"{}").await.unwrap().status(),
+            200
+        );
+        get.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_node_refusing_the_binding_gets_one_unbound_resend() {
+        let refusals = [
+            (
+                400,
+                r#"{"error":"signing_string_error","message":"invalid HTTP signature: missing component '@authority'"}"#,
+            ),
+            (
+                401,
+                r#"{"error":"invalid_signature","message":"signature verification failed"}"#,
+            ),
+            (
+                500,
+                r#"{"error":"signature_authority_unconfigured","message":"no authority"}"#,
+            ),
+        ];
+        for (status, body) in refusals {
+            let mut server = Server::new_async().await;
+            let bound = server
+                .mock("POST", "/api/v1/repos")
+                .match_header("signature-input", signature_input(BOUND))
+                .with_status(status)
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let unbound = server
+                .mock("POST", "/api/v1/repos")
+                .match_header("signature-input", signature_input(UNBOUND))
+                .with_status(201)
+                .with_body("{}")
+                .expect(2)
+                .create_async()
+                .await;
+            let client = NodeClient::new(server.url(), Some(test_keypair()));
+            for _ in 0..2 {
+                let resp = client.post("/api/v1/repos", b"{}").await.unwrap();
+                assert_eq!(resp.status(), 201, "{status}");
+            }
+            bound.assert_async().await;
+            unbound.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn other_answers_to_a_bound_signature_come_back_unchanged() {
+        let mut server = Server::new_async().await;
+        let m = server
+            .mock("GET", "/api/v1/x")
+            .match_header("signature-input", signature_input(BOUND))
+            .with_status(400)
+            .with_header("x-request-id", "abc")
+            .with_body(r#"{"error":"bad_request","message":"no"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(test_keypair()));
+        let resp = client.get_signed("/api/v1/x").await.unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_eq!(resp.headers()["x-request-id"], "abc");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "bad_request");
+        m.assert_async().await;
     }
 
     #[tokio::test]
@@ -1999,10 +2184,11 @@ mod tests {
         sig_input: &str,
         sig_header: &str,
         content_digest: &str,
+        authority: &str,
     ) -> anyhow::Result<String> {
         use std::collections::HashMap;
         use twigpine_core::http_sig::{
-            build_signing_string, compute_content_digest, HttpSignature,
+            build_signing_string, compute_content_digest, HttpSignature, AUTHORITY_COMPONENT,
         };
         use twigpine_core::identity::verify;
 
@@ -2023,6 +2209,7 @@ mod tests {
         values.insert("@method".to_string(), method.to_uppercase());
         values.insert("@path".to_string(), path_and_query.to_string());
         values.insert("content-digest".to_string(), content_digest.to_string());
+        values.insert(AUTHORITY_COMPONENT.to_string(), authority.to_string());
         let sig_params_value = sig_input.strip_prefix("sig1=").unwrap_or(sig_input);
         let components: Vec<&str> = sig.components.iter().map(String::as_str).collect();
         let signing_string = build_signing_string(&components, sig_params_value, &values)?;
@@ -2056,6 +2243,7 @@ mod tests {
             &received_header(req, "signature-input"),
             &received_header(req, "signature"),
             &received_header(req, "content-digest"),
+            &received_header(req, "host"),
         ) {
             Ok(did) if did == expected_did => Verdict::Accepted,
             Ok(did) => Verdict::WrongIdentity {

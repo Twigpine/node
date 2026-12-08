@@ -7280,6 +7280,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek 2.2.0",
  "hex",
+ "http 1.4.0",
  "icaptcha-client",
  "libc",
  "mockito",
