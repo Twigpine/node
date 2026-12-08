@@ -384,7 +384,11 @@ pub struct Config {
     )]
     pub s3_force_path_style: bool,
 
-    /// Directory for the `fs` (local/mounted filesystem) repo-archive backend.
+    /// Pre-existing directory for the `fs` (local/mounted filesystem)
+    /// repo-archive backend. Must already exist at startup: the node refuses
+    /// to create it and fails closed, so point it at a pre-created directory
+    /// inside the mounted volume and an unmounted volume stops startup instead
+    /// of writing archives to local disk.
     #[arg(
         long,
         env = "TWIGPINE_STORAGE_FS_DIR",
