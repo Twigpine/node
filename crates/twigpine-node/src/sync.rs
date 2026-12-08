@@ -1310,6 +1310,13 @@ async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
     git_run_net_command(net.command(), net.remote(), args).await
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("git {args} failed: {stderr}")]
+struct GitTransferFailed {
+    args: String,
+    stderr: String,
+}
+
 async fn git_run_net_command(
     mut command: tokio::process::Command,
     remote: &str,
@@ -1341,12 +1348,14 @@ async fn git_run_net_command(
     if out.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let message = format!("git {args:?} failed: {stderr}");
-    if retryable_origin_diagnostic(remote, &stderr) {
-        return Err(SyncDeferred(message).into());
+    let failure = GitTransferFailed {
+        args: format!("{args:?}"),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    if retryable_origin_diagnostic(remote, &failure.stderr) {
+        return Err(SyncDeferred(failure.to_string()).into());
     }
-    Err(anyhow::Error::msg(message))
+    Err(failure.into())
 }
 
 fn retryable_origin_diagnostic(remote: &str, stderr: &str) -> bool {
@@ -1411,6 +1420,7 @@ fn retryable_origin_diagnostic(remote: &str, stderr: &str) -> bool {
             "Empty reply from server",
             "Recv failure:",
             "Send failure:",
+            "HTTP/2 stream ",
             "transfer closed with ",
         ]
         .iter()
@@ -2429,12 +2439,17 @@ mod tests {
 
         let err = clone_repo(&NetworkGit::unhardened(injected), &dest, MirrorMode::Plain)
             .await
-            .expect_err("a remote that is not a repository must fail the clone")
-            .to_string();
+            .expect_err("a remote that is not a repository must fail the clone");
+        let failure = err
+            .downcast_ref::<GitTransferFailed>()
+            .expect("git clone failed");
 
         assert!(
-            err.contains(injected),
-            "git must report the argument as a repository, not consume it as an option: {err}"
+            failure
+                .stderr
+                .contains(&format!("repository '{injected}' does not exist")),
+            "git must report the argument as a repository, not consume it as an option: {}",
+            failure.stderr
         );
     }
 
@@ -3451,6 +3466,7 @@ mod tests {
             "error: RPC failed; HTTP 502 curl 22",
             "error: RPC failed; curl 28 Operation timed out",
             "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
+            "fatal: unable to access 'https://peer.example/owner/repo/': HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)",
         ] {
             assert!(
                 retryable_origin_diagnostic(remote, diagnostic),
@@ -3461,6 +3477,7 @@ mod tests {
             "error: RPC failed; HTTP 401 curl 56",
             "error: RPC failed; HTTP 403 curl 22",
             "fatal: unable to access 'https://peer.example/owner/repo/': SSL certificate problem",
+            "fatal: unable to access 'https://other.example/owner/repo/': HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)",
             "fatal: protocol error: bad line length character",
             "remote: error: RPC failed; HTTP 503",
         ] {
