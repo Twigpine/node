@@ -196,34 +196,6 @@ impl From<anyhow::Error> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        // iCaptcha challenges carry structured discovery so clients don't have to
-        // scrape the message: the service URL and required level are returned as
-        // both JSON fields and `x-icaptcha-url` / `x-icaptcha-level` headers
-        // (mirroring the header-bearing `human_detected` response in auth/mod.rs).
-        if let AppError::IcaptchaProofRequired {
-            message,
-            url,
-            level,
-        } = &self
-        {
-            use axum::http::HeaderValue;
-            let body = Json(json!({
-                "error": "icaptcha_proof_required",
-                "message": message,
-                "icaptcha_url": url,
-                "required_level": level,
-            }));
-            let mut resp = (StatusCode::FORBIDDEN, body).into_response();
-            let headers = resp.headers_mut();
-            if let Ok(v) = HeaderValue::from_str(url) {
-                headers.insert("x-icaptcha-url", v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&level.to_string()) {
-                headers.insert("x-icaptcha-level", v);
-            }
-            return resp;
-        }
-
         let (status, code, message) = match &self {
             AppError::RepoNotFound(r) => (
                 StatusCode::NOT_FOUND,
@@ -239,8 +211,32 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "not_an_agent", msg.clone()),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
-            // IcaptchaProofRequired is handled above (it carries extra headers/fields).
-            AppError::IcaptchaProofRequired { .. } => unreachable!("handled before this match"),
+            // iCaptcha challenges carry structured discovery so clients don't have to
+            // scrape the message: the service URL and required level are returned as
+            // both JSON fields and `x-icaptcha-url` / `x-icaptcha-level` headers
+            // (mirroring the header-bearing `human_detected` response in auth/mod.rs).
+            AppError::IcaptchaProofRequired {
+                message,
+                url,
+                level,
+            } => {
+                use axum::http::HeaderValue;
+                let body = Json(json!({
+                    "error": "icaptcha_proof_required",
+                    "message": message,
+                    "icaptcha_url": url,
+                    "required_level": level,
+                }));
+                let mut resp = (StatusCode::FORBIDDEN, body).into_response();
+                let headers = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(url) {
+                    headers.insert("x-icaptcha-url", v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&level.to_string()) {
+                    headers.insert("x-icaptcha-level", v);
+                }
+                return resp;
+            }
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             AppError::UnresolvableDid(msg) => {
                 (StatusCode::BAD_REQUEST, "unresolvable_did", msg.clone())
