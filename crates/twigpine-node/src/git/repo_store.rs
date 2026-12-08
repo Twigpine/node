@@ -3341,7 +3341,8 @@ impl Drop for RepoWriteGuard {
 /// 300s), so the two compose rather than nest and a caller can legitimately spend
 /// this deadline waiting and then that bound refreshing. Do not read 90s as a
 /// promise that `acquire_write` returns inside the 120s proxy idle timeout in
-/// `infra/fly/fly.toml`; it is not, and reconciling the two is tracked separately.
+/// `infra/fly/fly.toml`; it is not. A push keeps its connection alive past that
+/// timeout with side-band keepalives instead (`git_write_keepalive_secs`, #299).
 const LOCK_ACQUIRE_DEADLINE: Duration = Duration::from_secs(90);
 
 /// Production `RepoStore::new` sites override this from
