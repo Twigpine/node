@@ -27,6 +27,9 @@ pub(crate) const DENIAL_BODY_CAP: usize = 64 * 1024;
 /// this bounds hostile 200 responses on the MCP `git_refs` path.
 pub(crate) const GIT_REFS_BODY_CAP: usize = 256 * 1024;
 
+/// Ceiling for ordinary CLI and MCP API JSON, including lists and trees.
+pub(crate) const API_JSON_BODY_CAP: usize = 8 * 1024 * 1024;
+
 /// Max characters of a node-supplied message we will echo to the terminal.
 const NODE_MSG_CHARS: usize = 200;
 
@@ -605,9 +608,7 @@ pub(crate) async fn json_or_denial<T: serde::de::DeserializeOwned>(
             });
         anyhow::bail!("{what} failed ({status}): {}", sanitize_node_msg(&msg));
     }
-    resp.json::<T>()
-        .await
-        .with_context(|| format!("invalid JSON response from {what}"))
+    decode_success_json(resp, what, API_JSON_BODY_CAP).await
 }
 
 /// Run the (blocking) iCaptcha solve loop off the async runtime.
@@ -711,6 +712,26 @@ pub(crate) async fn read_body_capped(resp: reqwest::Response, cap: usize) -> Cap
     }
 }
 
+/// Decode a successful JSON response after the caller has checked its status.
+pub(crate) async fn decode_success_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    what: &str,
+    cap: usize,
+) -> Result<T> {
+    if resp.content_length().is_some_and(|len| len > cap as u64) {
+        anyhow::bail!("{what} response exceeds {cap} bytes");
+    }
+    // Read one extra byte to distinguish an exact fit from a valid JSON prefix.
+    let body = read_body_capped_bytes(resp, cap + 1).await;
+    if body.truncated {
+        anyhow::bail!("{what} response exceeds {cap} bytes");
+    }
+    if body.read_failed {
+        anyhow::bail!("could not read complete {what} response");
+    }
+    serde_json::from_slice(&body.bytes).with_context(|| format!("invalid JSON in {what} response"))
+}
+
 /// Strip terminal-dangerous characters from (and cap the length of) a
 /// node-supplied error string before surfacing it. The node a caller talks to
 /// could be hostile and embed escape sequences in its error body; those must not
@@ -790,9 +811,7 @@ pub(crate) async fn read_json(resp: reqwest::Response, what: &str) -> Result<Val
     }
     // Success: a truncated/garbage 2xx body must be an `Err`, not `Ok(Null)` that
     // a caller then renders as an empty success.
-    resp.json()
-        .await
-        .with_context(|| format!("invalid JSON in {what} response"))
+    decode_success_json(resp, what, API_JSON_BODY_CAP).await
 }
 
 /// Test helper for the signed read call sites: true when the request's signature
@@ -2570,6 +2589,30 @@ mod tests {
         .await;
         let v = read_json(resp, "repo").await.unwrap();
         assert_eq!(v["name"], "r");
+    }
+
+    #[tokio::test]
+    async fn success_json_rejects_oversized_content_length() {
+        let mut server = Server::new_async().await;
+        let mut body = String::from("{}");
+        body.extend(std::iter::repeat_n(' ', 8 * 1024 * 1024 - 1));
+        let resp = response_for(&mut server, 200, &body, true).await;
+        let err = read_json(resp, "repo")
+            .await
+            .expect_err("oversized JSON must not be accepted");
+        assert_eq!(err.to_string(), "repo response exceeds 8388608 bytes");
+    }
+
+    #[tokio::test]
+    async fn success_json_accepts_exact_limit() {
+        let mut server = Server::new_async().await;
+        let mut body = String::from("{}");
+        body.extend(std::iter::repeat_n(' ', 8 * 1024 * 1024 - 2));
+        let resp = response_for(&mut server, 200, &body, true).await;
+        assert_eq!(
+            read_json(resp, "repo").await.unwrap(),
+            serde_json::json!({})
+        );
     }
 
     #[tokio::test]

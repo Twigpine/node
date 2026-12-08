@@ -216,12 +216,8 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
         // twigpine and the transport agree, so one row covers both. Classify the row from
         // the variable itself: `--node` matching the transport default does not mean
         // the user set `TWIGPINE_NODE`.
-        let env_val = env_node
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(sanitize_node_msg);
-        checks.push(gitlawb_node_env_check(env_val.as_deref()));
+        let env_val = env_node.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        checks.push(agreeing_env_check(env_val, allow_insecure_http()));
     } else {
         let verdict = probe_transport(&transport_node).await;
         let detail = format!(
@@ -256,14 +252,13 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
     // empty with unset. The probe must apply the same normalization or it
     // would dial "" and Fail while the env row only Warns.
     let node_url = effective_node_url(&args.node);
-    let client = NodeClient::new(node_url, None);
-    match client.get("/").await {
-        Ok(resp) if resp.status().is_success() => {
-            let info = resp.json::<serde_json::Value>().await.unwrap_or_default();
-            let raw_version = info["version"].as_str().unwrap_or("?");
-            let did = info["did"].as_str().unwrap_or("?");
-            let short_did = sanitize_node_msg(did).chars().take(30).collect::<String>();
-            let version = sanitize_node_msg(raw_version);
+    match probe_node(node_url, NODE_PROBE_TIMEOUT).await {
+        NodeProbeOutcome::TwigpineNode {
+            did,
+            version: raw_version,
+        } => {
+            let short_did = sanitize_node_msg(&did).chars().take(30).collect::<String>();
+            let version = sanitize_node_msg(&raw_version);
             checks.push(Check::pass(
                 "node",
                 format!("{} — v{version} ({short_did}…)", node_url),
@@ -271,7 +266,7 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
             // Capability drift: a node newer than this CLI may require features
             // (RFC 9421 signing, iCaptcha) the CLI doesn't speak.
             let gl_ver = env!("CARGO_PKG_VERSION");
-            if raw_version != "?" && is_newer(raw_version, gl_ver) {
+            if raw_version != "?" && is_newer(&raw_version, gl_ver) {
                 checks.push(Check::warn(
                     "twigpine version",
                     format!(
@@ -282,18 +277,52 @@ pub async fn run(args: DoctorArgs) -> Result<()> {
                 ));
             }
         }
-        Ok(resp) => {
+        NodeProbeOutcome::RefusedPlaintextRemote => {
             checks.push(Check::fail(
                 "node",
-                format!("{} returned HTTP {}", node_url, resp.status()),
+                format!("{} ({PLAINTEXT_REMOTE_REFUSAL})", node_url),
+                "use https:// or set TWIGPINE_ALLOW_INSECURE_HTTP=1 for a trusted private network",
+            ));
+        }
+        NodeProbeOutcome::OversizedOrIncomplete => {
+            checks.push(Check::fail(
+                "node",
+                format!(
+                    "{} response too large or incomplete for a Twigpine node",
+                    node_url
+                ),
                 "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }
-        Err(e) => {
+        NodeProbeOutcome::NotTwigpineNode => {
+            checks.push(Check::fail(
+                "node",
+                format!(
+                    "{} something is listening but it is not a Twigpine node",
+                    node_url
+                ),
+                "check TWIGPINE_NODE env var or try twigpine register --node <url>",
+            ));
+        }
+        NodeProbeOutcome::HttpError(status) => {
+            checks.push(Check::fail(
+                "node",
+                format!("{} returned HTTP {status}", node_url),
+                "check TWIGPINE_NODE env var or try twigpine register --node <url>",
+            ));
+        }
+        NodeProbeOutcome::Unreachable(e) => {
             checks.push(Check::fail(
                 "node",
                 format!("{} unreachable: {e}", node_url),
                 "check your internet connection or set TWIGPINE_NODE",
+            ));
+        }
+        NodeProbeOutcome::ProbeFailed(e) => {
+            checks.push(Check::fail(
+                "node",
+                format!("{} probe failed: {e}", node_url),
+                "check TWIGPINE_NODE env var or try twigpine register --node <url>",
             ));
         }
     }
@@ -437,6 +466,43 @@ struct TransportVerdict {
 /// bytes of identity; anything near this size is not one.
 const PROBE_BODY_CAP: usize = 16 * 1024;
 
+const PLAINTEXT_REMOTE_REFUSAL: &str = "refused: plaintext http to a remote node (use https://, \
+    or set TWIGPINE_ALLOW_INSECURE_HTTP=1 for a trusted private network)";
+
+const TRANSPORT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const NODE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn allow_insecure_http() -> bool {
+    std::env::var("TWIGPINE_ALLOW_INSECURE_HTTP")
+        .is_ok_and(|v| transport_policy::allow_insecure_http_value(&v))
+}
+
+/// Classify `TWIGPINE_NODE` when the CLI and git transport agree on the node URL.
+/// Enforces the helper's plaintext-remote refusal before marking the env row Pass.
+fn agreeing_env_check(env_val: Option<&str>, allow_insecure: bool) -> Check {
+    if let Some(raw) = env_val {
+        if !allow_insecure && transport_policy::is_insecure_remote(raw) {
+            return Check::fail(
+                "TWIGPINE_NODE",
+                format!("{} ({PLAINTEXT_REMOTE_REFUSAL})", sanitize_node_msg(raw)),
+                "use https:// in TWIGPINE_NODE, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 for a trusted private network",
+            );
+        }
+    }
+    let sanitized = env_val.map(sanitize_node_msg);
+    gitlawb_node_env_check(sanitized.as_deref())
+}
+
+enum NodeProbeOutcome {
+    TwigpineNode { did: String, version: String },
+    RefusedPlaintextRemote,
+    OversizedOrIncomplete,
+    NotTwigpineNode,
+    HttpError(reqwest::StatusCode),
+    Unreachable(String),
+    ProbeFailed(String),
+}
+
 /// Quote `s` as one POSIX shell word. Single quotes are the only construct that
 /// needs care inside single quotes: close, emit an escaped quote, reopen.
 fn shell_single_quote(s: &str) -> String {
@@ -456,29 +522,19 @@ fn recovery_target(node: &str) -> String {
     }
 }
 
-/// Probe `url` and describe what is actually there.
-///
-/// This models the git helper, so it takes the helper's transport policy: a
-/// plaintext http node off this machine is refused without a request unless
+/// Probe `url` using the git helper's transport policy and identity gate:
+/// a plaintext http node off this machine is refused without a request unless
 /// `TWIGPINE_ALLOW_INSECURE_HTTP` opts in; a loopback http node is dialed directly,
 /// never through a proxy; every other node uses reqwest's default environment proxy
 /// discovery, as the helper does; redirects follow the shared same-origin decision
 /// and chain bound; and the identity must parse as a DID, which the helper requires
-/// before it builds a delegation. It is deliberately not `NodeClient`, because it
-/// must not inherit the 30s request timeout, which stalls every stock `twigpine doctor`
-/// run behind a hung listener, and it sends no credentials.
-async fn probe_transport(url: &str) -> TransportVerdict {
-    let allow_insecure = std::env::var("TWIGPINE_ALLOW_INSECURE_HTTP")
-        .is_ok_and(|v| transport_policy::allow_insecure_http_value(&v));
-    if !allow_insecure && transport_policy::is_insecure_remote(url) {
-        return TransportVerdict {
-            usable: false,
-            detail: "refused: plaintext http to a remote node (use https://, or set \
-                     TWIGPINE_ALLOW_INSECURE_HTTP=1 for a trusted private network)"
-                .to_string(),
-        };
+/// before it builds a delegation. Sends no credentials.
+async fn probe_node(url: &str, timeout: std::time::Duration) -> NodeProbeOutcome {
+    if !allow_insecure_http() && transport_policy::is_insecure_remote(url) {
+        return NodeProbeOutcome::RefusedPlaintextRemote;
     }
-    let builder = reqwest::Client::builder();
+    let builder =
+        reqwest::Client::builder().user_agent(format!("twigpine/{}", env!("CARGO_PKG_VERSION")));
     // The helper's own condition: a loopback http node is never proxied.
     let builder = if transport_policy::is_http(url) && !transport_policy::is_insecure_remote(url) {
         builder.no_proxy()
@@ -489,15 +545,12 @@ async fn probe_transport(url: &str) -> TransportVerdict {
         .redirect(reqwest::redirect::Policy::custom(
             crate::http::same_origin_redirect,
         ))
-        .timeout(std::time::Duration::from_secs(3))
+        .timeout(timeout)
         .build()
     {
         Ok(c) => c,
         Err(e) => {
-            return TransportVerdict {
-                usable: false,
-                detail: format!("probe failed: {}", sanitize_node_msg(&e.to_string())),
-            }
+            return NodeProbeOutcome::ProbeFailed(sanitize_node_msg(&e.to_string()));
         }
     };
     // Request the configured base verbatim, as the helper's identity lookup does:
@@ -507,34 +560,59 @@ async fn probe_transport(url: &str) -> TransportVerdict {
         Ok(resp) if resp.status().is_success() => {
             let body = crate::http::read_body_capped_bytes(resp, PROBE_BODY_CAP).await;
             if body.truncated || body.read_failed {
-                return TransportVerdict {
-                    usable: false,
-                    detail: "response too large or incomplete for a Twigpine node".to_string(),
-                };
+                return NodeProbeOutcome::OversizedOrIncomplete;
             }
             let info = serde_json::from_slice::<serde_json::Value>(&body.bytes).unwrap_or_default();
-            if info["did"]
+            if let Some(did) = info["did"]
                 .as_str()
-                .is_some_and(|d| d.parse::<twigpine_core::did::Did>().is_ok())
+                .filter(|d| d.parse::<twigpine_core::did::Did>().is_ok())
             {
-                TransportVerdict {
-                    usable: true,
-                    detail: "reachable".to_string(),
+                let version = info["version"].as_str().unwrap_or("?").to_string();
+                NodeProbeOutcome::TwigpineNode {
+                    did: did.to_string(),
+                    version,
                 }
             } else {
-                TransportVerdict {
-                    usable: false,
-                    detail: "something is listening but it is not a Twigpine node".to_string(),
-                }
+                NodeProbeOutcome::NotTwigpineNode
             }
         }
-        Ok(resp) => TransportVerdict {
-            usable: false,
-            detail: format!("returned HTTP {}", resp.status()),
+        Ok(resp) => NodeProbeOutcome::HttpError(resp.status()),
+        Err(e) => NodeProbeOutcome::Unreachable(sanitize_node_msg(&e.to_string())),
+    }
+}
+
+/// Probe `url` and describe what is actually there for the divergence row.
+/// Uses a short 3s timeout so a hung transport listener does not stall every
+/// stock `twigpine doctor` run.
+async fn probe_transport(url: &str) -> TransportVerdict {
+    match probe_node(url, TRANSPORT_PROBE_TIMEOUT).await {
+        NodeProbeOutcome::TwigpineNode { .. } => TransportVerdict {
+            usable: true,
+            detail: "reachable".to_string(),
         },
-        Err(e) => TransportVerdict {
+        NodeProbeOutcome::RefusedPlaintextRemote => TransportVerdict {
             usable: false,
-            detail: format!("unreachable: {}", sanitize_node_msg(&e.to_string())),
+            detail: PLAINTEXT_REMOTE_REFUSAL.to_string(),
+        },
+        NodeProbeOutcome::OversizedOrIncomplete => TransportVerdict {
+            usable: false,
+            detail: "response too large or incomplete for a Twigpine node".to_string(),
+        },
+        NodeProbeOutcome::NotTwigpineNode => TransportVerdict {
+            usable: false,
+            detail: "something is listening but it is not a Twigpine node".to_string(),
+        },
+        NodeProbeOutcome::HttpError(status) => TransportVerdict {
+            usable: false,
+            detail: format!("returned HTTP {status}"),
+        },
+        NodeProbeOutcome::Unreachable(msg) => TransportVerdict {
+            usable: false,
+            detail: format!("unreachable: {msg}"),
+        },
+        NodeProbeOutcome::ProbeFailed(msg) => TransportVerdict {
+            usable: false,
+            detail: format!("probe failed: {msg}"),
         },
     }
 }

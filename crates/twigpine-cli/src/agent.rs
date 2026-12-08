@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 
 #[derive(Args)]
 pub struct AgentArgs {
@@ -100,7 +100,8 @@ async fn cmd_list(node: String, capability: Option<String>) -> Result<()> {
                     .join(", ")
             })
             .unwrap_or_default();
-        let model = agent["model"].as_str().unwrap_or("");
+        let caps = sanitize_node_msg(&caps);
+        let model = sanitize_node_msg(agent["model"].as_str().unwrap_or(""));
         println!("  {short}…  trust={trust:.2}  {caps}");
         if !model.is_empty() {
             println!("    model: {model}");
@@ -137,8 +138,9 @@ async fn cmd_show(did: String, node: String) -> Result<()> {
                 .join(", ")
         })
         .unwrap_or_default();
+    let caps = sanitize_node_msg(&caps);
     let registered = agent["registered_at"].as_str().unwrap_or("?");
-    let model = agent["model"].as_str().unwrap_or("(none)");
+    let model = sanitize_node_msg(agent["model"].as_str().unwrap_or("(none)"));
 
     println!("Agent: {full_did}");
     println!("  Trust score:  {trust:.2}");

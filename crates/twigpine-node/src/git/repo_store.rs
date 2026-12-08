@@ -2181,6 +2181,45 @@ pub struct RepoWriteGuard {
 }
 
 impl RepoWriteGuard {
+    /// Bound the wait for a blocking worker separately from the work itself.
+    /// Once a worker takes the session, only it can hand it back after teardown.
+    pub(crate) async fn run_blocking<T, F>(
+        self,
+        deadline: Option<Instant>,
+        work: F,
+    ) -> Result<(Self, Option<T>), tokio::task::JoinError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Self) -> T + Send + 'static,
+    {
+        let pending = Arc::new(std::sync::Mutex::new(Some(self)));
+        let queued = Arc::downgrade(&pending);
+        let mut task = tokio::task::spawn_blocking(move || {
+            let mut guard = queued.upgrade()?.lock().unwrap().take()?;
+            let result = deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
+                .then(|| work(&mut guard));
+            Some((guard, result))
+        });
+        let result = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut task).await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    if let Some(guard) = pending.lock().unwrap().take() {
+                        return Ok((guard, None));
+                    }
+                    task.await
+                }
+            }
+        } else {
+            task.await
+        };
+        result.map(|result| {
+            result.expect("only a caller that stopped waiting can take the queued guard")
+        })
+    }
+
     /// The deadline stamped at lock-take. Exposed so a caller that keeps the
     /// guard in shared state (the receive-pack reaper bundle) can clamp every
     /// under-lock phase against the same instant instead of a duration that
@@ -2481,7 +2520,7 @@ impl RepoWriteGuard {
     /// PUT may still land and a post-release undo would race a successor writer.
     pub async fn release_compensating<F>(self, success: bool, compensate: F) -> ReleaseOutcome
     where
-        F: FnOnce(&Path) -> anyhow::Result<()>,
+        F: FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
     {
         self.release_maybe_compensate(success, Some(compensate))
             .await
@@ -2493,7 +2532,7 @@ impl RepoWriteGuard {
         compensate: Option<F>,
     ) -> ReleaseOutcome
     where
-        F: FnOnce(&Path) -> anyhow::Result<()>,
+        F: FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
     {
         let mut outcome = ReleaseOutcome::Released;
         // Upload to Tigris only on success.
@@ -2606,19 +2645,47 @@ impl RepoWriteGuard {
         if success {
             match outcome {
                 ReleaseOutcome::Fenced | ReleaseOutcome::UploadFailed => {
-                    invalidate_local_write_cache(
-                        &self.local_path,
-                        &self.repo_name,
-                        "definite publish refusal",
-                    );
                     if let Some(compensate) = compensate {
-                        if let Err(e) = compensate(self.path()) {
+                        let repo_name = self.repo_name.clone();
+                        let deadline = self.lock_hold_deadline;
+                        let recovery = self
+                            .run_blocking(deadline, move |guard| {
+                                invalidate_local_write_cache(
+                                    &guard.local_path,
+                                    &guard.repo_name,
+                                    "definite publish refusal",
+                                );
+                                let result = compensate(guard.path());
+                                guard.tree_settled = true;
+                                guard.settlement_armed.store(false, Ordering::Release);
+                                result
+                            })
+                            .await;
+                        let (guard, result) = match recovery {
+                            Ok((guard, Some(result))) => (guard, result),
+                            Ok((_, None)) => {
+                                warn!(repo = %repo_name, "compensation could not start before the lock-hold deadline");
+                                return outcome;
+                            }
+                            Err(e) => {
+                                warn!(repo = %repo_name, err = %e, "compensation task failed");
+                                return outcome;
+                            }
+                        };
+                        self = guard;
+                        if let Err(e) = result {
                             warn!(
                                 repo = %self.repo_name,
                                 err = %e,
                                 "compensation after a definite publish refusal failed"
                             );
                         }
+                    } else {
+                        invalidate_local_write_cache(
+                            &self.local_path,
+                            &self.repo_name,
+                            "definite publish refusal",
+                        );
                     }
                 }
                 ReleaseOutcome::Released => {

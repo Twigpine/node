@@ -3,8 +3,9 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
+use twigpine_core::sanitize::strip_terminal_controls_multiline;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
@@ -272,7 +273,7 @@ async fn cmd_list(
         } else {
             for b in arr {
                 let id = b["id"].as_str().unwrap_or("?");
-                let title = b["title"].as_str().unwrap_or("?");
+                let title = sanitize_node_msg(b["title"].as_str().unwrap_or("?"));
                 let amount = b["amount"].as_i64().unwrap_or(0);
                 let st = crate::http::sanitize_node_msg(b["status"].as_str().unwrap_or("?"));
                 let id = crate::http::sanitize_node_msg(id);
@@ -290,7 +291,8 @@ async fn cmd_show(id: String, node: String, dir: Option<PathBuf>) -> Result<()> 
 
     let body = crate::http::read_json(resp, "show bounty").await?;
 
-    println!("{}", serde_json::to_string_pretty(&body)?);
+    let json = serde_json::to_string_pretty(&body)?;
+    println!("{}", strip_terminal_controls_multiline(&json));
     Ok(())
 }
 

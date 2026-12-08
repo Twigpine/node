@@ -132,6 +132,114 @@ fn assert_no_forged_line(what: &str, text: &str) {
 }
 
 #[tokio::test]
+async fn terminal_agent_list_sanitizes_model_and_capabilities() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/agents",
+        json!({ "agents": [{
+            "did": "did:key:agent",
+            "model": bad("list-model"),
+            "capabilities": [bad("code:review"), "git:push"],
+        }]}),
+    )
+    .await;
+
+    let r = twigpine(&["agent", "list", "--node", &node.url()], &dir).await;
+    assert!(r.ok, "agent list failed: {}", r.stderr);
+    assert_terminal_safe("agent list", &r.stdout);
+    assert_shows(
+        "agent list",
+        &r.stdout,
+        &["list-model", "code:review", "git:push"],
+    );
+}
+
+#[tokio::test]
+async fn terminal_agent_show_sanitizes_model_and_capabilities() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/agents/agent",
+        json!({
+            "did": "did:key:agent",
+            "model": bad("show-model"),
+            "capabilities": [bad("code:review"), "git:push"],
+        }),
+    )
+    .await;
+
+    let r = twigpine(&["agent", "show", "agent", "--node", &node.url()], &dir).await;
+    assert!(r.ok, "agent show failed: {}", r.stderr);
+    assert_terminal_safe("agent show", &r.stdout);
+    assert_shows(
+        "agent show",
+        &r.stdout,
+        &["show-model", "code:review", "git:push"],
+    );
+}
+
+#[tokio::test]
+async fn terminal_bounty_list_sanitizes_title() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/bounties",
+        json!({ "bounties": [{
+            "id": "abc",
+            "title": format!("{}{FORGED_STATUS}", bad("list-title")),
+            "status": "open",
+            "amount": 21,
+        }]}),
+    )
+    .await;
+
+    let r = twigpine(&["bounty", "list", "--node", &node.url()], &dir).await;
+    assert!(r.ok, "bounty list failed: {}", r.stderr);
+    assert_terminal_safe("bounty list", &r.stdout);
+    assert_shows("bounty list", &r.stdout, &["list-title"]);
+    assert_no_forged_line("bounty list", &r.stdout);
+}
+
+#[tokio::test]
+async fn terminal_bounty_show_sanitizes_output_without_breaking_json() {
+    let dir = TempDir::new().unwrap();
+    let mut node = mockito::Server::new_async().await;
+    let description = format!("first line\nsecond line {}", "a".repeat(250));
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/bounties/abc",
+        json!({
+            "id": "abc",
+            "title": "fix \u{202e}weird \u{200d}text",
+            "description": format!("\u{202e}{description}"),
+            "amount": 21,
+        }),
+    )
+    .await;
+
+    let r = twigpine(&["bounty", "show", "abc", "--node", &node.url()], &dir).await;
+    assert!(r.ok, "bounty show failed: {}", r.stderr);
+    assert_terminal_safe("bounty show", &r.stdout);
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.stdout).unwrap(),
+        json!({
+            "id": "abc",
+            "title": "fix weird \u{200d}text",
+            "description": description,
+            "amount": 21,
+        })
+    );
+}
+
+#[tokio::test]
 async fn issue_create_sanitizes_the_node_returned_id() {
     let dir = identity().await;
     let mut node = mockito::Server::new_async().await;
@@ -930,8 +1038,8 @@ async fn remaining_doctor_sanitizes_saved_registration_and_node_metadata() {
         "GET",
         "/",
         json!({
-            "version": bad("Node version"),
-            "did": bad_lead("did:key:node-fixture")
+            "version": bad("99.0.0"),
+            "did": format!("did:key:{}", bad_lead("node-fixture"))
         }),
     )
     .await;
@@ -952,8 +1060,9 @@ async fn remaining_doctor_sanitizes_saved_registration_and_node_metadata() {
         &stdout,
         &[
             "registered with Saved node",
-            "vNode version",
+            "v99.0.0",
             "did:key:node-fixture",
+            "node is v99.0.0",
         ],
     );
     assert_terminal_safe("doctor", &stdout);
