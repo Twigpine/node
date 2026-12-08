@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use twigpine_core::sanitize::{
+    strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
+};
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
     NodeClient::new(node, load_keypair_from_dir(dir).ok())
@@ -219,7 +222,7 @@ async fn cmd_create(
         .context("failed to connect to node")?;
     let result: Value = json_or_denial("create issue", resp).await?;
 
-    let id = result["id"].as_str().unwrap_or("?");
+    let id = one_line(result["id"].as_str().unwrap_or("?"));
     println!("✓ Created issue #{id}");
     println!("  Title:  {title}");
     if let Some(b) = &body {
@@ -246,11 +249,12 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     println!("Issues for {owner}/{name}");
     println!();
     for issue in &issues {
-        let id = issue["id"].as_str().unwrap_or("?");
-        let title = issue["title"].as_str().unwrap_or("(no title)");
+        let id = one_line(issue["id"].as_str().unwrap_or("?"));
+        let title = one_line(issue["title"].as_str().unwrap_or("(no title)"));
         let status = issue["status"].as_str().unwrap_or("?");
-        let created = issue["created_at"]
-            .as_str()
+        let created = issue["created_at"].as_str().map(one_line);
+        let created = created
+            .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
         let icon = match status {
@@ -274,11 +278,11 @@ async fn cmd_show(repo: String, id: String, node: String, dir: Option<PathBuf>) 
         .context("failed to connect to node")?;
     let issue: Value = json_or_denial("show", resp).await?;
 
-    let title = issue["title"].as_str().unwrap_or("(no title)");
-    let status = issue["status"].as_str().unwrap_or("?");
-    let author = issue["author"].as_str().unwrap_or("unknown");
-    let created = issue["created_at"].as_str().unwrap_or("?");
-    let body = issue["body"].as_str().unwrap_or("");
+    let title = one_line(issue["title"].as_str().unwrap_or("(no title)"));
+    let status = one_line(issue["status"].as_str().unwrap_or("?"));
+    let author = one_line(issue["author"].as_str().unwrap_or("unknown"));
+    let created = one_line(issue["created_at"].as_str().unwrap_or("?"));
+    let body = multi_line(issue["body"].as_str().unwrap_or(""));
 
     println!("Issue: {id}");
     println!("  Title:   {title}");
@@ -362,15 +366,16 @@ async fn cmd_issue_comments(
 
     println!("Comments on issue {id} ({} total)\n", comments.len());
     for c in &comments {
-        let author = c["author_did"].as_str().unwrap_or("?");
+        let author = one_line(c["author_did"].as_str().unwrap_or("?"));
         let author_short = author
             .split(':')
             .next_back()
             .map(|s| crate::text::truncate(s, 8))
             .unwrap_or("?");
-        let cbody = c["body"].as_str().unwrap_or("");
-        let created = c["created_at"]
-            .as_str()
+        let cbody = multi_line(c["body"].as_str().unwrap_or(""));
+        let created = c["created_at"].as_str().map(one_line);
+        let created = created
+            .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
         println!("  · {author_short} ({created})");

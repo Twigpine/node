@@ -3882,7 +3882,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.18",
  "tracing",
  "twigpine-core",
 ]
@@ -6274,9 +6273,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -7319,7 +7318,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -7351,7 +7349,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
- "tokio",
  "url",
  "uuid",
  "zeroize",
@@ -7393,12 +7390,12 @@ dependencies = [
  "libp2p-quic",
  "libp2p-swarm",
  "mockito",
- "multiaddr",
  "multibase",
  "percent-encoding",
  "prometheus",
  "rand 0.8.6",
  "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",

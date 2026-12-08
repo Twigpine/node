@@ -5,4 +5,5 @@ pub mod repo_store;
 pub mod smart_http;
 pub mod store;
 pub mod tigris;
+pub(crate) mod version;
 pub mod visibility_pack;
