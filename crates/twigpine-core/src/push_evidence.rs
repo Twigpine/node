@@ -236,14 +236,16 @@ mod tests {
             update("second", "2"),
             update("third", "3"),
         ];
-        let signed = PushEvidence::sign(&pusher, owner, "repo", "nonce", &updates).unwrap();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let different_nonce = uuid::Uuid::new_v4().simple().to_string();
+        let signed = PushEvidence::sign(&pusher, owner, "repo", &nonce, &updates).unwrap();
         let reversed = [updates[2].clone(), updates[1].clone(), updates[0].clone()];
         let proof = PushEvidence::verify_request(
             &signed,
             &pusher.did(),
             "zOwner",
             "repo",
-            "nonce",
+            &nonce,
             &reversed,
         )
         .expect("the same set verifies in any command order");
@@ -257,13 +259,13 @@ mod tests {
         assert!(!disclose(&updates[0])
             .unwrap()
             .verify(&pusher.did(), owner, "repo", &updates[1]));
-        let forged = PushEvidence::sign(&impostor, owner, "repo", "nonce", &updates).unwrap();
+        let forged = PushEvidence::sign(&impostor, owner, "repo", &nonce, &updates).unwrap();
         assert!(PushEvidence::verify_request(
             &forged,
             &pusher.did(),
             owner,
             "repo",
-            "nonce",
+            &nonce,
             &updates
         )
         .is_none());
@@ -272,7 +274,7 @@ mod tests {
             &pusher.did(),
             owner,
             "repo",
-            "different",
+            &different_nonce,
             &updates
         )
         .is_none());
@@ -281,7 +283,7 @@ mod tests {
             &pusher.did(),
             owner,
             "repo",
-            "nonce",
+            &nonce,
             &updates[..2]
         )
         .is_none());

@@ -972,13 +972,14 @@ mod tests {
 
         for (signer, matches) in [(&pusher, true), (&impostor, false)] {
             let updates = std::slice::from_ref(&update);
-            let signature = PushEvidence::sign(signer, "alice", "r", "nonce", updates).unwrap();
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let signature = PushEvidence::sign(signer, "alice", "r", &nonce, updates).unwrap();
             let batch = PushEvidence::verify_request(
                 &signature,
                 &signer.did(),
                 "alice",
                 "r",
-                "nonce",
+                &nonce,
                 updates,
             )
             .unwrap();
