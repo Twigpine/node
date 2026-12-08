@@ -1,13 +1,11 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
-/// Upper bound on `git_service_timeout_secs`, `ipfs_request_budget_secs`, and
-/// `ipfs_resolve_budget_secs`, in seconds (100 years).
+/// Upper bound on git, IPFS, and GraphQL WebSocket timeout settings, in seconds
+/// (100 years).
 ///
-/// Three consumers now, so a future tightening moves all of them. `ipfs_request_budget_secs`
-/// and `ipfs_resolve_budget_secs` derive only the `Instant` addition in `get_by_cid`, not the
-/// lease-steal multiply below, but they share this ceiling because the defect class and the
-/// "set it very large to disable" contract are the same.
+/// The IPFS and WebSocket settings only derive an `Instant` deadline, not the
+/// lease-steal multiply below, but they share the same representability ceiling.
 ///
 /// The knob is not just stored, it is arithmetic input: the write path derives the
 /// per-repo lease steal bound from it (`* 2 + 60`), and #174 routed it into
@@ -1063,6 +1061,32 @@ pub struct Config {
     /// operations, share this per-IP budget with REST task reads.
     #[arg(long, env = "TWIGPINE_TASK_READ_RATE_LIMIT", default_value_t = 1200)]
     pub task_read_rate_limit: usize,
+
+    /// Maximum open GraphQL WebSocket connections per resolved client IP.
+    /// Excess upgrades receive HTTP 503. Default: 8.
+    #[arg(
+        long,
+        env = "TWIGPINE_MAX_GRAPHQL_WS_CONNECTIONS_PER_CLIENT",
+        default_value_t = 8,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=1_048_576)
+    )]
+    pub max_graphql_ws_connections_per_client: usize,
+
+    /// Close a GraphQL WebSocket after this many seconds without an inbound
+    /// message, including before GraphQL initialization. Clients can send
+    /// heartbeats to keep quiet subscriptions open. Default: 120s.
+    #[arg(
+        long,
+        env = "TWIGPINE_GRAPHQL_WS_IDLE_TIMEOUT_SECS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=GIT_SERVICE_TIMEOUT_SECS_MAX)
+    )]
+    pub graphql_ws_idle_timeout_secs: u64,
+
+    /// GraphQL WebSocket upgrade requests per minute per resolved client IP.
+    /// Excess requests receive HTTP 429. `0` disables the rate limit. Default: 60.
+    #[arg(long, env = "TWIGPINE_GRAPHQL_WS_RATE_LIMIT", default_value_t = 60)]
+    pub graphql_ws_rate_limit: usize,
 
     /// Per-client-IP rate limit for the HF-compatible model read routes
     /// (`/hf/api/models/...` and `/hf/.../resolve/...`), in requests per hour.

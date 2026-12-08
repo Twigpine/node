@@ -428,6 +428,10 @@ pub struct AppState {
     /// The same per-IP hourly budget applies to GraphQL `tasks` / `task`
     /// queries and WebSocket task queries via `TaskReadBrake`.
     pub task_read_rate_limiter: RateLimiter,
+    /// Separate per-IP budget for GraphQL WebSocket upgrade requests.
+    pub graphql_ws_rate_limiter: RateLimiter,
+    /// Connections admitted per resolved client IP until the socket task ends.
+    pub graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency,
     /// Per-client-IP rate limiter for the HF-compatible model read routes.
     /// `/hf/api/models/...` and `/hf/.../resolve/...` are anonymously
     /// reachable and run the publicity gate plus release lookups before any
@@ -526,6 +530,7 @@ impl AppState {
         self.sync_trigger_rate_limiter.cleanup().await;
         self.peer_write_rate_limiter.cleanup().await;
         self.task_read_rate_limiter.cleanup().await;
+        self.graphql_ws_rate_limiter.cleanup().await;
         self.federated_rate_limiter.cleanup().await;
         self.hf_read_rate_limiter.cleanup().await;
         self.resolve_rate_limiter.cleanup().await;
