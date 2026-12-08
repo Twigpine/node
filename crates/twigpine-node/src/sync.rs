@@ -1535,13 +1535,16 @@ async fn git_run_net(net: &NetworkGit, args: &[&str]) -> anyhow::Result<()> {
     git_output(net.command(), args).await
 }
 
-/// Streaming byte-ordered cursor over `git -C <repo> show-ref` output.
+/// Streaming byte-ordered cursor over `git -C <repo> for-each-ref` output.
 ///
-/// Reads mirror ref tips in O(1) Rust memory and one git subprocess without
-/// touching the object store (so promisor mirrors never trigger lazy fetches).
-/// Paired with `Db::stream_sync_lag_candidates` (`ORDER BY ref_name COLLATE "C" ASC`),
-/// this resolves arbitrarily many distinct refs in one pass with complete coverage
-/// while preserving three-valued [`TipProbe`] semantics.
+/// Uses metadata-only ref enumeration (`for-each-ref --sort=refname
+/// --format=%(objectname) %(refname)`) in O(1) Rust memory and one git
+/// subprocess without looking up objects (so promisor mirrors never trigger
+/// lazy fetches and an unrelated ref pointing to a missing object cannot abort
+/// enumeration of healthy refs). Paired with `Db::stream_sync_lag_candidates`
+/// (`ORDER BY ref_name COLLATE "C" ASC`), this resolves arbitrarily many
+/// distinct refs in one pass with complete coverage while preserving
+/// three-valued [`TipProbe`] semantics.
 struct MirrorRefCursor {
     child: tokio::process::Child,
     reader: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
@@ -1561,7 +1564,11 @@ impl MirrorRefCursor {
             .stderr(std::process::Stdio::null())
             .arg("-C")
             .arg(local_path)
-            .arg("show-ref");
+            .args([
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(objectname) %(refname)",
+            ]);
         let mut child = cmd.spawn().ok()?;
         let stdout = child.stdout.take()?;
         Some(Self {
@@ -1584,10 +1591,8 @@ impl MirrorRefCursor {
             match reader.read_until(b'\n', &mut self.line_buf).await {
                 Ok(0) => {
                     self.reader = None;
-                    let valid = matches!(
-                        self.child.wait().await.ok().and_then(|s| s.code()),
-                        Some(0 | 1)
-                    );
+                    let valid =
+                        matches!(self.child.wait().await.ok().and_then(|s| s.code()), Some(0));
                     self.eof_valid_repo = Some(valid);
                     self.current = None;
                     return;
@@ -1660,7 +1665,7 @@ impl MirrorRefCursor {
 /// Observe `gitlawb_sync_lag_seconds` for a coalesced target via a single
 /// streaming SQL scan of distinct `(ref_name, new_sha)` candidates whose
 /// `origin_timestamp` falls within the usable lag window, merge-joined against
-/// a single byte-ordered `git show-ref` stream. Covers arbitrarily many
+/// a single byte-ordered `git for-each-ref` stream. Covers arbitrarily many
 /// distinct visible refs in O(1) Rust memory and at most one git subprocess,
 /// bounded by [`SYNC_LAG_OBSERVATION_TIMEOUT`].
 async fn observe_sync_lag_for_target(
@@ -7165,14 +7170,18 @@ exec git "$@"
                 .await
                 .unwrap();
         }
-        // Seed legacy malformed / infinity timestamp rows directly in SQL
-        // (bypassing `enqueue_sync` validation) to prove the CASE-guarded cast
-        // never fails the lag query or masks a usable duplicate.
+        // Seed legacy malformed / non-RFC-3339 PostgreSQL timestamp rows directly
+        // in SQL (bypassing `enqueue_sync` validation) to prove the RFC 3339 +
+        // CASE-guarded cast rejects keywords like `today`/`yesterday`/`now`,
+        // infinity, and garbage without failing the query or skewing `MIN(...)`.
         let malformed_legacy_rows: Vec<(&str, &str, &str)> = vec![
             ("refs/heads/main", &new_main, "not-a-timestamp"),
             ("refs/heads/main", &new_main, ""),
             ("refs/heads/main", &new_main, "infinity"),
             ("refs/heads/main", &new_main, "-infinity"),
+            ("refs/heads/main", &new_main, "today"),
+            ("refs/heads/main", &new_main, "yesterday"),
+            ("refs/heads/main", &new_main, "now"),
             ("refs/heads/feat", &feat_sha, "corrupt-legacy-ts"),
             ("refs/heads/malformed-only", &release_sha, "not-rfc3339"),
         ];
@@ -7210,8 +7219,38 @@ exec git "$@"
         assert_eq!(
             observed.len(),
             3,
-            "expected one lag sample per distinct visible (ref, sha) even with stale/future/null/malformed duplicates, got {observed:?}"
+            "expected one lag sample per distinct visible (ref, sha) even with stale/future/null/malformed/non-rfc3339 duplicates, got {observed:?}"
         );
+        for sample in &observed {
+            assert!(
+                *sample < Duration::from_secs(60),
+                "non-RFC-3339 legacy keywords like 'today' must not skew MIN() lag sample: {sample:?}"
+            );
+        }
+
+        // Plant an unrelated loose ref pointing to a missing object
+        // alphabetically before healthy refs: metadata-only `for-each-ref` must
+        // keep enumerating healthy refs instead of aborting like `show-ref`.
+        let broken_ref = repo.join("refs/heads/000-broken-missing-obj");
+        std::fs::create_dir_all(broken_ref.parent().unwrap()).unwrap();
+        std::fs::write(&broken_ref, format!("{}\n", "deadbeef".repeat(5))).unwrap();
+        let mut observed_with_broken = Vec::new();
+        observe_sync_lag_for_target(
+            &state.db,
+            &repo,
+            &["z6Mkfoo/hello"],
+            did,
+            &batch.attempt_ts,
+            false,
+            |d| observed_with_broken.push(d),
+        )
+        .await;
+        assert_eq!(
+            observed_with_broken.len(),
+            3,
+            "an unrelated ref pointing to a missing object must not hide healthy lag samples"
+        );
+        std::fs::remove_file(&broken_ref).unwrap();
 
         let mut withheld_observed = Vec::new();
         observe_sync_lag_for_target(

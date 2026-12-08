@@ -5541,7 +5541,8 @@ impl Db {
                  new_sha,
                  MIN(
                      CASE
-                         WHEN pg_input_is_valid(origin_timestamp, 'timestamptz')
+                         WHEN origin_timestamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$'
+                              AND pg_input_is_valid(origin_timestamp, 'timestamptz')
                          THEN origin_timestamp::timestamptz
                      END
                  ) AS origin_timestamp
@@ -5551,7 +5552,8 @@ impl Db {
                AND node_did = $2
                AND attempted_at = $3
                AND CASE
-                       WHEN pg_input_is_valid(origin_timestamp, 'timestamptz')
+                       WHEN origin_timestamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$'
+                            AND pg_input_is_valid(origin_timestamp, 'timestamptz')
                        THEN origin_timestamp::timestamptz >= $4
                             AND origin_timestamp::timestamptz <= $5
                        ELSE FALSE
