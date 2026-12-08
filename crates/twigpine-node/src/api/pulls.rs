@@ -1,6 +1,6 @@
 //! Pull request API handlers.
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
@@ -15,6 +15,16 @@ use crate::state::AppState;
 use crate::webhooks;
 
 const MAX_PR_DIFF_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_PR_PAGE_LIMIT: i64 = 50;
+pub const MAX_PR_PAGE_LIMIT: i64 = 200;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListPrsQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub before: Option<i64>,
+}
 
 #[derive(Deserialize)]
 pub struct CreatePrRequest {
@@ -112,20 +122,55 @@ pub async fn create_pr(
     Ok((StatusCode::CREATED, Json(pr)))
 }
 
-/// GET /api/v1/repos/:owner/:repo/pulls
+/// GET /api/v1/repos/:owner/:repo/pulls[?limit=N&before=NUMBER]
+///
+/// Without pagination parameters, returns every PR in descending `number`
+/// order with the legacy `{"pulls", "count"}` shape. Passing `limit` and/or
+/// `before` opts into keyset pagination on `(repo_id, number)` descending and
+/// adds `"limit"`, `"has_more"`, and `"next_before"` to the response.
 pub async fn list_prs(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
+    Query(query): Query<ListPrsQuery>,
     auth: Option<Extension<AuthenticatedDid>>,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, "/").await?;
 
-    let prs = state.db.list_prs(&record.id).await?;
-    Ok(Json(
-        serde_json::json!({ "pulls": prs, "count": prs.len() }),
-    ))
+    if query.limit.is_none() && query.before.is_none() {
+        let prs = state.db.list_prs(&record.id).await?;
+        return Ok(Json(
+            serde_json::json!({ "pulls": prs, "count": prs.len() }),
+        ));
+    }
+
+    let raw_limit = query.limit.unwrap_or(DEFAULT_PR_PAGE_LIMIT);
+    if raw_limit < 1 {
+        return Err(AppError::BadRequest("limit must be at least 1".into()));
+    }
+    if let Some(before) = query.before {
+        if before < 1 {
+            return Err(AppError::BadRequest("before must be at least 1".into()));
+        }
+    }
+    let limit = raw_limit.min(MAX_PR_PAGE_LIMIT);
+    let (prs, has_more) = state
+        .db
+        .list_prs_page(&record.id, query.before, limit)
+        .await?;
+    let next_before = if has_more {
+        prs.last().map(|pr| pr.number)
+    } else {
+        None
+    };
+    Ok(Json(serde_json::json!({
+        "pulls": prs,
+        "count": prs.len(),
+        "limit": limit,
+        "has_more": has_more,
+        "next_before": next_before,
+    })))
 }
 
 /// GET /api/v1/repos/:owner/:repo/pulls/:number
@@ -344,7 +389,7 @@ async fn merge_locked(
     let git_bin = state.git_bin.clone();
     let landed = merge_sha.clone();
     guard
-        .release_compensating_blocking(true, move |path| {
+        .release_compensating(true, move |path| {
             if previous_tip == landed || !path.exists() {
                 return Ok(());
             }
@@ -1604,5 +1649,431 @@ mod lock_pool_shed_tests {
             "with the lock pool free, merge_pr must not be shed as capacity; got {:?}",
             admitted.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod list_prs_pagination_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::get;
+    use axum::Router;
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
+    const OWNER_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+    fn seed_repo(owner_did: &str, name: &str) -> crate::db::RepoRecord {
+        let now = Utc::now();
+        crate::db::RepoRecord {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: format!("/tmp/{name}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    fn list_prs_app(state: AppState) -> Router {
+        Router::new()
+            .route("/api/v1/repos/{owner}/{repo}/pulls", get(list_prs))
+            .with_state(state)
+    }
+
+    async fn seed_n_prs(state: &AppState, repo_id: &str, owner: &str, count: i64) {
+        let now = Utc::now().to_rfc3339();
+        for number in 1..=count {
+            state
+                .db
+                .create_pr(&PullRequest {
+                    id: Uuid::new_v4().to_string(),
+                    repo_id: repo_id.to_string(),
+                    number,
+                    title: format!("PR #{number}"),
+                    body: Some(format!("body for PR #{number}")),
+                    author_did: owner.to_string(),
+                    source_branch: format!("branch-{number}"),
+                    target_branch: "main".to_string(),
+                    status: "open".to_string(),
+                    merged_by_did: None,
+                    merged_at: None,
+                    head_commit: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await
+                .expect("seed PR");
+        }
+    }
+
+    #[sqlx::test]
+    async fn list_prs_without_params_is_byte_identical_to_legacy_shape(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(OWNER_DID, "legacy-shape");
+        state.db.create_repo(&repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 5).await;
+
+        let expected_prs = state.db.list_prs(&repo.id).await.unwrap();
+        let expected_bytes = serde_json::to_vec(&serde_json::json!({
+            "pulls": expected_prs,
+            "count": expected_prs.len(),
+        }))
+        .unwrap();
+
+        let resp = list_prs_app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/v1/repos/{OWNER_DID}/legacy-shape/pulls"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            raw_bytes.as_ref(),
+            expected_bytes.as_slice(),
+            "no-parameter response must be byte-identical to legacy shape"
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_prs_paginates_across_full_set_and_exact_multiple(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(OWNER_DID, "paged-repo");
+        let other_repo = seed_repo(OWNER_DID, "other-repo");
+        state.db.create_repo(&repo).await.unwrap();
+        state.db.create_repo(&other_repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 6).await;
+        seed_n_prs(&state, &other_repo.id, OWNER_DID, 4).await;
+
+        let app = list_prs_app(state.clone());
+
+        // Exact multiple: 6 PRs, limit=2 -> 3 pages; last page has_more=false, next_before=null.
+        let mut collected_numbers = Vec::new();
+        let mut cursor: Option<i64> = None;
+        let mut pages = 0;
+        loop {
+            let uri = match cursor {
+                Some(b) => format!("/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=2&before={b}"),
+                None => format!("/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=2"),
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = crate::test_support::body_json(resp).await;
+            pages += 1;
+            assert_eq!(body["limit"], 2);
+            let pulls = body["pulls"].as_array().unwrap();
+            assert_eq!(body["count"], pulls.len());
+            for pr in pulls {
+                assert_eq!(pr["repo_id"], repo.id);
+                collected_numbers.push(pr["number"].as_i64().unwrap());
+            }
+            if body["has_more"].as_bool().unwrap() {
+                cursor = Some(body["next_before"].as_i64().unwrap());
+            } else {
+                assert!(body["next_before"].is_null());
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(collected_numbers, vec![6, 5, 4, 3, 2, 1]);
+
+        // Non-multiple: 6 PRs, limit=4 -> [6,5,4,3] then [2,1].
+        let p1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=4"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b1 = crate::test_support::body_json(p1).await;
+        assert_eq!(b1["count"], 4);
+        assert_eq!(b1["has_more"], true);
+        assert_eq!(b1["next_before"], 3);
+
+        let p2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/paged-repo/pulls?limit=4&before=3"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b2 = crate::test_support::body_json(p2).await;
+        assert_eq!(b2["count"], 2);
+        assert_eq!(b2["has_more"], false);
+        assert!(b2["next_before"].is_null());
+        let p2_nums: Vec<i64> = b2["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["number"].as_i64().unwrap())
+            .collect();
+        assert_eq!(p2_nums, vec![2, 1]);
+    }
+
+    #[sqlx::test]
+    async fn list_prs_paging_edges(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let empty_repo = seed_repo(OWNER_DID, "empty-pr-repo");
+        let small_repo = seed_repo(OWNER_DID, "small-pr-repo");
+        state.db.create_repo(&empty_repo).await.unwrap();
+        state.db.create_repo(&small_repo).await.unwrap();
+        seed_n_prs(&state, &small_repo.id, OWNER_DID, 3).await;
+
+        let app = list_prs_app(state);
+
+        // Empty repo with ?limit=10.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/empty-pr-repo/pulls?limit=10"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["count"], 0);
+        assert_eq!(body["limit"], 10);
+        assert_eq!(body["has_more"], false);
+        assert!(body["next_before"].is_null());
+        assert_eq!(body["pulls"].as_array().unwrap().len(), 0);
+
+        // before=1 (past lowest PR) returns empty page.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?limit=10&before=1"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["count"], 0);
+        assert_eq!(body["has_more"], false);
+        assert!(body["next_before"].is_null());
+
+        // before without limit defaults to DEFAULT_PR_PAGE_LIMIT.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?before=3"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["limit"], DEFAULT_PR_PAGE_LIMIT);
+        assert_eq!(body["count"], 2);
+        assert_eq!(body["has_more"], false);
+        let nums: Vec<i64> = body["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["number"].as_i64().unwrap())
+            .collect();
+        assert_eq!(nums, vec![2, 1]);
+
+        // limit above MAX_PR_PAGE_LIMIT clamps and echoes the applied cap.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?limit=9999"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(resp).await;
+        assert_eq!(body["limit"], MAX_PR_PAGE_LIMIT);
+        assert_eq!(body["count"], 3);
+        assert_eq!(body["has_more"], false);
+
+        // Invalid limit / before values return 400.
+        for qs in [
+            "limit=0",
+            "limit=-5",
+            "before=0",
+            "before=-1",
+            "limit=abc",
+            "before=abc",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!(
+                            "/api/v1/repos/{OWNER_DID}/small-pr-repo/pulls?{qs}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for query ?{qs}"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn list_prs_keyset_handles_concurrent_insert_without_duplicates(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let repo = seed_repo(OWNER_DID, "concurrent-pr-repo");
+        state.db.create_repo(&repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 4).await;
+
+        let app = list_prs_app(state.clone());
+
+        let resp1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/concurrent-pr-repo/pulls?limit=2"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b1 = crate::test_support::body_json(resp1).await;
+        assert_eq!(b1["next_before"], 3);
+
+        // Insert PR #5 while the caller is walking older pages.
+        let now = Utc::now().to_rfc3339();
+        state
+            .db
+            .create_pr(&PullRequest {
+                id: Uuid::new_v4().to_string(),
+                repo_id: repo.id.clone(),
+                number: 5,
+                title: "PR #5".to_string(),
+                body: Some("new pr".to_string()),
+                author_did: OWNER_DID.to_string(),
+                source_branch: "branch-5".to_string(),
+                target_branch: "main".to_string(),
+                status: "open".to_string(),
+                merged_by_did: None,
+                merged_at: None,
+                head_commit: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let resp2 = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/api/v1/repos/{OWNER_DID}/concurrent-pr-repo/pulls?limit=2&before=3"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b2 = crate::test_support::body_json(resp2).await;
+        let nums: Vec<i64> = b2["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["number"].as_i64().unwrap())
+            .collect();
+        assert_eq!(nums, vec![2, 1]);
+        assert_eq!(b2["has_more"], false);
+    }
+
+    #[sqlx::test]
+    async fn list_prs_paged_private_repo_denies_with_404_before_param_validation(pool: PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let mut repo = seed_repo(OWNER_DID, "private-paged");
+        repo.is_public = false;
+        state.db.create_repo(&repo).await.unwrap();
+        seed_n_prs(&state, &repo.id, OWNER_DID, 3).await;
+
+        let app = list_prs_app(state);
+
+        // Anonymous caller gets 404 even with invalid limit=0 (no existence oracle).
+        for qs in ["limit=2", "limit=0"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!(
+                            "/api/v1/repos/{OWNER_DID}/private-paged/pulls?{qs}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "anonymous caller must get 404 for private repo with ?{qs}"
+            );
+        }
+
+        // Unauthorized signed caller also gets 404.
+        let mut req = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/repos/{OWNER_DID}/private-paged/pulls?limit=2"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(AuthenticatedDid("did:key:zOTHERCALLER".to_string()));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }
