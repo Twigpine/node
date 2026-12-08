@@ -34,10 +34,9 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, OsRng, Payload},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use rand::RngCore;
 
 /// Keyset position of the last row a truncated scan fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,9 +108,7 @@ const NONCE_LEN: usize = 24;
 
 /// A fresh random 32-byte sealing key from the OS CSPRNG.
 pub fn new_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    key
+    XChaCha20Poly1305::generate_key(&mut OsRng).into()
 }
 
 // The two halves below are deliberately separate and adjacent. The framing pair owns
@@ -198,11 +195,10 @@ fn seal_bytes(key: &[u8; 32], cid: &str, plaintext: &[u8]) -> anyhow::Result<Vec
     // of their plaintexts, which recovers a withheld row in full when the attacker can
     // force one of the two positions. This draw is the property the whole confidentiality
     // claim rests on.
-    let mut nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
     let sealed = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &nonce,
             Payload {
                 msg: plaintext,
                 // The canonical CID as associated data: a token minted while scanning for
