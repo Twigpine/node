@@ -293,14 +293,22 @@ async fn cmd_show(
     Ok(())
 }
 
+/// The `pusher_attribution` token the API serves (`node_only` or
+/// `pusher_evidence`, see PROTOCOL.md). A node that predates the field, or sends
+/// a value outside that set, gets the derivation `certificate_json` uses on the
+/// node. This only reports what the node stored; `--expect-pusher` is what
+/// verifies the evidence.
 fn pusher_attribution(cert: &Value) -> &'static str {
-    if cert
-        .get("pusher_evidence")
-        .is_some_and(|proof| !proof.is_null())
-    {
-        "pusher evidence present (not verified)"
-    } else {
-        "node-only"
+    match cert.get("pusher_attribution").and_then(Value::as_str) {
+        Some("node_only") => "node_only",
+        Some("pusher_evidence") => "pusher_evidence",
+        _ if cert
+            .get("pusher_evidence")
+            .is_some_and(|proof| !proof.is_null()) =>
+        {
+            "pusher_evidence"
+        }
+        _ => "node_only",
     }
 }
 
@@ -319,6 +327,10 @@ fn verify_pusher_evidence(cert: &Value, owner: &str, repo: &str, expected: &str)
         old_sha: cert["old_sha"].as_str().unwrap_or_default().to_string(),
         new_sha: cert["new_sha"].as_str().unwrap_or_default().to_string(),
     };
+    // The remote signs the canonical name (`repo`, not `repo.git`) and the node
+    // verifies against the stored record name, so `owner/repo.git` must reach
+    // the same segment here.
+    let repo = twigpine_core::ucan::push::canonical_repo_name(repo);
     if !proof.verify(&pusher, owner, repo, &update) {
         anyhow::bail!("detached pusher evidence could not be verified");
     }
@@ -967,7 +979,7 @@ mod tests {
             "old_sha": update.old_sha,
             "new_sha": update.new_sha,
         });
-        assert_eq!(pusher_attribution(&cert), "node-only");
+        assert_eq!(pusher_attribution(&cert), "node_only");
         assert!(verify_pusher_evidence(&cert, "alice", "r", &expected).is_err());
 
         for (signer, matches) in [(&pusher, true), (&impostor, false)] {
@@ -985,11 +997,51 @@ mod tests {
             .unwrap();
             cert["pusher_evidence"] =
                 serde_json::to_value(batch.disclosures()(&update).unwrap()).unwrap();
+            assert_eq!(pusher_attribution(&cert), "pusher_evidence");
             assert_eq!(
                 verify_pusher_evidence(&cert, "alice", "r", &expected).is_ok(),
                 matches
             );
+            // A Git remote names the repo `r.git`; the evidence is signed over `r`.
+            assert_eq!(
+                verify_pusher_evidence(&cert, "alice", "r.git", &expected).is_ok(),
+                matches
+            );
             assert!(verify_pusher_evidence(&cert, "alice", "another-repo", &expected).is_err());
+        }
+    }
+
+    #[test]
+    fn attribution_prints_the_api_token() {
+        use serde_json::json;
+
+        // The node's field wins over local derivation in both directions.
+        let cases = [
+            (json!({"pusher_attribution": "node_only"}), "node_only"),
+            (
+                json!({"pusher_attribution": "pusher_evidence", "pusher_evidence": null}),
+                "pusher_evidence",
+            ),
+            (
+                json!({"pusher_attribution": "node_only", "pusher_evidence": {}}),
+                "node_only",
+            ),
+            // Older node with no field, or a value outside the enum: derive it
+            // the way certificate_json does.
+            (json!({}), "node_only"),
+            (json!({"pusher_evidence": null}), "node_only"),
+            (json!({"pusher_evidence": {}}), "pusher_evidence"),
+            (
+                json!({"pusher_attribution": "verified", "pusher_evidence": null}),
+                "node_only",
+            ),
+            (
+                json!({"pusher_attribution": 1, "pusher_evidence": {}}),
+                "pusher_evidence",
+            ),
+        ];
+        for (cert, token) in cases {
+            assert_eq!(pusher_attribution(&cert), token, "{cert}");
         }
     }
 
