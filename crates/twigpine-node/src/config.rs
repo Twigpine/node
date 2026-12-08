@@ -707,17 +707,10 @@ pub struct Config {
     pub repo_lease_max_waiters: usize,
 
     /// Max concurrent post-push pin loops (`ipfs_pin` and `pinata`
-    /// `pin_new_objects`) across all repos. `EncryptInflight` bounds the outstanding
-    /// pin-task COUNT to one per repo, but each pin loop holds a full per-push
-    /// object-id list (up to `git_max_pack_bytes` worth of OIDs) while it walks it,
-    /// so N distinct repos could hold N such lists at once. This caps how many run
-    /// concurrently (#174 F6). Beyond it a pin loop DEFERS (waits) and never drops,
-    /// since a dropped pin would lose the object's replication copy.
-    ///
-    /// It does not cap the memory itself: the local IPFS path builds its list before
-    /// taking a permit, so tasks parked on this pool still hold theirs, and how many
-    /// park is capped only per repo. Lowering this knob bounds concurrent pinning, not
-    /// how much an actor pushing to many repos can retain.
+    /// `pin_new_objects`) across all repos. Workers resolve and hold the full
+    /// object-id list only under a permit (#174 F6, #296). When the pool is full,
+    /// workers defer without retaining that list. This caps live object lists,
+    /// not the count of waiting repos.
     ///
     /// Default: 8. Must be between 1 and 1_048_576.
     #[arg(

@@ -68,20 +68,16 @@ encrypt/pin task with both backends configured can hold up to **two** loops on
 this pool at once, so the default of eight caps loops, not pushes: roughly four
 concurrent all-dual-tier pushes fit before new loops wait. A push that coalesced
 onto an in-flight task starts no hot task of its own, so it adds at most one new
-loop (the warm worker) to that count. The pool **defers rather than sheds**: when it is
-saturated, a pin loop waits for a slot instead of dropping the pin. Each batch is
-bounded by `PIN_BATCH_BUDGET` (120s) so the pin batch itself cannot hold a slot
-indefinitely. The Pinata tail re-derives its object list only *after* acquiring a
-slot, which bounds *its* outstanding memory to O(refs) rather than
-O(pushes × objects), but that bound is the warm tail's alone. A **hot-tier** pin
-loop takes an owned object list materialized by its caller *before* it waits for
-a slot, so every hot loop parked on a saturated pool is holding its full list:
-the hot side of the parked-list memory is O(pushes × objects), capped per repo by
-`EncryptInflight` but not across repos. Do not size a node's memory from the
-semaphore knob (README says the same).
-Note the budget covers the pin batch, not the preceding object-list re-derivation
-walk: that walk holds the slot too, and bounds only each child git process
-individually (no aggregate deadline).
+loop (the warm worker) to that count. The pool **defers rather than sheds**: both
+tiers wait for a slot before resolving their object lists. A waiting hot worker
+keeps tip OIDs, not ref names or the resolved list. `EncryptInflight` coalesces
+those workers per repo, but the pool does not cap the number of waiting repos
+or the node's total memory.
+
+The hot worker holds the slot through repo and rule refresh, Git walks, and
+pinning. The Git walks use their existing timeouts, and the pin loop has its
+own `PIN_BATCH_BUDGET` (120s). The warm worker shares one batch deadline
+between re-derivation and pinning.
 
 De-duplication is per sink and best-effort, backed by the single `pinned_cids`
 table: the hot tier skips an object when `has_ipfs_cid` reports true, which is
