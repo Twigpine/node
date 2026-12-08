@@ -77,6 +77,9 @@ check "toolchain file" "$(map rust-toolchain.toml)" rust=true rust_packages=--wo
 # Files compiled into a crate from outside crates/.
 check "bootstrap-peers.json" "$(map bootstrap-peers.json)" \
   rust=true 'rust_packages=-p twigpine-node' windows=false docker=true
+for fly in infra/fly/fly.toml infra/fly/gitlawb-node-2.fly.toml infra/fly/gitlawb-node-3.fly.toml; do
+  check "$fly" "$(map "$fly")" rust=true 'rust_packages=-p twigpine-node' windows=false docker=false
+done
 
 # One must-not-skip trigger per non-Rust row.
 check "Dockerfile" "$(map Dockerfile)" docker=true rust=false
