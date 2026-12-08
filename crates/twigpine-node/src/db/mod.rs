@@ -10088,14 +10088,22 @@ impl Db {
     }
 
     /// List a pin only if at least one recorded source is readable at root.
-    /// Both the original pinner and later sources refer to exact repo IDs.
+    /// Sources retain their exact repo IDs, but the canonical survivor supplies
+    /// the read policy. Neither a quarantined source nor survivor can qualify.
     /// Missing provenance does not grant access or trigger a resolver scan.
     pub async fn list_readable_pinned_cids(&self, caller: &str) -> Result<Vec<PinnedCidRecord>> {
+        let source_owner = owner_key_case_sql("src.owner_did");
+        let canonical = canonical_repo_sql(
+            "id, owner_did, is_public, quarantined",
+            &format!("({source_owner})"),
+            "src.name",
+        );
         let sql = format!(
             "WITH readable AS (
-                 SELECT d.id FROM repos d
+                 SELECT src.id FROM repos src
+                 JOIN LATERAL ({canonical}) d ON NOT d.quarantined
                  {root_join}
-                 WHERE NOT d.quarantined AND {root_read}
+                 WHERE NOT src.quarantined AND {root_read}
              )
              SELECT p.sha256_hex, p.cid, p.pinned_at, p.pinata_cid, p.local_ipfs_provenance
              FROM pinned_cids p

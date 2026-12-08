@@ -2402,6 +2402,52 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn stale_metadata_pins_use_canonical_repo_policy_for_mirror_sources(pool: PgPool) {
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let owner_key = crate::db::normalize_owner_key(&owner_did);
+        let outsider = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let mut canonical = seed_repo_inline(&owner_did, "mirror-pins");
+        let mirror_id = format!("{owner_key}/{}", canonical.name);
+        db.upsert_mirror_repo(owner_key, &canonical.name, "/srv/mirror", None, false)
+            .await
+            .unwrap();
+        db.record_pinned_cid("first-pinner", "legacy-first", Some(&mirror_id))
+            .await
+            .unwrap();
+        db.record_pinned_cid("later-source", "legacy-later", None)
+            .await
+            .unwrap();
+        db.record_pin_source("later-source", &mirror_id)
+            .await
+            .unwrap();
+
+        let router = build_router(state);
+        let path = "/api/v1/ipfs/pins";
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &outsider, path).await["count"],
+            2
+        );
+
+        canonical.is_public = false;
+        db.create_repo(&canonical).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response, serde_json::json!({ "pins": [], "count": 0 }));
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &owner, path).await["count"],
+            2
+        );
+
+        db.set_repo_quarantine(&canonical.id, true).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &owner, path).await;
+        assert_eq!(response, serde_json::json!({ "pins": [], "count": 0 }));
+    }
+
+    #[sqlx::test]
     async fn stale_metadata_anchors_filter_before_limit(pool: PgPool) {
         use crate::db::{RecordAnchorInput, VisibilityMode};
         use twigpine_core::identity::Keypair;
