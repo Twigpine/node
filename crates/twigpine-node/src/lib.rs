@@ -26,6 +26,7 @@ pub mod models;
 mod operator;
 mod p2p;
 mod pinata;
+mod pinning;
 mod rate_limit;
 mod reconciliation;
 mod resolver_policy;

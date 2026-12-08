@@ -324,7 +324,7 @@ pub struct AppState {
     /// walk must not hold a foreground write slot, and a handler already holding a
     /// write permit that needed a second would self-deadlock at pool size 1.
     pub git_encrypt_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Bounds concurrent post-push pin loops (`ipfs_pin` / `pinata` `pin_new_objects`)
+    /// Bounds concurrent post-push `PinningBackend::pin_batch` calls
     /// across all repos (#174 F6). `encrypt_inflight` caps the pin-task COUNT to one
     /// per repo, but each pin loop holds a full per-push object-id list while walking
     /// it, so N distinct repos could hold N such MB-scale lists at once. This caps how

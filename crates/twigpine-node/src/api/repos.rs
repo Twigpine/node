@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack, ObjectFormat};
+use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
 
@@ -1564,6 +1565,7 @@ async fn withheld_recipients_gated(
 /// (#174 F5).
 struct EncryptTaskCtx {
     ipfs_api: String,
+    pin_backend: Box<dyn PinningBackend>,
     repo_path: std::path::PathBuf,
     db: Arc<crate::db::Db>,
     repo_id: String,
@@ -1677,6 +1679,7 @@ pub(crate) async fn run_encrypt_pin_task_for_test_with_irys(
     irys_url: String,
 ) {
     let ctx = EncryptTaskCtx {
+        pin_backend: Box::new(crate::ipfs_pin::KuboBackend::new(ipfs_api.clone())),
         ipfs_api,
         repo_path: disk_path,
         db: state.db.clone(),
@@ -2224,7 +2227,7 @@ async fn pinata_object_list_for_refs(
 #[allow(clippy::too_many_arguments)]
 async fn pin_new_objects_gated(
     pin_sem: &Arc<tokio::sync::Semaphore>,
-    ipfs_api: &str,
+    backend: &dyn PinningBackend,
     repo_path: &std::path::Path,
     git_bin: &str,
     git_timeout: std::time::Duration,
@@ -2232,7 +2235,7 @@ async fn pin_new_objects_gated(
     db: &Arc<crate::db::Db>,
     repo_id: &str,
     batch_budget: std::time::Duration,
-) -> crate::ipfs_pin::PinBatchOutcome {
+) -> PinBatchOutcome {
     // Nothing to pin: answer before taking a permit (#174 F2b). The permit bounds how
     // many pin loops run concurrently, and an empty list does no pinning, so parking
     // here would spend a global pin slot on no work. The pool DEFERS rather
@@ -2240,29 +2243,26 @@ async fn pin_new_objects_gated(
     // shape for a push whose walk failed or that may replicate nothing. An empty
     // `ipfs_api` is the same case: the loop would return without pinning anything,
     // and it is the stock configuration, so every push on such a node would park.
-    if object_list.is_empty() || ipfs_api.is_empty() {
-        return crate::ipfs_pin::PinBatchOutcome {
-            confirmed: Vec::new(),
-            last_attempted: None,
-        };
+    if object_list.is_empty() || !backend.is_enabled() {
+        return PinBatchOutcome::default();
     }
     let _permit = pin_sem
         .clone()
         .acquire_owned()
         .await
         .expect("pin_semaphore is never closed");
-    crate::ipfs_pin::pin_new_objects(
-        ipfs_api,
-        repo_path,
-        git_bin,
-        git_timeout,
-        object_list,
-        db,
-        repo_id,
-        batch_budget,
-        None,
-    )
-    .await
+    backend
+        .pin_batch(PinBatch {
+            repo_path,
+            git_bin,
+            git_timeout,
+            object_list,
+            db,
+            repo_id,
+            batch_budget,
+            fence: None,
+        })
+        .await
 }
 
 /// `repo_id` is passed explicitly rather than read from `ctx` so the two callers
@@ -2278,7 +2278,7 @@ async fn pin_and_encrypt_objects(
 ) {
     let pinned = pin_new_objects_gated(
         &ctx.pin_sem,
-        &ctx.ipfs_api,
+        ctx.pin_backend.as_ref(),
         &ctx.repo_path,
         // The literal, not `ctx.git_bin`: that knob is the WALK binary, and tests point
         // it at a fake that answers `rev-list` and friends. Routing the pin path's
@@ -5067,9 +5067,11 @@ pub(crate) async fn post_receive_replication_tail(
     // dropping the guard instead would discard that work with a warn (the F5 loss
     // class again), and the two are indistinguishable from outside (Drop removes
     // the key whenever the guard is still armed).
+    let backends = PushBackends::from_config(&state.config);
     if let Some(inflight_guard) = inflight {
         let ctx = EncryptTaskCtx {
             ipfs_api: state.config.ipfs_api.clone(),
+            pin_backend: backends.recovery,
             repo_path: disk_path.clone(),
             db: state.db.clone(),
             repo_id: record.id.clone(),
@@ -5111,8 +5113,7 @@ pub(crate) async fn post_receive_replication_tail(
     // slot frees (see `pinata_object_list_for_refs`); the MB-scale OID list is never
     // held by a parked task.
     tokio::spawn(run_pinata_task(PinataTaskCtx {
-        pinata_jwt: state.config.pinata_jwt.clone(),
-        pinata_upload_url: state.config.pinata_upload_url.clone(),
+        pin_backend: backends.announcement,
         repo_path: disk_path,
         db: state.db.clone(),
         repo_id: record.id.clone(),
@@ -5154,8 +5155,7 @@ pub(crate) async fn post_receive_replication_tail(
 /// (ref tuples, the rules snapshot, handles), never the push's object list, so a
 /// task parked on the pin pool retains O(ref tuples) memory (#174 F2 / KTD-3).
 struct PinataTaskCtx {
-    pinata_jwt: String,
-    pinata_upload_url: String,
+    pin_backend: Box<dyn PinningBackend>,
     repo_path: std::path::PathBuf,
     db: Arc<crate::db::Db>,
     repo_id: String,
@@ -5353,10 +5353,10 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
     // A deletion-only push has no new tip to pin from, so it takes no pin permit
     // and walks nothing; only the full-scan kill switch still scans for it.
     let has_pin_work = !new_tips.is_empty() || crate::git::push_delta::force_full_scan();
-    let pinned = if announce && !ctx.pinata_jwt.is_empty() && has_pin_work {
+    let pinned = if announce && ctx.pin_backend.is_enabled() && has_pin_work {
         pin_to_pinata_under_permit(&ctx).await
     } else {
-        crate::ipfs_pin::PinBatchOutcome::default()
+        PinBatchOutcome::default()
     };
 
     if !pinned.confirmed.is_empty() {
@@ -5388,7 +5388,7 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
 /// whole hold runs under one deadline of `batch_budget` from acquire (#287), so a
 /// push whose re-derivation outlasts that budget pins nothing here and announces
 /// with no CID; the reconciliation sweep, when enabled, is what pins it later.
-async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::PinBatchOutcome {
+async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> PinBatchOutcome {
     let _pin_permit = ctx
         .pin_sem
         .clone()
@@ -5398,7 +5398,7 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
     // One deadline for the permit's whole hold: the scan-pool wait and the
     // re-derivation's walks, then the upload loop gets what is left.
     let deadline = std::time::Instant::now() + ctx.batch_budget;
-    let empty = crate::ipfs_pin::PinBatchOutcome::default;
+    let empty = PinBatchOutcome::default;
     let derived = tokio::time::timeout_at(
         deadline.into(),
         pinata_object_list_for_refs(
@@ -5427,23 +5427,20 @@ async fn pin_to_pinata_under_permit(ctx: &PinataTaskCtx) -> crate::ipfs_pin::Pin
     // What is left of the deadline. The loop's own `batch_budget_gate` starts no
     // upload with less than `PIN_READ_FLOOR` of it left.
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    crate::pinata::pin_new_objects(
-        ctx.operator_client,
-        &ctx.pinata_upload_url,
-        &ctx.pinata_jwt,
-        &ctx.repo_path,
-        // The literal, not `git_bin`: tests point that at a fake walk git, and
-        // this read must run the real one.
-        "git",
-        ctx.git_timeout,
-        object_list,
-        &ctx.db,
-        &ctx.repo_id,
-        remaining,
-        // Push path: no sweep-style batch snapshot to fence (see PolicyFence's doc).
-        None,
-    )
-    .await
+    ctx.pin_backend
+        .pin_batch(PinBatch {
+            repo_path: &ctx.repo_path,
+            // This read must run real git, not the test-injectable walk binary.
+            git_bin: "git",
+            git_timeout: ctx.git_timeout,
+            object_list,
+            db: &ctx.db,
+            repo_id: &ctx.repo_id,
+            batch_budget: remaining,
+            // The push path has no sweep-style batch snapshot to fence.
+            fence: None,
+        })
+        .await
 }
 
 /// GET /api/v1/repos/{owner}/{repo}/refs
@@ -14131,7 +14128,7 @@ mod tests {
             std::time::Duration::from_millis(500),
             pin_new_objects_gated(
                 &pin_sem,
-                ipfs_api,
+                &crate::ipfs_pin::KuboBackend::new(ipfs_api),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -14153,7 +14150,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             pin_new_objects_gated(
                 &pin_sem,
-                ipfs_api,
+                &crate::ipfs_pin::KuboBackend::new(ipfs_api),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -14226,7 +14223,7 @@ mod tests {
             std::time::Duration::from_secs(150),
             pin_new_objects_gated(
                 &pin_sem,
-                &server.url(),
+                &crate::ipfs_pin::KuboBackend::new(server.url()),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -14282,7 +14279,7 @@ mod tests {
             pin_new_objects_gated(
                 &pin_sem,
                 // Non-empty, so only the empty list can be what takes no permit.
-                "http://127.0.0.1:1",
+                &crate::ipfs_pin::KuboBackend::new("http://127.0.0.1:1"),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
@@ -15631,6 +15628,7 @@ mod tests {
     ) -> EncryptTaskCtx {
         EncryptTaskCtx {
             ipfs_api: String::new(),
+            pin_backend: Box::new(crate::ipfs_pin::KuboBackend::new("")),
             repo_path,
             db: state.db.clone(),
             repo_id: rec.id.clone(),
@@ -22517,8 +22515,7 @@ exit 0
         batch_budget: std::time::Duration,
     ) -> PinataTaskCtx {
         PinataTaskCtx {
-            pinata_jwt: state.config.pinata_jwt.clone(),
-            pinata_upload_url: state.config.pinata_upload_url.clone(),
+            pin_backend: PushBackends::announcement(&state.config),
             repo_path: repo_path.to_path_buf(),
             db: state.db.clone(),
             repo_id: rec.id.clone(),
@@ -23414,7 +23411,7 @@ exit 0
             std::time::Duration::from_secs(2),
             pin_new_objects_gated(
                 &pin_sem,
-                "",
+                &crate::ipfs_pin::KuboBackend::new(""),
                 tmp.path(),
                 "git",
                 std::time::Duration::from_secs(30),
