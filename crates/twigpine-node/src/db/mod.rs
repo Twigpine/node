@@ -6269,6 +6269,8 @@ impl Db {
 
 const MAX_WEBHOOKS_PER_REPO: i64 = 20;
 
+pub(crate) struct WebhookClaim(String);
+
 #[derive(Debug, thiserror::Error)]
 #[error("repository webhook limit reached ({MAX_WEBHOOKS_PER_REPO}); delete a hook before creating another")]
 pub(crate) struct WebhookQuotaExceeded;
@@ -8342,68 +8344,71 @@ impl Db {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Occurrence delivery ledger for external effects. Claims a stable
-    /// `(request, ref, hook)` delivery key as pending; returns true when
-    /// this caller won the race, false when another executor already
-    /// recorded it. A stale pending claim (crashed between claim and
-    /// HTTP send) older than `stale_secs` is reclaimable so recovery
-    /// re-fires instead of suppressing forever. Sent deliveries are
-    /// never re-claimed.
-    pub async fn claim_webhook_delivery(
+    /// Reserve a pending occurrence, or take over a stale pending claim.
+    /// The database-issued timestamp also fences the claimant at send time.
+    pub(crate) async fn claim_webhook_delivery(
         &self,
         delivery_id: &str,
         request_id: &str,
         repo_id: &str,
         event: &str,
-    ) -> Result<bool> {
-        self.claim_webhook_delivery_with_stale(delivery_id, request_id, repo_id, event, 300)
-            .await
-    }
-
-    pub async fn claim_webhook_delivery_with_stale(
-        &self,
-        delivery_id: &str,
-        request_id: &str,
-        repo_id: &str,
-        event: &str,
-        stale_secs: i64,
-    ) -> Result<bool> {
-        let now = Utc::now();
-        let now_iso = now.to_rfc3339();
-        let stale_before = (now - chrono::Duration::seconds(stale_secs.max(1))).to_rfc3339();
-        // Reclaim stale pending claims so a crash between claim and send
-        // does not permanently suppress the webhook.
-        let _ = sqlx::query(
-            r#"DELETE FROM webhook_deliveries
-               WHERE delivery_id = $1 AND sent_at IS NULL AND created_at < $2"#,
-        )
-        .bind(delivery_id)
-        .bind(&stale_before)
-        .execute(&self.pool)
-        .await?;
-        let res = sqlx::query(
+    ) -> Result<Option<WebhookClaim>> {
+        let claim = sqlx::query_scalar(
             r#"INSERT INTO webhook_deliveries
                (delivery_id, request_id, repo_id, event, created_at, sent_at)
-               VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (delivery_id) DO NOTHING"#,
+               VALUES ($1,$2,$3,$4,to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),NULL)
+               ON CONFLICT (delivery_id) DO UPDATE
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE webhook_deliveries.sent_at IS NULL
+                 AND webhook_deliveries.created_at::timestamptz
+                     < clock_timestamp() - INTERVAL '300 seconds'
+               RETURNING created_at"#,
         )
         .bind(delivery_id)
         .bind(request_id)
         .bind(repo_id)
         .bind(event)
-        .bind(&now_iso)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(res.rows_affected() == 1)
+        Ok(claim.map(WebhookClaim))
+    }
+
+    /// Recheck ownership and renew for the HTTP attempt in one update.
+    pub(crate) async fn start_webhook_delivery(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<Option<WebhookClaim>> {
+        let renewed = sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL
+               RETURNING created_at"#,
+        )
+        .bind(delivery_id)
+        .bind(claim.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(renewed.map(WebhookClaim))
     }
 
     /// Mark a claimed delivery sent after the HTTP response. Recovery
     /// treats unmarked rows as pending and re-fires them past the stale
     /// threshold instead of asserting a delivery that never happened.
-    pub async fn mark_webhook_sent(&self, delivery_id: &str) -> Result<u64> {
+    pub(crate) async fn mark_webhook_sent(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<u64> {
         let res = sqlx::query(
-            r#"UPDATE webhook_deliveries SET sent_at = $2 WHERE delivery_id = $1 AND sent_at IS NULL"#,
+            r#"UPDATE webhook_deliveries SET sent_at = $3
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL"#,
         )
         .bind(delivery_id)
+        .bind(claim.0)
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;

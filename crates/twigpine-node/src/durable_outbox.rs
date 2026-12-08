@@ -1442,8 +1442,8 @@ async fn run_effect_bundle(
             let occurrence = (req.id.as_str(), child.ref_name.as_str());
             // Claim webhook delivery synchronously before spawning HTTP POST.
             // `None` means the hook list itself was unreadable (transient
-            // DB error): fall back to legacy best-effort send rather than
-            // dropping the delivery while children are still deleted.
+            // DB error): retry listing and claiming in the worker rather
+            // than dropping the delivery while children are still deleted.
             let claimed_opt = crate::webhooks::claim_webhook_delivery_before_spawn(
                 &state.db, &admission, "push", occurrence,
             )

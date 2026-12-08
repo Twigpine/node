@@ -1106,13 +1106,13 @@ fn inv26_claimed_hook_delivery_never_relists() {
         .next()
         .expect("split always yields a first chunk");
 
-    // The claimed entry point exists and passes hook ROWS (not ids) so the
+    // The claimed entry point passes hook rows with their claim tokens so the
     // sender never needs the hook table again.
     let entry = production
         .find("fire_event_occurrence_with_claimed_hooks(")
         .expect("claimed-hooks sender missing");
     let claimed_rows = production
-        .find("claimed_hooks: Vec<crate::db::Webhook>")
+        .find("claimed_hooks: Vec<QueuedHook>")
         .expect("claimed path must carry Webhook rows, not ids");
     let list_call = production
         .find("db.list_webhooks_for_event(repo_id, event)")
@@ -1129,7 +1129,7 @@ fn inv26_claimed_hook_delivery_never_relists() {
         .find("async fn fire_event_async_occurrence(")
         .expect("occurrence worker missing");
     let already_claimed = production[worker..]
-        .find("let already_claimed = claimed_hooks.is_some();")
+        .find("let hooks = match claimed_hooks")
         .map(|i| worker + i)
         .expect("claimed path must short-circuit before re-listing");
     let worker_list = production[worker..]
