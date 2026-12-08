@@ -2759,7 +2759,8 @@ mod tests {
 
         for service in ["git-upload-pack", "git-receive-pack"] {
             // Phase-1 advertisement GET (empty body).
-            let refs_url = format!("http://node.example/zOwner/myrepo/info/refs?service={service}");
+            let refs_url =
+                format!("https://node.example/zOwner/myrepo/info/refs?service={service}");
             let req = build_advertisement_request(&client, &refs_url, Some(&kp), true)
                 .build()
                 .unwrap();
@@ -2788,7 +2789,7 @@ mod tests {
             );
 
             // Phase-2 pack POST (real body).
-            let post_url = format!("http://node.example/zOwner/myrepo/{service}");
+            let post_url = format!("https://node.example/zOwner/myrepo/{service}");
             let req = build_pack_post_request(&client, &post_url, service, &body, Some(&kp), true)
                 .body(body.clone())
                 .build()
@@ -2836,7 +2837,7 @@ mod tests {
         acc.extend_from_slice(&pkt(&format!("have {}\n", "1".repeat(40))));
         acc.extend_from_slice(&pkt(&format!("have {}\n", "2".repeat(40))));
         acc.extend_from_slice(&pkt("done\n"));
-        let post_url = "http://node.example/zOwner/myrepo/git-upload-pack";
+        let post_url = "https://node.example/zOwner/myrepo/git-upload-pack";
         let req =
             build_pack_post_request(&client, post_url, "git-upload-pack", &acc, Some(&kp), true)
                 .body(acc.clone())

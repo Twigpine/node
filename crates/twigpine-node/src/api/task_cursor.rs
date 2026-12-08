@@ -206,13 +206,11 @@ fn siv(
     caller: Option<&str>,
     plaintext: &[u8],
 ) -> [u8; TAG_LEN] {
-    let mut out = [0u8; TAG_LEN];
-    out.copy_from_slice(
-        &cursor_mac(key, filter, caller, plaintext)
-            .finalize()
-            .into_bytes()[..TAG_LEN],
-    );
-    out
+    cursor_mac(key, filter, caller, plaintext)
+        .finalize()
+        .into_bytes()[..TAG_LEN]
+        .try_into()
+        .expect("HMAC-SHA256 output is 32 bytes >= TAG_LEN")
 }
 
 /// XOR `buf` with the keystream for `iv`. Its own inverse, so encrypt and

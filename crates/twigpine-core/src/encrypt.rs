@@ -79,6 +79,7 @@ use crypto_box::{
     aead::{AeadCore, OsRng},
     ChaChaBox, PublicKey as XPublic, SecretKey as XSecret,
 };
+#[cfg(test)]
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -132,14 +133,11 @@ pub fn seal_blob(plaintext: &[u8], recipients: &[VerifyingKey]) -> Result<Vec<u8
             recipients.len()
         ));
     }
-    let mut content_key = [0u8; 32];
-    OsRng.fill_bytes(&mut content_key);
-    let body_cipher = XChaCha20Poly1305::new_from_slice(&content_key)
-        .map_err(|e| anyhow::anyhow!("content key: {e}"))?;
-    let mut body_nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut body_nonce);
+    let content_key = XChaCha20Poly1305::generate_key(&mut OsRng);
+    let body_cipher = XChaCha20Poly1305::new(&content_key);
+    let body_nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
     let body = body_cipher
-        .encrypt(XNonce::from_slice(&body_nonce), plaintext)
+        .encrypt(&body_nonce, plaintext)
         .map_err(|e| anyhow::anyhow!("body encrypt: {e}"))?;
 
     let mut wrapped = Vec::with_capacity(recipients.len());
