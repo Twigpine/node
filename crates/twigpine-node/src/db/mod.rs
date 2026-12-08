@@ -5388,7 +5388,7 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         lock_repo_slug(&mut tx, &slug).await?;
         // `sync_queue` intentionally keeps one row per ref-update notification
-        // so per-ref lag observation sees each pushed ref/SHA; `dequeue_pending_syncs`
+        // so per-ref lag observation sees each pushed ref/SHA; `dequeue_pending_sync_targets`
         // and `sync::process_batch` coalesce pending rows per `(repo, node_did)`.
         sqlx::query(
             "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, cid, origin_timestamp, status, enqueued_at)
@@ -5536,16 +5536,26 @@ impl Db {
     ) -> impl futures::Stream<Item = Result<SyncLagCandidate>> + 'a {
         use futures::TryStreamExt;
         sqlx::query(
-            "SELECT ref_name, new_sha, MIN(origin_timestamp::timestamptz) AS origin_timestamp
+            "SELECT
+                 ref_name,
+                 new_sha,
+                 MIN(
+                     CASE
+                         WHEN pg_input_is_valid(origin_timestamp, 'timestamptz')
+                         THEN origin_timestamp::timestamptz
+                     END
+                 ) AS origin_timestamp
              FROM sync_queue
              WHERE status = 'pending'
                AND repo = ANY($1)
                AND node_did = $2
                AND attempted_at = $3
-               AND origin_timestamp IS NOT NULL
-               AND pg_input_is_valid(origin_timestamp, 'timestamptz')
-               AND origin_timestamp::timestamptz >= $4
-               AND origin_timestamp::timestamptz <= $5
+               AND CASE
+                       WHEN pg_input_is_valid(origin_timestamp, 'timestamptz')
+                       THEN origin_timestamp::timestamptz >= $4
+                            AND origin_timestamp::timestamptz <= $5
+                       ELSE FALSE
+                   END
              GROUP BY ref_name, new_sha
              ORDER BY ref_name ASC, new_sha ASC",
         )

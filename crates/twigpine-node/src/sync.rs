@@ -7031,6 +7031,34 @@ exec git "$@"
                 .await
                 .unwrap();
         }
+        // Seed legacy malformed / infinity timestamp rows directly in SQL
+        // (bypassing `enqueue_sync` validation) to prove the CASE-guarded cast
+        // never fails the lag query or masks a usable duplicate.
+        let malformed_legacy_rows: Vec<(&str, &str, &str)> = vec![
+            ("refs/heads/main", &new_main, "not-a-timestamp"),
+            ("refs/heads/main", &new_main, ""),
+            ("refs/heads/main", &new_main, "infinity"),
+            ("refs/heads/main", &new_main, "-infinity"),
+            ("refs/heads/feat", &feat_sha, "corrupt-legacy-ts"),
+            ("refs/heads/malformed-only", &release_sha, "not-rfc3339"),
+        ];
+        let enqueued_at = chrono::Utc::now().to_rfc3339();
+        for (ref_name, sha, origin_ts) in malformed_legacy_rows {
+            sqlx::query(
+                "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, cid, origin_timestamp, status, enqueued_at)
+                 VALUES ($1, $2, $3, $4, $5, NULL, $6, 'pending', $7)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind("z6Mkfoo/hello")
+            .bind(did)
+            .bind(ref_name)
+            .bind(sha)
+            .bind(origin_ts)
+            .bind(&enqueued_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         let batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
         assert_eq!(batch.targets.len(), 1);
 
