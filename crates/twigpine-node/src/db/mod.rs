@@ -3402,16 +3402,44 @@ const OWNER_KEY_CASE_SQL: &str = "CASE WHEN owner_did LIKE 'did:key:%' AND posit
 const REPO_RECORD_COLUMNS: &str = "id, name, owner_did, description, is_public, default_branch,
                                   created_at, updated_at, disk_path, forked_from, machine_id";
 
-fn canonical_repo_sql(columns: &str) -> String {
+fn canonical_repo_sql(columns: &str, owner_key: &str, name: &str) -> String {
     format!(
         "SELECT {columns}
          FROM repos
-         WHERE ({OWNER_KEY_CASE_SQL}) = $1
-           AND name = $2
+         WHERE ({OWNER_KEY_CASE_SQL}) = {owner_key}
+           AND name = {name}
          -- A public mirror must never win over a canonical row.
          ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
                   created_at ASC, id ASC
          LIMIT 1"
+    )
+}
+
+fn root_rule_join_sql() -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+             SELECT reader_dids FROM visibility_rules v
+             WHERE v.repo_id = d.id AND v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
+             ORDER BY v.path_glob DESC LIMIT 1
+         ) root_rule ON TRUE"
+    )
+}
+
+fn root_read_predicate_sql(owner_key: &str, caller: &str) -> String {
+    format!(
+        "(
+             ({owner_key}::text IS NOT NULL AND ({repo_owner_key}) = {owner_key}::text)
+             OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
+                WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
+                WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
+                    COALESCE(root_rule.reader_dids::jsonb ? {caller}::text, FALSE)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
+                        WHERE jsonb_typeof(reader) <> 'string'
+                    )
+                ELSE FALSE END
+         )",
+        repo_owner_key = owner_key_case_sql("d.owner_did"),
     )
 }
 
@@ -3868,7 +3896,7 @@ impl Db {
         // `z...` interchangeable while `did:gitlawb:z...` / `did:web:z...` stay
         // distinct — the old LIKE '%:' || $1 || '%' was too broad (issue #124 P2).
         let owner_key = normalize_owner_key(owner_did);
-        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS);
+        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS, "$1", "$2");
         let row = sqlx::query(&sql)
             .bind(owner_key)
             .bind(name)
@@ -3883,7 +3911,8 @@ impl Db {
         owner_did: &str,
         name: &str,
     ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>> {
-        let canonical = canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"));
+        let canonical =
+            canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"), "$1", "$2");
         // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
         let sql = format!(
             "SELECT repo.*, (
@@ -4431,29 +4460,15 @@ impl Db {
                  d.default_branch, d.created_at, d.updated_at, d.disk_path,
                  d.forked_from, d.machine_id
              FROM deduped d
-             LEFT JOIN LATERAL (
-                 SELECT reader_dids FROM visibility_rules v
-                 WHERE v.repo_id = d.id AND v.path_glob ~ '{root}'
-                 ORDER BY v.path_glob DESC LIMIT 1
-             ) root_rule ON TRUE
-             WHERE (
-                 ($2::text IS NOT NULL AND ({key}) = $2)
-                 OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
-                    WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
-                    WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
-                        COALESCE(root_rule.reader_dids::jsonb ? $3::text, FALSE)
-                        AND NOT EXISTS (
-                            SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
-                            WHERE jsonb_typeof(reader) <> 'string'
-                        )
-                    ELSE FALSE END
-             )
+             {root_join}
+             WHERE {root_read}
              AND ($4::text IS NULL OR (({key}) COLLATE \"C\", d.name COLLATE \"C\") > ($4, $5::text))
              ORDER BY ({key}) COLLATE \"C\", d.name COLLATE \"C\"
              LIMIT $6",
             Self::dedup_cte(),
             key = OWNER_KEY_CASE_SQL,
-            root = ROOT_GLOB_SQL_REGEX,
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$2", "$3"),
         );
         let rows = sqlx::query(&sql)
             .bind(None::<&str>)
@@ -10009,21 +10024,7 @@ impl Db {
         Ok(row.map(|r| r.get("recipients_tag")))
     }
 
-    /// Every pinned object this node ADVERTISES (`GET /api/v1/ipfs/pins`).
-    ///
-    /// #218: the contract is "every row that has something to advertise". A
-    /// row is surfaced as a local pin only when `local_ipfs_provenance` is
-    /// set AND the stored `cid` parses as a raw CIDv1; legacy rows (v35
-    /// left them unproven) and non-CIDv1 `cid` values stay hidden until the
-    /// sweep re-derives them. A row with `cid IS NULL` and `pinata_cid` set
-    /// is surfaced as a Pinata-only pin so the handler can project
-    /// `effective_cid = pinata_cid`. A row with both columns NULL has
-    /// nothing to serve and is dropped. A corrupt `cid` column surfaces as
-    /// a decode error through `?` instead of being silently misread as a
-    /// Pinata-only row — the previous `try_get().ok()` conflated the two.
-    /// The handler at `api/ipfs.rs::list_pins` is the seam that decides
-    /// what to do with a legacy-shape row (it hands it to the resolver and
-    /// the resolver 404s on mismatch, the documented #173 U4 behavior).
+    /// The underlying pin inventory, independent of read authorization.
     pub async fn list_pinned_cids(&self) -> Result<Vec<PinnedCidRecord>> {
         let rows = sqlx::query(
             "SELECT sha256_hex, cid, pinned_at, pinata_cid, local_ipfs_provenance
@@ -10031,6 +10032,39 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
+        Self::decode_pinned_cids(rows)
+    }
+
+    /// List a pin only if at least one recorded source is readable at root.
+    /// Both the original pinner and later sources refer to exact repo IDs.
+    /// Missing provenance does not grant access or trigger a resolver scan.
+    pub async fn list_readable_pinned_cids(&self, caller: &str) -> Result<Vec<PinnedCidRecord>> {
+        let sql = format!(
+            "WITH readable AS (
+                 SELECT d.id FROM repos d
+                 {root_join}
+                 WHERE NOT d.quarantined AND {root_read}
+             )
+             SELECT p.sha256_hex, p.cid, p.pinned_at, p.pinata_cid, p.local_ipfs_provenance
+             FROM pinned_cids p
+             WHERE p.repo_id IN (SELECT id FROM readable)
+                OR EXISTS (
+                    SELECT 1 FROM pin_repo_sources s JOIN readable d ON d.id = s.repo_id
+                    WHERE s.sha256_hex = p.sha256_hex
+                )
+             ORDER BY p.pinned_at DESC",
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$1", "$2"),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(normalize_owner_key(caller))
+            .bind(caller)
+            .fetch_all(&self.pool)
+            .await?;
+        Self::decode_pinned_cids(rows)
+    }
+
+    fn decode_pinned_cids(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<PinnedCidRecord>> {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // `try_get::<Option<String>>` maps only SQL NULL to None (a
@@ -11068,26 +11102,36 @@ impl Db {
     pub async fn list_arweave_anchors(
         &self,
         repo: Option<&str>,
+        caller: &str,
         limit: i64,
     ) -> Result<Vec<ArweaveAnchor>> {
-        let rows = if let Some(repo) = repo {
-            sqlx::query(
-                "SELECT id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at
-                 FROM arweave_anchors WHERE repo=$1 ORDER BY anchored_at DESC LIMIT $2",
-            )
+        let anchor_owner = owner_key_case_sql("a.owner_did");
+        let slug_owner = owner_key_case_sql("split_part(a.repo, '/', 1)");
+        let canonical = canonical_repo_sql(
+            "id, owner_did, is_public, quarantined",
+            &format!("({anchor_owner})"),
+            "substr(a.repo, strpos(a.repo, '/') + 1)",
+        );
+        let sql = format!(
+            "SELECT a.id, a.repo, a.owner_did, a.ref_name, a.old_sha, a.new_sha, a.cid,
+                    a.irys_tx_id, a.arweave_url, a.node_did, a.anchored_at
+             FROM arweave_anchors a
+             JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+             {root_join}
+             WHERE ($1::text IS NULL OR a.repo = $1)
+               AND strpos(a.repo, '/') > 0 AND ({slug_owner}) = ({anchor_owner})
+               AND {root_read}
+             ORDER BY a.anchored_at DESC, a.id DESC LIMIT $4",
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$2", "$3"),
+        );
+        let rows = sqlx::query(&sql)
             .bind(repo)
+            .bind(normalize_owner_key(caller))
+            .bind(caller)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at
-                 FROM arweave_anchors ORDER BY anchored_at DESC LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
+            .await?;
 
         Ok(rows
             .into_iter()
