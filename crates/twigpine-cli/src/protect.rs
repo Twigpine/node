@@ -4,8 +4,9 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::repo::resolve_owner_repo_pair;
 
 #[derive(Args)]
 pub struct ProtectArgs {
@@ -79,31 +80,10 @@ pub async fn run(args: ProtectArgs) -> Result<()> {
     }
 }
 
-async fn resolve_owner_repo(
-    repo: &str,
-    node: &str,
-    dir: Option<&std::path::Path>,
-) -> Result<(String, String)> {
-    if let Some((owner, name)) = repo.split_once('/') {
-        return Ok((owner.to_string(), name.to_string()));
-    }
-    // No slash — derive owner from local identity
-    let short = if let Ok(kp) = load_keypair_from_dir(dir) {
-        let did = kp.did().to_string();
-        did.split(':').next_back().unwrap_or(&did).to_string()
-    } else {
-        let client = NodeClient::new(node, None);
-        let info = crate::http::read_json(client.get("/").await?, "node info").await?;
-        let did = info["did"].as_str().context("node missing DID")?;
-        did.split(':').next_back().unwrap_or(did).to_string()
-    };
-    Ok((short, repo.to_string()))
-}
-
 async fn cmd_set(branch: String, repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let kp = load_keypair_from_dir(dir.as_deref())
         .context("identity not found — run `twigpine identity new` first")?;
-    let (owner, name) = resolve_owner_repo(&repo, &node, dir.as_deref()).await?;
     let client = NodeClient::new(&node, Some(kp));
 
     let resp = client
@@ -127,9 +107,9 @@ async fn cmd_remove(
     node: String,
     dir: Option<PathBuf>,
 ) -> Result<()> {
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let kp = load_keypair_from_dir(dir.as_deref())
         .context("identity not found — run `twigpine identity new` first")?;
-    let (owner, name) = resolve_owner_repo(&repo, &node, dir.as_deref()).await?;
     let client = NodeClient::new(&node, Some(kp));
 
     let resp = client
@@ -147,7 +127,7 @@ async fn cmd_remove(
 }
 
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_owner_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     // Read-visibility-gated on the node: public repos list anonymously, private
     // repos need the owner's signature. Sign when an identity is available.
     let client = NodeClient::new(&node, load_keypair_from_dir(dir.as_deref()).ok());
@@ -163,6 +143,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
         .as_array()
         .cloned()
         .unwrap_or_default();
+    let owner = sanitize_node_msg(&owner);
 
     if branches.is_empty() {
         println!("No protected branches in {owner}/{name}");
@@ -172,7 +153,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
             branches.len()
         );
         for b in &branches {
-            println!("  🔒 {}", b.as_str().unwrap_or("?"));
+            println!("  🔒 {}", sanitize_node_msg(b.as_str().unwrap_or("?")));
         }
     }
     Ok(())
@@ -354,33 +335,30 @@ mod tests {
     #[test]
     fn test_resolve_owner_repo_with_slash() {
         // owner/repo format should split correctly
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (owner, name) = rt
-            .block_on(resolve_owner_repo("alice/myrepo", "http://unused", None))
-            .unwrap();
+        let (owner, name) = resolve_owner_repo_pair("alice/myrepo", None).unwrap();
         assert_eq!(owner, "alice");
         assert_eq!(name, "myrepo");
     }
 
     #[tokio::test]
-    async fn resolve_owner_repo_surfaces_denial() {
-        // A slash-free repo with an empty identity dir forces the GET / node-info
-        // fetch. A gated 404 there must Err (surfacing the status), proving the
-        // read_json conversion is load-bearing rather than silently ignored.
+    async fn bare_repo_without_identity_requires_owner() {
         let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap(); // empty, no identity.pem, forces the GET / branch
-        let _m = server
+        let dir = tempfile::TempDir::new().unwrap();
+        let node_info = server
             .mock("GET", "/")
-            .with_status(404)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"denied"}"#)
-            .expect(1)
+            .with_body(r#"{"did":"did:key:zNode"}"#)
+            .expect(0)
             .create_async()
             .await;
-        let err = resolve_owner_repo("noslash", &server.url(), Some(dir.path()))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("404"), "got: {err}");
-        _m.assert_async().await;
+        let result = cmd_list(
+            "noslash".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await;
+        node_info.assert_async().await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("pass `owner/name`"), "got: {err}");
     }
 }

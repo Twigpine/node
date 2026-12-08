@@ -3,8 +3,9 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
+use twigpine_core::sanitize::strip_terminal_controls_multiline;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
@@ -222,7 +223,7 @@ async fn cmd_create(
 
     let body = crate::http::read_json(resp, "create bounty").await?;
 
-    let id = body["id"].as_str().unwrap_or("?");
+    let id = crate::http::sanitize_node_msg(body["id"].as_str().unwrap_or("?"));
     println!("Bounty created: {id}");
     println!("  title:  {title}");
     println!("  amount: {amount} $GITLAWB");
@@ -272,10 +273,11 @@ async fn cmd_list(
         } else {
             for b in arr {
                 let id = b["id"].as_str().unwrap_or("?");
-                let title = b["title"].as_str().unwrap_or("?");
+                let title = sanitize_node_msg(b["title"].as_str().unwrap_or("?"));
                 let amount = b["amount"].as_i64().unwrap_or(0);
-                let st = b["status"].as_str().unwrap_or("?");
-                let short_id = crate::text::truncate(id, 8);
+                let st = crate::http::sanitize_node_msg(b["status"].as_str().unwrap_or("?"));
+                let id = crate::http::sanitize_node_msg(id);
+                let short_id = crate::text::truncate(&id, 8);
                 println!("{short_id}  {st:<10}  {amount:>12} $GITLAWB  {title}");
             }
         }
@@ -289,7 +291,8 @@ async fn cmd_show(id: String, node: String, dir: Option<PathBuf>) -> Result<()> 
 
     let body = crate::http::read_json(resp, "show bounty").await?;
 
-    println!("{}", serde_json::to_string_pretty(&body)?);
+    let json = serde_json::to_string_pretty(&body)?;
+    println!("{}", strip_terminal_controls_multiline(&json));
     Ok(())
 }
 
@@ -400,10 +403,10 @@ async fn cmd_stats(node: String) -> Result<()> {
         if !leaders.is_empty() {
             println!("\nTop Agents:");
             for (i, entry) in leaders.iter().enumerate() {
-                let did = entry["did"].as_str().unwrap_or("?");
+                let did = crate::http::sanitize_node_msg(entry["did"].as_str().unwrap_or("?"));
                 let count = entry["completed"].as_i64().unwrap_or(0);
                 let earned = entry["total_earned"].as_i64().unwrap_or(0);
-                let short = crate::text::truncate_suffix(did, 8);
+                let short = crate::text::truncate_suffix(&did, 8);
                 println!(
                     "  {}. ...{short}  {count} bounties  {earned} $GITLAWB",
                     i + 1

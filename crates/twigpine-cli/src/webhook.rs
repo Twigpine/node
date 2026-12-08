@@ -5,8 +5,9 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::repo::resolve_owner_repo_pair;
 
 #[derive(Args)]
 pub struct WebhookArgs {
@@ -99,7 +100,7 @@ async fn cmd_create(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = crate::repo::resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let event_list: Vec<&str> = events.split(',').map(str::trim).collect();
@@ -116,12 +117,12 @@ async fn cmd_create(
         .context("failed to connect to node")?;
     let hook: Value = json_or_denial("create webhook", resp).await?;
 
-    let id = hook["id"].as_str().unwrap_or("?");
+    let id = sanitize_node_msg(hook["id"].as_str().unwrap_or("?"));
     let hook_events = hook["events"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|v| v.as_str())
+                .filter_map(|v| v.as_str().map(sanitize_node_msg))
                 .collect::<Vec<_>>()
                 .join(", ")
         })
@@ -146,7 +147,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     // The node owner-gates GET /hooks (callback URLs are owner-secret), so the
     // list request must be signed — anonymous callers get 401.
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = crate::repo::resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     // get_signed (not get) attaches the RFC 9421 signature — plain get() never
@@ -168,13 +169,13 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
     println!("Webhooks for {repo} ({} total)\n", hooks.len());
     for hook in &hooks {
-        let id = hook["id"].as_str().unwrap_or("?");
-        let url = hook["url"].as_str().unwrap_or("?");
+        let id = sanitize_node_msg(hook["id"].as_str().unwrap_or("?"));
+        let url = sanitize_node_msg(hook["url"].as_str().unwrap_or("?"));
         let events = hook["events"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|v| v.as_str())
+                    .filter_map(|v| v.as_str().map(sanitize_node_msg))
                     .collect::<Vec<_>>()
                     .join(", ")
             })
@@ -191,7 +192,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
 async fn cmd_delete(repo: String, id: String, node: String, dir: Option<PathBuf>) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = crate::repo::resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let payload = serde_json::to_vec(&serde_json::json!({}))?;

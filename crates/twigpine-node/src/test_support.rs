@@ -137,6 +137,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         peer_write_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         federated_rate_limiter: RateLimiter::new_bounded(12, Duration::from_secs(60), 10_000),
         shutdown_tx: tokio::sync::watch::channel(false).0,
+        pr_merge_tasks: Default::default(),
         // Generous — no test drives the handler-level shed (git_permit is unit-tested).
         git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -156,6 +157,8 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
             16,
         ),
         task_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+        graphql_ws_rate_limiter: RateLimiter::new(60, Duration::from_secs(60)),
+        graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(8),
         encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
             crate::api::encrypted::MAX_CONCURRENT_ENCRYPTED_SERVES,
         )),
@@ -431,6 +434,44 @@ pub(crate) fn pending_child(
     }
 }
 
+/// Write an executable fake `git` script at `path`, and return only once it execs.
+///
+/// A script written in this process cannot be exec'd while any process still holds
+/// a write descriptor to it. A concurrent test thread that forks while the
+/// descriptor is open hands the child a copy until the child execs, so the first
+/// exec fails with "Text file busy" and the code under test reports a spawn
+/// failure. Run the script until that stops, which also proves later execs
+/// succeed: nothing reopens the file for writing. The line inserted after the
+/// shebang makes that settle exec exit at once without running the body.
+#[cfg(unix)]
+pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    // std has no stable `ErrorKind` for ETXTBSY. EAGAIN is a transient spawn
+    // failure under process pressure; neither means the script ran.
+    const ETXTBSY: i32 = 26;
+    const EAGAIN: i32 = 11;
+    let (shebang, rest) = body
+        .split_once('\n')
+        .expect("a fake git body starts with a shebang line");
+    let body = format!("{shebang}\nif [ -n \"$FAKE_GIT_SETTLE\" ]; then exit 0; fi\n{rest}");
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..100 {
+        match Command::new(path).env("FAKE_GIT_SETTLE", "1").status() {
+            Ok(_) => return,
+            Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("settle exec of fake git failed: {}: {e}", path.display()),
+        }
+    }
+    panic!(
+        "fake git still ETXTBSY after 100 attempts: {}",
+        path.display()
+    );
+}
+
 /// Body of the `for-each-ref` arm of a fake-git fixture in the
 /// COLUMN SHAPE `blob_paths` phase 2 parses. The caller is
 /// responsible for wrapping this in a full `case "$1" in ... esac`
@@ -536,21 +577,29 @@ mod helper_tests {
              `sh -n` exited {sh_n:?}\n----\n{script}\n----"
         );
 
-        // Also run the script for real against a tempdir. The
-        // non-tag tip must echo the two-token line, and the
-        // annotated-tag tip must echo the four-token line.
+        // Also run the script for real against a tempdir via `sh <path>`
+        // rather than exec'ing the freshly written file directly. Exec'ing a
+        // script written in-process races Linux `ETXTBSY` when a sibling test
+        // thread forks while the write fd is open; `sh` opens the script
+        // read-only, which never hits `ETXTBSY`.
+        assert!(
+            script.starts_with("#!/bin/sh\n"),
+            "generated script must start with #!/bin/sh shebang: got\n{script}"
+        );
         let td = tempfile::tempdir().expect("tempdir");
         let script_path = td.path().join("fake-git.sh");
         std::fs::write(&script_path, &script).expect("write script");
-        std::fs::set_permissions(
-            &script_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .expect("chmod");
-        let out = std::process::Command::new(&script_path)
+        let out = std::process::Command::new("sh")
+            .arg(&script_path)
             .arg("for-each-ref")
             .output()
             .expect("run script");
+        assert!(
+            out.status.success(),
+            "script exited {:?}: stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout.contains("commit0000000000000000000000000000000 commit"),
@@ -582,6 +631,7 @@ mod helper_tests {
 mod tests {
     use super::*;
     use crate::db::{AgentTask, RepoRecord};
+    use crate::pinning::{PinBatch, PinningBackend};
     use axum::http::StatusCode;
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4454,14 +4504,23 @@ mod tests {
                 .exists(),
             "a tree whose orphan ref could not be removed must be quarantined"
         );
-        // The session went back with the drop: a second write on the same repo
-        // must get the advisory lock rather than shed as busy.
-        let second = state
+        let lock = state
             .repo_store
-            .acquire_write(owner, repo_name)
+            .try_lock_repo(owner, repo_name)
             .await
+            .expect("probe the advisory lock")
             .expect("the advisory lock must be free after the failed create");
-        let _ = second.release(false).await;
+        lock.release().await;
+
+        // The next writer must refuse the quarantined tree rather than publish
+        // its orphaned ref with no stored replacement.
+        let Err(err) = state.repo_store.acquire_write(owner, repo_name).await else {
+            panic!("the next writer must not reuse a quarantined tree");
+        };
+        assert!(
+            err.is::<crate::git::repo_store::RepoUnavailable>(),
+            "{err:#}"
+        );
         mock.shutdown();
     }
 
@@ -5911,7 +5970,7 @@ mod tests {
                 axum::routing::get(crate::api::webhooks::list_webhooks),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::optional_signature,
             ))
             .with_state(state);
@@ -6156,7 +6215,7 @@ mod tests {
                     axum::routing::get(crate::api::repos::git_info_refs),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -6235,6 +6294,54 @@ mod tests {
         }
     }
 
+    #[sqlx::test]
+    async fn receive_pack_advertisement_returns_retryable_503_on_storage_head_failure(
+        pool: PgPool,
+    ) {
+        use crate::git::repo_store::{tests as rs_tests, RepoStore};
+
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = test_state(pool.clone()).await;
+        state.repo_store = RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool,
+            rs_tests::mock_tigris(&mock),
+        );
+        let owner = Keypair::generate().did().to_string();
+        let repo = "advert-head-fault";
+        let live = crate::git::repo_store::validated_repo_disk_path(repos_dir.path(), &owner, repo)
+            .unwrap();
+        crate::git::store::init_bare(&live).unwrap();
+        let mut record = seed_repo(&owner, repo);
+        record.disk_path = live.to_string_lossy().into_owned();
+        state.db.create_repo(&record).await.unwrap();
+
+        let router = Router::new()
+            .route(
+                "/{owner}/{repo}/info/refs",
+                axum::routing::get(crate::api::repos::git_info_refs),
+            )
+            .with_state(state);
+        let short = crate::db::normalize_owner_key(&owner);
+        let uri = format!("/{short}/{repo}.git/info/refs?service=git-receive-pack");
+
+        mock.fail_next_head_for(&rs_tests::owner_slug_of(&owner), repo);
+        let response = router.clone().oneshot(anon_get(&uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({
+                "error": "repo_unavailable",
+                "message": "repository is temporarily unavailable, retry",
+            })
+        );
+
+        let retry = router.oneshot(anon_get(&uri)).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+    }
+
     /// Push is signature-gated, not merely owner-gated: an UNSIGNED
     /// git-receive-pack POST is rejected by `require_signature` (401) before
     /// reaching `git_receive_pack`. 401 (not the handler's 404/500) is the
@@ -6258,7 +6365,7 @@ mod tests {
                 axum::routing::post(crate::api::repos::git_receive_pack),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state);
@@ -6317,7 +6424,7 @@ mod tests {
                 axum::routing::post(crate::api::repos::git_receive_pack),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state);
@@ -6395,7 +6502,7 @@ mod tests {
                     crate::auth::require_ucan_chain,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
                 .with_state(state.clone())
@@ -6554,7 +6661,7 @@ mod tests {
                     axum::routing::get(crate::api::repos::git_info_refs),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -6570,7 +6677,7 @@ mod tests {
                     crate::auth::require_ucan_chain,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
                 .with_state(state.clone())
@@ -6772,7 +6879,7 @@ mod tests {
                 crate::auth::require_ucan_chain,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state.clone());
@@ -6876,7 +6983,7 @@ mod tests {
                 crate::auth::require_ucan_chain,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::require_signature,
             ))
             .with_state(state.clone());
@@ -6937,7 +7044,7 @@ mod tests {
                     axum::routing::post(crate::api::repos::git_upload_pack),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -7091,7 +7198,7 @@ mod tests {
                     axum::routing::get(crate::api::repos::git_info_refs),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -7996,6 +8103,77 @@ mod tests {
         );
     }
 
+    /// A cold-cache DB failure must render as 0, never as an over-count, so the
+    /// endpoint cannot leak withheld repos while degraded.
+    #[sqlx::test]
+    async fn stats_repos_count_fails_closed_on_db_error_with_cold_cache(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&seed_repo(
+                "did:key:zSTATSFAILAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "pub-repo",
+            ))
+            .await
+            .expect("seed public");
+        state.db.pool().close().await;
+        assert_eq!(
+            stats_repos_count(state).await,
+            0,
+            "a failed count must fail closed to 0"
+        );
+    }
+
+    /// A warm hit inside the TTL does not touch Postgres, so it survives an
+    /// outage with the last successful count.
+    #[sqlx::test]
+    async fn stats_repos_count_serves_warm_cache_during_db_outage(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&seed_repo(
+                "did:key:zSTATSWARMAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "pub-repo",
+            ))
+            .await
+            .expect("seed public");
+        assert_eq!(
+            stats_repos_count(state.clone()).await,
+            1,
+            "the first count primes the cache"
+        );
+        state.db.pool().close().await;
+        assert_eq!(
+            stats_repos_count(state).await,
+            1,
+            "inside the TTL the cached count is served without a database refresh"
+        );
+    }
+
+    /// The anonymous stats handler must take its repo count from the cached
+    /// aggregate. Loading the inventory and every rule per request produces the
+    /// same number, so only a source check can see that regression.
+    #[test]
+    fn stats_handler_uses_cached_count_only() {
+        let src = include_str!("server.rs");
+        let start = src
+            .find("pub(crate) async fn stats(")
+            .expect("stats handler present");
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("end of stats handler");
+        let body = &body[..end];
+        assert!(
+            body.contains("anonymously_listable_repo_count_cached"),
+            "stats must use the cached anonymous count"
+        );
+        for forbidden in ["list_all_repos_deduped", "list_visibility_rules_for_repos"] {
+            assert!(
+                !body.contains(forbidden),
+                "stats must not call {forbidden}: it loads the whole inventory per request"
+            );
+        }
+    }
+
     // ---- #110: GET /ipfs/{cid} per-caller visibility gate ----
 
     /// Seed a SHA-256 source repo (public/a.txt + secret/b.txt), bare-clone it
@@ -8403,18 +8581,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &pub_bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            &pub_repo.id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &pub_bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: &pub_repo.id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await; // asserts /add was NOT called (already pinned)
 
         // Anonymous CID fetch: the private first source denies, the public second
@@ -8530,18 +8708,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &pub_bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            &pub_repo.id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &pub_bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: &pub_repo.id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await; // /add NOT called (already pinned)
 
         // The buried public object must STILL serve: the provenance set is at_cap and
@@ -8721,18 +8899,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![oid.to_string()],
-            &state.db,
-            repo_id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![oid.to_string()],
+                db: &state.db,
+                repo_id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
     }
 
@@ -9415,25 +9593,23 @@ mod tests {
                     .create_async()
                     .await;
                 let started = std::time::Instant::now();
-                crate::pinata::pin_new_objects(
-                    &client,
-                    &server.url(),
-                    "test-jwt",
-                    &bare,
-                    "git",
-                    // Generous: this test measures the record retry backoff, not the
-                    // read bound, so the git_timeout must never be what fires.
-                    std::time::Duration::from_secs(60),
-                    vec![oid],
-                    &state.db,
-                    &repo_id,
-                    // Far above the ~150ms the retry ladder spends, so the batch gate
-                    // never truncates the one object under test: what is being measured
-                    // is the retry backoff, not the budget.
-                    std::time::Duration::from_secs(60),
-                    None,
-                )
-                .await;
+                crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+                    .pin_batch(PinBatch {
+                        repo_path: &bare,
+                        git_bin: "git",
+                        // Generous: this test measures the record retry backoff, not the
+                        // read bound, so the git_timeout must never be what fires.
+                        git_timeout: std::time::Duration::from_secs(60),
+                        object_list: vec![oid],
+                        db: &state.db,
+                        repo_id: &repo_id,
+                        // Far above the ~150ms the retry ladder spends, so the batch gate
+                        // never truncates the one object under test: what is being measured
+                        // is the retry backoff, not the budget.
+                        batch_budget: std::time::Duration::from_secs(60),
+                        fence: None,
+                    })
+                    .await;
                 m.assert_async().await; // the upload is skipped: DB-only path
                 let _ = db_broken;
                 started.elapsed()
@@ -9590,20 +9766,19 @@ mod tests {
         let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(25),
-            crate::pinata::pin_new_objects(
-                &client,
-                &server.url(),
-                "test-jwt",
-                &bare,
-                fake.to_str().unwrap(),
-                // Generous: if the call ends on time it ended on the batch deadline.
-                std::time::Duration::from_secs(60),
-                vec![fx.public_oid.clone()],
-                &state.db,
-                "repoPinataBound",
-                // The bound under test.
-                std::time::Duration::from_secs(2),
-                None,
+            crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt").pin_batch(
+                PinBatch {
+                    repo_path: &bare,
+                    git_bin: fake.to_str().unwrap(),
+                    // Generous: if the call ends on time it ended on the batch deadline.
+                    git_timeout: std::time::Duration::from_secs(60),
+                    object_list: vec![fx.public_oid.clone()],
+                    db: &state.db,
+                    repo_id: "repoPinataBound",
+                    // The bound under test.
+                    batch_budget: std::time::Duration::from_secs(2),
+                    fence: None,
+                },
             ),
         )
         .await
@@ -9660,19 +9835,21 @@ mod tests {
         let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(25),
-            crate::ipfs_pin::pin_new_objects(
+            crate::ipfs_pin::KuboBackend::new(
                 // Empty endpoint would return before the loop, so point at a closed port:
                 // the skip branch is reached and no add is ever attempted anyway.
                 "http://127.0.0.1:9",
-                &bare,
-                fake.to_str().unwrap(),
-                std::time::Duration::from_secs(60),
-                vec![fx.public_oid.clone()],
-                &state.db,
-                "repoKuboBound",
-                std::time::Duration::from_secs(2),
-                None,
-            ),
+            )
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: fake.to_str().unwrap(),
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoKuboBound",
+                batch_budget: std::time::Duration::from_secs(2),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -9723,20 +9900,18 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let m = pinata_upload_mock_never(&mut server).await;
         let client = reqwest::Client::new();
-        crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoPinataRepair",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataRepair",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         let (stored_cid, stashed) = stored_key_and_stash(&pool, &fx.public_oid).await;
@@ -9782,20 +9957,18 @@ mod tests {
         let m = pinata_upload_mock_never(&mut server).await;
         let client = reqwest::Client::new();
         crate::ipfs_pin::reset_legacy_repair_reads();
-        crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoPinataGate",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataGate",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         assert_eq!(
@@ -9855,20 +10028,18 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let m = pinata_upload_mock_never(&mut server).await;
         let client = reqwest::Client::new();
-        crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![absent_oid.clone(), fx.public_oid.clone()],
-            &state.db,
-            "repoPinataWarn",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![absent_oid.clone(), fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataWarn",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         let (a_cid, a_stash) = stored_key_and_stash(&pool, &absent_oid).await;
@@ -9927,20 +10098,18 @@ mod tests {
             .await;
         let client = reqwest::Client::new();
         crate::ipfs_pin::reset_legacy_repair_reads();
-        let pinned = crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoPinataNoSkip",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        let pinned = crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataNoSkip",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         assert_eq!(
@@ -10566,18 +10735,18 @@ mod tests {
             .join("provpin_e2e")
             .join("pinsrc.git");
 
-        let pinned = crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoZ",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        let pinned = crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoZ",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         assert!(
             !pinned.confirmed.is_empty(),
             "the object was pinned via the real pin path"
@@ -10628,21 +10797,23 @@ mod tests {
             .join("pinsrc.git");
 
         let pinned = with_pin_sources_broken(&pool, || async {
-            crate::ipfs_pin::pin_new_objects(
-                &server.url(),
-                &bare,
-                &state.git_bin,
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-                vec![fx.public_oid.clone(), fx.secret_oid.clone()],
-                &state.db,
-                "repoU4",
-                // Far above the ~150ms per object the retry ladder spends
-                // (PIN_RECORD_ATTEMPTS x PIN_RECORD_BACKOFF), so the batch budget gate
-                // is never what truncates this run.
-                std::time::Duration::from_secs(60),
-                None,
-            )
-            .await
+            crate::ipfs_pin::KuboBackend::new(server.url())
+                .pin_batch(PinBatch {
+                    repo_path: &bare,
+                    git_bin: &state.git_bin,
+                    git_timeout: std::time::Duration::from_secs(
+                        state.config.git_service_timeout_secs,
+                    ),
+                    object_list: vec![fx.public_oid.clone(), fx.secret_oid.clone()],
+                    db: &state.db,
+                    repo_id: "repoU4",
+                    // Far above the ~150ms per object the retry ladder spends
+                    // (PIN_RECORD_ATTEMPTS x PIN_RECORD_BACKOFF), so the batch budget gate
+                    // is never what truncates this run.
+                    batch_budget: std::time::Duration::from_secs(60),
+                    fence: None,
+                })
+                .await
         })
         .await;
 
@@ -10752,17 +10923,16 @@ mod tests {
         // return either way; the reap assertion below is what separates RED from GREEN.
         let pinned = tokio::time::timeout(
             Duration::from_secs(6),
-            crate::ipfs_pin::pin_new_objects(
-                &ipfs_api,
-                &repo,
-                &git,
-                Duration::from_secs(1),
-                vec![oid],
-                &db,
-                "repoWedge",
-                crate::ipfs_pin::PIN_BATCH_BUDGET,
-                None,
-            ),
+            crate::ipfs_pin::KuboBackend::new(&ipfs_api).pin_batch(PinBatch {
+                repo_path: &repo,
+                git_bin: &git,
+                git_timeout: Duration::from_secs(1),
+                object_list: vec![oid],
+                db: &db,
+                repo_id: "repoWedge",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            }),
         )
         .await
         .expect("pin_new_objects must return within the bound, not hang on the wedged read");
@@ -10883,18 +11053,18 @@ mod tests {
             .create_async()
             .await;
 
-        let pinned = crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoBF",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        let pinned = crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoBF",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
 
         assert!(
             pinned.confirmed.is_empty(),
@@ -11014,18 +11184,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            &repo.id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: &repo.id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         // GREEN: the key is repaired to the raw CID and the old value is stashed.
@@ -11119,18 +11289,18 @@ mod tests {
             .await;
 
         crate::ipfs_pin::reset_legacy_repair_reads();
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoCG",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoCG",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         assert_eq!(
@@ -11185,18 +11355,18 @@ mod tests {
 
         // Skip-branch runs (is_pinned true) but read_object returns None (bytes gone),
         // so the repair returns without touching the row.
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![phantom_oid.clone()],
-            &state.db,
-            "repoUR",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![phantom_oid.clone()],
+                db: &state.db,
+                repo_id: "repoUR",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
 
         let (stored, stashed): (String, Option<String>) = sqlx::query_as(
             "SELECT cid, legacy_provider_cid FROM pinned_cids WHERE sha256_hex = $1",
@@ -12447,13 +12617,11 @@ mod tests {
     /// U4 scenario 12 (#173, F4): the repair's object read is SYNCHRONOUS `git cat-file`,
     /// so running it inline parks the async worker for as long as git takes, up to the
     /// whole `git_service_timeout_secs` budget on a wedged read, and the sweep does this
-    /// per legacy row starting at boot. A slow git stand-in makes that observable: a
-    /// concurrent 20ms ticker cannot tick at all while the only worker thread is blocked,
-    /// and ticks freely once the read is on the blocking pool. RED before the
-    /// `spawn_blocking` (0 ticks).
+    /// per legacy row starting at boot. The type probe waits for a release that only
+    /// the test's current-thread runtime can send. An inline read cannot get that
+    /// release before its watchdog kills Git.
     #[sqlx::test]
     async fn repair_object_read_does_not_block_the_async_worker(pool: PgPool) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use twigpine_core::identity::Keypair;
         let owner = Keypair::generate();
         let owner_did = owner.did().to_string();
@@ -12469,40 +12637,38 @@ mod tests {
         state.db.create_repo(&repo).await.expect("seed repo");
         seed_legacy_pin(&pool, &bare, &fx.public_oid, Some(&repo.id)).await;
 
-        // A git that takes 300ms per invocation (the read makes two: type, then content).
-        let slow_git = git_shim::create(
-            &format!("gl-slow-git-{short}"),
-            git_shim::Behavior::Delay(300),
+        let git_bin = git_shim::create(
+            &format!("gl-gated-git-{short}"),
+            git_shim::Behavior::GateType,
         );
-
-        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
-        let ticker = {
-            let ticks = ticks.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    ticks.fetch_add(1, Ordering::Relaxed);
-                }
+        let (entered, release) = (
+            git_bin.with_file_name("entered"),
+            git_bin.with_file_name("release"),
+        );
+        let release_probe = async {
+            poll_until(Duration::from_secs(30), || async {
+                entered.is_file().then_some(())
             })
+            .await
+            .expect("Git entered the gated type probe");
+            std::fs::write(release, b"").expect("release the type probe");
         };
 
-        let stats = crate::ipfs_pin::sweep_legacy_provider_cids(
+        let mut traversal = Default::default();
+        let sweep = crate::ipfs_pin::sweep_legacy_provider_cids(
             std::path::Path::new("/tmp"),
-            slow_git.to_str().unwrap(),
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+            git_bin.to_str().unwrap(),
+            Duration::from_secs(30),
             16,
             std::time::Duration::ZERO,
             &state.db,
-            &mut Default::default(),
-        )
-        .await;
-        ticker.abort();
+            &mut traversal,
+        );
+        let (stats, ()) = tokio::join!(sweep, release_probe);
 
-        assert_eq!(stats.repaired, 1, "the slow git still repairs the row");
-        assert!(
-            ticks.load(Ordering::Relaxed) >= 5,
-            "the runtime kept running other tasks during the blocking git read (ticks: {})",
-            ticks.load(Ordering::Relaxed)
+        assert_eq!(
+            stats.repaired, 1,
+            "the runtime released Git while the type probe was still waiting"
         );
     }
 
@@ -13430,9 +13596,9 @@ mod tests {
     ///
     /// Two source-less legacy rows, one warm candidate holding both objects, and a `git`
     /// stand-in that wedges on the FIRST row's object and answers the second's for real.
-    /// With `git_timeout` at 4s the row slice is 1s, so the wedged row costs a quarter of
-    /// the pass budget and the second row still probes with a live deadline. RED before
-    /// the slice: the first row burns all 4s and the second is never repaired.
+    /// The shim outlasts the entire pass budget. Its watchdog spends only the first
+    /// row's slice, and the healthy row still gets its own slice. Without the slice,
+    /// the first row spends the pass budget and the second is never repaired.
     #[sqlx::test]
     async fn sweep_discovery_hung_candidate_does_not_starve_later_rows(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -13469,7 +13635,7 @@ mod tests {
             crate::ipfs_pin::sweep_legacy_provider_cids_once(
                 std::path::Path::new("/tmp"),
                 git_bin.to_str().unwrap(),
-                std::time::Duration::from_secs(4),
+                std::time::Duration::from_secs(20),
                 16,
                 &state.db,
                 &mut Default::default(),
@@ -13480,6 +13646,10 @@ mod tests {
         .expect("the pass succeeds");
 
         assert_eq!(stats.scanned, 2, "both rows are walked in the one pass");
+        assert!(
+            git_bin.with_file_name("hung").is_file(),
+            "the first probe reached the hang, rather than just failing to start"
+        );
         assert_eq!(
             stored_pin(&pool, &live_oid).await.0,
             live_raw,
@@ -14354,7 +14524,7 @@ mod tests {
         let slug = owner_did.replace([':', '/'], "_");
         let short = owner_did.split(':').next_back().unwrap().to_string();
         let state = test_state(pool.clone()).await;
-        let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+        let git_timeout = Duration::from_secs(600);
         let cap = crate::ipfs_pin::MAX_LEGACY_DISCOVERY_PROBES;
 
         let fx = seed_cid_repos(&slug, &short, &["alisrc"]);
@@ -14380,15 +14550,14 @@ mod tests {
         let (first_raw, first_provider) = seed_legacy_pin(&pool, &src, &first_row, None).await;
         seed_legacy_pin(&pool, &src, &second_row, None).await;
 
-        let log = std::env::temp_dir().join(format!("gl-ali-log-{short}"));
-        let _ = std::fs::remove_file(&log);
+        let log_dir = tempfile::tempdir().expect("probe log directory");
+        let log = log_dir.path().join("probes");
         let git_bin = git_shim::create(
             &format!("gl-ali-git-{short}"),
             git_shim::Behavior::LogTypes(&log),
         );
 
-        let mut traversal = crate::ipfs_pin::DiscoveryTraversalState::default();
-        for _ in 0..2 {
+        let traverse = async |traversal: &mut crate::ipfs_pin::DiscoveryTraversalState| {
             tokio::time::timeout(
                 std::time::Duration::from_secs(180),
                 crate::ipfs_pin::sweep_legacy_provider_cids(
@@ -14398,28 +14567,23 @@ mod tests {
                     1,
                     std::time::Duration::ZERO,
                     &state.db,
-                    &mut traversal,
+                    traversal,
                 ),
             )
             .await
             .expect("the traversal terminates");
-        }
+        };
 
+        let mut traversal = crate::ipfs_pin::DiscoveryTraversalState::default();
+        traverse(&mut traversal).await;
         assert_eq!(
             stored_pin(&pool, &first_row).await.0,
-            first_raw,
-            "the first row's holder is in the second window, which it only reaches if \
-             both rows moved through the windows together"
+            first_provider,
+            "the first window does not contain the holder"
         );
-        assert_ne!(
-            first_raw, first_provider,
-            "control: the repaired key really differs from the seeded legacy one"
-        );
-
         // The invocation log proves the shared window rather than inferring it: inside
-        // one traversal both oids must have been probed against the same repos.
+        // the first traversal both oids must have been probed against the same repos.
         let text = std::fs::read_to_string(&log).expect("the shim logged its probes");
-        let _ = std::fs::remove_file(&log);
         let repos_for = |oid: &str| -> Vec<String> {
             let mut v: Vec<String> = text
                 .lines()
@@ -14454,6 +14618,18 @@ mod tests {
                  advancement would have handed the second row a different window"
             );
         }
+
+        traverse(&mut traversal).await;
+        assert_eq!(
+            stored_pin(&pool, &first_row).await.0,
+            first_raw,
+            "the first row's holder is in the second window, which it only reaches if \
+             both rows moved through the windows together"
+        );
+        assert_ne!(
+            first_raw, first_provider,
+            "control: the repaired key really differs from the seeded legacy one"
+        );
     }
 
     /// F5 scenario 9 (#173 round 13): the dead-read cap PAUSES a run, and the re-arm is
@@ -16509,7 +16685,7 @@ mod tests {
                 axum::routing::get(crate::api::ipfs::get_by_cid),
             )
             .layer(axum::middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                crate::auth::SignatureBodyLimit::standard(),
                 crate::auth::optional_signature,
             ))
             .with_state(state.clone())
@@ -20589,7 +20765,7 @@ mod tests {
                     axum::routing::get(crate::api::visibility::withheld_paths),
                 )
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::optional_signature,
                 ))
                 .with_state(state.clone())
@@ -20690,7 +20866,7 @@ mod tests {
                         axum::routing::get(crate::api::visibility::withheld_paths),
                     )
                     .layer(axum::middleware::from_fn_with_state(
-                        crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                        crate::auth::SignatureBodyLimit::standard(),
                         crate::auth::optional_signature,
                     ))
                     .with_state(state.clone())
@@ -21188,6 +21364,149 @@ mod tests {
     }
 
     // ── #477: bounty stats aggregates ignore repo visibility ──────────────────
+
+    #[test]
+    fn bounty_stats_handlers_do_not_load_the_repo_inventory() {
+        let src = include_str!("api/bounties.rs");
+        for forbidden in ["list_all_repos_deduped", "list_visibility_rules_for_repos"] {
+            assert!(
+                !src.contains(forbidden),
+                "bounty stats must not call {forbidden}: it loads the whole inventory per request"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn bounty_stats_visibility_matches_inventory_gate(pool: PgPool) {
+        use crate::db::{normalize_owner_key, VisibilityMode};
+        use std::collections::HashSet;
+
+        let state = test_state(pool).await;
+        let db = &state.db;
+        let owner = "did:key:zParityOwner";
+        let bare = "zParityOwner";
+        let other_method = "did:gitlawb:zParityOwner";
+
+        let origin = seed_private_repo(owner, "shared");
+        let mut fork = seed_repo(other_method, "shared");
+        fork.disk_path = "/tmp/parity-fork".into();
+        fork.forked_from = Some(origin.id.clone());
+        let restricted = seed_repo(owner, "restricted");
+        let subtree = seed_repo(owner, "subtree");
+        let unrelated = seed_repo(owner, "no-bounties");
+        for repo in [&origin, &fork, &restricted, &subtree, &unrelated] {
+            db.create_repo(repo).await.unwrap();
+        }
+        for (repo, glob) in [
+            (&restricted, "///****"),
+            (&subtree, "/private/**"),
+            (&unrelated, "/"),
+        ] {
+            db.set_visibility_rule(&repo.id, glob, VisibilityMode::A, &[owner.into()], owner)
+                .await
+                .unwrap();
+        }
+        for (name, quarantined) in [
+            ("shared", false),
+            ("restricted", false),
+            ("mirror-only", false),
+            ("quarantined", true),
+        ] {
+            db.upsert_mirror_repo(
+                bare,
+                name,
+                &format!("/tmp/parity-mirror-{name}"),
+                None,
+                quarantined,
+            )
+            .await
+            .unwrap();
+        }
+
+        let repos = db.list_all_repos_deduped().await.unwrap();
+        let ids: Vec<_> = repos.iter().map(|r| r.id.clone()).collect();
+        let rules = db.list_visibility_rules_for_repos(&ids).await.unwrap();
+        let visible: HashSet<_> = repos
+            .iter()
+            .filter(|r| {
+                crate::visibility::listable_at_root(
+                    rules.get(&r.id).map(Vec::as_slice).unwrap_or_default(),
+                    r.is_public,
+                    &r.owner_did,
+                    None,
+                )
+            })
+            .map(|r| (normalize_owner_key(&r.owner_did), r.name.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            HashSet::from([
+                (other_method, "shared"),
+                (bare, "subtree"),
+                (bare, "mirror-only"),
+            ])
+        );
+
+        let mut expected_leaders = Vec::new();
+        let mut agent_cases = Vec::new();
+        for (i, (bounty_owner, name)) in [
+            (bare, "shared"),
+            (other_method, "shared"),
+            (bare, "restricted"),
+            (owner, "subtree"),
+            (owner, "mirror-only"),
+            (bare, "quarantined"),
+            (owner, "missing"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let agent = format!("zParityAgent{i}");
+            let amount = (i as i64 + 1) * 10;
+            let allowed = visible.contains(&(normalize_owner_key(bounty_owner), name));
+            for status in ["open", "claimed", "completed", "submitted"] {
+                let id = format!("{i}-{status}");
+                let mut bounty = open_bounty_on(&id, bounty_owner, name, amount);
+                bounty.status = status.into();
+                db.create_bounty(&bounty).await.unwrap();
+                if status == "completed" {
+                    sqlx::query("UPDATE bounties SET claimant_did = $1 WHERE id = $2")
+                        .bind(&agent)
+                        .bind(&id)
+                        .execute(db.pool())
+                        .await
+                        .unwrap();
+                }
+            }
+            if allowed {
+                expected_leaders.push(serde_json::json!({
+                    "did": agent, "completed": 1, "total_earned": amount,
+                }));
+            }
+            agent_cases.push((agent, i64::from(allowed), if allowed { amount } else { 0 }));
+        }
+
+        let router = crate::server::build_router(state);
+        for (agent, count, total) in agent_cases {
+            let uri = format!("/api/v1/agents/did:key:{agent}/bounties");
+            let resp = router.clone().oneshot(anon_get(&uri)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let body = json_body(resp).await;
+            assert_eq!(body["completed_bounties"], count, "{uri}");
+            assert_eq!(body["total_earned"], total, "{uri}");
+        }
+        let resp = router
+            .oneshot(anon_get("/api/v1/bounties/stats"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        for status in ["open", "claimed", "completed"] {
+            assert_eq!(body[status], expected_leaders.len() as i64, "{status}");
+        }
+        expected_leaders.reverse();
+        assert_eq!(body["leaderboard"], serde_json::json!(expected_leaders));
+    }
 
     #[sqlx::test]
     async fn bounty_stats_filters_private_repos_for_anon(pool: PgPool) {
@@ -22579,7 +22898,7 @@ mod tests {
                     crate::auth::consume_signature,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
                 .with_state(state)
@@ -22885,7 +23204,7 @@ mod tests {
             Router::new()
                 .route(PATH, axum::routing::post(probe_handler))
                 .layer(axum::middleware::from_fn_with_state(
-                    crate::auth::SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                    crate::auth::SignatureBodyLimit::standard(),
                     crate::auth::require_signature,
                 ))
         }
@@ -23650,13 +23969,13 @@ mod tests {
             );
         }
 
-        // ── A nonce only counts when it carries entropy ──────────────────────
+        // ── A nonce only counts when it meets the length floor ──────────────
         //
         // `HttpSignature::parse` maps the raw parameter, so `nonce=""` is
         // `Some("")`, not `None`. Left alone that satisfies a flag whose whole
         // point is "every client signs a nonce", and it puts `ledger_key` on
-        // the `(keyid, nonce)` arm with a CONSTANT nonce, collapsing every
-        // request from that identity onto one key.
+        // the `(key_fingerprint, nonce)` arm with a constant nonce, collapsing
+        // every request from that identity onto one key.
 
         /// A task body with a caller-chosen `kind`, so two requests can differ
         /// in their signed bytes and nothing else.
@@ -23669,7 +23988,7 @@ mod tests {
             .expect("serialize task body")
         }
 
-        /// With the flag on, a nonce that is present but too short to be unique
+        /// With the flag on, a nonce that is present but below the length floor
         /// is refused by its own code, before the ledger is charged.
         #[sqlx::test]
         async fn short_nonces_are_rejected_when_the_flag_is_on(pool: PgPool) {
@@ -23729,12 +24048,10 @@ mod tests {
             assert_eq!(ledger_rows(&pool).await, 1);
         }
 
-        /// With the flag OFF a short nonce must not be TRUSTED as a unique key:
-        /// it has to fall back to the signing-string-hash arm. Proven by
-        /// execution rather than by inspecting the key — two requests from one
-        /// identity that differ only in their body, both carrying `nonce=""`,
-        /// must BOTH be admitted. On the nonce arm they would share one key and
-        /// the second would be a false replay.
+        /// With the flag off a short nonce must fall back to the signing-string
+        /// hash. Two requests from one identity with different bodies and the
+        /// same empty nonce must both be admitted. On the nonce arm they would
+        /// share one key and the second would be a false replay.
         #[sqlx::test]
         async fn an_empty_nonce_falls_back_to_the_hash_arm_when_the_flag_is_off(pool: PgPool) {
             let kp = Keypair::generate();
@@ -23819,7 +24136,9 @@ mod tests {
                 .expect("consume");
             assert_eq!(
                 outcome,
-                crate::db::ConsumeSignature::IdentityLedgerFull,
+                crate::db::ConsumeSignature::IdentityLedgerFull {
+                    oldest_expires_at: 9_000_000_000,
+                },
                 "a full fingerprint must refuse a fresh signature, whichever spelling carried it"
             );
             // A genuinely different key's fingerprint is unaffected.
@@ -25495,6 +25814,127 @@ mod tests {
             resp.status(),
             StatusCode::UNAUTHORIZED,
             "exactly at the limit is allowed through to the signature check"
+        );
+    }
+
+    /// Issue #263: a stalled or trickled body on `git-receive-pack` must be cut
+    /// off at the configured `git_service_timeout_secs` deadline instead of
+    /// pinning the worker and pre-auth buffer indefinitely.
+    #[tokio::test]
+    async fn receive_pack_trickled_body_times_out_at_configured_git_budget() {
+        use clap::Parser;
+        use std::time::Duration;
+
+        let mut state = test_state_lazy();
+        state.config = Arc::new(crate::config::Config::parse_from([
+            "twigpine-node",
+            "--max-pack-bytes",
+            &(64 * 1024).to_string(),
+            "--git-service-timeout-secs",
+            "1",
+        ]));
+        let router = crate::server::build_router(state);
+
+        // 1 byte every 100ms: never idle, tiny total size, but exceeds the 1s budget.
+        let polled = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = polled.clone();
+        let stream = futures::stream::unfold(0usize, move |sent| {
+            let counter = counter.clone();
+            async move {
+                if sent >= 100 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"x")),
+                    sent + 1,
+                ))
+            }
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/zowner/repo/git-receive-pack")
+            .body(Body::from_stream(stream))
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(4), router.oneshot(req))
+            .await
+            .expect(
+                "trickled receive-pack body must time out at git_service_timeout_secs, not hang",
+            )
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::REQUEST_TIMEOUT,
+            "a body that exceeds the receive-pack read deadline must return 408"
+        );
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "body_read_timeout");
+        assert!(
+            polled.load(Ordering::SeqCst) < 100,
+            "middleware must stop polling once the deadline expires"
+        );
+    }
+
+    /// Positive discriminator for the receive-pack read deadline: a signed push
+    /// whose body trickles in chunks within `git_service_timeout_secs` must
+    /// still clear `require_signature` and reach the handler (404 on unseeded repo).
+    #[sqlx::test]
+    async fn signed_receive_pack_trickling_within_git_budget_reaches_handler(pool: PgPool) {
+        use clap::Parser;
+        use std::time::Duration;
+        use twigpine_core::http_sig::sign_request;
+
+        let mut state = test_state(pool).await;
+        state.config = Arc::new(crate::config::Config::parse_from([
+            "twigpine-node",
+            "--max-pack-bytes",
+            &(64 * 1024).to_string(),
+            "--git-service-timeout-secs",
+            "2",
+        ]));
+
+        let kp = Keypair::generate();
+        let short = kp
+            .did()
+            .to_string()
+            .split(':')
+            .next_back()
+            .unwrap()
+            .to_string();
+        let payload = vec![0x55u8; 4096];
+        let path = format!("/{short}/pushrepo/git-receive-pack");
+        let signed = sign_request(&kp, "POST", &path, &payload);
+
+        let chunks: Vec<bytes::Bytes> = payload
+            .chunks(1024)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let stream = futures::stream::unfold(chunks.into_iter(), |mut iter| async move {
+            let chunk = iter.next()?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Some((Ok::<_, std::convert::Infallible>(chunk), iter))
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&path)
+                    .header("content-digest", signed.content_digest)
+                    .header("signature-input", signed.signature_input)
+                    .header("signature", signed.signature)
+                    .body(Body::from_stream(stream))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "a signed push finishing within git_service_timeout_secs must pass auth and reach the handler"
         );
     }
 

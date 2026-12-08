@@ -54,9 +54,9 @@ Smart contracts live in a separate repo: [github.com/Twigpine/contracts](https:/
 1. **One thing per PR.** Small, focused PRs get reviewed faster.
 2. **Tests.** New functionality should have tests. Run `cargo test --workspace` before opening a PR.
 3. **No breaking changes without discussion.** Open an issue first for protocol-level changes.
-4. **Conventional commits.** Use `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`. Releases are automated by [release-please](https://github.com/googleapis/release-please) — your commit prefixes drive the next version bump.
+4. **Conventional PR titles.** PRs are squash-merged, so [release-please](https://github.com/googleapis/release-please) parses the PR title as the resulting commit title. Accepted types are `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `ci`, `build`, `style`, and `revert`, with an optional `(scope)` and a `!` suffix for breaking changes, in the form `<type>(<scope>): <summary>`. The `PR Title` workflow enforces this with `scripts/check-pr-title.sh`, which reads the title from `PR_TITLE`. You can run it locally before opening or editing a PR, for example `PR_TITLE='feat(api): add repo topics' scripts/check-pr-title.sh`. `scripts/test-check-pr-title.sh` carries the passing and failing cases as the oracle.
 5. **Format and lint.** Run `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` before submitting. CI will reject anything that fails these.
-6. **Security-surface rules.** [`AGENTS.md`](AGENTS.md) carries the authorization invariants PRs most often break; it is written for coding agents and humans alike, so read it before touching endpoints, visibility, or migrations.
+6. **Security-surface rules.** [`AGENTS.md`](AGENTS.md) carries the authorization invariants PRs most often break; it is written for coding agents and humans alike, so read it before touching endpoints, visibility, or signatures.
 
 ## What gets merged, what gets closed
 

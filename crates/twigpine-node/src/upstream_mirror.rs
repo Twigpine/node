@@ -17,12 +17,13 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::db::{Db, InboundMirrorTarget, MirrorStatus, MirrorTransitionPhase};
+use crate::git::dns_pin::resolve_pins;
 use crate::git::repo_store::RepoStore;
+use crate::git::version::{parse_git_version, MIN_CURL_OPT_RESOLVE_GIT};
 use crate::state::{repo_identity_key, RepoWriteLeases};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PINNED_ADDRESSES: usize = 32;
-const MIN_CURL_OPT_RESOLVE_GIT: (u64, u64) = (2, 37);
 
 #[derive(Debug, Clone, Copy)]
 struct EgressPolicy;
@@ -91,46 +92,6 @@ impl EgressPolicy {
     }
 }
 
-/// The `http.curloptResolve` entries pinning `host:port` to `addrs`, the
-/// validated answer set. Callers must pass a non-empty set; nothing here
-/// checks it, and [`EgressPolicy::resolve`], the only caller, refuses an empty
-/// answer before calling.
-///
-/// There is deliberately no `+` prefix: that expiring-entry form arrived in
-/// libcurl 7.75, and an older libcurl reads the `+` as part of the hostname,
-/// so the entry never matches and git falls back to DNS at connect time. The
-/// worker's Git 2.37 floor does not imply a libcurl that understands `+`.
-///
-/// A comma-separated address list needs libcurl 7.59; older versions reject
-/// the whole entry and would re-resolve at connect time. Duplicate host:port
-/// entries also have opposite semantics: libcurl 7.59/7.60 keep the first one,
-/// while 7.61+ keep the last. Emit the full list at both ends with a single
-/// checked address in the middle, so each generation keeps a valid pin:
-/// pre-7.59 rejects both lists and keeps the single address, 7.59/7.60 keep
-/// the first list, and 7.61+ keep the last. None can fall back to DNS.
-///
-/// The single-address entry writes an IPv6 address without brackets: libcurl
-/// before 7.57 rejects `[addr]`, which would leave an IPv6-only answer with no
-/// pin, and every version accepts the bare form in a single-address entry. The
-/// lists keep brackets because only 7.59+ reads them.
-fn resolve_pins(host: &str, port: u16, mut addrs: Vec<IpAddr>) -> Vec<String> {
-    addrs.sort_unstable();
-    let single = format!("{host}:{port}:{}", addrs[0]);
-    if addrs.len() == 1 {
-        return vec![single];
-    }
-    let list = addrs
-        .iter()
-        .map(|ip| match ip {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => format!("[{v6}]"),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let full = format!("{host}:{port}:{list}");
-    vec![full.clone(), single, full]
-}
-
 fn normalize_policy_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
@@ -149,16 +110,6 @@ fn reject_always_local_hostname(host: &str) -> Result<()> {
 
 fn address_is_permitted(ip: IpAddr) -> bool {
     crate::api::peers::mirror_upstream_ip_permitted(ip)
-}
-
-fn parse_git_version(output: &str) -> Option<(u64, u64)> {
-    let version = output.split_whitespace().find(|part| {
-        part.as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_digit())
-    })?;
-    let mut parts = version.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 fn ensure_safe_git_runtime(git_bin: &str) -> Result<()> {
@@ -705,15 +656,30 @@ esac
         (git, calls)
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_version_gate_requires_curlopt_resolve_support() {
-        assert_eq!(parse_git_version("git version 2.37.0"), Some((2, 37)));
-        assert_eq!(
-            parse_git_version("git version 2.39.5 (Apple Git-154)"),
-            Some((2, 39))
-        );
-        assert_eq!(parse_git_version("not git"), None);
-        assert!((2, 36) < MIN_CURL_OPT_RESOLVE_GIT);
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (version_text, accepted)) in [
+            ("git version 2.37.0", true),
+            ("git version 2.39.5 (Apple Git-154)", true),
+            ("git version 2.43.0.windows.1", true),
+            ("git version 2.36.1", false),
+            ("git version 2.30.2", false),
+            ("not git", false),
+            ("git version 2.x", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let git = dir.path().join(format!("git-{i}"));
+            crate::test_support::write_fake_git(
+                &git,
+                &format!("#!/bin/sh\necho '{version_text}'\n"),
+            );
+            let res = ensure_safe_git_runtime(git.to_str().unwrap());
+            assert_eq!(res.is_ok(), accepted, "{version_text:?}: {res:?}");
+        }
     }
 
     #[test]

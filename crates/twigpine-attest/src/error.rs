@@ -16,6 +16,10 @@ pub enum Error {
     #[error("signature: {0}")]
     Signature(String),
 
+    /// Signer's verified key was not in the registry's allowlist.
+    #[error("untrusted attestation signer: '{0}'")]
+    UntrustedSigner(String),
+
     /// DID could not be parsed.
     #[error("did: {0}")]
     Did(String),

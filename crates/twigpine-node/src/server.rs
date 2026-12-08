@@ -8,7 +8,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures::StreamExt as _;
 use serde_json::json;
+use std::time::Duration;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer};
 use tracing::Level;
@@ -76,8 +78,8 @@ async fn graphql_handler(
         if let Some(axum::Extension(identity)) = signature_identity {
             // Spend before resolver validation, as REST does: a signed mutation
             // refused for ownership or input is still single-use.
-            if let Err((denial, message)) = auth::spend_signature(&state, &identity).await {
-                return graphql_ledger_denial(denial, message);
+            if let Err(rejection) = auth::spend_signature(&state, &identity).await {
+                return graphql_ledger_denial(rejection.denial, rejection.message);
             }
         } else if has_authenticated_did {
             return graphql_ledger_denial(
@@ -97,22 +99,55 @@ async fn graphql_ws_handler(
     protocol: GraphQLProtocol,
     upgrade: WebSocketUpgrade,
 ) -> axum::response::Response {
+    let key = state.client_key(&headers, peer);
+    let Some(permit) = state.graphql_ws_per_client.try_acquire(&key) else {
+        // A shed is retried by clients, so it refunds the upgrade the middleware
+        // already charged, as the encrypted blob serve path does.
+        state.graphql_ws_rate_limiter.refund(&key).await;
+        return crate::error::AppError::Overloaded(
+            "GraphQL WebSocket connections at capacity for this source, retry shortly".into(),
+        )
+        .into_response();
+    };
     let mut data = async_graphql::Data::default();
     if let Some(axum::Extension(did)) = auth {
         data.insert(did);
     }
     data.insert(rate_limit::TaskReadBrake {
         limiter: state.task_read_rate_limiter.clone(),
-        key: state.client_key(&headers, peer),
+        key,
         request_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     let schema = state.graphql_ws_schema.as_ref().clone();
+    let idle_timeout = Duration::from_secs(state.config.graphql_ws_idle_timeout_secs);
     upgrade
         .protocols(ALL_WEBSOCKET_PROTOCOLS)
-        .on_upgrade(move |stream| {
-            GraphQLWebSocket::new(stream, schema, protocol)
-                .with_data(data)
-                .serve()
+        .on_upgrade(move |stream| async move {
+            let _permit = permit;
+            let (sink, input) = stream.split();
+            let (activity, last_activity) =
+                tokio::sync::watch::channel(tokio::time::Instant::now());
+            let input = input.inspect(move |message| {
+                if message.is_ok() {
+                    activity.send_replace(tokio::time::Instant::now());
+                }
+            });
+            let idle = async {
+                loop {
+                    let deadline = *last_activity.borrow() + idle_timeout;
+                    tokio::time::sleep_until(deadline).await;
+                    if *last_activity.borrow() + idle_timeout <= tokio::time::Instant::now() {
+                        break;
+                    }
+                }
+            };
+            // The deadline also runs while sending is stalled and before connection_init.
+            tokio::select! {
+                () = GraphQLWebSocket::new_with_pair(sink, input, schema, protocol)
+                    .with_data(data)
+                    .serve() => {}
+                () = idle => {}
+            }
         })
         .into_response()
 }
@@ -132,6 +167,12 @@ async fn graphql_playground() -> impl IntoResponse {
 /// keeps this change behavior-preserving on the response path (nothing that used
 /// to be accepted starts failing) and purely a memory fix.
 pub const SIGNED_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Wall-clock deadline for buffering a non-git signed request body in
+/// [`auth::require_signature`] and [`auth::optional_signature`]. Caps slow-loris
+/// and stalled senders on the 2 MB API routes while keeping the git smart-HTTP
+/// groups on their configured `git_service_timeout_secs` budget.
+pub const SIGNED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Applies the standard auth middleware stack to a router. Axum runs the LAST
 /// `.layer` first, so the three below run in this order for every matched
@@ -155,13 +196,15 @@ pub const SIGNED_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// per-IP brake layered outside this stack rejects a request before the ledger
 /// is charged.
 ///
-/// `body_limit` bounds the request body `require_signature` buffers before it has
-/// authenticated anything (see [`auth::SignatureBodyLimit`]): `max_pack_bytes` for
-/// the git write group, [`SIGNED_BODY_LIMIT`] for every other group.
+/// `body_limit` bounds both the bytes and wall-clock read time `require_signature`
+/// spends buffering the request body before it has authenticated anything (see
+/// [`auth::SignatureBodyLimit`]): `max_pack_bytes` with `git_service_timeout_secs`
+/// for the git write group, [`auth::SignatureBodyLimit::standard`] for every
+/// other group.
 fn add_auth_layers(
     router: Router<AppState>,
     state: AppState,
-    body_limit: usize,
+    body_limit: auth::SignatureBodyLimit,
 ) -> Router<AppState> {
     router
         .layer(middleware::from_fn_with_state(
@@ -173,7 +216,7 @@ fn add_auth_layers(
             auth::require_ucan_chain,
         ))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(body_limit),
+            body_limit,
             auth::require_signature,
         ))
 }
@@ -210,23 +253,27 @@ pub fn build_router(state: AppState) -> Router {
 
     let graphql_http = Router::new()
         .route("/graphql", get(graphql_playground).post(graphql_handler))
-        // Attach the verified DID to /graphql when a signature is present. The
-        // layer covers only routes added before it, so /graphql/ws (mounted on
-        // its own router below, read-only subscriptions) gets no brake. The
-        // per-IP write brake covers /graphql (KTD-5: an HTTP-layer brake cannot
-        // tell a query POST from a mutation POST, so it counts every /graphql
-        // request — acceptable, both cost work); /graphql/ws stays unbraked.
+        // Attach the verified DID when a signature is present. The write brake
+        // counts every /graphql request because it cannot tell a query POST from
+        // a mutation POST. WebSocket upgrades have their own budget below.
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .write_braked(&write_ip_limiter);
+    let graphql_ws_limiter = rate_limit::IpRateLimiter {
+        limiter: state.graphql_ws_rate_limiter.clone(),
+        trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
+    };
     let graphql_ws = Router::new()
         .route("/graphql/ws", get(graphql_ws_handler))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
-        ));
+        ))
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(graphql_ws_limiter));
     let graphql_routes = graphql_http.merge(graphql_ws);
 
     // ── Task routes (write — require HTTP Signature + per-IP write brake) ──
@@ -237,7 +284,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/v1/tasks/{id}/complete", post(tasks::complete_task))
             .route("/api/v1/tasks/{id}/fail", post(tasks::fail_task)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -263,7 +310,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tasks", get(tasks::list_tasks))
         .route("/api/v1/tasks/{id}", get(tasks::get_task))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -296,7 +343,7 @@ pub fn build_router(state: AppState) -> Router {
             .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
             .layer(axum::Extension(limiter)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
     .layer(axum::Extension(create_ip_limiter));
@@ -381,7 +428,7 @@ pub fn build_router(state: AppState) -> Router {
                 axum::routing::delete(agents::deregister_agent),
             ),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -398,7 +445,7 @@ pub fn build_router(state: AppState) -> Router {
             .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
             .layer(axum::Extension(state.rate_limiter.clone())),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     // The route's advertised body bound, applied at the transport. It sits
     // OUTSIDE the auth layers because `require_signature` collects and hashes
@@ -448,7 +495,7 @@ pub fn build_router(state: AppState) -> Router {
             get(status::pull_request_status),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -457,6 +504,8 @@ pub fn build_router(state: AppState) -> Router {
     // HTTP Signature is enforced on receive-pack (push) — the git-remote-twigpine
     // helper signs requests with RFC 9421 signatures using the agent's keypair.
     let pack_limit = state.config.max_pack_bytes;
+    let pack_read_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+    let pack_body_limit = auth::SignatureBodyLimit::new(pack_limit, pack_read_timeout);
     // Per-IP throttle wraps the auth layer (outermost = runs first): flood
     // traffic is rejected before signature verification burns CPU. Per-DID
     // limiting is deliberately NOT used here — a DID farm (one throwaway
@@ -470,12 +519,15 @@ pub fn build_router(state: AppState) -> Router {
         Router::new()
             .route(
                 "/{owner}/{repo}/git-receive-pack",
-                post(repos::git_receive_pack),
+                post(repos::git_receive_pack).layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    repos::keep_receive_pack_alive,
+                )),
             )
             .layer(DefaultBodyLimit::disable())
             .layer(RequestBodyLimitLayer::new(pack_limit)),
         state.clone(),
-        pack_limit,
+        pack_body_limit,
     )
     .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
     .layer(axum::Extension(push_limiter));
@@ -496,7 +548,7 @@ pub fn build_router(state: AppState) -> Router {
     // `/api/v1/ipfs/pins` (pin listing): now carries `optional_signature` only
     // (#121). The handler rejects requests without a verified `AuthenticatedDid`
     // with 401. It does NOT carry the CID flood brake — `list_pins` is a single
-    // `list_pinned_cids()` call, no walk, and routing pins through the resolver's
+    // database query, no walk, and routing pins through the resolver's
     // bucket would let `/ipfs/{cid}` traffic exhaust the bucket and 429 the
     // pins endpoint, or let signed pin polling exhaust the bucket for legitimate
     // CID reads. The two surfaces have separate availability contracts.
@@ -512,7 +564,7 @@ pub fn build_router(state: AppState) -> Router {
     let ipfs_cid_routes = Router::new()
         .route("/ipfs/{cid}", get(ipfs::get_by_cid))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -520,7 +572,7 @@ pub fn build_router(state: AppState) -> Router {
     let ipfs_pins_routes = Router::new()
         .route("/api/v1/ipfs/pins", get(ipfs::list_pins))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
     let ipfs_routes = ipfs_cid_routes.merge(ipfs_pins_routes);
@@ -533,7 +585,7 @@ pub fn build_router(state: AppState) -> Router {
     let resolve_routes = Router::new()
         .route("/api/v1/resolve/{did}", get(resolve::resolve_did))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -549,7 +601,7 @@ pub fn build_router(state: AppState) -> Router {
     let arweave_routes = Router::new()
         .route("/api/v1/arweave/anchors", get(arweave::list_anchors))
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -578,7 +630,7 @@ pub fn build_router(state: AppState) -> Router {
                 post(bounties::dispute_bounty),
             ),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -596,15 +648,22 @@ pub fn build_router(state: AppState) -> Router {
             get(bounties::agent_bounty_stats),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
-    // ── Profile routes (write — require HTTP Signature) ─────────────────
+    let profile_write_limiter = rate_limit::RateLimiter::new_bounded(
+        state.config.rate_limit_max_requests as usize,
+        std::time::Duration::from_secs(state.config.rate_limit_window_secs),
+        10_000,
+    );
     let profile_write_routes = add_auth_layers(
-        Router::new().route("/api/v1/profile", axum::routing::put(profiles::set_profile)),
+        Router::new()
+            .route("/api/v1/profile", axum::routing::put(profiles::set_profile))
+            .layer(middleware::from_fn(rate_limit::rate_limit_by_did))
+            .layer(axum::Extension(profile_write_limiter)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .write_braked(&write_ip_limiter);
 
@@ -625,7 +684,7 @@ pub fn build_router(state: AppState) -> Router {
                 post(issues::create_issue_comment),
             ),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     // Both handlers spend the signature themselves, after the read gate and the
     // source-budget debit (see `auth::SpendsSignatureInHandler`). Outside the
@@ -648,7 +707,7 @@ pub fn build_router(state: AppState) -> Router {
     let sync_trigger_routes = add_auth_layers(
         Router::new().route("/api/v1/sync/trigger", post(peers::trigger_sync)),
         state.clone(),
-        SIGNED_BODY_LIMIT,
+        auth::SignatureBodyLimit::standard(),
     )
     .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
     .layer(axum::Extension(rate_limit::IpRateLimiter {
@@ -666,10 +725,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/peers/announce", post(peers::announce))
         .route("/api/v1/sync/notify", post(peers::notify_sync));
     peer_write_routes = if state.config.require_signed_peer_writes {
-        add_auth_layers(peer_write_routes, state.clone(), SIGNED_BODY_LIMIT)
+        add_auth_layers(
+            peer_write_routes,
+            state.clone(),
+            auth::SignatureBodyLimit::standard(),
+        )
     } else {
         peer_write_routes.layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
     };
@@ -793,7 +856,7 @@ pub fn build_router(state: AppState) -> Router {
             get(replicas::list_replicas),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ));
 
@@ -827,7 +890,7 @@ pub fn build_router(state: AppState) -> Router {
         // the group has deliberately raised its ceiling, so the pre-auth buffer for
         // a signed fetch negotiation must match rather than narrow it.
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(pack_limit),
+            pack_body_limit,
             auth::optional_signature,
         ));
 
@@ -848,7 +911,7 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::get(crate::api::encrypted::get_encrypted_blob),
         )
         .layer(middleware::from_fn_with_state(
-            auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+            auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -877,7 +940,7 @@ pub fn build_router(state: AppState) -> Router {
                     get(models::get_model_session),
                 ),
             state.clone(),
-            SIGNED_BODY_LIMIT,
+            auth::SignatureBodyLimit::standard(),
         )
         .write_braked(&write_ip_limiter);
         let claims = add_auth_layers(
@@ -886,7 +949,7 @@ pub fn build_router(state: AppState) -> Router {
                 post(models::claim_model_release),
             ),
             state.clone(),
-            SIGNED_BODY_LIMIT,
+            auth::SignatureBodyLimit::standard(),
         )
         .layer(RequestBodyLimitLayer::new(status::MAX_REQUEST_BODY_BYTES))
         .layer(axum::Extension(auth::PersistsSignedBody))
@@ -912,7 +975,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(models::get_model_reconstruction),
             )
             .layer(middleware::from_fn_with_state(
-                auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+                auth::SignatureBodyLimit::standard(),
                 auth::optional_signature,
             ));
         // HF-compatible read surface (KTD8/KTD9): anonymous reads of a fully
@@ -942,7 +1005,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(hf::hf_resolve),
             )
             .layer(middleware::from_fn_with_state(
-                auth::SignatureBodyLimit(SIGNED_BODY_LIMIT),
+                auth::SignatureBodyLimit::standard(),
                 auth::optional_signature,
             ))
             .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
@@ -1000,6 +1063,11 @@ pub fn build_router(state: AppState) -> Router {
         // Outermost, so it sees every response, including the ones the layers
         // above build themselves (auth, rate limits, body limits).
         .layer(middleware::from_fn(send_legacy_header_names))
+        // The authorities a signature may be bound to, read by the signature
+        // check on every signed route. Without it a bound signature is refused.
+        .layer(axum::Extension(auth::SignatureAuthorities::from_config(
+            &state.config,
+        )))
         .with_state(state)
 }
 
@@ -1069,31 +1137,25 @@ async fn node_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(body)
 }
 
+/// How long the anonymous stats repo count is reused before a recount.
+const STATS_REPO_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) async fn stats(State(state): State<AppState>) -> Json<serde_json::Value> {
     // Count only the repos an anonymous caller could list, so the aggregate does
-    // not leak the existence of private/mode-A repos (#104 count oracle). Mirror
-    // the listing seam (api/repos.rs): over-fetch the deduped set, batch-load the
-    // visibility rules, and keep rows that pass listable_at_root. The caller is
-    // always None — meta_routes carries no auth layer (see the route group in this
-    // file). Fail closed: any DB error collapses the whole count to 0 (an
-    // under-count never leaks existence), preserving the prior `.unwrap_or(0)`.
-    let repos = async {
-        // stats only needs the count, so use the no-stars deduped list (same
-        // DEDUP_CTE) and skip the repo_stars aggregation the listing path needs.
-        let rows = state.db.list_all_repos_deduped().await?;
-        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let rules_by_repo = state.db.list_visibility_rules_for_repos(&ids).await?;
-        let count = rows
-            .iter()
-            .filter(|r| {
-                let rules = rules_by_repo.get(&r.id).map(Vec::as_slice).unwrap_or(&[]);
-                crate::visibility::listable_at_root(rules, r.is_public, &r.owner_did, None)
-            })
-            .count() as i64;
-        Ok::<i64, anyhow::Error>(count)
-    }
-    .await
-    .unwrap_or(0);
+    // not leak the existence of private, hide-existence or root-denied repos
+    // (#104 count oracle). meta_routes carries no auth layer, so the caller is
+    // always anonymous, and the count is computed in one SQL aggregate rather than
+    // by loading the inventory and every visibility rule per request (#485). The
+    // value is reused for STATS_REPO_COUNT_TTL and concurrent misses share one
+    // query, so an anonymous flood costs at most one count per window. A warm
+    // hit is served without touching Postgres, including during an outage; the
+    // TTL bounds that reuse. After expiry a failed refresh renders 0, since an
+    // under-count never leaks existence.
+    let repos = state
+        .db
+        .anonymously_listable_repo_count_cached(STATS_REPO_COUNT_TTL)
+        .await
+        .unwrap_or(0);
     let agents = state.db.count_agents().await.unwrap_or(0);
     let pushes = state.db.count_pushes().await.unwrap_or(0);
     Json(json!({
@@ -1252,6 +1314,142 @@ mod tests {
         assert!(ack.contains("connection_ack"));
 
         stream
+    }
+
+    async fn ws_limits_listener(upgrades_per_minute: usize) -> std::net::SocketAddr {
+        let mut state = crate::test_support::test_state_lazy();
+        state.graphql_ws_per_client = rate_limit::PerCallerConcurrency::with_default_max_keys(1);
+        state.graphql_ws_rate_limiter =
+            rate_limit::RateLimiter::new(upgrades_per_minute, Duration::from_secs(60));
+        std::sync::Arc::make_mut(&mut state.config).graphql_ws_idle_timeout_secs = 1;
+        state.push_limiter_trust = rate_limit::TrustedProxy::XForwardedFor;
+        state.push_limiter_trusted_peers =
+            rate_limit::TrustedProxyPeers::from_env_value("127.0.0.1").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        addr
+    }
+
+    async fn ws_upgrade(
+        addr: std::net::SocketAddr,
+        client_ip: &str,
+        expected_status: u16,
+    ) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /graphql/ws HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: graphql-transport-ws\r\n\
+             X-Forwarded-For: {client_ip}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut headers = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .expect("upgrade response headers");
+        let headers = String::from_utf8(headers).unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{headers}"
+        );
+        if expected_status == 429 {
+            assert!(headers.contains("\r\nx-twigpine-error: rate_limited\r\n"));
+            assert!(headers.contains("\r\nretry-after: "));
+        }
+        stream
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_limits_concurrent_sockets_per_resolved_client() {
+        let addr = ws_limits_listener(10).await;
+        let mut first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        ws_upgrade(addr, "192.0.2.1", 503).await;
+        let _other = ws_upgrade(addr, "192.0.2.2", 101).await;
+
+        first.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            first.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("closed socket")
+        .unwrap();
+        ws_upgrade(addr, "192.0.2.1", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_concurrency_shed_does_not_spend_the_upgrade_budget() {
+        let addr = ws_limits_listener(2).await;
+        let mut first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        for _ in 0..5 {
+            ws_upgrade(addr, "192.0.2.1", 503).await;
+        }
+
+        first.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            first.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("closed socket")
+        .unwrap();
+        ws_upgrade(addr, "192.0.2.1", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_limits_upgrade_rate_per_resolved_client() {
+        let addr = ws_limits_listener(1).await;
+        let _first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        ws_upgrade(addr, "192.0.2.1", 429).await;
+        ws_upgrade(addr, "192.0.2.2", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_limits_idle_sockets_and_releases_the_slot() {
+        let addr = ws_limits_listener(10).await;
+        let mut idle = ws_upgrade(addr, "192.0.2.1", 101).await;
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            idle.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("idle socket should close without connection_init")
+        .unwrap();
+        let mut active = ws_upgrade(addr, "192.0.2.1", 101).await;
+        ws_send_text(&mut active, r#"{"type":"connection_init"}"#).await;
+        assert!(ws_recv_text(&mut active).await.contains("connection_ack"));
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ws_send_text(&mut active, r#"{"type":"ping"}"#).await;
+            assert!(ws_recv_text(&mut active).await.contains("pong"));
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            active.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("initialized socket should close after heartbeats stop")
+        .unwrap();
     }
 
     #[sqlx::test]
@@ -1490,6 +1688,79 @@ mod tests {
         );
     }
 
+    #[sqlx::test]
+    async fn graphql_ws_surfaces_subscription_lag_error_and_continues(pool: PgPool) {
+        let state = test_state(pool).await;
+        let ref_tx = state.ref_update_tx.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut stream = connect_ws(addr).await;
+        ws_send_text(
+            &mut stream,
+            r#"{"id":"sub-1","type":"subscribe","payload":{"query":"subscription { refUpdates { repo newSha } }"}}"#,
+        )
+        .await;
+
+        // Wait until the server registers the broadcast receiver for this subscription.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ref_tx.receiver_count() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for refUpdates receiver"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // test_state uses a 1-slot broadcast buffer; send 3 events synchronously
+        // so 2 are dropped before the WS task polls the stream.
+        for seq in 1u8..=3 {
+            let _ = ref_tx.send(crate::state::RefUpdateBroadcast {
+                repo: "owner/repo".into(),
+                ref_name: "refs/heads/main".into(),
+                old_sha: format!("{:040x}", seq),
+                new_sha: format!("{:040x}", seq + 1),
+                pusher_did: "did:key:pusher".into(),
+                node_did: "did:key:node".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                owner_did: "did:key:owner".into(),
+            });
+        }
+
+        let first_frame = ws_recv_text(&mut stream).await;
+        let first_json: serde_json::Value = serde_json::from_str(&first_frame).unwrap();
+        assert_eq!(first_json["id"], "sub-1");
+        assert_eq!(first_json["type"], "next");
+        assert_eq!(
+            first_json["payload"]["errors"][0]["extensions"]["code"],
+            "LAGGED"
+        );
+        assert_eq!(
+            first_json["payload"]["errors"][0]["extensions"]["skipped"],
+            2
+        );
+
+        // The surviving event still arrives on the same subscription after the lag frame.
+        let second_frame = ws_recv_text(&mut stream).await;
+        let second_json: serde_json::Value = serde_json::from_str(&second_frame).unwrap();
+        assert_eq!(second_json["id"], "sub-1");
+        assert_eq!(second_json["type"], "next");
+        assert!(second_json["payload"]["errors"].is_null());
+        assert_eq!(
+            second_json["payload"]["data"]["refUpdates"]["newSha"],
+            format!("{:040x}", 4)
+        );
+    }
+
     fn graphql_mutation_query(delegator_did: &str) -> String {
         format!(
             r#"mutation {{ createTask(delegatorDid: "{delegator_did}", input: {{ kind: "build", capability: "repo:write" }}) {{ id }} }}"#
@@ -1598,6 +1869,347 @@ mod tests {
             .extensions_mut()
             .insert(crate::auth::AuthenticatedDid(did));
         next.run(request).await
+    }
+
+    /// A second, independent node database, so a test can stand up two nodes
+    /// that share nothing, the way two operators' nodes share nothing.
+    async fn second_node_pool() -> (PgPool, PgPool, String) {
+        use std::str::FromStr as _;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let admin = PgPool::connect(&url).await.unwrap();
+        let db_name = format!(
+            "second_node_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
+            .unwrap()
+            .database(&db_name);
+        let pool = PgPool::connect_with(opts).await.unwrap();
+        (admin, pool, db_name)
+    }
+
+    #[sqlx::test]
+    async fn a_signature_for_one_node_is_refused_by_another(pool: PgPool) {
+        let (admin, pool_b, db_b) = second_node_pool().await;
+        let node_a = authority_node(pool.clone(), Some("https://node-a.example"), &[], false).await;
+        let node_b =
+            authority_node(pool_b.clone(), Some("https://node-b.example"), &[], false).await;
+        let keypair = twigpine_core::identity::Keypair::generate();
+        let delegator_did = keypair.did().to_string();
+        let body =
+            serde_json::json!({ "query": graphql_mutation_query(&delegator_did) }).to_string();
+        // The client means this write for node A only.
+        let signed = twigpine_core::http_sig::sign_request_for(
+            &keypair,
+            "POST",
+            "/graphql",
+            body.as_bytes(),
+            "https://node-a.example",
+        )
+        .unwrap();
+
+        let at_a = node_a
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        assert_eq!(at_a.status(), StatusCode::OK);
+        assert_eq!(graphql_task_count(&pool, &delegator_did).await, 1);
+
+        // Node A's operator replays the captured bytes against node B.
+        let at_b = node_b
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        let status_at_b = at_b.status();
+        let replayed_on_b = graphql_task_count(&pool_b, &delegator_did).await;
+
+        pool_b.close().await;
+        sqlx::query(&format!(r#"DROP DATABASE "{db_b}" WITH (FORCE)"#))
+            .execute(&admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed_on_b, 0,
+            "a signature the client made for node A must not execute on node B"
+        );
+        assert_eq!(status_at_b, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn two_node_fixture_ignores_inherited_authority_aliases() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::a_signature_for_one_node_is_refused_by_another",
+            ])
+            .env("TWIGPINE_SIGNATURE_AUTHORITIES", "https://node-a.example")
+            .output()
+            .expect("run the two-node test with an inherited alias");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    /// A router for one node whose authority configuration the test states.
+    async fn authority_node(
+        pool: PgPool,
+        public_url: Option<&str>,
+        aliases: &[&str],
+        require: bool,
+    ) -> axum::Router {
+        let public_url = public_url.map(str::to_string);
+        let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
+        build_router(
+            crate::test_support::test_state_with(pool, |c| {
+                c.public_url = public_url;
+                c.signature_authorities = aliases;
+                c.require_signature_authority = require;
+            })
+            .await,
+        )
+    }
+
+    fn sign_graphql_for(
+        keypair: &twigpine_core::identity::Keypair,
+        body: &str,
+        target: &str,
+    ) -> twigpine_core::http_sig::SignedHeaders {
+        twigpine_core::http_sig::sign_request_for(
+            keypair,
+            "POST",
+            "/graphql",
+            body.as_bytes(),
+            target,
+        )
+        .unwrap()
+    }
+
+    fn with_host(mut req: Request<Body>, host: &str) -> Request<Body> {
+        req.headers_mut()
+            .insert(axum::http::header::HOST, host.parse().unwrap());
+        req
+    }
+
+    /// Send one signed createTask mutation; return the status, the JSON body
+    /// and how many tasks the caller's DID now has on this node.
+    async fn send_mutation(
+        router: axum::Router,
+        pool: &PgPool,
+        keypair: &twigpine_core::identity::Keypair,
+        signed: impl FnOnce(&str) -> twigpine_core::http_sig::SignedHeaders,
+        host: Option<&str>,
+    ) -> (StatusCode, serde_json::Value, i64) {
+        let did = keypair.did().to_string();
+        let body = serde_json::json!({ "query": graphql_mutation_query(&did) }).to_string();
+        let signed = signed(&body);
+        let mut req = build_graphql_request(&body, Some(&signed));
+        if let Some(host) = host {
+            req = with_host(req, host);
+        }
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let json = read_graphql_json(resp).await;
+        (status, json, graphql_task_count(pool, &did).await)
+    }
+
+    #[sqlx::test]
+    async fn a_host_header_naming_the_signed_node_does_not_bind_another(pool: PgPool) {
+        let node_b = authority_node(pool.clone(), Some("https://node-b.example"), &[], false).await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node_b,
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://node-a.example"),
+            Some("node-a.example"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(tasks, 0);
+        assert_eq!(json["error"], "invalid_signature");
+        let text = json.to_string();
+        assert!(
+            !text.contains("node-b.example"),
+            "a refusal must not list the node's accepted authorities: {text}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn an_alias_accepts_a_signature_for_that_name(pool: PgPool) {
+        let node = authority_node(
+            pool.clone(),
+            Some("https://node.example"),
+            &["https://node.fly.dev"],
+            false,
+        )
+        .await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node,
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://node.fly.dev"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+    }
+
+    #[sqlx::test]
+    async fn authority_case_and_default_port_normalize_but_other_ports_do_not(pool: PgPool) {
+        let kp = twigpine_core::identity::Keypair::generate();
+        let node = authority_node(pool.clone(), Some("https://node-a.example"), &[], false).await;
+        let (status, json, tasks) = send_mutation(
+            node.clone(),
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://Node-A.Example:443"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+
+        let other = twigpine_core::identity::Keypair::generate();
+        let (status, _, tasks) = send_mutation(
+            node,
+            &pool,
+            &other,
+            |b| sign_graphql_for(&other, b, "https://node-a.example:8443"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(tasks, 0, "a non-default port names a different node");
+    }
+
+    #[sqlx::test]
+    async fn a_node_with_no_authority_refuses_a_bound_signature_whatever_the_host(pool: PgPool) {
+        let node = authority_node(pool.clone(), None, &[], false).await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node.clone(),
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://node-a.example"),
+            Some("node-a.example"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+        assert_eq!(json["error"], "signature_authority_unconfigured");
+        assert_eq!(tasks, 0);
+
+        // An unbound signature still verifies there while the flag is off.
+        let legacy = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node,
+            &pool,
+            &legacy,
+            |b| sign_graphql_for_legacy(&legacy, b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+    }
+
+    fn sign_graphql_for_legacy(
+        keypair: &twigpine_core::identity::Keypair,
+        body: &str,
+    ) -> twigpine_core::http_sig::SignedHeaders {
+        twigpine_core::http_sig::sign_request(keypair, "POST", "/graphql", body.as_bytes())
+    }
+
+    #[sqlx::test]
+    async fn an_unbound_signature_passes_until_the_flag_requires_binding(pool: PgPool) {
+        let kp = twigpine_core::identity::Keypair::generate();
+        let off = authority_node(pool.clone(), Some("https://node.example"), &[], false).await;
+        let (status, json, tasks) =
+            send_mutation(off, &pool, &kp, |b| sign_graphql_for_legacy(&kp, b), None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+
+        let on = authority_node(pool.clone(), Some("https://node.example"), &[], true).await;
+        let ledger_before = graphql_ledger_rows(&pool).await;
+        let other = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            on.clone(),
+            &pool,
+            &other,
+            |b| sign_graphql_for_legacy(&other, b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"], "signature_authority_required");
+        assert_eq!(tasks, 0);
+        assert_eq!(graphql_ledger_rows(&pool).await, ledger_before);
+
+        // A signed read is refused the same way: binding protects reads too.
+        let body = serde_json::json!({ "query": "query { __typename }" }).to_string();
+        let signed = sign_graphql_for_legacy(&other, &body);
+        let resp = on
+            .clone()
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers().get("x-twigpine-error").unwrap(),
+            "signature_authority_required"
+        );
+
+        // And a bound signature passes with the flag on.
+        let (status, json, tasks) = send_mutation(
+            on,
+            &pool,
+            &other,
+            |b| sign_graphql_for(&other, b, "https://node.example"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+    }
+
+    #[sqlx::test]
+    async fn an_unknown_covered_component_is_still_rejected(pool: PgPool) {
+        use base64::Engine as _;
+        let node = authority_node(pool.clone(), Some("https://node.example"), &[], false).await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let did = kp.did().to_string();
+        let body = serde_json::json!({ "query": graphql_mutation_query(&did) }).to_string();
+        let content_digest = twigpine_core::http_sig::compute_content_digest(body.as_bytes());
+        let created = chrono::Utc::now().timestamp();
+        let signature_input = format!(
+            r#"sig1=("@method" "@path" "content-digest" "@target-uri");keyid="{did}";alg="ed25519";created={created}"#
+        );
+        let signed = twigpine_core::http_sig::SignedHeaders {
+            content_digest,
+            signature_input,
+            signature: format!(
+                "sig1=:{}:",
+                base64::engine::general_purpose::STANDARD.encode([0u8; 64])
+            ),
+            nonce: String::new(),
+        };
+        let resp = node
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = read_graphql_json(resp).await;
+        assert_eq!(json["error"], "signing_string_error");
+        assert_eq!(graphql_task_count(&pool, &did).await, 0);
     }
 
     #[sqlx::test]
@@ -2302,6 +2914,229 @@ mod tests {
         }
     }
 
+    async fn signed_stale_metadata_listing(
+        router: &Router,
+        key: &twigpine_core::identity::Keypair,
+        path: &str,
+    ) -> serde_json::Value {
+        let signature = twigpine_core::http_sig::sign_request(key, "GET", path, b"");
+        let request = Request::builder()
+            .uri(path)
+            .header("content-digest", signature.content_digest)
+            .header("signature-input", signature.signature_input)
+            .header("signature", signature.signature)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[sqlx::test]
+    async fn stale_metadata_pins_require_a_readable_recorded_source(pool: PgPool) {
+        use crate::db::VisibilityMode;
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let reader = Keypair::generate();
+        let outsider = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let repo = seed_repo_inline(&owner_did, "old-pins");
+        let public = seed_repo_inline(&owner_did, "public-pins");
+        db.create_repo(&repo).await.unwrap();
+        db.create_repo(&public).await.unwrap();
+
+        for oid in ["local", "shared"] {
+            db.record_pinned_cid_with_source(
+                oid,
+                twigpine_core::cid::Cid::from_git_object_bytes(oid.as_bytes()).as_str(),
+                &repo.id,
+            )
+            .await
+            .unwrap();
+        }
+        db.record_pin_source("shared", &public.id).await.unwrap();
+        db.record_pinata_cid("pinata", "provider", "provider", Some(&repo.id), i64::MAX)
+            .await
+            .unwrap();
+        db.record_pinned_cid("legacy", "legacy-provider", Some(&repo.id))
+            .await
+            .unwrap();
+        db.record_pinned_cid("secondary-only", "secondary-provider", None)
+            .await
+            .unwrap();
+        db.record_pin_source("secondary-only", &public.id)
+            .await
+            .unwrap();
+
+        let router = build_router(state);
+        let path = "/api/v1/ipfs/pins";
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &outsider, path).await["count"],
+            5
+        );
+
+        db.set_visibility_rule(
+            &repo.id,
+            "/",
+            VisibilityMode::A,
+            &[reader.did().to_string()],
+            &owner_did,
+        )
+        .await
+        .unwrap();
+        db.record_pinned_cid("source-less", "source-less-provider", None)
+            .await
+            .unwrap();
+        db.record_pinned_cid("missing-source", "missing-provider", Some("deleted-repo"))
+            .await
+            .unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        let mut visible: Vec<_> = response["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pin| pin["sha256_hex"].as_str().unwrap())
+            .collect();
+        visible.sort_unstable();
+        assert_eq!(visible, ["secondary-only", "shared"]);
+        assert_eq!(response["count"], 2);
+        for allowed in [&owner, &reader] {
+            assert_eq!(
+                signed_stale_metadata_listing(&router, allowed, path).await["count"],
+                5
+            );
+        }
+        db.set_repo_quarantine(&repo.id, true).await.unwrap();
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &owner, path).await["count"],
+            2
+        );
+    }
+
+    #[sqlx::test]
+    async fn stale_metadata_pins_use_canonical_repo_policy_for_mirror_sources(pool: PgPool) {
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let owner_key = crate::db::normalize_owner_key(&owner_did);
+        let outsider = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let mut canonical = seed_repo_inline(&owner_did, "mirror-pins");
+        let mirror_id = format!("{owner_key}/{}", canonical.name);
+        db.upsert_mirror_repo(owner_key, &canonical.name, "/srv/mirror", None, false)
+            .await
+            .unwrap();
+        db.record_pinned_cid("first-pinner", "legacy-first", Some(&mirror_id))
+            .await
+            .unwrap();
+        db.record_pinned_cid("later-source", "legacy-later", None)
+            .await
+            .unwrap();
+        db.record_pin_source("later-source", &mirror_id)
+            .await
+            .unwrap();
+
+        let router = build_router(state);
+        let path = "/api/v1/ipfs/pins";
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &outsider, path).await["count"],
+            2
+        );
+
+        canonical.is_public = false;
+        db.create_repo(&canonical).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response, serde_json::json!({ "pins": [], "count": 0 }));
+        assert_eq!(
+            signed_stale_metadata_listing(&router, &owner, path).await["count"],
+            2
+        );
+
+        db.set_repo_quarantine(&canonical.id, true).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &owner, path).await;
+        assert_eq!(response, serde_json::json!({ "pins": [], "count": 0 }));
+    }
+
+    #[sqlx::test]
+    async fn stale_metadata_anchors_filter_before_limit(pool: PgPool) {
+        use crate::db::{RecordAnchorInput, VisibilityMode};
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let owner_key = crate::db::normalize_owner_key(&owner_did);
+        let outsider = Keypair::generate();
+        let reader = Keypair::generate();
+        let state = test_state(pool).await;
+        let db = state.db.clone();
+        let public = seed_repo_inline(&owner_did, "public-anchors");
+        let repo = seed_repo_inline(&owner_did, "old-anchors");
+        db.create_repo(&public).await.unwrap();
+        db.create_repo(&repo).await.unwrap();
+        let public_slug = format!("{owner_key}/{}", public.name);
+        let repo_slug = format!("{owner_key}/{}", repo.name);
+        let orphan_slug = format!("{owner_key}/missing");
+        let other_key = Keypair::generate().did().to_string();
+        let seed = |slug, did, tx| RecordAnchorInput {
+            repo: slug,
+            owner_did: did,
+            ref_name: "refs/heads/main",
+            old_sha: "old",
+            new_sha: "new",
+            cid: Some("anchor-cid"),
+            irys_tx_id: tx,
+            arweave_url: "https://arweave.net/test",
+            node_did: "did:key:zNODE",
+        };
+        db.record_arweave_anchor(&seed(&public_slug, &owner_did, "public"))
+            .await
+            .unwrap();
+        db.record_arweave_anchor(&seed(&repo_slug, &owner_did, "stale"))
+            .await
+            .unwrap();
+        let router = build_router(state);
+        let path = "/api/v1/arweave/anchors?limit=1";
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "stale");
+
+        db.set_visibility_rule(
+            &repo.id,
+            "/",
+            VisibilityMode::B,
+            &[reader.did().to_string()],
+            &owner_did,
+        )
+        .await
+        .unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "public");
+
+        db.record_arweave_anchor(&seed(&orphan_slug, &owner_did, "orphan"))
+            .await
+            .unwrap();
+        db.record_arweave_anchor(&seed(&public_slug, &other_key, "owner-mismatch"))
+            .await
+            .unwrap();
+        let response = signed_stale_metadata_listing(&router, &outsider, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "public");
+        assert_eq!(response["count"], 1);
+        for allowed in [&owner, &reader] {
+            let response = signed_stale_metadata_listing(&router, allowed, path).await;
+            assert_eq!(response["anchors"][0]["irys_tx_id"], "stale");
+        }
+        db.set_repo_quarantine(&repo.id, true).await.unwrap();
+        let response = signed_stale_metadata_listing(&router, &owner, path).await;
+        assert_eq!(response["anchors"][0]["irys_tx_id"], "public");
+    }
+
     /// Unsigned scoped anchor request → 401, identical to the global anchor
     /// 401 test. Proves the auth layer fires before any scope decision (no
     /// existence oracle via the `?repo=` path either).
@@ -2707,5 +3542,109 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
         assert_eq!(v["count"], 0, "clamped limit yields an empty list");
         assert_eq!(v["anchors"].as_array().map(|a| a.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn health_stays_200_and_ready_returns_503_when_db_unreachable() {
+        let router = build_router(crate::test_support::test_state_lazy());
+
+        let health_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(health_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, serde_json::json!({ "status": "ok" }));
+
+        let ready_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(ready_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "status": "degraded",
+                "error": crate::error::DB_UNAVAILABLE_CODE,
+                "message": crate::error::DB_UNAVAILABLE_MESSAGE,
+            })
+        );
+    }
+
+    #[sqlx::test]
+    async fn ready_returns_200_when_db_live_and_503_after_pool_closes(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let router = build_router(state);
+
+        let ready_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ready_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v, serde_json::json!({ "status": "ready" }));
+
+        pool.close().await;
+
+        let health_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        let degraded_ready = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(degraded_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(degraded_ready.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(v["status"], "degraded");
+        assert_eq!(v["error"], crate::error::DB_UNAVAILABLE_CODE);
     }
 }

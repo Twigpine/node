@@ -16,12 +16,12 @@
 # scripts/test-ci-surfaces.sh pins the mapping.
 #
 # Prints GITHUB_OUTPUT lines (key=value). Each surface runs only for the paths
-# listed for it below, so a path no surface lists (docs, README, infra/, any
-# other workflow) runs no PR Checks job. Within the Rust surface, a change this
-# script cannot attribute to specific crates widens rather than narrows: a
-# global Rust input or an unknown crate directory runs the Rust jobs on the
-# whole workspace. The CI wiring itself (pr-checks.yml, codeql.yml, this
-# script) runs every surface.
+# listed for it below, so a path no surface lists (docs, README, infra/ other
+# than the embedded Fly configs, any other workflow) runs no PR Checks job.
+# Within the Rust surface, a change this script cannot attribute to specific
+# crates widens rather than narrows: a global Rust input or an unknown crate
+# directory runs the Rust jobs on the whole workspace. The CI wiring itself
+# (pr-checks.yml, codeql.yml, this script) runs every surface.
 # Non-PR events (push to main, merge_group, workflow_dispatch, schedule) are
 # expected to pass --all, so main and the merge queue keep full coverage.
 #
@@ -67,6 +67,9 @@ done
 #   git grep -nE 'include_(str|bytes)!\("(\.\./){2,}' crates
 declare -A embedded_in=(
   [bootstrap-peers.json]=twigpine-node
+  [infra/fly/fly.toml]=twigpine-node
+  [infra/fly/gitlawb-node-2.fly.toml]=twigpine-node
+  [infra/fly/gitlawb-node-3.fly.toml]=twigpine-node
 )
 
 # Mark a crate dir as touched; a dir this checkout does not know (removed or
@@ -86,6 +89,7 @@ audit=false
 core_deps=false
 release_versioning=false
 release_tag=false
+migration_pins=false
 cq_actions=false
 cq_js=false
 cq_rust=false
@@ -97,6 +101,9 @@ for path in "${changed[@]}"; do
     # The CI wiring itself: validate everything it gates.
     .github/workflows/pr-checks.yml | .github/workflows/codeql.yml | scripts/ci-surfaces.sh)
       all=true ;;
+    # Pin-checker edits must re-run the semantic migration digest test.
+    scripts/check-migration-pins.sh | scripts/test-check-migration-pins.sh)
+      touch_crate twigpine-node ;;
     # Workspace-wide Rust inputs.
     Cargo.toml | Cargo.lock | .cargo/* | rust-toolchain | rust-toolchain.toml \
       | rustfmt.toml | .rustfmt.toml | clippy.toml | .clippy.toml)
@@ -132,6 +139,11 @@ for path in "${changed[@]}"; do
     scripts/resolve-release-tag.sh | scripts/test-resolve-release-tag.sh)
       release_tag=true ;;
   esac
+  case "$path" in
+    crates/twigpine-node/src/db/mod.rs | scripts/check-migration-pins.sh \
+      | scripts/test-check-migration-pins.sh)
+      migration_pins=true ;;
+  esac
 
   case "$path" in
     .github/workflows/* | .github/actions/*) cq_actions=true ;;
@@ -151,6 +163,7 @@ if [ "$all" = true ]; then
   core_deps=true
   release_versioning=true
   release_tag=true
+  migration_pins=true
   cq_actions=true
   cq_js=true
   cq_swift=true
@@ -216,6 +229,7 @@ audit=$audit
 core_deps=$core_deps
 release_versioning=$release_versioning
 release_tag=$release_tag
+migration_pins=$migration_pins
 codeql=$codeql
 codeql_matrix=$codeql_matrix
 EOF

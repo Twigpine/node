@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use twigpine_core::identity::Keypair;
 
-use crate::http::NodeClient;
+use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::node_stake;
 
@@ -301,9 +301,9 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Invalid JSON from node: {e}"))?;
 
-    let did = info["did"].as_str().unwrap_or("unknown");
-    let version = info["version"].as_str().unwrap_or("unknown");
-    let network = info["network"].as_str().unwrap_or("unknown");
+    let did = sanitize_node_msg(info["did"].as_str().unwrap_or("unknown"));
+    let version = sanitize_node_msg(info["version"].as_str().unwrap_or("unknown"));
+    let network = sanitize_node_msg(info["network"].as_str().unwrap_or("unknown"));
 
     // The pins panel signs its read (#134 gates /api/v1/ipfs/pins behind auth).
     // `--dir` selects the same identity directory as `twigpine ipfs list` (#146); an
@@ -360,10 +360,13 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
 
     if let Some(ref p2p) = p2p_val {
         if p2p["enabled"].as_bool().unwrap_or(false) {
-            let peer_id = p2p["peer_id"].as_str().unwrap_or("unknown");
+            let peer_id = sanitize_node_msg(p2p["peer_id"].as_str().unwrap_or("unknown"));
             println!("  P2P:      enabled — peer_id: {peer_id}");
             if let Some(topics) = p2p["topics"].as_array() {
-                let topic_list: Vec<&str> = topics.iter().filter_map(|t| t.as_str()).collect();
+                let topic_list: Vec<String> = topics
+                    .iter()
+                    .filter_map(|t| t.as_str().map(sanitize_node_msg))
+                    .collect();
                 if !topic_list.is_empty() {
                     println!("  Topics:   {}", topic_list.join(", "));
                 }
@@ -382,7 +385,7 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
         if let Some(arr) = repos.as_array() {
             println!("  Count:    {} repos", arr.len());
             for r in arr.iter().take(5) {
-                let name = r["name"].as_str().unwrap_or("?");
+                let name = sanitize_node_msg(r["name"].as_str().unwrap_or("?"));
                 let public = r["is_public"].as_bool().unwrap_or(true);
                 let vis = if public { "public" } else { "private" };
                 println!("    - {name}  ({vis})");
@@ -409,12 +412,10 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
                 println!("  (no recent activity)");
             } else {
                 for ev in arr.iter().take(5) {
-                    let repo = ev["repo"].as_str().unwrap_or("?");
-                    let ref_name = ev["ref"].as_str().unwrap_or("?");
-                    let ts = ev["timestamp"]
-                        .as_str()
-                        .map(|s| crate::text::truncate(s, 10))
-                        .unwrap_or("?");
+                    let repo = sanitize_node_msg(ev["repo"].as_str().unwrap_or("?"));
+                    let ref_name = sanitize_node_msg(ev["ref"].as_str().unwrap_or("?"));
+                    let ts = sanitize_node_msg(ev["timestamp"].as_str().unwrap_or("?"));
+                    let ts = crate::text::truncate(&ts, 10);
                     println!("  {ts}  {repo}  {ref_name}");
                 }
             }
@@ -451,7 +452,7 @@ async fn cmd_trust(did: String, node: String) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Invalid JSON response: {e}"))?;
 
     let score = trust["trust_score"].as_f64().unwrap_or(0.0);
-    let level = trust["level"].as_str().unwrap_or("unknown");
+    let level = sanitize_node_msg(trust["level"].as_str().unwrap_or("unknown"));
     let pushes = trust["push_count"].as_i64().unwrap_or(0);
 
     println!("Trust score for {did}");
@@ -477,18 +478,18 @@ async fn cmd_resolve(did: String, node: String) -> Result<()> {
     // If the requested DID matches this node, show full info
     if node_did == did || did == "self" {
         println!("DID resolution for {did}");
-        println!("  DID:      {node_did}");
+        println!("  DID:      {}", sanitize_node_msg(node_did));
         println!("  Node URL: {node}");
         println!(
             "  Version:  {}",
-            info["version"].as_str().unwrap_or("unknown")
+            sanitize_node_msg(info["version"].as_str().unwrap_or("unknown"))
         );
         println!(
             "  Network:  {}",
-            info["network"].as_str().unwrap_or("unknown")
+            sanitize_node_msg(info["network"].as_str().unwrap_or("unknown"))
         );
         if let Some(peer_id) = info["p2p_peer_id"].as_str() {
-            println!("  P2P ID:   {peer_id}");
+            println!("  P2P ID:   {}", sanitize_node_msg(peer_id));
         }
     } else {
         // Check the peer list for the requested DID
@@ -499,9 +500,11 @@ async fn cmd_resolve(did: String, node: String) -> Result<()> {
             if let Some(arr) = peers["peers"].as_array() {
                 for p in arr {
                     if p["did"].as_str() == Some(did.as_str()) {
-                        let http_url = p["http_url"].as_str().unwrap_or("unknown");
+                        let http_url =
+                            sanitize_node_msg(p["http_url"].as_str().unwrap_or("unknown"));
                         let reachable = p["reachable"].as_bool().unwrap_or(false);
-                        let last_seen = p["last_seen"].as_str().unwrap_or("never");
+                        let last_seen =
+                            sanitize_node_msg(p["last_seen"].as_str().unwrap_or("never"));
                         println!("DID resolution for {did}");
                         println!("  Node URL:   {http_url}");
                         println!("  Reachable:  {reachable}");

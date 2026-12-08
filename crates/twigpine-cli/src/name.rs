@@ -16,6 +16,8 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 use std::path::PathBuf;
 
+use crate::http::sanitize_node_msg;
+
 // ── Contract addresses (Base Sepolia testnet) ─────────────────────────────────
 
 const DEFAULT_RPC_URL: &str = "https://sepolia.base.org";
@@ -292,7 +294,7 @@ async fn cmd_resolve(name: String, rpc_url: String, contract: String) -> Result<
     } else {
         println!("Name:         {name}");
         println!("Owner:        {}", result.owner);
-        println!("DID:          {}", result.did);
+        println!("DID:          {}", sanitize_node_msg(&result.did));
         println!("Registered:   {}", result.registeredAt);
         println!("Updated:      {}", result.updatedAt);
     }
@@ -315,7 +317,7 @@ async fn cmd_lookup(did: String, rpc_url: String, contract: String) -> Result<()
         println!("No name registered for DID: {did}");
     } else {
         println!("DID:  {did}");
-        println!("Name: {name}");
+        println!("Name: {}", sanitize_node_msg(&name));
     }
 
     Ok(())
@@ -404,7 +406,10 @@ async fn cmd_resolve_did(did: String, rpc_url: String, contract: String) -> Resu
     } else {
         println!("DID:      {did}");
         println!("Owner:    {}", result.owner);
-        println!("Document: {}", result.document);
+        println!(
+            "Document: {}",
+            twigpine_core::sanitize::strip_terminal_controls_multiline(&result.document)
+        );
     }
 
     Ok(())

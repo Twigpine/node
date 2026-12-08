@@ -15,6 +15,7 @@ use twigpine_attest::{
     Registry, Result as AttestResult,
 };
 use twigpine_core::cert::RefUpdateCert;
+use twigpine_core::did::Did;
 use twigpine_core::identity::Keypair;
 
 fn zero_hash() -> String {
@@ -106,7 +107,9 @@ fn wraps_real_cert_signs_and_verifies_attestation_then_unwraps_cleanly() {
 
     // 4. Verify through a registry that knows `covenant/exec/v1`. Strict
     //    policy so an unknown discriminator would have been rejected.
-    let mut registry = Registry::new().with_policy(Policy::RejectUnknown);
+    let trusted_signer = Did::from_verifying_key(&agent_signer.verifying_key());
+    let mut registry =
+        Registry::new([trusted_signer.to_string()]).with_policy(Policy::RejectUnknown);
     registry.register(CovenantExecVerifier);
     let verified = registry
         .verify_all(&env.attestations, env.cert_hash().unwrap())

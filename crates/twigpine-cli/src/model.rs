@@ -37,6 +37,7 @@ use twigpine_core::model::reconstruction::{
     pack_file_with, BlockEntry, DedupIndex, FileEntry, Reconstruction,
 };
 
+use crate::clone::arweave::{height_rank, parse_tx_page, TxRef, ARWEAVE_PAGE_SIZE};
 use crate::http::{
     json_or_denial, read_body_capped_bytes, read_json, sanitize_node_msg, NodeClient,
 };
@@ -1370,10 +1371,13 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
         match v["state"].as_str() {
             Some("published") => {
                 println!("published release {release_id}");
-                println!("  commit:   {}", v["commit"].as_str().unwrap_or(&commit));
+                println!(
+                    "  commit:   {}",
+                    sanitize_node_msg(v["commit"].as_str().unwrap_or(&commit))
+                );
                 println!(
                     "  manifest: {}",
-                    v["manifest_sha256"].as_str().unwrap_or("?")
+                    sanitize_node_msg(v["manifest_sha256"].as_str().unwrap_or("?"))
                 );
                 let _ = std::fs::remove_file(&state_path);
                 return Ok(());
@@ -1381,7 +1385,7 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
             Some("rejected") => {
                 bail!(
                     "release {release_id} rejected: {}",
-                    v["failure_reason"].as_str().unwrap_or("unknown reason")
+                    sanitize_node_msg(v["failure_reason"].as_str().unwrap_or("unknown reason"))
                 );
             }
             _ => {
@@ -1495,19 +1499,18 @@ async fn get_capped(
 }
 
 /// Discover release-anchor transactions for `repo` on the Arweave gateway,
-/// newest first. Same paginated, bounded loop shape as clone.rs's manifest
-/// discovery, sharing its page parser.
+/// newest first. Shares the page parser with clone's manifest discovery.
 async fn discover_release_anchors(
     net: &Net<'_>,
     repo: &str,
     warnings: &mut Vec<String>,
-) -> Vec<crate::clone::TxRef> {
+) -> Vec<TxRef> {
     const MAX_PAGES: usize = 1000;
     const MAX_TX_IDS: usize = 10_000;
     let mut after: Option<String> = None;
     let mut prev_cursor: Option<String> = None;
     let mut seen: HashSet<String> = HashSet::new();
-    let mut refs: Vec<crate::clone::TxRef> = Vec::new();
+    let mut refs: Vec<TxRef> = Vec::new();
     for page_num in 0..MAX_PAGES {
         let gql_body = json!({
             "query": ANCHOR_DISCOVERY_QUERY,
@@ -1538,8 +1541,8 @@ async fn discover_release_anchors(
                 break;
             }
         };
-        let page = crate::clone::parse_tx_page(&value);
-        let full = page.refs.len() >= crate::clone::ARWEAVE_PAGE_SIZE;
+        let page = parse_tx_page(&value);
+        let full = page.refs.len() >= ARWEAVE_PAGE_SIZE;
         for r in page.refs {
             if seen.insert(r.id.clone()) {
                 refs.push(r);
@@ -1562,7 +1565,7 @@ async fn discover_release_anchors(
             },
             Some(false) => break,
             // No pageInfo: terminal. A full page without it may be a silently
-            // truncated gateway, so flag that like clone.rs does.
+            // truncated gateway, so flag that as in manifest discovery.
             None => {
                 if full {
                     note_skip(
@@ -1578,10 +1581,8 @@ async fn discover_release_anchors(
     }
     // The query asks for HEIGHT_DESC; rank locally too so an edge order a
     // gateway gets wrong still tries the newest candidate first. Pending
-    // anchors (no block) rank newest, matching clone.rs's tie-break.
-    refs.sort_by(|a, b| {
-        crate::clone::height_rank(b.height).cmp(&crate::clone::height_rank(a.height))
-    });
+    // anchors (no block) rank newest, matching manifest discovery.
+    refs.sort_by_key(|r| std::cmp::Reverse(height_rank(r.height)));
     refs
 }
 

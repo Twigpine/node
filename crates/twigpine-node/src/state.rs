@@ -59,6 +59,42 @@ pub struct TaskEventBroadcast {
     pub at: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct PrMergeTasks(tokio::sync::watch::Sender<usize>);
+
+impl Default for PrMergeTasks {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
+}
+
+impl PrMergeTasks {
+    pub(crate) fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0.send_modify(|count| *count += 1);
+        let token = PrMergeTask(self.0.clone());
+        tokio::spawn(async move {
+            let _token = token;
+            future.await
+        })
+    }
+
+    pub(crate) async fn wait(&self) {
+        let _ = self.0.subscribe().wait_for(|count| *count == 0).await;
+    }
+}
+
+struct PrMergeTask(tokio::sync::watch::Sender<usize>);
+
+impl Drop for PrMergeTask {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 /// Shared application state — cloned cheaply into every handler via Arc.
 #[derive(Clone)]
 pub struct AppState {
@@ -246,6 +282,7 @@ pub struct AppState {
     ///   * the libp2p swarm task
     ///   * the gossip, sync, operator heartbeat, and rate-limit cleanup loops
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
+    pub(crate) pr_merge_tasks: PrMergeTasks,
     /// Bounds concurrent served git READ operations (upload-pack and its own
     /// `info/refs` advertisement ONLY — the receive-pack advertisement draws from
     /// `git_push_advert_semaphore`, so sizing this pool for both would undercount
@@ -287,7 +324,7 @@ pub struct AppState {
     /// walk must not hold a foreground write slot, and a handler already holding a
     /// write permit that needed a second would self-deadlock at pool size 1.
     pub git_encrypt_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Bounds concurrent post-push pin loops (`ipfs_pin` / `pinata` `pin_new_objects`)
+    /// Bounds concurrent post-push `PinningBackend::pin_batch` calls
     /// across all repos (#174 F6). `encrypt_inflight` caps the pin-task COUNT to one
     /// per repo, but each pin loop holds a full per-push object-id list while walking
     /// it, so N distinct repos could hold N such MB-scale lists at once. This caps how
@@ -298,6 +335,15 @@ pub struct AppState {
     /// parked-task count is capped only per repo by `encrypt_inflight`. Cross-repo
     /// retained memory is therefore not bounded by this pool. The Pinata twin acquires
     /// before it derives and does not carry that residual.
+    ///
+    /// A permit is taken only when its loop has work to do: the IPFS path skips the
+    /// pool when no IPFS endpoint is configured, and the Pinata path when no Pinata JWT
+    /// is, when the push will not announce, or when there are no new tips to pin. A
+    /// push's announcement fanout (gossip, GraphQL broadcast, Arweave anchor, peer
+    /// notify) runs before acquiring here, so announcements never wait on this pool
+    /// even when Pinata is configured. The Pinata worker gates its hold, re-derivation
+    /// included, against one deadline of `PIN_BATCH_BUDGET` from acquire (#287), with
+    /// an in-flight upload bounded by the client ceiling plus record grace.
     pub pin_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds the outstanding post-push encryption-task set to at most one PER REPO by
     /// coalescing (#174 P2-2). This is NOT a global cap: N distinct repos still admit N
@@ -310,9 +356,8 @@ pub struct AppState {
     /// encryption task, the receive-pack handler consults this set: if the repo already
     /// has a task in flight it coalesces (skips the duplicate spawn) rather than parking
     /// a new waiter, and its tip pairs are recorded for that task's drain loop (#174 F5).
-    /// Coalescing only delays the coalesced push's walk — it never drops the withheld-blob
-    /// recovery copy, which `2a54c15` deliberately kept fail-closed (there is no
-    /// reconciliation sweep to re-derive a dropped copy). See [`EncryptInflight`].
+    /// Coalescing defers the duplicate walk rather than shedding it at admission.
+    /// See [`EncryptInflight`] for the backstops if a drain is dropped.
     pub encrypt_inflight: EncryptInflight,
     /// Per-repo in-process write serializer that SUPPLEMENTS the cluster-wide pg
     /// advisory lock on the receive-pack path (#174 U2/F3). On a client disconnect
@@ -383,6 +428,10 @@ pub struct AppState {
     /// The same per-IP hourly budget applies to GraphQL `tasks` / `task`
     /// queries and WebSocket task queries via `TaskReadBrake`.
     pub task_read_rate_limiter: RateLimiter,
+    /// Separate per-IP budget for GraphQL WebSocket upgrade requests.
+    pub graphql_ws_rate_limiter: RateLimiter,
+    /// Connections admitted per resolved client IP until the socket task ends.
+    pub graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency,
     /// Per-client-IP rate limiter for the HF-compatible model read routes.
     /// `/hf/api/models/...` and `/hf/.../resolve/...` are anonymously
     /// reachable and run the publicity gate plus release lookups before any
@@ -409,10 +458,7 @@ pub struct AppState {
     /// own: a clone fetches one envelope per withheld blob, so sharing the hourly
     /// `/ipfs` bucket would cut a large clone off partway through.
     pub encrypted_blob_rate_limiter: RateLimiter,
-    /// The `git` executable the served-git withheld-blob walk spawns. Production is
-    /// `"git"` (resolved via PATH); injectable so a fake `git` can drive the walk's
-    /// process-group teardown in handler tests without mutating the process-global
-    /// PATH (#174).
+    /// Git executable from `TWIGPINE_GIT_BIN`, defaulting to `git` on PATH.
     pub git_bin: String,
     /// Content-addressed model block store. `None` unless model hosting is
     /// enabled, so every read site must handle the flag-off shape.
@@ -467,12 +513,6 @@ impl AppState {
         })
     }
 
-    /// `true` once shutdown has been signalled.
-    #[allow(dead_code)] // used by tests and any future handler that wants to short-circuit
-    pub fn is_shutting_down(&self) -> bool {
-        *self.shutdown_tx.borrow()
-    }
-
     /// Reclaim expired entries from EVERY rate limiter. Single source of truth for
     /// the periodic cleanup loop (main.rs), co-located with the limiter fields so a
     /// newly-added limiter is cleaned here rather than silently omitted from a
@@ -490,6 +530,7 @@ impl AppState {
         self.sync_trigger_rate_limiter.cleanup().await;
         self.peer_write_rate_limiter.cleanup().await;
         self.task_read_rate_limiter.cleanup().await;
+        self.graphql_ws_rate_limiter.cleanup().await;
         self.federated_rate_limiter.cleanup().await;
         self.hf_read_rate_limiter.cleanup().await;
         self.resolve_rate_limiter.cleanup().await;
@@ -664,13 +705,19 @@ impl AppState {
 /// one; if a task IS in-flight the push [`Coalesces`](BeginOutcome::Coalesced) — no
 /// duplicate spawn — and its tip pairs are merged into the in-flight key's pending
 /// slot in the SAME critical section as the presence check. The in-flight task pins
-/// only its own pre-spawn object-list snapshot, so the merge is what keeps coalescing
-/// lossless (#174 F5): the task loop-drains the pending slot via
-/// [`EncryptInflightGuard::finish_or_take_pending`] before releasing the key, so a
-/// coalesced push's pins and recovery copies are delayed, never dropped (there is no
-/// reconciliation sweep, so a *dropped* job would be lost forever). Check-then-record
-/// as two lock acquisitions would race the task's final pending check — hence one
-/// critical section for both.
+/// only its own pre-spawn object-list snapshot. The merge lets the task loop-drain
+/// the pending slot via [`EncryptInflightGuard::finish_or_take_pending`] before
+/// releasing the key (#174 F5). Checking and recording under separate locks would
+/// race the task's final pending check.
+///
+/// If a drain is dropped, an enabled reconciliation sweep can repair eligible work
+/// on a pass that visits the repo, not necessarily the next pass (at most 100 repos
+/// per hourly pass). The sweep skips mirror rows and does not run when
+/// `TWIGPINE_RECONCILIATION_SWEEP=false` or neither IPFS nor Pinata is configured.
+/// Either backend supports public pin repair; encrypted recovery-copy repair
+/// requires local IPFS (`TWIGPINE_IPFS_API`). Even without a sweep, a later admitted
+/// push's full-history withheld-blob walk can seal missing recovery copies with
+/// local IPFS. Its public pin delta may not include the dropped objects.
 ///
 /// The returned [`EncryptInflightGuard`] is moved into the detached task. On normal
 /// exit the key is removed (and the guard disarmed) inside `finish_or_take_pending`'s
@@ -859,8 +906,10 @@ impl Drop for EncryptInflightGuard {
         // Normal exit disarmed us inside finish_or_take_pending's critical section;
         // an armed drop means the task ended abnormally (panic-unwind, or a future
         // code path that returns without finishing). Release the key so the repo is
-        // not permanently locked out, and log any pending work this loses — there
-        // is no sweep, so it stays lost until a later push re-walks the repo.
+        // not permanently locked out, and log dropped work. An eligible sweep visit
+        // can repair gaps. If the A→B drain is dropped, a later admitted B→C push can
+        // still seal missing recovery copies with local IPFS, but its public pin delta
+        // need not revisit objects introduced by B.
         if !self.armed {
             return;
         }
@@ -872,12 +921,16 @@ impl Drop for EncryptInflightGuard {
                     repo = %self.repo_id,
                     lost_tip_pairs = acc.len(),
                     "encryption task ended abnormally with coalesced pushes pending; \
-                     their pins/recovery copies are lost until a later push"
+                     dropping pending work. An enabled sweep can repair eligible work when it visits the repo \
+                     (not mirror rows; public pins need IPFS or Pinata, encrypted copies need local IPFS). \
+                     A later admitted push can seal missing copies with local IPFS but may miss dropped public pins"
                 ),
                 Some(PendingWork::FullScan) => tracing::warn!(
                     repo = %self.repo_id,
                     "encryption task ended abnormally with a pending full-scan drain; \
-                     it is lost until a later push"
+                     dropping pending work. An enabled sweep can repair eligible work when it visits the repo \
+                     (not mirror rows; public pins need IPFS or Pinata, encrypted copies need local IPFS). \
+                     A later admitted push can seal missing copies with local IPFS but may miss dropped public pins"
                 ),
                 _ => {}
             }
@@ -1002,6 +1055,19 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: std::time::Duration,
     ) -> Option<RepoWriteLease> {
+        self.acquire_inner(repo_id, Some(steal_after)).await
+    }
+
+    /// Take the same lease without parking or stealing.
+    pub(crate) async fn try_acquire(&self, repo_id: &str) -> Option<RepoWriteLease> {
+        self.acquire_inner(repo_id, None).await
+    }
+
+    async fn acquire_inner(
+        &self,
+        repo_id: &str,
+        steal_after: Option<std::time::Duration>,
+    ) -> Option<RepoWriteLease> {
         // Take the entry refcount BEFORE the await, so the entry cannot be GC'd out from
         // under a waiter (a fresh entry for a new acquirer would split serialization).
         let sem = {
@@ -1033,6 +1099,7 @@ impl RepoWriteLeases {
         let permit = match Arc::clone(&sem).try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
+                let steal_after = steal_after?;
                 // Contended: park, holding a waiter slot for exactly the cancellable wait.
                 // Claimed in ONE critical section (check and increment together), so a
                 // burst of concurrent acquirers cannot all read an under-cap count and

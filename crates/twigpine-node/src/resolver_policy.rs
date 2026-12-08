@@ -6,23 +6,29 @@
 //! is accepted only when it holds 1 to 32 distinct addresses and every one
 //! passes `mirror_upstream_ip_permitted`; otherwise the whole answer is
 //! refused, never filtered or truncated.
+//! System lookups share a process-wide limit. Timing out stops the caller
+//! from waiting, but the lookup still counts until the system call returns.
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::api::peers::mirror_upstream_ip_permitted;
 
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_ANSWERS: usize = 32;
+const MAX_CONCURRENT_LOOKUPS: usize = 32;
+static LOOKUP_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)));
 
-type LookupFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>>;
+type LookupFuture = Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, Denial>> + Send>>;
 type LookupFn = dyn Fn(String) -> LookupFuture + Send + Sync;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +38,7 @@ pub(crate) enum Denial {
     TooMany,
     LookupError,
     Deadline,
+    Busy,
 }
 
 impl Denial {
@@ -42,6 +49,7 @@ impl Denial {
             Denial::TooMany => "too many answers",
             Denial::LookupError => "lookup error",
             Denial::Deadline => "lookup deadline exceeded",
+            Denial::Busy => "too many concurrent lookups",
         }
     }
 }
@@ -93,14 +101,38 @@ impl ResolverPolicy {
     }
 
     pub(crate) fn production() -> Self {
-        Self::new(
+        Self::with_system_lookup(
+            Arc::clone(&LOOKUP_SLOTS),
             |host| {
-                Box::pin(async move {
-                    let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
-                    Ok(addrs.map(|a| a.ip()).collect())
-                })
+                Ok((host.as_str(), 0)
+                    .to_socket_addrs()?
+                    .map(|a| a.ip())
+                    .collect())
             },
             LOOKUP_DEADLINE,
+        )
+    }
+
+    fn with_system_lookup<F>(slots: Arc<Semaphore>, lookup: F, deadline: Duration) -> Self
+    where
+        F: Fn(String) -> std::io::Result<Vec<IpAddr>> + Send + Sync + 'static,
+    {
+        let lookup = Arc::new(lookup);
+        Self::new(
+            move |host| {
+                let lookup = Arc::clone(&lookup);
+                let slots = Arc::clone(&slots);
+                Box::pin(async move {
+                    let permit = slots.try_acquire_owned().map_err(|_| Denial::Busy)?;
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        lookup(host).map_err(|_| Denial::LookupError)
+                    })
+                    .await
+                    .map_err(|_| Denial::LookupError)?
+                })
+            },
+            deadline,
             MAX_ANSWERS,
         )
     }
@@ -109,7 +141,7 @@ impl ResolverPolicy {
         let result =
             match tokio::time::timeout(self.deadline, (self.lookup)(host.to_string())).await {
                 Err(_) => Err(Denial::Deadline),
-                Ok(Err(_)) => Err(Denial::LookupError),
+                Ok(Err(denial)) => Err(denial),
                 Ok(Ok(answers)) => check_answers(&answers, self.max_answers),
             };
         if let Err(denial) = result {
@@ -157,6 +189,98 @@ mod tests {
             32,
         );
         (policy, calls)
+    }
+
+    fn blocked_system_lookup(
+        slots: Arc<Semaphore>,
+        deadline: Duration,
+    ) -> (
+        ResolverPolicy,
+        Arc<tokio::sync::Notify>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release, receiver) = std::sync::mpsc::channel::<()>();
+        let receiver = std::sync::Mutex::new(receiver);
+        let lookup = {
+            let started = Arc::clone(&started);
+            move |_| {
+                started.notify_one();
+                let _ = receiver.lock().unwrap().recv();
+                Ok(vec![ip("93.184.216.34")])
+            }
+        };
+        (
+            ResolverPolicy::with_system_lookup(slots, lookup, deadline),
+            started,
+            release,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_lookup_keeps_capacity_until_timed_out_lookup_exits() {
+        use futures::FutureExt;
+
+        let slots = Arc::new(Semaphore::new(1));
+        let deadline = Duration::from_secs(5);
+        let (slow, started, release) = blocked_system_lookup(Arc::clone(&slots), deadline);
+        let other = ResolverPolicy::with_system_lookup(
+            Arc::clone(&slots),
+            |_| Ok(vec![ip("93.184.216.34")]),
+            deadline,
+        );
+        let timed_out = tokio::spawn(async move { slow.resolve_host("slow.invalid").await });
+        tokio::time::timeout(deadline, started.notified())
+            .await
+            .expect("first lookup did not start");
+        tokio::time::advance(deadline).await;
+        assert_eq!(timed_out.await.unwrap(), Err(Denial::Deadline));
+        assert_eq!(
+            other.resolve_host("other.invalid").now_or_never(),
+            Some(Err(Denial::Busy)),
+        );
+        drop(release);
+        drop(
+            tokio::time::timeout(deadline, slots.acquire())
+                .await
+                .expect("system lookup did not return its permit")
+                .unwrap(),
+        );
+        assert_eq!(
+            other.resolve_host("other.invalid").await,
+            Ok(vec![ip("93.184.216.34")]),
+        );
+    }
+
+    #[test]
+    fn system_lookup_saturation_leaves_a_blocking_worker_available() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (resolver, started, _release) =
+                    blocked_system_lookup(Arc::new(Semaphore::new(1)), Duration::from_secs(5));
+                let first = tokio::spawn({
+                    let resolver = resolver.clone();
+                    async move { resolver.resolve_host("first.invalid").await }
+                });
+                tokio::time::timeout(Duration::from_secs(2), started.notified())
+                    .await
+                    .expect("first lookup did not start");
+                first.abort();
+                assert!(first.await.unwrap_err().is_cancelled());
+
+                let second = resolver.resolve_host("second.invalid");
+                tokio::pin!(second);
+                let result = futures::poll!(second.as_mut());
+                tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .expect("saturated DNS lookups occupied the last blocking worker")
+                    .unwrap();
+                assert_eq!(result, std::task::Poll::Ready(Err(Denial::Busy)));
+            });
     }
 
     #[test]
@@ -240,10 +364,10 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_error_is_denied() {
-        let p = ResolverPolicy::new(
-            |_| Box::pin(async { Err(std::io::Error::other("boom")) }),
+        let p = ResolverPolicy::with_system_lookup(
+            Arc::new(Semaphore::new(1)),
+            |_| Err(std::io::Error::other("boom")),
             Duration::from_secs(5),
-            32,
         );
         assert_eq!(p.resolve_host("x.invalid").await, Err(Denial::LookupError));
     }
@@ -302,6 +426,7 @@ mod tests {
         assert_eq!(Denial::TooMany.reason(), "too many answers");
         assert_eq!(Denial::LookupError.reason(), "lookup error");
         assert_eq!(Denial::Deadline.reason(), "lookup deadline exceeded");
+        assert_eq!(Denial::Busy.reason(), "too many concurrent lookups");
     }
 
     #[tokio::test]

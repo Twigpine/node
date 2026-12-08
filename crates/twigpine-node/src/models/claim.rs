@@ -139,7 +139,7 @@ pub async fn claim_release(
         .repo_store
         .acquire(&record.owner_did, &record.name)
         .await
-        .map_err(|e| AppError::Git(e.to_string()))?;
+        .map_err(crate::api::repos::acquire_app_error)?;
 
     if !commit_exists(&state.git_bin, &disk_path, commit).await? {
         return Err(bad_request("commit not found in this repository"));

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use twigpine_core::identity::Keypair;
 
 use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
@@ -261,17 +262,14 @@ pub async fn run(args: RepoArgs) -> Result<()> {
     }
 }
 
-/// Derive the short DID key segment from a keypair, or fall back to the node's DID.
-/// Resolve the owner short-DID for a bare repo name from the LOCAL identity.
-/// Never falls back to the node's own DID (that produced bogus "owned by the
-/// node" results for repos that don't exist) — if there's no local identity the
-/// caller must pass an explicit `owner/name`.
-async fn resolve_owner_did(_node: &str, dir: Option<&std::path::Path>) -> Result<String> {
-    let kp = load_keypair_from_dir(dir).context(
+fn resolve_owner_did(dir: Option<&std::path::Path>) -> Result<String> {
+    Ok(resolve_owner_keypair(dir)?.did().method_id().to_string())
+}
+
+fn resolve_owner_keypair(dir: Option<&std::path::Path>) -> Result<Keypair> {
+    load_keypair_from_dir(dir).context(
         "no local identity to resolve the repo owner — pass `owner/name`, or run `twigpine identity new`",
-    )?;
-    let did = kp.did().to_string();
-    Ok(did.split(':').next_back().unwrap_or(&did).to_string())
+    )
 }
 
 /// Fetch `GET /` from the node and return the `web_url` if the node advertises one.
@@ -425,7 +423,7 @@ async fn cmd_create(
         .context("failed to connect to node")?;
     let payload: Value = json_or_denial("create", resp).await?;
 
-    let clone_url = payload["clone_url"].as_str().unwrap_or("");
+    let clone_url = sanitize_node_msg(payload["clone_url"].as_str().unwrap_or(""));
     let gitlawb_url = format!("gitlawb://{owner_did}/{name}");
 
     println!("✓ Created repository: {name}");
@@ -437,17 +435,19 @@ async fn cmd_create(
         println!("  View:  {web_url}/{owner_short}/{name}");
     }
     if let Some(desc) = payload["description"].as_str().filter(|s| !s.is_empty()) {
-        println!("  Desc:  {desc}");
+        println!("  Desc:  {}", sanitize_node_msg(desc));
     }
     Ok(())
 }
 
 async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
-    let owner = resolve_owner_did(&node, dir.as_deref()).await?;
-    let client = NodeClient::new(&node, None);
+    let keypair = resolve_owner_keypair(dir.as_deref())?;
+    let did = keypair.did();
+    let owner = did.method_id();
+    let client = NodeClient::new(&node, Some(keypair));
 
     let url = format!("/api/v1/repos?owner={owner}");
-    let repos = crate::http::read_json(client.get(&url).await?, "list repos").await?;
+    let repos = crate::http::read_json(client.get_signed(&url).await?, "list repos").await?;
     let repos = repos.as_array().context("expected array")?;
 
     if repos.is_empty() {
@@ -458,13 +458,11 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     println!("Repositories ({owner}...)");
     println!();
     for r in repos {
-        let name = r["name"].as_str().unwrap_or("?");
-        let desc = r["description"].as_str().unwrap_or("");
+        let name = sanitize_node_msg(r["name"].as_str().unwrap_or("?"));
+        let desc = sanitize_node_msg(r["description"].as_str().unwrap_or(""));
         let public = r["is_public"].as_bool().unwrap_or(true);
-        let updated = r["updated_at"]
-            .as_str()
-            .map(|s| crate::text::truncate(s, 10))
-            .unwrap_or("?");
+        let updated = sanitize_node_msg(r["updated_at"].as_str().unwrap_or("?"));
+        let updated = crate::text::truncate(&updated, 10);
         let vis = if public { "public" } else { "private" };
         println!("  {name:<24}  {vis:<8}  {updated}  {desc}");
     }
@@ -475,14 +473,7 @@ async fn cmd_clone(name: String, node: String, dir: Option<PathBuf>) -> Result<(
     // Owner is taken from an explicit `owner/name`, else the LOCAL identity —
     // never the node's own DID. A missing repo then surfaces as the helper's
     // clear 404 rather than a clone under an invented owner.
-    let (did, repo_name) = if let Some((owner, rest)) = name.split_once('/') {
-        (owner.to_string(), rest.to_string())
-    } else {
-        // Bare name: derive the SHORT owner key via the same helper the other
-        // commands use, so the URL is `gitlawb://z6Mk.../name` — not the full
-        // `did:key:z6Mk...` form, whose colons in the authority break the helper.
-        (resolve_owner_did(&node, dir.as_deref()).await?, name)
-    };
+    let (did, repo_name) = resolve_owner_repo_pair(&name, dir.as_deref())?;
     let url = format!("gitlawb://{did}/{repo_name}");
     println!("  cloning {url}");
     let status = std::process::Command::new("git")
@@ -506,13 +497,7 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     // work anonymously).
     let client = NodeClient::new(&node, load_keypair_from_dir(dir.as_deref()).ok());
 
-    let (owner, name) = if repo.contains('/') {
-        let (o, n) = repo.split_once('/').unwrap();
-        (o.to_string(), n.to_string())
-    } else {
-        let short = resolve_owner_did(&node, dir.as_deref()).await?;
-        (short, repo)
-    };
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let resp = client
         .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}"))
@@ -529,23 +514,29 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     // the error read is bounded rather than buffering the whole hostile body.
     let r = crate::http::read_json(resp, "repo info").await?;
 
-    let owner_did = r["owner_did"].as_str().unwrap_or(&owner);
+    let owner_did = sanitize_node_msg(r["owner_did"].as_str().unwrap_or(&owner));
     let gitlawb_url = format!("gitlawb://{owner_did}/{name}");
-    let http_url = r["clone_url"].as_str().unwrap_or("?");
+    let http_url = sanitize_node_msg(r["clone_url"].as_str().unwrap_or("?"));
 
     println!("Repository: {owner}/{name}");
-    println!("  ID:         {}", r["id"].as_str().unwrap_or("?"));
+    println!(
+        "  ID:         {}",
+        sanitize_node_msg(r["id"].as_str().unwrap_or("?"))
+    );
     println!("  Owner DID:  {owner_did}");
     println!("  Public:     {}", r["is_public"].as_bool().unwrap_or(true));
     println!(
         "  Branch:     {}",
-        r["default_branch"].as_str().unwrap_or("main")
+        sanitize_node_msg(r["default_branch"].as_str().unwrap_or("main"))
     );
     println!("  Clone:      git clone {gitlawb_url}");
     println!("  HTTP URL:   {http_url}");
-    println!("  Updated:    {}", r["updated_at"].as_str().unwrap_or("?"));
+    println!(
+        "  Updated:    {}",
+        sanitize_node_msg(r["updated_at"].as_str().unwrap_or("?"))
+    );
     if let Some(desc) = r["description"].as_str().filter(|s| !s.is_empty()) {
-        println!("  Desc:       {desc}");
+        println!("  Desc:       {}", sanitize_node_msg(desc));
     }
 
     // Replica count — failure to fetch is non-fatal (older nodes don't expose this).
@@ -639,12 +630,10 @@ async fn cmd_replicas(repo: String, node: String, dir: Option<PathBuf>) -> Resul
     println!("{owner}/{name}: {count} replicas");
     if let Some(arr) = body["replicas"].as_array() {
         for r in arr {
-            let did = r["replica_did"].as_str().unwrap_or("?");
-            let url = r["replica_url"].as_str().unwrap_or("?");
-            let registered = r["registered_at"]
-                .as_str()
-                .map(|s| crate::text::truncate(s, 10))
-                .unwrap_or("?");
+            let did = sanitize_node_msg(r["replica_did"].as_str().unwrap_or("?"));
+            let url = sanitize_node_msg(r["replica_url"].as_str().unwrap_or("?"));
+            let registered = sanitize_node_msg(r["registered_at"].as_str().unwrap_or("?"));
+            let registered = crate::text::truncate(&registered, 10);
             println!("  {registered}  {did}  →  {url}");
         }
     }
@@ -674,13 +663,7 @@ pub(crate) async fn cmd_commits(
     };
     let client = NodeClient::new(&node, keypair);
 
-    let (owner, name) = if repo.contains('/') {
-        let (o, n) = repo.split_once('/').unwrap();
-        (o.to_string(), n.to_string())
-    } else {
-        let short = resolve_owner_did(&node, dir.as_deref()).await?;
-        (short, repo)
-    };
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     // Signed as sent, so encode here: reqwest would otherwise percent-encode a
     // non-ASCII branch after signing and the node would reject the signature.
@@ -706,19 +689,25 @@ pub(crate) async fn cmd_commits(
             .or_else(|| c["sha"].as_str())
             .or_else(|| c["oid"].as_str())
             .unwrap_or("?");
-        let short_sha = crate::text::truncate(sha, 10);
+        let sha = sanitize_node_msg(sha);
+        let short_sha = crate::text::truncate(&sha, 10);
         let msg = c["message"].as_str().unwrap_or("(no message)");
-        let first_line = msg.lines().next().unwrap_or(msg);
+        let first_line = sanitize_node_msg(msg.lines().next().unwrap_or(msg));
         let author = c["author_name"]
             .as_str()
             .or_else(|| c["author"].as_str())
             .unwrap_or("?");
-        let date = c["date"]
-            .as_str()
-            .or_else(|| c["committer_date"].as_str())
-            .map(|s| crate::text::truncate(s, 10))
-            .unwrap_or("?");
-        println!("  {short_sha}  {date}  {first_line}  ({author})");
+        let date = sanitize_node_msg(
+            c["date"]
+                .as_str()
+                .or_else(|| c["committer_date"].as_str())
+                .unwrap_or("?"),
+        );
+        let date = crate::text::truncate(&date, 10);
+        println!(
+            "  {short_sha}  {date}  {first_line}  ({})",
+            sanitize_node_msg(author)
+        );
     }
     Ok(())
 }
@@ -747,23 +736,26 @@ async fn cmd_fork(
     // read as the denial, not as "invalid JSON response".
     let result: Value = json_or_denial("fork", resp).await?;
 
-    let fork_name = result["name"].as_str().unwrap_or(&repo_name);
-    let owner_did = result["owner_did"].as_str().unwrap_or("?");
+    let fork_name = sanitize_node_msg(result["name"].as_str().unwrap_or(&repo_name));
+    let owner_did = sanitize_node_msg(result["owner_did"].as_str().unwrap_or("?"));
     println!("⑂  Forked {owner}/{repo_name} → {fork_name}");
     println!("   Clone: git clone gitlawb://{owner_did}/{fork_name}");
     Ok(())
 }
 
-/// Returns (owner, repo_name) — if repo contains '/', splits on it; otherwise uses caller's DID.
-pub(crate) async fn resolve_owner_repo_pair(
+pub(crate) fn split_owner_repo(repo: &str) -> Option<(&str, &str)> {
+    repo.split_once('/')
+}
+
+/// Split an explicit owner/name, or resolve a bare name using only the local identity.
+pub(crate) fn resolve_owner_repo_pair(
     repo: &str,
-    node: &str,
     dir: Option<&std::path::Path>,
 ) -> Result<(String, String)> {
-    if let Some((o, r)) = repo.split_once('/') {
+    if let Some((o, r)) = split_owner_repo(repo) {
         Ok((o.to_string(), r.to_string()))
     } else {
-        let owner = resolve_owner_did(node, dir).await?;
+        let owner = resolve_owner_did(dir)?;
         Ok((owner, repo.to_string()))
     }
 }
@@ -775,7 +767,7 @@ async fn cmd_label_add(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let body = serde_json::to_vec(&serde_json::json!({ "label": label }))?;
@@ -801,7 +793,7 @@ async fn cmd_label_remove(
     dir: Option<PathBuf>,
 ) -> Result<()> {
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let resp = client
@@ -816,7 +808,7 @@ async fn cmd_label_remove(
 }
 
 async fn cmd_label_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     // Read-visibility-gated like the sibling read surfaces (replicas, protected
     // branches): sign when an identity is available so a private-repo owner can
     // read their own labels, while public repos stay anonymously listable.
@@ -842,7 +834,7 @@ async fn cmd_label_list(repo: String, node: String, dir: Option<PathBuf>) -> Res
     } else {
         println!("Labels on {owner}/{name}:");
         for l in &labels {
-            println!("  · {}", l.as_str().unwrap_or("?"));
+            println!("  · {}", sanitize_node_msg(l.as_str().unwrap_or("?")));
         }
     }
     Ok(())
@@ -872,7 +864,7 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
     let my_did = keypair.did().to_string();
     let my_short = my_did.split(':').next_back().unwrap_or(&my_did).to_string();
 
-    let (owner, name) = resolve_owner_repo_pair(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     // Sign with the loaded identity so the read-visibility-gated protected-branch
     // fetch below works on the owner's own private repos.
     let client = NodeClient::new(&node, Some(keypair));
@@ -916,17 +908,21 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
             "protected_branches": protected,
             "can_push_protected": is_owner,
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", crate::http::terminal_json(&out)?);
     } else {
-        println!("Repo:       {owner_short}/{name}");
-        println!("Owner:      {owner_did}");
+        println!("Repo:       {}/{name}", sanitize_node_msg(&owner_short));
+        println!("Owner:      {}", sanitize_node_msg(&owner_did));
         println!("You:        {my_did}");
         println!("Is owner:   {}", if is_owner { "yes" } else { "no" });
         if protected.is_empty() {
             println!("Protected:  (none)");
         } else {
-            println!("Protected:  {}", protected.join(", "));
-            for branch in &protected {
+            let shown: Vec<_> = protected
+                .iter()
+                .map(|branch| sanitize_node_msg(branch))
+                .collect();
+            println!("Protected:  {}", shown.join(", "));
+            for branch in &shown {
                 let can = if is_owner { "yes" } else { "no (not owner)" };
                 println!("Can push:   {branch} → {can}");
             }
@@ -960,13 +956,11 @@ mod tests {
         std::fs::write(dir.path().join("identity.pem"), pem.as_bytes()).unwrap();
     }
 
-    #[tokio::test]
-    async fn test_resolve_owner_did_uses_keypair() {
+    #[test]
+    fn test_resolve_owner_did_uses_keypair() {
         let dir = TempDir::new().unwrap();
         write_identity(&dir);
-        let owner = resolve_owner_did("http://unused", Some(dir.path()))
-            .await
-            .unwrap();
+        let owner = resolve_owner_did(Some(dir.path())).unwrap();
         // Should be the key segment of a did:key DID — starts with 'z'
         assert!(owner.starts_with('z'));
         assert!(!owner.contains(':'));
@@ -2333,12 +2327,10 @@ mod vet_merge_deny_arms {
     // No local identity must hard-error, never fall back to the node's own DID.
     // (Load-bearing: #113's pre-merge resolve_owner_did returned Ok via a node
     // fetch here; a reintroduced fallback makes this go red.)
-    #[tokio::test]
-    async fn resolve_owner_did_no_identity_errors_not_fallback() {
+    #[test]
+    fn resolve_owner_did_no_identity_errors_not_fallback() {
         let empty = TempDir::new().unwrap(); // no identity.pem written
-        let err = resolve_owner_did("http://unused.invalid", Some(empty.path()))
-            .await
-            .unwrap_err();
+        let err = resolve_owner_did(Some(empty.path())).unwrap_err();
         assert!(
             err.to_string()
                 .contains("no local identity to resolve the repo owner"),

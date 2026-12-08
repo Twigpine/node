@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Instant;
 /// Ref namespaces clients must never see: `refs/gitlawb/requests/*` is
 /// internal bookkeeping, and `refs/gitlawb/releases/*` pins published model
 /// releases so gc never prunes them. One shared list keeps the
@@ -24,12 +25,22 @@ pub(crate) const HIDDEN_REFS: &[(&str, &str)] = &[
 /// makes git log every ref update regardless of namespace, which is
 /// what the recovery gate assumes.
 pub fn init_bare(path: &Path) -> Result<()> {
-    if path.exists() {
-        bail!("repository already exists at {}", path.display());
-    }
-    std::fs::create_dir_all(path)?;
+    init_bare_with_git("git", path)
+}
 
-    let output = Command::new("git")
+pub(crate) fn init_bare_with_git(git_bin: &str, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("repository already exists at {}", path.display());
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let output = Command::new(git_bin)
         .args(["init", "--bare", "--object-format=sha1"])
         .arg(path)
         .output()
@@ -73,7 +84,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
     // rather than promoting something it cannot prove).
     // allow-unbounded-git: repo-creation-time local `git config`; the repo does
     // not serve pushes yet, so no admission permit or lease is held.
-    let config = Command::new("git")
+    let config = Command::new(git_bin)
         .args(["config", "core.logAllRefUpdates", "always"])
         .current_dir(path)
         .output();
@@ -104,7 +115,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
     // count.
     for &(key, value) in HIDDEN_REFS {
         // allow-unbounded-git: same init-time local `git config` as above.
-        let out = Command::new("git")
+        let out = Command::new(git_bin)
             .args(["config", "--add", key, value])
             .current_dir(path)
             .output();
@@ -124,47 +135,7 @@ pub fn init_bare(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ensure an existing repo hides the internal marker namespace.
-/// Idempotent; used at push time for repos predating the `init_bare`
-/// hideRefs config so advertisement cannot diverge by repo age.
-#[allow(dead_code)]
-pub fn ensure_marker_hidden(repo_path: &Path) {
-    let _ = ensure_marker_hidden_checked(repo_path);
-}
-
-pub fn ensure_marker_hidden_checked(repo_path: &Path) -> Result<()> {
-    for &(key, value) in HIDDEN_REFS {
-        // allow-unbounded-git: reached only through the #[allow(dead_code)]
-        // ensure_marker_hidden wrapper; the push path runs this config through
-        // verify_recovery_prereqs_bounded's timeout runner.
-        let current = Command::new("git")
-            .args(["config", "--get-all", key])
-            .current_dir(repo_path)
-            .output()
-            .context("git config --get-all hideRefs failed")?;
-        let already = String::from_utf8_lossy(&current.stdout)
-            .lines()
-            .any(|l| l.trim() == value);
-        if !already {
-            // allow-unbounded-git: same dead-code-only sync form as above.
-            let out = Command::new("git")
-                .args(["config", "--add", key, value])
-                .current_dir(repo_path)
-                .output()
-                .context("git config --add hideRefs failed")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "git config --add {key} failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Bounded variant of [`verify_recovery_prereqs`] for the push path: the
-/// same `core.logAllRefUpdates=always` plus hideRefs enablement, but
+/// Enable `core.logAllRefUpdates=always` and hideRefs for the push path
 /// through the configured git binary with a timeout so a hung config
 /// call cannot pin admission permits, the lease, and the repo write
 /// lock. Failures are surfaced; the caller treats them as
@@ -246,42 +217,6 @@ pub async fn verify_recovery_prereqs_bounded(
         }
     }
     Ok(())
-}
-
-/// Verify recovery prerequisites before the first durable intent or
-/// marker relies on them: `core.logAllRefUpdates=always` plus both
-/// hideRefs. Idempotently enables missing config; failures are
-/// surfaced so the handler refuses the push rather than discovering
-/// the gap only after an interrupted push.
-///
-/// Kept for tests/harnesses; the push path uses
-/// [`verify_recovery_prereqs_bounded`] so a hung config call cannot pin
-/// admission permits, the lease, and the write lock.
-#[allow(dead_code)]
-pub fn verify_recovery_prereqs(repo_path: &Path) -> Result<()> {
-    // allow-unbounded-git: #[allow(dead_code)] harness form; production
-    // callers use verify_recovery_prereqs_bounded's timeout runner.
-    let get = Command::new("git")
-        .args(["config", "--get", "core.logAllRefUpdates"])
-        .current_dir(repo_path)
-        .output()
-        .context("git config --get logAllRefUpdates failed")?;
-    let cur = String::from_utf8_lossy(&get.stdout).trim().to_string();
-    if cur != "always" {
-        // allow-unbounded-git: same dead-code harness form as above.
-        let out = Command::new("git")
-            .args(["config", "core.logAllRefUpdates", "always"])
-            .current_dir(repo_path)
-            .output()
-            .context("git config logAllRefUpdates failed")?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "enabling core.logAllRefUpdates=always failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-    ensure_marker_hidden_checked(repo_path)
 }
 
 /// Bounded marker write through the configured git binary with timeout.
@@ -404,7 +339,6 @@ pub(crate) async fn run_git_bounded(
         .map_err(|_| anyhow::anyhow!("{label} timed out"))?
 }
 
-/// Captured git output passed the cap given to [`run_git_bounded_capped`].
 #[derive(Debug)]
 pub(crate) struct OutputTooLarge {
     pub limit: usize,
@@ -417,6 +351,30 @@ impl std::fmt::Display for OutputTooLarge {
 }
 
 impl std::error::Error for OutputTooLarge {}
+
+#[derive(Debug)]
+pub(crate) struct DiffNameFieldTooLarge {
+    pub limit: usize,
+}
+
+impl std::fmt::Display for DiffNameFieldTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git diff name field exceeded {} bytes", self.limit)
+    }
+}
+
+impl std::error::Error for DiffNameFieldTooLarge {}
+
+#[derive(Debug)]
+pub(crate) struct DiffNameScanMalformed(pub &'static str);
+
+impl std::fmt::Display for DiffNameScanMalformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "malformed git diff name output: {}", self.0)
+    }
+}
+
+impl std::error::Error for DiffNameScanMalformed {}
 
 /// [`run_git_bounded`] plus a hard cap on captured stdout: reads the pipe
 /// incrementally and kills the child the moment output exceeds
@@ -861,12 +819,6 @@ pub fn ref_reflog_entries(repo_path: &Path, ref_name: &str) -> Result<Option<Vec
     Ok(Some(out))
 }
 
-/// Check if a path contains a valid bare git repository.
-#[allow(dead_code)]
-pub fn is_valid_bare(path: &Path) -> bool {
-    path.join("HEAD").exists() && path.join("objects").exists()
-}
-
 /// List all refs in a bare repository.
 /// Returns (ref_name, commit_hash) pairs.
 pub fn list_refs(repo_path: &Path) -> Result<Vec<(String, String)>> {
@@ -881,8 +833,11 @@ pub fn list_refs(repo_path: &Path) -> Result<Vec<(String, String)>> {
         bail!("git for-each-ref failed: {stderr}");
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let refs = stdout
+    Ok(parse_refs(&output.stdout))
+}
+
+fn parse_refs(stdout: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|line| {
             let mut parts = line.splitn(2, ' ');
@@ -890,9 +845,7 @@ pub fn list_refs(repo_path: &Path) -> Result<Vec<(String, String)>> {
             let hash = parts.next()?.to_string();
             Some((refname, hash))
         })
-        .collect();
-
-    Ok(refs)
+        .collect()
 }
 
 /// #26 Split PR 1 step 5 — read a single ref's value. Returns
@@ -986,67 +939,52 @@ pub fn marker_value_for(repo_path: &Path, request_bytes_hash: &[u8]) -> Result<S
         .to_string())
 }
 
-/// Read the current HEAD commit hash of a repository.
-/// Returns None if the repo is empty (no commits yet).
-pub fn head_commit(repo_path: &Path) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git rev-parse")?;
-
-    if !output.status.success() {
-        // Empty repo — HEAD doesn't resolve
-        return Ok(None);
-    }
-
-    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(Some(hash))
-}
-
-/// Resolve the best available ref to use for tree/log operations.
-///
-/// Priority:
-///   1. HEAD (if it resolves to a commit)
-///   2. `preferred_branch` (e.g. the DB default_branch)
-///   3. Any branch ref returned by `list_refs` (first alphabetically — main/master preferred)
-///
-/// Returns the refname string to pass to `log` / `ls_tree`.
-pub fn resolve_head(repo_path: &Path, preferred_branch: &str) -> String {
-    // 1. Try HEAD
-    if head_commit(repo_path).ok().flatten().is_some() {
-        return "HEAD".to_string();
-    }
-
-    // 2. Try preferred branch
+/// Changelog history uses named refs so its fallback order and git error
+/// messages stay the same. Every child shares one deadline.
+pub fn changelog_log_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    preferred_branch: &str,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Vec<CommitInfo>> {
+    let run = |args: &[&str]| -> Result<Output> {
+        let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+            git_bin, args, repo_path, b"", deadline,
+        )?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let probe = |args: &[&str]| match run(args) {
+        Ok(output) if output.status.success() => Ok(Some(output)),
+        Err(err) if err.is::<crate::git::smart_http::GitServiceTimeout>() => Err(err),
+        _ => Ok(None),
+    };
     let preferred = format!("refs/heads/{preferred_branch}");
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", &preferred])
-        .current_dir(repo_path)
-        .output();
-    if matches!(output, Ok(ref o) if o.status.success()) {
-        return preferred;
-    }
-
-    // 3. Walk all refs — prefer main/master, then take the first one
-    if let Ok(refs) = list_refs(repo_path) {
-        let branches: Vec<_> = refs
-            .iter()
-            .filter(|(r, _)| r.starts_with("refs/heads/"))
-            .collect();
-        // Preferred names in order
-        for name in &["refs/heads/main", "refs/heads/master", "refs/heads/develop"] {
-            if branches.iter().any(|(r, _)| r == name) {
-                return name.to_string();
-            }
-        }
-        if let Some((r, _)) = branches.first() {
-            return r.clone();
+    for name in ["HEAD", &preferred] {
+        if probe(&["rev-parse", "--verify", name])?.is_some() {
+            return log_with(&run, name, limit);
         }
     }
-
-    // Fallback: return HEAD even if it doesn't resolve
-    "HEAD".to_string()
+    if let Some(refs) = probe(&["for-each-ref", "--format=%(refname) %(objectname)"])? {
+        let refs = parse_refs(&refs.stdout);
+        let branches = || {
+            refs.iter()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| name.starts_with("refs/heads/"))
+        };
+        if let Some(name) = ["refs/heads/main", "refs/heads/master", "refs/heads/develop"]
+            .into_iter()
+            .find(|wanted| branches().any(|name| name == *wanted))
+            .or_else(|| branches().next())
+        {
+            return log_with(&run, name, limit);
+        }
+    }
+    log_with(&run, "HEAD", limit)
 }
 
 /// True only when `refname` names a ref that does not exist (an unborn or
@@ -1054,15 +992,12 @@ pub fn resolve_head(repo_path: &Path, preferred_branch: &str) -> String {
 /// from a ref file holding garbage (both exit 1), so ask `for-each-ref`, which
 /// is silent for an absent ref and warns on stderr for a broken one. A HEAD
 /// that is not a symbolic ref (detached or malformed) is never "absent".
-fn ref_is_genuinely_absent(repo_path: &Path, refname: &str) -> Result<bool> {
+fn ref_is_genuinely_absent(
+    run: &impl Fn(&[&str]) -> Result<Output>,
+    refname: &str,
+) -> Result<bool> {
     let target = if refname == "HEAD" {
-        // allow-unbounded-git: failure-path classification probe; module
-        // convention, bounded by the one failed log that reached it.
-        let sym = Command::new("git")
-            .args(["symbolic-ref", "-q", "HEAD"])
-            .current_dir(repo_path)
-            .output()
-            .context("failed to run git symbolic-ref")?;
+        let sym = run(&["symbolic-ref", "-q", "HEAD"]).context("failed to run git symbolic-ref")?;
         if !sym.status.success() {
             return Ok(false);
         }
@@ -1075,11 +1010,7 @@ fn ref_is_genuinely_absent(repo_path: &Path, refname: &str) -> Result<bool> {
         // resolve): the pre-existing "nothing there" reading stands.
         return Ok(true);
     }
-    // allow-unbounded-git: failure-path classification probe, same bound.
-    let listed = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname)", &target])
-        .current_dir(repo_path)
-        .output()
+    let listed = run(&["for-each-ref", "--format=%(refname)", &target])
         .context("failed to run git for-each-ref")?;
     if !listed.status.success() {
         anyhow::bail!(
@@ -1095,12 +1026,26 @@ fn ref_is_genuinely_absent(repo_path: &Path, refname: &str) -> Result<bool> {
     Ok(!exact && listed.stderr.iter().all(u8::is_ascii_whitespace))
 }
 
-/// Get commit log for a ref (up to `limit` entries).
-pub fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitInfo>> {
-    let output = Command::new("git")
-        .args(["log", LOG_FORMAT, "-n", &limit.to_string(), refname])
-        .current_dir(repo_path)
-        .output()
+#[cfg(test)]
+fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitInfo>> {
+    log_with(
+        &|args| {
+            Ok(Command::new("git")
+                .args(args)
+                .current_dir(repo_path)
+                .output()?)
+        },
+        refname,
+        limit,
+    )
+}
+
+fn log_with(
+    run: &impl Fn(&[&str]) -> Result<Output>,
+    refname: &str,
+    limit: usize,
+) -> Result<Vec<CommitInfo>> {
+    let output = run(&["log", LOG_FORMAT, "-n", &limit.to_string(), refname])
         .context("failed to run git log")?;
 
     if !output.status.success() {
@@ -1108,12 +1053,7 @@ pub fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitIn
         // resolves but fails to log is a read failure (corrupt object store, a
         // gc mid-read): report it rather than passing an empty log off as no
         // history (#400). rev-parse resolves the name without reading objects.
-        // allow-unbounded-git: failure-path existence recheck; module
-        // convention, at most one extra spawn per failed log.
-        let resolved = Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", refname])
-            .current_dir(repo_path)
-            .output()
+        let resolved = run(&["rev-parse", "--verify", "--quiet", refname])
             .context("failed to run git rev-parse")?;
         // --quiet exits 1 only for "ref does not resolve"; other failures
         // (not a repo, broken config) are real errors, not an empty history.
@@ -1122,7 +1062,7 @@ pub fn log(repo_path: &Path, refname: &str, limit: usize) -> Result<Vec<CommitIn
             // garbage, so it only proves emptiness once the ref is shown to
             // be genuinely absent.
             Some(1) => {
-                if ref_is_genuinely_absent(repo_path, refname)? {
+                if ref_is_genuinely_absent(run, refname)? {
                     return Ok(vec![]);
                 }
                 anyhow::bail!("git log failed for {refname}: ref is present but unreadable");
@@ -1246,10 +1186,10 @@ fn head_is_genuinely_absent_bounded(
 
 /// Resolve the served head to one commit id, every git child bounded by `deadline`.
 ///
-/// Decision order is [`resolve_head`]'s: HEAD, then `refs/heads/<preferred_branch>`,
+/// Decision order is HEAD, then `refs/heads/<preferred_branch>`,
 /// then the branch scan (main, master, develop, else the first branch). `None`
 /// means the head ref is genuinely absent (an unborn branch); a head that is
-/// present but unreadable is an error, as in [`log`] (#400). Both later steps of a
+/// present but unreadable is an error (#400). Both later steps of a
 /// paged read use the returned id, so a push between them cannot shift the page.
 pub fn resolve_head_id_bounded(
     git_bin: &str,
@@ -1334,30 +1274,106 @@ pub fn resolve_head_id_bounded(
     bail!("git log failed for HEAD: ref is present but unreadable")
 }
 
+/// Resolve an exact local branch to one commit id under the read deadline.
+pub(crate) fn resolve_branch_id_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    branch: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<String>> {
+    use crate::git::visibility_pack::run_bounded_git_raw;
+
+    let full_ref = checked_local_branch_ref(branch)?;
+    let (status, _, err) = run_bounded_git_raw(
+        git_bin,
+        &["check-ref-format", &full_ref],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+    match status.code() {
+        Some(0) => {}
+        Some(1) => return Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()).into()),
+        _ => bail!(
+            "git check-ref-format failed: {}",
+            String::from_utf8_lossy(&err).trim()
+        ),
+    }
+
+    let (status, listed, err) = run_bounded_git_raw(
+        git_bin,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname) %(objectname)",
+            &full_ref,
+        ],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+    if !status.success() || err.iter().any(|b| !b.is_ascii_whitespace()) {
+        bail!(
+            "git for-each-ref failed for {full_ref}: {}",
+            String::from_utf8_lossy(&err).trim()
+        );
+    }
+    // A literal pattern can also match descendants. The exact name, when
+    // present, sorts first in the default refname order.
+    let Some(id) = listed
+        .strip_suffix(b"\n")
+        .and_then(|line| line.strip_prefix(full_ref.as_bytes()))
+        .and_then(|rest| rest.strip_prefix(b" "))
+    else {
+        return Ok(None);
+    };
+    if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
+        bail!("git for-each-ref printed an unexpected object id for {full_ref}");
+    }
+    let id = std::str::from_utf8(id).expect("a validated object id is ASCII hex");
+    match rev_parse_commit_bounded(git_bin, repo_path, id, deadline)? {
+        Some(commit) => Ok(Some(commit)),
+        None => bail!("{full_ref} is present but does not resolve to a commit"),
+    }
+}
+
 /// Longest line a `rev-list` of object ids can have (a SHA-256 id is 64 hex
 /// digits). Anything longer without a line break is not rev-list output.
 const MAX_REV_LIST_LINE: usize = 128;
 
-/// Line scanner for `rev-list` output: finds the zero-based line equal to a target
-/// id while holding at most one partial line, however long the output is.
-struct PositionScan<'a> {
+/// Collect the first page of object IDs after the cursor, retaining no prefix.
+struct CommitPageScan<'a> {
     target: &'a [u8],
-    line: usize,
+    remaining: usize,
     partial: Vec<u8>,
-    found: Option<usize>,
+    page: Option<Vec<u8>>,
 }
 
-impl<'a> PositionScan<'a> {
-    fn new(target: &'a [u8]) -> Self {
+impl<'a> CommitPageScan<'a> {
+    fn new(target: &'a [u8], limit: usize) -> Self {
         Self {
             target,
-            line: 0,
+            remaining: limit,
             partial: Vec::new(),
-            found: None,
+            page: None,
         }
     }
 
-    /// Feed the next chunk. `Ok(false)` means the target was found and the caller
+    fn line(&mut self, id: &[u8]) -> Result<bool> {
+        if let Some(page) = &mut self.page {
+            if !matches!(id.len(), 40 | 64) || !id.iter().all(u8::is_ascii_hexdigit) {
+                bail!("git rev-list printed an invalid object id");
+            }
+            page.extend_from_slice(id);
+            page.push(b'\n');
+            self.remaining -= 1;
+        } else if id == self.target {
+            self.page = Some(Vec::new());
+        }
+        Ok(self.remaining != 0 || self.page.is_none())
+    }
+
+    /// Feed the next chunk. `Ok(false)` means the page is full and the caller
     /// can stop reading.
     fn feed(&mut self, chunk: &[u8]) -> Result<bool> {
         let mut rest = chunk;
@@ -1367,19 +1383,19 @@ impl<'a> PositionScan<'a> {
             if self.partial.len() + head.len() > MAX_REV_LIST_LINE {
                 bail!("git rev-list printed a line longer than an object id");
             }
-            let matched = if self.partial.is_empty() {
-                head == self.target
+            let keep_reading = if self.partial.is_empty() {
+                self.line(head)?
             } else {
-                self.partial.extend_from_slice(head);
-                let m = self.partial == self.target;
-                self.partial.clear();
-                m
+                let mut partial = std::mem::take(&mut self.partial);
+                partial.extend_from_slice(head);
+                let keep_reading = self.line(&partial)?;
+                partial.clear();
+                self.partial = partial;
+                keep_reading
             };
-            if matched {
-                self.found = Some(self.line);
+            if !keep_reading {
                 return Ok(false);
             }
-            self.line += 1;
         }
         if self.partial.len() + rest.len() > MAX_REV_LIST_LINE {
             bail!("git rev-list printed a line longer than an object id");
@@ -1389,34 +1405,29 @@ impl<'a> PositionScan<'a> {
     }
 
     /// Account for a final line with no trailing line break.
-    fn finish(&mut self) {
-        if self.found.is_none() && !self.partial.is_empty() && self.partial == self.target {
-            self.found = Some(self.line);
+    fn finish(mut self) -> Result<Option<Vec<u8>>> {
+        if !self.partial.is_empty() {
+            let partial = std::mem::take(&mut self.partial);
+            self.line(&partial)?;
         }
-    }
-
-    fn found(&self) -> Option<usize> {
-        self.found
+        Ok(self.page)
     }
 }
 
-/// Zero-based position of `commit_id` in the order of `git rev-list <head_id>`,
-/// which is the order [`log_bounded`] pages in. `None` means the id is not in that
-/// history: an id naming nothing, a non-commit, or a commit the head does not
-/// contain. `commit_id` is compared here against output lines and never passed to
-/// git. The output is read as it arrives and the child is killed as soon as the
-/// id is found, so memory stays at one chunk however long the history is; a
-/// history that never contains the id is read to its end or to `deadline`.
-pub fn commit_position_bounded(
+/// Read a page after `commit_id` in the order of `git rev-list <head_id>`.
+/// Compare the cursor only against stdout, then format the selected ids without
+/// walking the history again. `None` means the cursor is not in that history.
+pub fn log_after_bounded(
     git_bin: &str,
     repo_path: &Path,
     head_id: &str,
     commit_id: &str,
+    limit: usize,
     deadline: std::time::Instant,
-) -> Result<Option<usize>> {
-    let mut scan = PositionScan::new(commit_id.as_bytes());
+) -> Result<Option<Vec<CommitInfo>>> {
+    let mut scan = CommitPageScan::new(commit_id.as_bytes(), limit);
     let mut scan_error = None;
-    let (status, err, _stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
+    let (status, err, stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
         git_bin,
         &["rev-list", head_id],
         repo_path,
@@ -1433,44 +1444,69 @@ pub fn commit_position_bounded(
     if let Some(e) = scan_error {
         return Err(e);
     }
-    if scan.found().is_some() {
-        return Ok(scan.found());
-    }
-    if !status.success() {
+    if !stopped && !status.success() {
         bail!(
             "git rev-list failed: {}",
             String::from_utf8_lossy(&err).trim()
         );
     }
-    scan.finish();
-    Ok(scan.found())
+    let Some(ids) = scan.finish()? else {
+        return Ok(None);
+    };
+    if ids.is_empty() {
+        return read_log_bounded(
+            git_bin,
+            repo_path,
+            head_id,
+            &["--no-walk=unsorted", "-n", "0", head_id],
+            b"",
+            deadline,
+        )
+        .map(Some);
+    }
+    read_log_bounded(
+        git_bin,
+        repo_path,
+        head_id,
+        &["--no-walk=unsorted", "--stdin"],
+        &ids,
+        deadline,
+    )
+    .map(Some)
 }
 
-/// One page of commits reachable from `head_id`: skip `skip`, then take `limit`.
-/// `head_id` is an id from [`resolve_head_id_bounded`], so a failing `git log` is a
-/// read failure and never an empty page; the absent-ref case was settled there.
+/// First page of up to `limit` commits reachable from `head_id`.
+/// `head_id` is a resolved commit id, so a failing `git log` is a read failure
+/// and never an empty page; the absent-ref case was settled during resolution.
 pub fn log_bounded(
     git_bin: &str,
     repo_path: &Path,
     head_id: &str,
-    skip: usize,
     limit: usize,
     deadline: std::time::Instant,
 ) -> Result<Vec<CommitInfo>> {
-    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+    read_log_bounded(
         git_bin,
-        &[
-            "log",
-            "--no-show-signature",
-            LOG_FORMAT,
-            &format!("--skip={skip}"),
-            "-n",
-            &limit.to_string(),
-            head_id,
-        ],
         repo_path,
+        head_id,
+        &["--skip=0", "-n", &limit.to_string(), head_id],
         b"",
         deadline,
+    )
+}
+
+fn read_log_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    head_id: &str,
+    options: &[&str],
+    input: &[u8],
+    deadline: std::time::Instant,
+) -> Result<Vec<CommitInfo>> {
+    let mut args = vec!["log", "--no-show-signature", LOG_FORMAT];
+    args.extend_from_slice(options);
+    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin, &args, repo_path, input, deadline,
     )?;
     if !status.success() {
         bail!(
@@ -1757,8 +1793,8 @@ pub fn list_tags_bounded(
 }
 
 /// List the tree at `commit_id:tree_path` (the root when `tree_path` is empty),
-/// the git child bounded by `deadline`. A path git cannot list (absent, or not a
-/// tree) is an empty listing; a deadline or spawn failure is an error.
+/// within `deadline`. An absent or non-tree path gives an empty listing;
+/// Git failures are errors.
 pub fn ls_tree_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -1766,24 +1802,38 @@ pub fn ls_tree_bounded(
     tree_path: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<TreeEntry>> {
+    let ls_tree = |args: &[&str]| -> Result<Vec<u8>> {
+        let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
+            git_bin, args, repo_path, b"", deadline,
+        )?;
+        if !status.success() {
+            bail!(
+                "git ls-tree failed ({status}): {}",
+                String::from_utf8_lossy(&err).trim()
+            );
+        }
+        Ok(out)
+    };
+
     let tree_spec = if tree_path.is_empty() {
         commit_id.to_string()
     } else {
+        // Prove the path is a directory without treating a failed object read
+        // as absence. Require an exact tree match, not a file or gitlink.
+        let dir = tree_path.strip_suffix('/').unwrap_or(tree_path);
+        let pathspec = format!(":(literal)./{dir}");
+        let trees = ls_tree(&["ls-tree", "-dz", "--full-tree", commit_id, "--", &pathspec])?;
+        if !trees.split(|&b| b == 0).any(|row| {
+            row.starts_with(b"040000 tree ")
+                && row.splitn(2, |&b| b == b'\t').nth(1) == Some(dir.as_bytes())
+        }) {
+            return Ok(Vec::new());
+        }
         format!("{commit_id}:{tree_path}")
     };
 
     // Use -l to include blob sizes; standard output: "<mode> <type> <hash> <size>\t<name>"
-    let (status, out, _) = crate::git::visibility_pack::run_bounded_git_raw(
-        git_bin,
-        &["ls-tree", "-l", &tree_spec],
-        repo_path,
-        b"",
-        deadline,
-    )?;
-
-    if !status.success() {
-        return Ok(vec![]);
-    }
+    let out = ls_tree(&["ls-tree", "-l", &tree_spec])?;
 
     let stdout = String::from_utf8_lossy(&out);
     let entries = stdout
@@ -1820,7 +1870,7 @@ pub fn read_file_bounded(
     deadline: std::time::Instant,
 ) -> Result<Option<Vec<u8>>> {
     let spec = format!("{commit_id}:{file_path}");
-    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["show", &spec],
         repo_path,
@@ -1994,7 +2044,7 @@ fn batch_check_probe(
     deadline: std::time::Instant,
 ) -> std::result::Result<BatchProbe, ProbeError> {
     let stdin = format!("{sha256_hex}\n");
-    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["cat-file", "--batch-check"],
         repo_path,
@@ -2219,9 +2269,8 @@ pub(crate) fn object_store_readable_store_wide(repo_path: &Path) -> bool {
 
 /// Bounded `git cat-file -s` size read for the `GET /ipfs/{cid}` serve path (#173
 /// round-10, R1/KTD2): reads the object size WITHOUT its content (so an oversized object
-/// is rejected before it is buffered, #173 F6), under
-/// [`run_bounded_git`](crate::git::visibility_pack::run_bounded_git) so a wedged size
-/// read is reaped at `deadline` instead of pinning the held /ipfs walk admission.
+/// is rejected before it is buffered, #173 F6). The bounded Git runner reaps a wedged
+/// size read at `deadline` instead of pinning the held /ipfs walk admission.
 /// `Ok(n)` on success, and otherwise a [`ProbeError`] in the same vocabulary the type and
 /// content stages use: a reaped child is `Transient` (retryable), and every other failure
 /// goes through [`classify_store_fault`], so it is `Transient` when the object store is
@@ -2245,13 +2294,20 @@ pub fn object_size_bounded(
     sha256_hex: &str,
     deadline: std::time::Instant,
 ) -> std::result::Result<u64, ProbeError> {
-    match crate::git::visibility_pack::run_bounded_git(
+    let output = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["cat-file", "-s", sha256_hex],
         repo_path,
         b"",
         deadline,
-    ) {
+    )
+    .and_then(|(status, out, err)| {
+        if !status.success() {
+            bail!("git cat-file failed: {}", String::from_utf8_lossy(&err));
+        }
+        Ok(out)
+    });
+    match output {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out);
             text.trim().parse::<u64>().map_err(|e| {
@@ -2283,7 +2339,7 @@ pub fn read_object_content_bounded(
     obj_type: &str,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>> {
-    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
         &["cat-file", obj_type, sha256_hex],
         repo_path,
@@ -2380,6 +2436,10 @@ impl std::fmt::Display for GitRefValidationError {
     }
 }
 
+impl std::error::Error for GitRefValidationError {}
+
+const INVALID_BRANCH_FORMAT: &str = "branch ref is not a valid Git branch name";
+
 /// Reject revision shorthands and pseudoref names that are reserved as short names.
 fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
     if name == "@" {
@@ -2427,6 +2487,26 @@ pub(crate) fn validate_git_ref_with_git(
     git_bin: &str,
     name: &str,
 ) -> std::result::Result<(), GitRefValidationError> {
+    let full_ref = checked_local_branch_ref(name)?;
+    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
+    let output = Command::new(git_bin)
+        .args(["check-ref-format", &full_ref])
+        .output()
+        .map_err(|e| {
+            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
+            GitRefValidationError::GitUnavailable(format!(
+                "failed to run git check-ref-format: {e}"
+            ))
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()))
+    }
+}
+
+fn checked_local_branch_ref(name: &str) -> std::result::Result<String, GitRefValidationError> {
     if name.is_empty() {
         return Err(GitRefValidationError::Invalid(
             "branch ref must not be empty".into(),
@@ -2450,25 +2530,10 @@ pub(crate) fn validate_git_ref_with_git(
     if let Some(reason) = reject_revision_shorthand(name) {
         return Err(GitRefValidationError::Invalid(reason.into()));
     }
-    let full_ref = local_branch_ref(name);
-    // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire or concurrency permit
-    let output = Command::new(git_bin)
-        .args(["check-ref-format", &full_ref])
-        .output()
-        .map_err(|e| {
-            // allow-unbounded-git: stateless check-ref-format on a fully qualified ref; no repo acquire
-            GitRefValidationError::GitUnavailable(format!(
-                "failed to run git check-ref-format: {e}"
-            ))
-        })?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(GitRefValidationError::Invalid(
-            "branch ref is not a valid Git branch name".into(),
-        ))
+    if name.contains('\0') {
+        return Err(GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()));
     }
+    Ok(local_branch_ref(name))
 }
 
 /// Reject both refs at the sink, so an option-shaped ref can never reach a git
@@ -2482,9 +2547,33 @@ fn map_ref_validation_to_anyhow(which: &str, err: GitRefValidationError) -> anyh
     }
 }
 
-fn guard_refs(target_branch: &str, source_branch: &str) -> Result<()> {
-    validate_git_ref(target_branch).map_err(|e| map_ref_validation_to_anyhow("target", e))?;
-    validate_git_ref(source_branch).map_err(|e| map_ref_validation_to_anyhow("source", e))?;
+fn guard_refs(
+    git_bin: &str,
+    repo_path: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    deadline: Instant,
+) -> Result<()> {
+    for (which, name) in [("target", target_branch), ("source", source_branch)] {
+        let full_ref =
+            checked_local_branch_ref(name).map_err(|e| map_ref_validation_to_anyhow(which, e))?;
+        if Instant::now() >= deadline {
+            return Err(crate::git::smart_http::GitServiceTimeout.into());
+        }
+        let (status, _, _) = crate::git::visibility_pack::run_bounded_git_raw(
+            git_bin,
+            &["check-ref-format", &full_ref],
+            repo_path,
+            b"",
+            deadline,
+        )?;
+        if !status.success() {
+            return Err(map_ref_validation_to_anyhow(
+                which,
+                GitRefValidationError::Invalid(INVALID_BRANCH_FORMAT.into()),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2494,232 +2583,480 @@ pub(crate) fn local_branch_ref(short_name: &str) -> String {
     format!("refs/heads/{short_name}")
 }
 
-/// Get the diff between two branches: changes on source_branch not in target_branch.
-pub fn branch_diff(
+fn append_capped(bytes: &mut Vec<u8>, max_bytes: usize, chunk: &[u8]) -> bool {
+    if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+        return false;
+    }
+    let needed = bytes.len() + chunk.len();
+    if needed > bytes.capacity() {
+        let doubled = bytes.capacity().saturating_mul(2);
+        let target = needed.max(doubled).min(max_bytes);
+        bytes.reserve_exact(target.saturating_sub(bytes.len()));
+    }
+    bytes.extend_from_slice(chunk);
+    debug_assert!(bytes.capacity() <= max_bytes);
+    true
+}
+
+struct CappedPatchOutput {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl CappedPatchOutput {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes,
+            exceeded: false,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        if !append_capped(&mut self.bytes, self.max_bytes, chunk) {
+            self.exceeded = true;
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+fn valid_commit_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn guard_commit_ids(target: &str, source: &str) -> Result<()> {
+    if !valid_commit_id(target) || !valid_commit_id(source) || target.len() != source.len() {
+        bail!("resolved branch tips are not commit object IDs");
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_branch_tips(
     git_bin: &str,
     repo_path: &Path,
     target_branch: &str,
     source_branch: &str,
     deadline: std::time::Instant,
-) -> Result<String> {
-    guard_refs(target_branch, source_branch)?;
-    let target = local_branch_ref(target_branch);
-    let source = local_branch_ref(source_branch);
+) -> Result<(String, String)> {
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)?;
+    let target = format!("{}^{{commit}}", local_branch_ref(target_branch));
+    let source = format!("{}^{{commit}}", local_branch_ref(source_branch));
     let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
         git_bin,
-        &["diff", &format!("{target}...{source}")],
+        &["rev-parse", &target, &source],
         repo_path,
         b"",
         deadline,
     )
+    .context("failed to resolve branch tips")?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        bail!("git rev-parse failed: {stderr}");
+    }
+    let lines: Vec<&str> = stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(std::str::from_utf8)
+        .collect::<std::result::Result<_, _>>()
+        .context("git rev-parse returned non-UTF-8 object IDs")?;
+    if lines.len() != 2 {
+        bail!("git rev-parse did not return exactly two branch tips");
+    }
+    let target = lines[0].trim().to_string();
+    let source = lines[1].trim().to_string();
+    guard_commit_ids(&target, &source)?;
+    Ok((target, source))
+}
+
+pub(crate) fn branch_diff_commits(
+    git_bin: &str,
+    repo_path: &Path,
+    target_commit: &str,
+    source_commit: &str,
+    deadline: std::time::Instant,
+    max_bytes: usize,
+) -> Result<String> {
+    guard_commit_ids(target_commit, source_commit)?;
+    let range = format!("{target_commit}...{source_commit}");
+    let mut output = CappedPatchOutput::new(max_bytes);
+    let (status, stderr, _stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
+        git_bin,
+        &["diff", &range],
+        repo_path,
+        b"",
+        deadline,
+        &mut |chunk| output.push_chunk(chunk),
+    )
     .context("failed to run git diff")?;
+    if output.exceeded {
+        return Err(OutputTooLarge { limit: max_bytes }.into());
+    }
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         bail!("git diff failed: {stderr}");
     }
 
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    let patch = String::from_utf8_lossy(&output.into_bytes()).into_owned();
+    if patch.len() > max_bytes {
+        return Err(OutputTooLarge { limit: max_bytes }.into());
+    }
+    Ok(patch)
 }
 
-/// The repo-relative paths changed by `git diff target...source` (the same range
-/// as `branch_diff`). Used to enforce per-path visibility on a PR diff: if the
-/// caller cannot read one of these paths, the diff is withheld.
-pub fn branch_diff_names(
+const DIFF_NAME_FIELD_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+enum DiffNameScanFailure {
+    FieldTooLarge,
+    Malformed(&'static str),
+}
+
+impl DiffNameScanFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::FieldTooLarge => DiffNameFieldTooLarge {
+                limit: DIFF_NAME_FIELD_MAX_BYTES,
+            }
+            .into(),
+            Self::Malformed(reason) => DiffNameScanMalformed(reason).into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DiffNameScanState {
+    Status,
+    SinglePath,
+    RenameOld,
+    RenameNew { old: Vec<u8> },
+}
+
+struct DiffNameScanParser {
+    partial: Vec<u8>,
+    state: DiffNameScanState,
+    failure: Option<DiffNameScanFailure>,
+}
+
+impl DiffNameScanParser {
+    fn new() -> Self {
+        Self {
+            partial: Vec::new(),
+            state: DiffNameScanState::Status,
+            failure: None,
+        }
+    }
+
+    fn fail(&mut self, failure: DiffNameScanFailure) -> bool {
+        self.failure = Some(failure);
+        false
+    }
+
+    fn push(&mut self, chunk: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        let mut start = 0;
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte != b'\0' {
+                continue;
+            }
+            if !append_capped(
+                &mut self.partial,
+                DIFF_NAME_FIELD_MAX_BYTES,
+                &chunk[start..index],
+            ) {
+                return self.fail(DiffNameScanFailure::FieldTooLarge);
+            }
+            start = index + 1;
+            let field = std::mem::take(&mut self.partial);
+            if !self.complete_field(field, emit) {
+                return false;
+            }
+        }
+        if start < chunk.len()
+            && !append_capped(
+                &mut self.partial,
+                DIFF_NAME_FIELD_MAX_BYTES,
+                &chunk[start..],
+            )
+        {
+            return self.fail(DiffNameScanFailure::FieldTooLarge);
+        }
+        true
+    }
+
+    fn complete_field(&mut self, field: Vec<u8>, emit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        match std::mem::replace(&mut self.state, DiffNameScanState::Status) {
+            DiffNameScanState::Status => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty status field"));
+                }
+                self.state = if matches!(field[0], b'R' | b'C') {
+                    DiffNameScanState::RenameOld
+                } else {
+                    DiffNameScanState::SinglePath
+                };
+                true
+            }
+            DiffNameScanState::SinglePath => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty path field"));
+                }
+                emit(&field)
+            }
+            DiffNameScanState::RenameOld => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty rename source"));
+                }
+                self.state = DiffNameScanState::RenameNew { old: field };
+                true
+            }
+            DiffNameScanState::RenameNew { old } => {
+                if field.is_empty() {
+                    return self.fail(DiffNameScanFailure::Malformed("empty rename destination"));
+                }
+                if !emit(&old) {
+                    return false;
+                }
+                emit(&field)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        if let Some(failure) = self.failure {
+            return Err(failure.into_error());
+        }
+        if !self.partial.is_empty() {
+            return Err(DiffNameScanMalformed("trailing unterminated field").into());
+        }
+        match self.state {
+            DiffNameScanState::Status => Ok(()),
+            DiffNameScanState::SinglePath => {
+                Err(DiffNameScanMalformed("status without a path").into())
+            }
+            DiffNameScanState::RenameOld => {
+                Err(DiffNameScanMalformed("rename without a source path").into())
+            }
+            DiffNameScanState::RenameNew { .. } => {
+                Err(DiffNameScanMalformed("rename without a destination path").into())
+            }
+        }
+    }
+}
+
+/// Stream the repo-relative paths changed by `git diff target...source` and
+/// invoke `on_path` for each complete path. Returning false stops the scan.
+pub(crate) fn scan_branch_diff_names(
     git_bin: &str,
     repo_path: &Path,
-    target_branch: &str,
-    source_branch: &str,
+    target_commit: &str,
+    source_commit: &str,
     deadline: std::time::Instant,
-) -> Result<Vec<String>> {
-    guard_refs(target_branch, source_branch)?;
-    let target = local_branch_ref(target_branch);
-    let source = local_branch_ref(source_branch);
-    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+    on_path: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<()> {
+    guard_commit_ids(target_commit, source_commit)?;
+    let range = format!("{target_commit}...{source_commit}");
+    let mut parser = DiffNameScanParser::new();
+    let (status, stderr, stopped) = crate::git::visibility_pack::run_bounded_git_streaming(
         git_bin,
-        &["diff", "--name-only", "-z", &format!("{target}...{source}")],
+        &["diff", "--name-status", "-z", &range],
         repo_path,
         b"",
         deadline,
+        &mut |chunk| parser.push(chunk, on_path),
     )
-    .context("failed to run git diff --name-only")?;
-    if !status.success() {
+    .context("failed to run git diff --name-status")?;
+    parser.finish()?;
+    if !status.success() && !stopped {
         let stderr = String::from_utf8_lossy(&stderr);
-        bail!("git diff --name-only failed: {stderr}");
+        bail!("git diff --name-status failed: {stderr}");
     }
-    // Split on NUL (`-z`) so paths containing newlines keep their exact bytes;
-    // `--name-only` without `-z` would quote/escape such paths and they would no
-    // longer match the visibility globs in get_pr_diff, leaking the diff.
-    Ok(stdout
-        .split(|b| *b == b'\0')
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect())
+    Ok(())
 }
 
-/// Merge source_branch into target_branch in a bare repo using a temporary worktree.
-/// Returns the new merge commit hash.
-pub fn merge_branch(
+pub(crate) struct BranchMerge {
+    pub(crate) previous_tip: String,
+    pub(crate) source_tip: String,
+    pub(crate) merge_tip: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not determine whether the merge updated the target ref")]
+pub(crate) struct MergeOutcomeUnknown;
+
+/// Prepare the merge on a detached worktree. Until update-ref runs, a timeout
+/// cannot change the target branch.
+pub(crate) fn merge_branch(
+    git_bin: &str,
     repo_path: &Path,
     target_branch: &str,
     source_branch: &str,
     author_did: &str,
     pr_title: &str,
-) -> Result<String> {
-    guard_refs(target_branch, source_branch)?;
-    let source_ref = local_branch_ref(source_branch);
-    let target_ref = local_branch_ref(target_branch);
-    let worktree_path = repo_path.join("_merge_worktree");
+    deadline: Instant,
+) -> Result<BranchMerge> {
+    use crate::git::smart_http::GitServiceTimeout;
+    use crate::git::visibility_pack::{run_bounded_git, run_bounded_git_with_env};
 
-    let remove_worktree = || {
-        // Two --force flags, not one. A single --force refuses a LOCKED worktree
-        // ("cannot remove a locked working tree") and `git worktree prune` skips
-        // locked registrations too, so with one flag a locked leftover survives
-        // the whole cleanup and wedges this endpoint for good. With both flags a
-        // separate prune adds nothing: over every leftover state that can reach
-        // here (registered/unregistered x directory present/gone/locked/corrupt)
-        // `remove -f -f` plus the removal below already clears the registration.
-        let _ = Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                "--force",
-                "_merge_worktree",
-            ])
-            .current_dir(repo_path)
-            .output();
-        let _ = std::fs::remove_dir_all(&worktree_path);
+    let recovery_budget = std::time::Duration::from_secs(5);
+    let run = |path: &Path, args: &[&str]| {
+        if Instant::now() >= deadline {
+            return Err(GitServiceTimeout.into());
+        }
+        run_bounded_git(git_bin, args, path, b"", deadline)
     };
+    guard_refs(git_bin, repo_path, target_branch, source_branch, deadline)?;
+    let target_ref = local_branch_ref(target_branch);
+    let source_ref = local_branch_ref(source_branch);
+    let tips = run(
+        repo_path,
+        &["show-ref", "--verify", "--hash", &target_ref, &source_ref],
+    )?;
+    let mut tips = std::str::from_utf8(&tips)?.lines();
+    let (Some(previous_tip), Some(source_tip), None) = (tips.next(), tips.next(), tips.next())
+    else {
+        bail!("merge branch refs did not resolve to exactly two object IDs");
+    };
+    guard_commit_ids(previous_tip, source_tip)?;
+    let worktree_path = repo_path.join("_merge_worktree");
+    let remove = [
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        "_merge_worktree",
+    ];
 
-    // Clean up any leftover worktree. This cannot be gated on the directory
-    // existing: a registration whose directory is gone is the one state
-    // `worktree add` refuses outright ("missing but already registered"), and
-    // it is reachable from the cleanup above, so gating on .exists() would let
-    // one failed removal wedge every later merge on this repo.
-    remove_worktree();
+    // Even a missing directory can have a stale or locked registration.
+    let _ = run(repo_path, &remove);
+    remove_merge_worktree_dir(&worktree_path)?;
+    let prepared = (|| {
+        run(
+            repo_path,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "_merge_worktree",
+                previous_tip,
+            ],
+        )?;
+        if Instant::now() >= deadline {
+            return Err(GitServiceTimeout.into());
+        }
+        let email = format!("{author_did}@gitlawb");
+        run_bounded_git_with_env(
+            git_bin,
+            &[
+                "merge",
+                "--no-ff",
+                source_tip,
+                "-m",
+                &format!("Merge branch '{source_branch}' into {target_branch} ({pr_title})"),
+            ],
+            &worktree_path,
+            b"",
+            deadline,
+            &[
+                ("GIT_AUTHOR_NAME", author_did),
+                ("GIT_AUTHOR_EMAIL", &email),
+                ("GIT_COMMITTER_NAME", author_did),
+                ("GIT_COMMITTER_EMAIL", &email),
+            ],
+        )?;
+        parse_merge_oid(run(
+            &worktree_path,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )?)
+    })();
 
-    // The merge must land on the LOCAL target branch, so the worktree has to end
-    // up attached to exactly refs/heads/{target}. validate_git_ref proves
-    // branch-name grammar only: it does not prove refs/heads/{target} exists,
-    // and it cannot stop git's revision DWIM rules from resolving the same
-    // short name in another namespace (refs/tags/{name}, refs/remotes/...). If
-    // DWIM won, `worktree add` would check out a detached HEAD at the foreign
-    // ref, the merge would succeed on that disposable HEAD, and cleanup would
-    // discard the commit without ever advancing refs/heads/{target}.
-    //
-    // (1) Require the exact local ref before creating the worktree. show-ref
-    // --verify matches the full refname literally — no DWIM, no abbreviation —
-    // so a same-named tag with no local branch fails here instead of being
-    // silently resolved.
-    //
-    // allow-unbounded-git: read-only `show-ref --verify` on one literal refname,
-    // no network and no object walk. It also sits alongside the pre-existing bare
-    // `git diff`, `git merge` and `git rev-parse` spawns in this same function,
-    // all under the same acquire_write lock, so bounding only this one would not
-    // change the function's exposure. Bounding merge_branch as a whole is a
-    // separate change against already-reviewed code, tracked as follow-up.
-    let target_exists = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", &target_ref])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to run git show-ref")?;
-    if !target_exists.status.success() {
-        bail!("target branch {target_ref} does not exist as a local branch");
-    }
+    // Reap even timed-out cleanup before continuing. Cleanup can spend its own
+    // short budget so a stalled add or merge doesn't leave a registered checkout.
+    let cleanup = run_bounded_git(
+        git_bin,
+        &remove,
+        repo_path,
+        b"",
+        Instant::now() + recovery_budget,
+    );
+    let remove_dir = remove_merge_worktree_dir(&worktree_path);
+    let merge_tip = prepared?;
+    cleanup?;
+    remove_dir?;
 
-    // (2) Check out the local target branch in the worktree. The bare short
-    // name is what makes git attach HEAD to the branch (passing
-    // refs/heads/{name} would detach, so a successful merge would not advance
-    // refs/heads/{target}); step (1) guarantees the branch exists, so an
-    // attached checkout is the only acceptable outcome — verified right below.
-    //
-    // allow-unbounded-git: local `worktree add`, no network. Same reasoning as the
-    // show-ref spawn above: the surrounding function's other git children are
-    // already bare under this lock, so this one is not the thing that would need
-    // bounding first.
-    let wt = Command::new("git")
-        .args(["worktree", "add", "_merge_worktree", target_branch])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to create worktree")?;
-    if !wt.status.success() {
-        bail!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&wt.stderr)
+    if previous_tip != merge_tip {
+        let update = run(
+            repo_path,
+            &["update-ref", &target_ref, &merge_tip, previous_tip],
         );
+        if let Err(err) = update {
+            // update-ref can commit and then stall (for example in the
+            // committed reference-transaction hook). Check the exact ref after
+            // the runner has killed and reaped the child, not its exit status.
+            let landed = run_bounded_git(
+                git_bin,
+                &["show-ref", "--verify", "--hash", &target_ref],
+                repo_path,
+                b"",
+                Instant::now() + recovery_budget,
+            )
+            .and_then(parse_merge_oid);
+            match landed.as_deref() {
+                Ok(tip) if tip == merge_tip => {}
+                Ok(tip) if tip == previous_tip => return Err(err),
+                _ => {
+                    tracing::warn!(
+                        ?err,
+                        ?landed,
+                        "could not verify the PR target ref after update-ref"
+                    );
+                    return Err(MergeOutcomeUnknown.into());
+                }
+            }
+        }
     }
 
-    // The worktree's HEAD must be a symbolic ref to exactly refs/heads/{target}.
-    // A detached or differently-attached HEAD means git resolved the name as
-    // something other than the local target branch; a merge committed on it
-    // would be thrown away by cleanup, so refuse before merging rather than
-    // relying on any denylist of symbolic shapes.
-    //
-    // allow-unbounded-git: read-only `symbolic-ref` resolving one local HEAD, no
-    // network. Same reasoning as the two spawns above.
-    let head_ref = Command::new("git")
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .current_dir(&worktree_path)
-        .output()
-        .context("failed to run git symbolic-ref")?;
-    let head_ref_name = String::from_utf8_lossy(&head_ref.stdout).trim().to_string();
-    if !head_ref.status.success() || head_ref_name != target_ref {
-        remove_worktree();
-        bail!("merge worktree is not attached to {target_ref} (HEAD is {head_ref_name:?})");
+    Ok(BranchMerge {
+        previous_tip: previous_tip.to_owned(),
+        source_tip: source_tip.to_owned(),
+        merge_tip,
+    })
+}
+
+fn remove_merge_worktree_dir(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("failed to remove merge worktree"),
     }
+}
 
-    // Run merge in worktree
-    let merge = Command::new("git")
-        .args([
-            "merge",
-            "--no-ff",
-            &source_ref,
-            "-m",
-            &format!(
-                "Merge branch '{}' into {} ({})",
-                source_branch, target_branch, pr_title
-            ),
-        ])
-        .current_dir(&worktree_path)
-        .env("GIT_AUTHOR_NAME", author_did)
-        .env("GIT_AUTHOR_EMAIL", format!("{}@gitlawb", author_did))
-        .env("GIT_COMMITTER_NAME", author_did)
-        .env("GIT_COMMITTER_EMAIL", format!("{}@gitlawb", author_did))
-        .output()
-        .context("failed to run git merge")?;
-
-    let success = merge.status.success();
-
-    // Always remove worktree
-    remove_worktree();
-
-    if !success {
-        bail!(
-            "git merge failed: {}",
-            String::from_utf8_lossy(&merge.stderr)
-        );
+fn parse_merge_oid(output: Vec<u8>) -> Result<String> {
+    let oid = std::str::from_utf8(&output)?.trim();
+    if !valid_commit_id(oid) {
+        bail!("merge ref did not resolve to an object ID");
     }
-
-    // (3) The merge only counts if the exact target ref now points at a commit.
-    // Plain `rev-parse` echoes an unresolvable token back on stdout with a
-    // nonzero exit status, so an unchecked call here would hand the literal
-    // string "refs/heads/{target}" upward as an apparently valid merge SHA and
-    // the caller would mark the PR merged and fire the webhook. --verify plus
-    // ^{commit} plus an explicit status check turn "target ref missing or not a
-    // commit" into a hard failure before any of that happens.
-    let head = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
-        .current_dir(repo_path)
-        .output()
-        .context("failed to get merge commit")?;
-    if !head.status.success() {
-        bail!(
-            "merge completed but {target_ref} does not resolve to a commit: {}",
-            String::from_utf8_lossy(&head.stderr)
-        );
-    }
-
-    Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
+    Ok(oid.to_owned())
 }
 
 /// Resolve a repo disk path: {repos_dir}/{owner_slug}/{repo_name}.git
@@ -2743,47 +3080,46 @@ pub fn repo_disk_path(repos_dir: &Path, owner_did: &str, repo_name: &str) -> std
 
 #[cfg(test)]
 mod tests {
-    use super::{branch_diff_names, merge_branch};
+    use super::merge_branch;
     use std::path::Path;
     use std::process::Command;
 
     use super::{validate_git_ref, validate_git_ref_with_git, GitRefValidationError};
 
-    /// Write an executable fake `git` script at `path`, and return only once it execs.
-    ///
-    /// A script written in this process cannot be exec'd while any process still holds
-    /// a write descriptor to it. A concurrent test thread that forks while the
-    /// descriptor is open hands the child a copy until the child execs, so the first
-    /// exec fails with "Text file busy" and the code under test reports a spawn
-    /// failure. Run the script until that stops, which also proves later execs
-    /// succeed: nothing reopens the file for writing. The line inserted after the
-    /// shebang makes that settle exec exit at once without running the body.
     #[cfg(unix)]
     fn write_fake_git(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        // std has no stable `ErrorKind` for ETXTBSY. EAGAIN is a transient spawn
-        // failure under process pressure; neither means the script ran.
-        const ETXTBSY: i32 = 26;
-        const EAGAIN: i32 = 11;
-        let (shebang, rest) = body
-            .split_once('\n')
-            .expect("a fake git body starts with a shebang line");
-        let body = format!("{shebang}\nif [ -n \"$FAKE_GIT_SETTLE\" ]; then exit 0; fi\n{rest}");
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for _ in 0..100 {
-            match Command::new(path).env("FAKE_GIT_SETTLE", "1").status() {
-                Ok(_) => return,
-                Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(e) => panic!("settle exec of fake git failed: {}: {e}", path.display()),
-            }
-        }
-        panic!(
-            "fake git still ETXTBSY after 100 attempts: {}",
-            path.display()
+        crate::test_support::write_fake_git(path, body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_ref_validation_uses_the_configured_git_and_deadline() {
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path().join("git-shim");
+        write_fake_git(
+            &git,
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'check-ref-format refs/heads/main') exit 0 ;;\n  'check-ref-format refs/heads/topic') touch checked-source; exec sleep 30 ;;\n  *) exit 1 ;;\nesac\n",
         );
+        let run = |deadline| {
+            merge_branch(
+                git.to_str().unwrap(),
+                tmp.path(),
+                "main",
+                "topic",
+                "did:key:merger",
+                "test merge",
+                deadline,
+            )
+            .err()
+            .expect("ref validation must time out")
+        };
+        assert!(run(Instant::now()).is::<crate::git::smart_http::GitServiceTimeout>());
+        assert!(!tmp.path().join("checked-source").exists());
+        assert!(run(Instant::now() + Duration::from_secs(2))
+            .is::<crate::git::smart_http::GitServiceTimeout>());
+        assert!(tmp.path().join("checked-source").exists());
     }
 
     #[test]
@@ -3079,24 +3415,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn branch_diff_names_lists_changed_paths() {
+    fn run_git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write_and_commit(dir: &Path, rel: &str, bytes: &[u8], message: &str) {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+        run_git_ok(dir, &["add", rel]);
+        run_git_ok(dir, &["commit", "-qm", message]);
+    }
+
+    fn seeded_diff_repo() -> (tempfile::TempDir, String) {
         let td = tempfile::TempDir::new().unwrap();
-        let work: &Path = td.path();
-        let g = |args: &[&str]| {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(work)
-                .status()
-                .unwrap()
-                .success());
-        };
-        g(&["init", "-q"]);
-        g(&["config", "user.email", "t@t"]);
-        g(&["config", "user.name", "t"]);
-        std::fs::write(work.join("base.txt"), b"base\n").unwrap();
-        g(&["add", "."]);
-        g(&["commit", "-qm", "base"]);
+        let work = td.path();
+        run_git_ok(work, &["init", "-q"]);
+        run_git_ok(work, &["config", "user.email", "t@t"]);
+        run_git_ok(work, &["config", "user.name", "t"]);
+        write_and_commit(work, "base.txt", b"base\n", "base");
         let main = {
             let o = Command::new("git")
                 .args(["symbolic-ref", "--short", "HEAD"])
@@ -3105,14 +3457,37 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
-        g(&["checkout", "-q", "-b", "feature"]);
-        std::fs::create_dir_all(work.join("secret")).unwrap();
-        std::fs::write(work.join("secret/x.txt"), b"secret\n").unwrap();
-        g(&["add", "."]);
-        g(&["commit", "-qm", "feat"]);
+        run_git_ok(work, &["checkout", "-q", "-b", "feature"]);
+        write_and_commit(work, "secret/x.txt", b"secret\n", "feat");
+        (td, main)
+    }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let names = branch_diff_names("git", work, &main, "feature", deadline).unwrap();
+    fn diff_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(5)
+    }
+
+    fn test_oid(byte: char) -> String {
+        byte.to_string().repeat(40)
+    }
+
+    fn scan_names(repo: &Path, target: &str, source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        super::scan_branch_diff_names("git", repo, target, source, diff_deadline(), &mut |path| {
+            names.push(String::from_utf8_lossy(path).into_owned());
+            true
+        })
+        .unwrap();
+        names
+    }
+
+    #[test]
+    fn branch_diff_scan_lists_changed_paths_and_small_patch() {
+        let (td, main) = seeded_diff_repo();
+        let work = td.path();
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+
+        let names = scan_names(work, &target, &source);
         assert!(
             names.iter().any(|p| p == "secret/x.txt"),
             "expected secret/x.txt in changed paths, got {names:?}"
@@ -3121,8 +3496,394 @@ mod tests {
             !names.iter().any(|p| p == "base.txt"),
             "unchanged file must not appear: {names:?}"
         );
-        let patch = super::branch_diff("git", work, &main, "feature", deadline).unwrap();
+        let patch =
+            super::branch_diff_commits("git", work, &target, &source, diff_deadline(), 1024 * 1024)
+                .unwrap();
         assert!(patch.contains("\n+secret\n"));
+    }
+
+    #[test]
+    fn diff_name_parser_accepts_fields_split_at_every_boundary() {
+        let record = b"M\0alpha\0R100\0old\0new\0C100\0copy-old\0copy-new\0";
+        let expected = ["alpha", "old", "new", "copy-old", "copy-new"];
+        for split in 0..=record.len() {
+            let mut parser = super::DiffNameScanParser::new();
+            let mut seen = Vec::new();
+            assert!(parser.push(&record[..split], &mut |path| {
+                seen.push(String::from_utf8_lossy(path).into_owned());
+                true
+            }));
+            assert!(parser.push(&record[split..], &mut |path| {
+                seen.push(String::from_utf8_lossy(path).into_owned());
+                true
+            }));
+            parser.finish().unwrap();
+            assert_eq!(seen, expected, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn scan_empty_diff_invokes_no_callback() {
+        let (td, main) = seeded_diff_repo();
+        let work = td.path();
+        let (target, _source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        let mut calls = 0;
+        super::scan_branch_diff_names("git", work, &target, &target, diff_deadline(), &mut |_| {
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn scan_real_rename_delivers_old_and_new_paths() {
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path();
+        run_git_ok(work, &["init", "-q"]);
+        run_git_ok(work, &["config", "user.email", "t@t"]);
+        run_git_ok(work, &["config", "user.name", "t"]);
+        write_and_commit(work, "old.txt", b"rename\n", "base");
+        let main = {
+            let o = Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(work)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        run_git_ok(work, &["checkout", "-q", "-b", "feature"]);
+        run_git_ok(work, &["mv", "old.txt", "new.txt"]);
+        run_git_ok(work, &["commit", "-qm", "rename"]);
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        let names = scan_names(work, &target, &source);
+        assert!(
+            names.iter().any(|p| p == "old.txt"),
+            "rename source must be checked: {names:?}"
+        );
+        assert!(
+            names.iter().any(|p| p == "new.txt"),
+            "rename destination must be checked: {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_git_script(dir: &Path, body: &str) -> String {
+        let path = dir.join("fakegit");
+        write_fake_git(&path, body);
+        path.to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_exact_cap_succeeds() {
+        let td = tempfile::TempDir::new().unwrap();
+        let payload = "x".repeat(16);
+        let git = fake_git_script(td.path(), &format!("#!/bin/sh\nprintf '%s' '{payload}'\n"));
+        let patch = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(patch, payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_one_byte_over_cap_is_typed_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let payload = "x".repeat(17);
+        let git = fake_git_script(td.path(), &format!("#!/bin/sh\nprintf '%s' '{payload}'\n"));
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .expect_err("over-cap diff must fail with OutputTooLarge");
+        assert!(err.is::<super::OutputTooLarge>());
+    }
+
+    #[test]
+    fn capped_patch_output_growth_with_spare_capacity_stays_within_cap() {
+        let mut bytes = Vec::with_capacity(10);
+        bytes.extend_from_slice(b"123456");
+        assert_eq!(bytes.capacity(), 10);
+
+        assert!(super::append_capped(&mut bytes, 14, b"12345678"));
+        assert_eq!(bytes.len(), 14);
+        assert!(
+            bytes.capacity() <= 14,
+            "capacity {} must remain capped",
+            bytes.capacity()
+        );
+    }
+
+    #[test]
+    fn capped_patch_output_failed_append_leaves_len_and_capacity_unchanged() {
+        let mut out = super::CappedPatchOutput::new(16);
+        assert!(out.push_chunk(b"12345"));
+        let len = out.len();
+        let capacity = out.capacity();
+
+        assert!(!out.push_chunk(&[b'x'; 17]));
+        assert_eq!(out.len(), len);
+        assert_eq!(out.capacity(), capacity);
+    }
+
+    #[test]
+    fn capped_patch_output_capacity_never_exceeds_cap() {
+        let mut out = super::CappedPatchOutput::new(16);
+        for chunk in [
+            b"12345".as_slice(),
+            b"67890".as_slice(),
+            b"abcde".as_slice(),
+            b"f".as_slice(),
+        ] {
+            assert!(out.push_chunk(chunk));
+            assert!(out.len() <= 16);
+            assert!(out.capacity() <= 16, "capacity {}", out.capacity());
+        }
+        assert_eq!(out.len(), 16);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_lossy_expansion_over_cap_is_typed_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf '\\377\\377'\n");
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            4,
+        )
+        .expect_err("lossy expansion over the cap must fail with OutputTooLarge");
+        assert!(err.is::<super::OutputTooLarge>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_invalid_utf8_below_cap_stays_lossy() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf '\\377x'\n");
+        let patch = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(patch, "\u{fffd}x");
+    }
+
+    #[test]
+    fn branch_diff_binary_output_below_cap_keeps_git_format() {
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path();
+        run_git_ok(work, &["init", "-q"]);
+        run_git_ok(work, &["config", "user.email", "t@t"]);
+        run_git_ok(work, &["config", "user.name", "t"]);
+        write_and_commit(work, "bin", b"a\0b", "base");
+        let main = {
+            let o = Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(work)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        run_git_ok(work, &["checkout", "-q", "-b", "feature"]);
+        write_and_commit(work, "bin", b"c\0d", "binary");
+        let (target, source) =
+            super::resolve_branch_tips("git", work, &main, "feature", diff_deadline()).unwrap();
+        let patch =
+            super::branch_diff_commits("git", work, &target, &source, diff_deadline(), 1024)
+                .unwrap();
+        assert!(patch.contains("Binary files a/bin and b/bin differ"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_stops_child_process_group_when_cap_trips() {
+        use std::time::Duration;
+        let td = tempfile::TempDir::new().unwrap();
+        let shell_pid = td.path().join("shell.pid");
+        let child_pid = td.path().join("child.pid");
+        let body = format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nsh -c 'echo $$ > \"$1\"; exec yes x' _ \"{}\" &\nwait\n",
+            shell_pid.display(),
+            child_pid.display()
+        );
+        let git = fake_git_script(td.path(), &body);
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            16,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::OutputTooLarge>());
+        let pid: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        assert!(gone, "the output producer survived the cap trip");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_diff_nonzero_status_below_cap_is_git_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(
+            td.path(),
+            "#!/bin/sh\nprintf small\necho bad >&2\nexit 128\n",
+        );
+        let err = super::branch_diff_commits(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            1024,
+        )
+        .unwrap_err();
+        assert!(!err.is::<super::OutputTooLarge>());
+        assert!(err.to_string().contains("git diff failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_callback_false_stops_child_process_group() {
+        use std::time::Duration;
+        let td = tempfile::TempDir::new().unwrap();
+        let child_pid = td.path().join("scan-child.pid");
+        let body = format!(
+            "#!/bin/sh\nsh -c 'echo $$ > \"$1\"; while :; do printf \"M\\0path\\0\"; done' _ \"{}\" &\nwait\n",
+            child_pid.display()
+        );
+        let git = fake_git_script(td.path(), &body);
+        let mut calls = 0;
+        super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| {
+                calls += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        let pid: i32 = std::fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        assert!(gone, "the scan producer survived early denial");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_overlong_partial_field_is_typed_error() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(
+            td.path(),
+            "#!/bin/sh\nyes x | tr -d '\\n' | head -c 65537\n",
+        );
+        let err = super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(err.is::<super::DiffNameFieldTooLarge>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_trailing_partial_field_is_malformed() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf 'M\\0abc'\n");
+        let mut emitted = 0;
+        let err = super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| {
+                emitted += 1;
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(err.is::<super::DiffNameScanMalformed>());
+        assert_eq!(emitted, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_incomplete_rename_pair_is_malformed() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git = fake_git_script(td.path(), "#!/bin/sh\nprintf 'R100\\0old\\0'\n");
+        let mut emitted = 0;
+        let err = super::scan_branch_diff_names(
+            &git,
+            td.path(),
+            &test_oid('a'),
+            &test_oid('b'),
+            diff_deadline(),
+            &mut |_| {
+                emitted += 1;
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(err.is::<super::DiffNameScanMalformed>());
+        assert_eq!(emitted, 0);
     }
 
     /// #173 round-10 (KTD2): `object_type_bounded` reaps a wedged `cat-file` child at its
@@ -3960,6 +4721,141 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn with_promisor_read_fixture(test_name: &str, read: impl FnOnce(&Path, &str)) {
+        use crate::isolated_child::{in_child, run_isolated};
+
+        let td = tempfile::TempDir::new().unwrap();
+        if !in_child() {
+            let config = td.path().join("operator.gitconfig");
+            // Only fetch parses this value, so an already-local object would
+            // not exercise the ambient config in the lazy fetch child.
+            std::fs::write(&config, "[fetch]\n\tunpackLimit = invalid\n").unwrap();
+            run_isolated(
+                test_name,
+                &[
+                    ("GIT_CONFIG_GLOBAL", config.to_str().unwrap()),
+                    ("GIT_CONFIG_SYSTEM", config.to_str().unwrap()),
+                    ("GIT_CONFIG_NOSYSTEM", "0"),
+                ],
+            );
+            return;
+        }
+
+        let upstream = td.path().join("upstream");
+        std::fs::create_dir(&upstream).unwrap();
+        let git = |dir: &Path, args: &[&str]| git_at(dir, args, 1_700_000_000);
+        git(&upstream, &["init", "-q", "--object-format=sha256", "."]);
+        git(&upstream, &["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(upstream.join("file.txt"), b"promisor blob\n").unwrap();
+        git(&upstream, &["add", "file.txt"]);
+        git(&upstream, &["commit", "-qm", "seed"]);
+        let blob = git(&upstream, &["rev-parse", "HEAD:file.txt"]);
+
+        git(
+            td.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-local",
+                "--filter=blob:none",
+                upstream.to_str().unwrap(),
+                "mirror.git",
+            ],
+        );
+        let mirror = td.path().join("mirror.git");
+        git(&mirror, &["config", "protocol.file.allow", "always"]);
+        let objects = git(
+            &mirror,
+            &["rev-list", "--objects", "--missing=print", "HEAD"],
+        );
+        assert!(objects
+            .lines()
+            .any(|line| line.strip_prefix('?') == Some(&blob)));
+        read(&mirror, &blob);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_type_probe_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_type_probe_config",
+            |mirror, blob| {
+                let kind = super::object_type_bounded("git", mirror, blob, far_deadline())
+                    .expect("type probe must ignore the operator config");
+                assert_eq!(kind.as_deref(), Some("blob"));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_size_probe_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_size_probe_config",
+            |mirror, blob| {
+                let size = super::object_size_bounded("git", mirror, blob, far_deadline())
+                    .expect("size probe must ignore the operator config");
+                assert_eq!(size, b"promisor blob\n".len() as u64);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_content_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_content_config",
+            |mirror, blob| {
+                let bytes =
+                    super::read_object_content_bounded("git", mirror, blob, "blob", far_deadline())
+                        .expect("object read must ignore the operator config");
+                assert_eq!(bytes, b"promisor blob\n");
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_file_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_file_config",
+            |mirror, _| {
+                let bytes =
+                    super::read_file_bounded("git", mirror, "HEAD", "file.txt", far_deadline())
+                        .expect("file read must ignore the operator config")
+                        .expect("file must be fetched");
+                assert_eq!(bytes, b"promisor blob\n");
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_read_isolates_tree_size_config() {
+        with_promisor_read_fixture(
+            "git::store::tests::promisor_read_isolates_tree_size_config",
+            |mirror, blob| {
+                let entries =
+                    super::ls_tree_bounded("git", mirror, "HEAD", "", far_deadline()).unwrap();
+                assert_eq!(entries.len(), 1, "tree listing must fetch the blob size");
+                assert_eq!(entries[0].hash, blob);
+                assert_eq!(entries[0].size, Some(b"promisor blob\n".len() as u64));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_listing_propagates_git_errors_from_ls_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (bare, _) = bare_repo_with_blob(dir.path());
+        let err = super::ls_tree_bounded("git", &bare, "missing-ref", "", far_deadline())
+            .expect_err("git ls-tree failed, not an empty tree");
+        assert!(err.to_string().contains("git ls-tree"), "{err:#}");
+    }
+
     /// #174 F3: the composed bounded read must round-trip a present object exactly as
     /// the unbounded `read_object` does: same `(type, bytes)` shape, bytes without the
     /// git framing header.
@@ -4348,8 +5244,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("a stale worktree registration must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("a stale worktree registration must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -4358,7 +5262,10 @@ mod tests {
             .unwrap();
         let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
         assert_ne!(before, after, "the merge must advance refs/heads/{main}");
-        assert_eq!(after, merged, "the returned sha must be the new branch tip");
+        assert_eq!(
+            after, merged.merge_tip,
+            "the returned sha must be the new branch tip"
+        );
     }
 
     /// Companion to the stale-registration case: the leftover worktree is also LOCKED.
@@ -4425,8 +5332,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("a locked leftover worktree must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("a locked leftover worktree must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -4435,7 +5350,10 @@ mod tests {
             .unwrap();
         let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
         assert_ne!(before, after, "the merge must advance refs/heads/{main}");
-        assert_eq!(after, merged, "the returned sha must be the new branch tip");
+        assert_eq!(
+            after, merged.merge_tip,
+            "the returned sha must be the new branch tip"
+        );
     }
 
     /// The third leftover shape: a `_merge_worktree` DIRECTORY with no registration
@@ -4508,8 +5426,16 @@ mod tests {
             .unwrap();
         let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
-        let merged = merge_branch(&bare, &main, "feature", "did:key:zTest", "t")
-            .expect("an unregistered leftover directory must not wedge the merge endpoint");
+        let merged = merge_branch(
+            "git",
+            &bare,
+            &main,
+            "feature",
+            "did:key:zTest",
+            "t",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .expect("an unregistered leftover directory must not wedge the merge endpoint");
 
         let after = Command::new("git")
             .args(["rev-parse", &format!("refs/heads/{main}")])
@@ -4518,7 +5444,10 @@ mod tests {
             .unwrap();
         let after = String::from_utf8_lossy(&after.stdout).trim().to_string();
         assert_ne!(before, after, "the merge must advance refs/heads/{main}");
-        assert_eq!(after, merged, "the returned sha must be the new branch tip");
+        assert_eq!(
+            after, merged.merge_tip,
+            "the returned sha must be the new branch tip"
+        );
     }
 
     // #400: `log` may fold a failed `git log` into Ok(vec![]) only when the ref
@@ -4721,31 +5650,30 @@ mod tests {
     }
 
     #[test]
-    fn bounded_log_pages_a_linear_history_by_position() {
+    fn bounded_log_pages_a_linear_history_by_cursor() {
         let (_td, git_dir, ids) = linear_repo();
         let head = super::resolve_head_id_bounded("git", &git_dir, "main", far_deadline())
             .unwrap()
             .expect("a populated repo has a head");
         assert_eq!(head, ids[4], "head is the newest commit");
 
-        let page = |skip: usize, limit: usize| {
-            hashes(super::log_bounded("git", &git_dir, &head, skip, limit, far_deadline()).unwrap())
-        };
-        let pos = |id: &str| {
-            super::commit_position_bounded("git", &git_dir, &head, id, far_deadline()).unwrap()
+        let after = |id: &str| {
+            hashes(
+                super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                    .unwrap()
+                    .unwrap(),
+            )
         };
 
-        assert_eq!(page(0, 2), vec![ids[4].clone(), ids[3].clone()]);
-        assert_eq!(pos(&ids[3]), Some(1));
-        assert_eq!(page(2, 2), vec![ids[2].clone(), ids[1].clone()]);
-        assert_eq!(pos(&ids[1]), Some(3));
-        assert_eq!(page(4, 2), vec![ids[0].clone()]);
-        assert_eq!(pos(&ids[0]), Some(4));
-        assert_eq!(page(5, 2), Vec::<String>::new());
-        assert_eq!(pos(&ids[4]), Some(0));
+        let first = super::log_bounded("git", &git_dir, &head, 2, far_deadline()).unwrap();
+        assert_eq!(hashes(first), vec![ids[4].clone(), ids[3].clone()]);
+        assert_eq!(after(&ids[3]), vec![ids[2].clone(), ids[1].clone()]);
+        assert_eq!(after(&ids[1]), vec![ids[0].clone()]);
+        assert_eq!(after(&ids[0]), Vec::<String>::new());
+        assert_eq!(after(&ids[4]), vec![ids[3].clone(), ids[2].clone()]);
 
         // The row format is the one `log` serves.
-        let first = super::log_bounded("git", &git_dir, &head, 0, 1, far_deadline()).unwrap();
+        let first = super::log_bounded("git", &git_dir, &head, 1, far_deadline()).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].subject, "c5");
         assert_eq!(first[0].author_name, "Test Author");
@@ -4759,14 +5687,14 @@ mod tests {
         let head = super::resolve_head_id_bounded("git", &git_dir, "main", far_deadline())
             .unwrap()
             .unwrap();
-        let bounded = super::log_bounded("git", &git_dir, &head, 0, 3, far_deadline()).unwrap();
+        let bounded = super::log_bounded("git", &git_dir, &head, 3, far_deadline()).unwrap();
         let unbounded = super::log(&git_dir, "HEAD", 3).unwrap();
         assert_eq!(hashes(bounded.clone()), hashes(unbounded.clone()));
         assert_eq!(
             hashes(bounded),
             vec![ids[4].clone(), ids[3].clone(), ids[2].clone()]
         );
-        for (b, u) in super::log_bounded("git", &git_dir, &head, 0, 3, far_deadline())
+        for (b, u) in super::log_bounded("git", &git_dir, &head, 3, far_deadline())
             .unwrap()
             .iter()
             .zip(unbounded.iter())
@@ -4794,15 +5722,8 @@ mod tests {
              printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'Test Author' 'author@example.com' '1700000100' 'signed row'\n",
         );
 
-        let rows = super::log_bounded(
-            fake.to_str().unwrap(),
-            td.path(),
-            "head",
-            0,
-            1,
-            far_deadline(),
-        )
-        .unwrap();
+        let rows = super::log_bounded(fake.to_str().unwrap(), td.path(), "head", 1, far_deadline())
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hash, "a".repeat(40));
         assert_eq!(rows[0].subject, "signed row");
@@ -4839,32 +5760,53 @@ mod tests {
             .unwrap();
         assert_eq!(head, order[0]);
 
-        // The positions are the documented order, not derived from the code.
+        // The expected skips are the documented order, not derived from the code.
         for (i, id) in order.iter().enumerate() {
+            let skip = format!("--skip={}", i + 1);
+            let (status, old, _) = crate::git::visibility_pack::run_bounded_git_raw(
+                "git",
+                &[
+                    "log",
+                    "--no-show-signature",
+                    super::LOG_FORMAT,
+                    &skip,
+                    "-n",
+                    "2",
+                    &head,
+                ],
+                &git_dir,
+                b"",
+                far_deadline(),
+            )
+            .unwrap();
+            assert!(status.success());
+            let new = super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                super::commit_position_bounded("git", &git_dir, &head, id, far_deadline()).unwrap(),
-                Some(i),
-                "position of {id}"
+                serde_json::to_vec(&new).unwrap(),
+                serde_json::to_vec(&super::parse_log_output(&old)).unwrap(),
+                "page after {id}"
             );
         }
 
         // Page by the last row's id, as a client would.
         let mut seen: Vec<Vec<String>> = Vec::new();
-        let mut skip = 0usize;
+        let mut after: Option<String> = None;
         loop {
-            let page = hashes(
-                super::log_bounded("git", &git_dir, &head, skip, 2, far_deadline()).unwrap(),
-            );
+            let rows = match &after {
+                Some(id) => super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                    .unwrap()
+                    .unwrap(),
+                None => super::log_bounded("git", &git_dir, &head, 2, far_deadline()).unwrap(),
+            };
+            let page = hashes(rows);
             if page.is_empty() {
                 seen.push(page);
                 break;
             }
-            let last = page.last().unwrap().clone();
+            after = page.last().cloned();
             seen.push(page);
-            skip = super::commit_position_bounded("git", &git_dir, &head, &last, far_deadline())
-                .unwrap()
-                .unwrap()
-                + 1;
         }
         assert_eq!(
             seen,
@@ -4878,7 +5820,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_position_is_not_found_for_commits_outside_the_head_history() {
+    fn commit_page_is_not_found_for_commits_outside_the_head_history() {
         let td = tempfile::TempDir::new().unwrap();
         let work = td.path().to_path_buf();
         git_at(&work, &["init", "-q", "-b", "main"], T0);
@@ -4911,15 +5853,16 @@ mod tests {
             ("tree id", tree.as_str()),
             ("well-formed id naming nothing", &"a".repeat(40)),
         ] {
-            assert_eq!(
-                super::commit_position_bounded("git", &git_dir, &head, id, far_deadline()).unwrap(),
-                None,
+            assert!(
+                super::log_after_bounded("git", &git_dir, &head, id, 2, far_deadline())
+                    .unwrap()
+                    .is_none(),
                 "{label} must read as not found"
             );
         }
         // Control: a commit in the history is found.
         assert!(
-            super::commit_position_bounded("git", &git_dir, &head, &m2, far_deadline())
+            super::log_after_bounded("git", &git_dir, &head, &m2, 2, far_deadline())
                 .unwrap()
                 .is_some()
         );
@@ -5070,10 +6013,9 @@ mod tests {
     fn log_bounded_failure_is_an_error_not_an_empty_page() {
         let (_td, git_dir, _ids) = linear_repo();
         let missing = "b".repeat(40);
-        let out = super::log_bounded("git", &git_dir, &missing, 0, 5, far_deadline());
+        let out = super::log_bounded("git", &git_dir, &missing, 5, far_deadline());
         assert!(out.is_err(), "an unreadable head is an error: {out:?}");
-        let out =
-            super::commit_position_bounded("git", &git_dir, &missing, &missing, far_deadline());
+        let out = super::log_after_bounded("git", &git_dir, &missing, &missing, 5, far_deadline());
         assert!(out.is_err(), "a failed rev-list is an error: {out:?}");
     }
 
@@ -5115,7 +6057,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn position_scan_times_out_when_rev_list_hangs() {
+    fn commit_page_scan_times_out_when_rev_list_hangs() {
         let (td, git_dir, ids) = linear_repo();
         let fake = slow_on(td.path(), "rev-list");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -5123,7 +6065,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let started = std::time::Instant::now();
-        let err = super::commit_position_bounded(&fake, &git_dir, &head, &ids[0], deadline)
+        let err = super::log_after_bounded(&fake, &git_dir, &head, &ids[0], 5, deadline)
             .expect_err("a hung rev-list must time out");
         assert!(is_service_timeout(&err), "got: {err:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -5139,36 +6081,42 @@ mod tests {
             .unwrap()
             .unwrap();
         let started = std::time::Instant::now();
-        let err = super::log_bounded(&fake, &git_dir, &head, 0, 5, deadline)
+        let err = super::log_bounded(&fake, &git_dir, &head, 5, deadline)
             .expect_err("a hung log must time out");
         assert!(is_service_timeout(&err), "got: {err:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
-    /// A rev-list that prints the target on its second line and then never stops:
-    /// the scan must return as soon as it sees the target, not read to the deadline.
+    /// A rev-list that prints the cursor and a page, then never stops:
+    /// the scan must return the page instead of reading to the deadline.
     #[cfg(unix)]
     #[test]
-    fn position_scan_stops_reading_once_the_commit_is_found() {
+    fn commit_page_scan_stops_reading_once_the_page_is_full() {
+        let (_repo, git_dir, ids) = linear_repo();
         let td = tempfile::TempDir::new().unwrap();
         let fake = td.path().join("endless");
         write_fake_git(
             &fake,
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo aaaa; echo bbbb; exec yes cccc ;;\nesac\n",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo {}; echo {}; echo {}; exec yes cccc ;;\n  log) case \"$*\" in *' --no-walk=unsorted --stdin') exec git \"$@\" ;; *) exit 1 ;; esac ;;\nesac\n",
+                ids[4], ids[3], ids[2]
+            ),
         );
         let started = std::time::Instant::now();
-        let found = super::commit_position_bounded(
+        let found = super::log_after_bounded(
             fake.to_str().unwrap(),
-            td.path(),
-            "head",
-            "bbbb",
+            &git_dir,
+            &ids[4],
+            &ids[3],
+            1,
             std::time::Instant::now() + std::time::Duration::from_secs(20),
         )
+        .unwrap()
         .unwrap();
-        assert_eq!(found, Some(1));
+        assert_eq!(hashes(found), vec![ids[2].clone()]);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
-            "the scan kept reading after it found the commit"
+            "the scan kept reading after it found a page"
         );
     }
 
@@ -5176,7 +6124,7 @@ mod tests {
     /// than buffer it without bound.
     #[cfg(unix)]
     #[test]
-    fn position_scan_rejects_an_unbounded_line_instead_of_buffering_it() {
+    fn commit_page_scan_rejects_an_unbounded_line_instead_of_buffering_it() {
         let td = tempfile::TempDir::new().unwrap();
         let fake = td.path().join("noline");
         write_fake_git(
@@ -5184,11 +6132,12 @@ mod tests {
             "#!/bin/sh\ncase \"$1\" in\n  rev-list) yes x | tr -d '\\n' ;;\nesac\n",
         );
         let started = std::time::Instant::now();
-        let err = super::commit_position_bounded(
+        let err = super::log_after_bounded(
             fake.to_str().unwrap(),
             td.path(),
             "head",
             "bbbb",
+            1,
             std::time::Instant::now() + std::time::Duration::from_secs(20),
         )
         .expect_err("a line with no end must be refused");
@@ -5197,21 +6146,26 @@ mod tests {
     }
 
     #[test]
-    fn position_scan_matches_a_line_split_across_chunks() {
-        let mut scan = super::PositionScan::new(b"bbb");
+    fn commit_page_scan_matches_a_line_split_across_chunks() {
+        let mut scan = super::CommitPageScan::new(b"bbb", 1);
+        let id = "a".repeat(40);
         for byte in b"aa\nbb" {
             assert!(scan.feed(&[*byte]).unwrap());
         }
         assert!(scan.feed(b"b").unwrap());
         // The id is complete but its line has not ended: not yet a match.
-        assert_eq!(scan.found(), None);
-        assert!(!scan.feed(b"\ncc\n").unwrap());
-        assert_eq!(scan.found(), Some(1));
+        assert_eq!(scan.page, None);
+        assert!(scan.feed(b"\n").unwrap());
+        assert!(scan.feed(&id.as_bytes()[..39]).unwrap());
+        assert!(!scan.feed(b"a\n").unwrap());
+        assert_eq!(scan.finish().unwrap(), Some(format!("{id}\n").into_bytes()));
 
         // A longer line that merely starts with the target is not a match.
-        let mut scan = super::PositionScan::new(b"bbb");
-        assert!(!scan.feed(b"bbbb\nbbb\n").unwrap());
-        assert_eq!(scan.found(), Some(1));
+        let mut scan = super::CommitPageScan::new(b"bbb", 1);
+        assert!(scan.feed(b"bbbb\n").unwrap());
+        assert_eq!(scan.page, None);
+        assert!(scan.feed(b"bbb\n").unwrap());
+        assert_eq!(scan.finish().unwrap(), Some(vec![]));
     }
 
     /// `run_git_blob_digest` answers `None` only for a proven-absent path:
@@ -5333,8 +6287,8 @@ mod tests {
     /// A complete line longer than an object id is refused the same way whether
     /// its bytes arrive in one chunk or split across several.
     #[test]
-    fn position_scan_rejects_an_overlong_complete_line_in_one_chunk() {
-        let mut scan = super::PositionScan::new(b"bbb");
+    fn commit_page_scan_rejects_an_overlong_complete_line_in_one_chunk() {
+        let mut scan = super::CommitPageScan::new(b"bbb", 1);
         let mut chunk = vec![b'x'; super::MAX_REV_LIST_LINE + 1];
         chunk.extend_from_slice(b"\nbbb\n");
         assert!(

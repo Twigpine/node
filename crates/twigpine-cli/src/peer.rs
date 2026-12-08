@@ -92,13 +92,11 @@ async fn cmd_list(node: String) -> Result<()> {
     println!("Peers ({count}) known to {node}");
     println!();
     for peer in &peers {
-        let did = peer["did"].as_str().unwrap_or("?");
-        let url = peer["http_url"].as_str().unwrap_or("?");
+        let did = sanitize_node_msg(peer["did"].as_str().unwrap_or("?"));
+        let url = sanitize_node_msg(peer["http_url"].as_str().unwrap_or("?"));
         let reachable = peer["reachable"].as_bool().unwrap_or(false);
-        let last_seen = peer["last_seen"]
-            .as_str()
-            .map(|s| crate::text::truncate(s, 10))
-            .unwrap_or("never");
+        let last_seen = sanitize_node_msg(peer["last_seen"].as_str().unwrap_or("never"));
+        let last_seen = crate::text::truncate(&last_seen, 10);
         let status = if reachable { "✓" } else { "✗" };
         println!("  {status} {url}");
         println!("    did:  {did}");
@@ -271,7 +269,7 @@ async fn cmd_ping(did: String, node: String) -> Result<()> {
     let path = format!("/api/v1/peers/{did}/ping");
     let resp = crate::http::read_json(client.get(&path).await?, "ping peer").await?;
 
-    let url = resp["http_url"].as_str().unwrap_or("?");
+    let url = sanitize_node_msg(resp["http_url"].as_str().unwrap_or("?"));
     let reachable = resp["reachable"].as_bool().unwrap_or(false);
     let status = if reachable {
         "reachable"
@@ -291,20 +289,20 @@ async fn cmd_resolve(did: String, node: String) -> Result<()> {
     let path = format!("/api/v1/resolve/{encoded}");
     let resp = crate::http::read_json(client.get(&path).await?, "resolve DID").await?;
 
-    let source = resp["source"].as_str().unwrap_or("not found");
-    let http_url = resp["http_url"].as_str().unwrap_or("(none)");
+    let source = sanitize_node_msg(resp["source"].as_str().unwrap_or("not found"));
+    let http_url = sanitize_node_msg(resp["http_url"].as_str().unwrap_or("(none)"));
 
     println!("DID: {did}");
     println!("  Source:   {source}");
     println!("  HTTP URL: {http_url}");
     if let Some(peer_id) = resp["peer_id"].as_str() {
-        println!("  Peer ID:  {peer_id}");
+        println!("  Peer ID:  {}", sanitize_node_msg(peer_id));
     }
     if let Some(p2p_port) = resp["p2p_port"].as_u64() {
         println!("  P2P port: {p2p_port}");
     }
     if let Some(err) = resp["error"].as_str() {
-        println!("  Note: {err}");
+        println!("  Note: {}", sanitize_node_msg(err));
     }
     Ok(())
 }

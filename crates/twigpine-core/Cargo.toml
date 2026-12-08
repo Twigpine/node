@@ -35,7 +35,6 @@ fastcdc = "5"
 keygraft = { version = "0.1.0", optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
 # Not optional here: the redirect matrix must run under a bare
 # `cargo test -p twigpine-core`, with no feature selected.
 url = { workspace = true }

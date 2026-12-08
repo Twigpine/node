@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::http::{json_or_denial, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::repo::resolve_owner_repo_pair;
+use twigpine_core::sanitize::{
+    strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
+};
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
     NodeClient::new(node, load_keypair_from_dir(dir).ok())
@@ -152,28 +156,6 @@ pub async fn run(args: IssueArgs) -> Result<()> {
     }
 }
 
-/// Resolve "repo" into (owner, name) using the caller's keypair DID when no slash given.
-async fn resolve_repo(
-    repo: &str,
-    node: &str,
-    dir: Option<&std::path::Path>,
-) -> Result<(String, String)> {
-    if let Some((owner, name)) = repo.split_once('/') {
-        Ok((owner.to_string(), name.to_string()))
-    } else {
-        let short = if let Ok(kp) = load_keypair_from_dir(dir) {
-            let did = kp.did().to_string();
-            did.split(':').next_back().unwrap_or(&did).to_string()
-        } else {
-            let client = NodeClient::new(node, None);
-            let info = crate::http::read_json(client.get("/").await?, "node info").await?;
-            let did = info["did"].as_str().context("node info missing 'did'")?;
-            did.split(':').next_back().unwrap_or(did).to_string()
-        };
-        Ok((short, repo.to_string()))
-    }
-}
-
 async fn cmd_create(
     repo: String,
     title: String,
@@ -181,10 +163,9 @@ async fn cmd_create(
     node: String,
     dir: Option<PathBuf>,
 ) -> Result<()> {
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let keypair = load_keypair_from_dir(dir.as_deref())?;
     let did = keypair.did().to_string();
-
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
 
     let issue_id = Uuid::new_v4().to_string();
     let payload = json!({
@@ -219,7 +200,7 @@ async fn cmd_create(
         .context("failed to connect to node")?;
     let result: Value = json_or_denial("create issue", resp).await?;
 
-    let id = result["id"].as_str().unwrap_or("?");
+    let id = one_line(result["id"].as_str().unwrap_or("?"));
     println!("✓ Created issue #{id}");
     println!("  Title:  {title}");
     if let Some(b) = &body {
@@ -230,7 +211,7 @@ async fn cmd_create(
 }
 
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
     let path = format!("/api/v1/repos/{owner}/{name}/issues");
@@ -246,11 +227,12 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     println!("Issues for {owner}/{name}");
     println!();
     for issue in &issues {
-        let id = issue["id"].as_str().unwrap_or("?");
-        let title = issue["title"].as_str().unwrap_or("(no title)");
+        let id = one_line(issue["id"].as_str().unwrap_or("?"));
+        let title = one_line(issue["title"].as_str().unwrap_or("(no title)"));
         let status = issue["status"].as_str().unwrap_or("?");
-        let created = issue["created_at"]
-            .as_str()
+        let created = issue["created_at"].as_str().map(one_line);
+        let created = created
+            .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
         let icon = match status {
@@ -264,7 +246,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 }
 
 async fn cmd_show(repo: String, id: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
     let path = format!("/api/v1/repos/{owner}/{name}/issues/{id}");
@@ -274,11 +256,11 @@ async fn cmd_show(repo: String, id: String, node: String, dir: Option<PathBuf>) 
         .context("failed to connect to node")?;
     let issue: Value = json_or_denial("show", resp).await?;
 
-    let title = issue["title"].as_str().unwrap_or("(no title)");
-    let status = issue["status"].as_str().unwrap_or("?");
-    let author = issue["author"].as_str().unwrap_or("unknown");
-    let created = issue["created_at"].as_str().unwrap_or("?");
-    let body = issue["body"].as_str().unwrap_or("");
+    let title = one_line(issue["title"].as_str().unwrap_or("(no title)"));
+    let status = one_line(issue["status"].as_str().unwrap_or("?"));
+    let author = one_line(issue["author"].as_str().unwrap_or("unknown"));
+    let created = one_line(issue["created_at"].as_str().unwrap_or("?"));
+    let body = multi_line(issue["body"].as_str().unwrap_or(""));
 
     println!("Issue: {id}");
     println!("  Title:   {title}");
@@ -293,8 +275,8 @@ async fn cmd_show(repo: String, id: String, node: String, dir: Option<PathBuf>) 
 }
 
 async fn cmd_close(repo: String, id: String, node: String, dir: Option<PathBuf>) -> Result<()> {
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let body = serde_json::to_vec(&json!({ "status": "closed" }))?;
@@ -317,8 +299,8 @@ async fn cmd_issue_comment(
     node: String,
     dir: Option<PathBuf>,
 ) -> Result<()> {
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let keypair = load_keypair_from_dir(dir.as_deref())?;
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
     let client = NodeClient::new(&node, Some(keypair));
 
     let payload = serde_json::to_vec(&serde_json::json!({ "body": body }))?;
@@ -341,7 +323,7 @@ async fn cmd_issue_comments(
     node: String,
     dir: Option<PathBuf>,
 ) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
     let client = signed_client(&node, dir.as_deref());
 
     let resp = crate::http::read_json(
@@ -362,15 +344,16 @@ async fn cmd_issue_comments(
 
     println!("Comments on issue {id} ({} total)\n", comments.len());
     for c in &comments {
-        let author = c["author_did"].as_str().unwrap_or("?");
+        let author = one_line(c["author_did"].as_str().unwrap_or("?"));
         let author_short = author
             .split(':')
             .next_back()
             .map(|s| crate::text::truncate(s, 8))
             .unwrap_or("?");
-        let cbody = c["body"].as_str().unwrap_or("");
-        let created = c["created_at"]
-            .as_str()
+        let cbody = multi_line(c["body"].as_str().unwrap_or(""));
+        let created = c["created_at"].as_str().map(one_line);
+        let created = created
+            .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
         println!("  · {author_short} ({created})");
@@ -865,24 +848,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_repo_surfaces_denial() {
-        // A slash-free repo with an empty identity dir forces the GET / node-info
-        // fetch. A gated 404 there must Err (surfacing the status), proving the
-        // read_json conversion is load-bearing rather than silently ignored.
+    async fn bare_repo_without_identity_requires_owner() {
         let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap(); // empty, no identity.pem, forces the GET / branch
-        let _m = server
+        let dir = tempfile::TempDir::new().unwrap();
+        let node_info = server
             .mock("GET", "/")
-            .with_status(404)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"denied"}"#)
-            .expect(1)
+            .with_body(r#"{"did":"did:key:zNode"}"#)
+            .expect(0)
             .create_async()
             .await;
-        let err = resolve_repo("noslash", &server.url(), Some(dir.path()))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("404"), "got: {err}");
-        _m.assert_async().await;
+        let result = cmd_list(
+            "noslash".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await;
+        node_info.assert_async().await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("pass `owner/name`"), "got: {err}");
     }
 }

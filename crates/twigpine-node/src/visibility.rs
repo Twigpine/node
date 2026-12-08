@@ -166,7 +166,7 @@ impl<'a> RefUpdateRepoIndex<'a> {
         caller: Option<&str>,
         row_repo: &str,
     ) -> bool {
-        let Some((_, name)) = row_repo.rsplit_once('/') else {
+        let Some(name) = ref_update_slug_name(row_repo) else {
             return true;
         };
         let Some(candidates) = self.by_name.get(name) else {
@@ -193,6 +193,14 @@ impl<'a> RefUpdateRepoIndex<'a> {
         }
         true
     }
+}
+
+/// The repo-name half of a ref-update slug: everything after its last `/`, or
+/// `None` when the slug has no `/`. The feed gate buckets local repos by this
+/// name, and the feed collector loads gate inputs by it, so both must split a
+/// slug the same way or a local repo's rows would be treated as remote.
+pub(crate) fn ref_update_slug_name(slug: &str) -> Option<&str> {
+    slug.rsplit_once('/').map(|(_, name)| name)
 }
 
 /// Whether `row_repo`'s peer-supplied slug names the local `record`. The single
@@ -851,6 +859,18 @@ mod tests {
         assert!(!ref_update_row_names_repo(&bare, "z6MkQuar/other"));
         assert!(!ref_update_row_names_repo(&bare, "z6MkOther/secret"));
         assert!(!ref_update_row_names_repo(&bare, "noslash"));
+    }
+
+    /// The ref-update feed loads gate inputs by the name this helper returns, and the
+    /// index matches on the same split. A different split on either side (owner half
+    /// included, first `/` instead of last) would load nothing for a local repo and
+    /// pass its rows through as remote.
+    #[test]
+    fn ref_update_slug_name_takes_the_last_segment() {
+        assert_eq!(ref_update_slug_name("a/b/c"), Some("c"));
+        assert_eq!(ref_update_slug_name("did:key:z6Mk/x"), Some("x"));
+        assert_eq!(ref_update_slug_name("owner/"), Some(""));
+        assert_eq!(ref_update_slug_name("noslash"), None);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -47,6 +49,13 @@ pub struct RecordedOrphanMigration {
 /// Maximum visible repositories per page, plus one internal look-ahead row.
 pub(crate) const MAX_VISIBLE_REPO_PAGE_SIZE: usize = 200;
 
+/// Postgres regex matching exactly the visibility-rule globs that cover the
+/// repository root, i.e. the globs for which `visibility::glob_prefix` returns
+/// `"/"`: a run of slashes followed by zero or more `**` pairs (the empty string
+/// included). Every SQL query that applies the root visibility decision uses this
+/// one constant; a differential test pins it to the Rust matcher.
+pub(crate) const ROOT_GLOB_SQL_REGEX: &str = "^/*([*][*])*$";
+
 /// Maximum repository name length in bytes. `repo_cursor` embeds the name in
 /// a base64(JSON) cursor that `parse_repo_cursor` rejects over 4096 bytes, so
 /// every write path must bound the name: a cursor the server emits must
@@ -86,6 +95,15 @@ pub struct RepoRecord {
     pub disk_path: String,
     pub forked_from: Option<String>,
     pub machine_id: Option<String>,
+}
+
+/// Repo records the ref-update feed gate needs for a set of names: deduped
+/// active survivors and quarantined rows, kept apart because quarantine vetoes a
+/// row before visibility is checked.
+#[derive(Debug, Default)]
+pub struct RefUpdateGateRepos {
+    pub active: Vec<RepoRecord>,
+    pub quarantined: Vec<RepoRecord>,
 }
 
 impl RepoRecord {
@@ -352,6 +370,18 @@ pub struct PullRequest {
     /// and frozen at close or merge. Null until something pushes to that branch.
     pub head_commit: Option<String>,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ChangelogPr {
+    pub number: i64,
+    pub title: String,
+    pub author_did: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub merged_by_did: Option<String>,
+    pub merged_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -799,7 +829,7 @@ pub fn deterministic_id(parts: &[&str]) -> String {
 /// no-op rather than creating a second push event. Migration v38
 /// made the request's `accepted_ordinal` the carrier of the push
 /// event identity, so this helper takes the ordinal the request row
-/// stamps at `mark_request_outcomes_committed` time.
+/// stamps when its post-Git outcomes commit.
 #[allow(dead_code)] // wired by the handler refactor in the next slice
 pub fn push_event_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["push_event", request_id, &ordinal.to_string()])
@@ -1157,6 +1187,13 @@ pub struct BountyRecord {
     pub tx_hash: Option<String>,
 }
 
+pub(crate) struct AnonymousBountyStats {
+    pub open: i64,
+    pub claimed: i64,
+    pub completed: i64,
+    pub leaders: Vec<(String, i64, i64)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTask {
     pub id: String,
@@ -1203,6 +1240,21 @@ pub struct ProfileRecord {
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
+    /// Last anonymously listable repo count, shared by clones. See
+    /// `anonymously_listable_repo_count_cached`.
+    anon_listable_count: Arc<tokio::sync::Mutex<AnonListableCount>>,
+    /// Arrival tickets for anonymous count callers. A refresh records the
+    /// tickets that arrived before it completed, so those waiters can share its
+    /// result even when the query outlasted the TTL.
+    anon_listable_count_arrivals: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct AnonListableCount {
+    cached: Option<(std::time::Instant, i64)>,
+    served_through: u64,
+    #[cfg(test)]
+    recounts: u64,
 }
 
 impl Db {
@@ -1219,7 +1271,11 @@ impl Db {
 
     #[cfg(any(test, feature = "test-harness"))]
     pub fn for_testing(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            anon_listable_count: Arc::default(),
+            anon_listable_count_arrivals: Arc::default(),
+        }
     }
 
     /// Test-only: apply the full schema to a fresh pool. `#[sqlx::test]`
@@ -1252,7 +1308,11 @@ impl Db {
             .connect(database_url)
             .await
             .context("connecting to postgres")?;
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            anon_listable_count: Arc::default(),
+            anon_listable_count_arrivals: Arc::default(),
+        };
         db.migrate().await?;
         Ok(db)
     }
@@ -1494,28 +1554,6 @@ impl Db {
             .into_iter()
             .filter(|(version, _)| !MIGRATIONS.iter().any(|m| m.version == *version))
             .map(|(version, name)| RecordedOrphanMigration { version, name })
-            .collect())
-    }
-
-    /// Returns `(version, name, applied_at)` for every applied migration,
-    /// oldest first. Useful for ops/observability — surface via `twigpine status`
-    /// or `/api/v1/stats` in a follow-up.
-    #[allow(dead_code)]
-    pub async fn migration_status(&self) -> Result<Vec<(i64, String, String)>> {
-        let rows = sqlx::query(
-            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get::<i64, _>("version"),
-                    r.get("name"),
-                    r.get("applied_at"),
-                )
-            })
             .collect())
     }
 }
@@ -3248,8 +3286,8 @@ pub enum ConsumeSignature {
     /// The signature was already spent. Reject as a replay.
     Replayed,
     /// This identity already holds `MAX_LIVE_SIGNATURES_PER_KEYID` live rows.
-    /// The signature was NOT recorded.
-    IdentityLedgerFull,
+    /// The signature was NOT recorded. The oldest live row's expiry is inclusive.
+    IdentityLedgerFull { oldest_expires_at: i64 },
 }
 
 /// Cap on live (unexpired) ledger rows a single `keyid` may hold.
@@ -3361,16 +3399,44 @@ const OWNER_KEY_CASE_SQL: &str = "CASE WHEN owner_did LIKE 'did:key:%' AND posit
 const REPO_RECORD_COLUMNS: &str = "id, name, owner_did, description, is_public, default_branch,
                                   created_at, updated_at, disk_path, forked_from, machine_id";
 
-fn canonical_repo_sql(columns: &str) -> String {
+fn canonical_repo_sql(columns: &str, owner_key: &str, name: &str) -> String {
     format!(
         "SELECT {columns}
          FROM repos
-         WHERE ({OWNER_KEY_CASE_SQL}) = $1
-           AND name = $2
+         WHERE ({OWNER_KEY_CASE_SQL}) = {owner_key}
+           AND name = {name}
          -- A public mirror must never win over a canonical row.
          ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
                   created_at ASC, id ASC
          LIMIT 1"
+    )
+}
+
+fn root_rule_join_sql() -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+             SELECT reader_dids FROM visibility_rules v
+             WHERE v.repo_id = d.id AND v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
+             ORDER BY v.path_glob DESC LIMIT 1
+         ) root_rule ON TRUE"
+    )
+}
+
+fn root_read_predicate_sql(owner_key: &str, caller: &str) -> String {
+    format!(
+        "(
+             ({owner_key}::text IS NOT NULL AND ({repo_owner_key}) = {owner_key}::text)
+             OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
+                WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
+                WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
+                    COALESCE(root_rule.reader_dids::jsonb ? {caller}::text, FALSE)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
+                        WHERE jsonb_typeof(reader) <> 'string'
+                    )
+                ELSE FALSE END
+         )",
+        repo_owner_key = owner_key_case_sql("d.owner_did"),
     )
 }
 
@@ -3605,6 +3671,22 @@ impl Db {
         Ok(())
     }
 
+    pub(crate) async fn repo_create_has_owner(&self, repo: &RepoRecord) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM repos
+                WHERE id = $1 OR disk_path = $2 OR (({OWNER_KEY_CASE_SQL}) = $3 AND name = $4)
+            )"
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(&repo.id)
+            .bind(&repo.disk_path)
+            .bind(normalize_owner_key(&repo.owner_did))
+            .bind(&repo.name)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// Attach an external HTTPS upstream to a canonical repository in inbound
     /// mode. This is deliberately idempotent only for the same untouched
     /// inbound configuration; it never overwrites an existing upstream or
@@ -3827,7 +3909,7 @@ impl Db {
         // `z...` interchangeable while `did:gitlawb:z...` / `did:web:z...` stay
         // distinct — the old LIKE '%:' || $1 || '%' was too broad (issue #124 P2).
         let owner_key = normalize_owner_key(owner_did);
-        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS);
+        let sql = canonical_repo_sql(REPO_RECORD_COLUMNS, "$1", "$2");
         let row = sqlx::query(&sql)
             .bind(owner_key)
             .bind(name)
@@ -3842,7 +3924,8 @@ impl Db {
         owner_did: &str,
         name: &str,
     ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>> {
-        let canonical = canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"));
+        let canonical =
+            canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"), "$1", "$2");
         // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
         let sql = format!(
             "SELECT repo.*, (
@@ -4041,7 +4124,8 @@ impl Db {
     /// The canonical row wins (mirror rows carry a slash-form `id` written only by
     /// `upsert_mirror_repo`), ties broken by earliest `created_at` then `id` so a
     /// full tie still picks a deterministic survivor. `list_all_repos_deduped_with_stars`,
-    /// `list_all_repos_deduped`, and the marker logic in
+    /// `list_all_repos_deduped`, `scoped_dedup_sql`, `ref_update_gate_by_names_sql`,
+    /// and the marker logic in
     /// `crate::api::repos::dedupe_canonical_repos` must stay in sync.
     fn dedup_cte() -> String {
         format!(
@@ -4118,6 +4202,68 @@ impl Db {
         )
     }
 
+    /// SQL for `list_ref_update_gate_repos_by_names`: the `dedup_cte` survivor
+    /// rule with the name filter inside the CTE (`name` is part of every group
+    /// key, so the filter keeps or drops whole groups and never changes a
+    /// survivor), plus the quarantined rows with those names, tagged by
+    /// `gate_quarantined`. `$1` is a `text[]` of names, matched by the
+    /// `idx_repos_name` index.
+    pub fn ref_update_gate_by_names_sql() -> String {
+        format!(
+            "WITH gate_names AS (
+                 SELECT DISTINCT unnest($1) AS name
+             ),
+             candidates AS (
+                 SELECT matched.*
+                 FROM gate_names
+                 CROSS JOIN LATERAL (
+                     SELECT repos.*
+                     FROM repos
+                     WHERE repos.name = gate_names.name AND repos.quarantined = FALSE
+                     -- Optimization fence, not a row offset: without it Postgres
+                     -- flattens a full-page name set into one hash join over a
+                     -- sequential repos scan. The per-name LATERAL probes are
+                     -- what keep the gate cost proportional to the feed page.
+                     OFFSET 0
+                 ) matched
+             ),
+             deduped AS (
+                 SELECT DISTINCT ON ({key}, name)
+                     id, name, owner_did, description, is_public, default_branch,
+                     created_at,
+                     MAX(updated_at) OVER (
+                         PARTITION BY {key}, name
+                     ) AS updated_at,
+                     disk_path, forked_from, machine_id
+                 FROM candidates
+                 ORDER BY {key}, name,
+                     CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
+                     created_at ASC, id ASC
+             )
+             SELECT id, name, owner_did, description, is_public, default_branch,
+                 created_at, updated_at, disk_path, forked_from, machine_id,
+                 FALSE AS gate_quarantined
+             FROM deduped
+             UNION ALL
+             SELECT quarantined_matches.id, quarantined_matches.name,
+                 quarantined_matches.owner_did, quarantined_matches.description,
+                 quarantined_matches.is_public, quarantined_matches.default_branch,
+                 quarantined_matches.created_at, quarantined_matches.updated_at,
+                 quarantined_matches.disk_path, quarantined_matches.forked_from,
+                 quarantined_matches.machine_id,
+                 TRUE AS gate_quarantined
+             FROM gate_names
+             CROSS JOIN LATERAL (
+                 SELECT repos.*
+                 FROM repos
+                 WHERE repos.name = gate_names.name AND repos.quarantined = TRUE
+                 -- Same optimization fence as the active half.
+                 OFFSET 0
+             ) quarantined_matches",
+            key = OWNER_KEY_CASE_SQL
+        )
+    }
+
     /// All repos with star counts, mirror-deduplicated via `DEDUP_CTE` and
     /// ordered newest-first with ties broken by repo ID, optionally filtered to
     /// one owner. Returns the full set (no SQL pagination): the listing surface
@@ -4185,6 +4331,69 @@ impl Db {
             .await?;
 
         Ok(rows.into_iter().map(row_to_repo).collect())
+    }
+
+    /// Number of logical repos an anonymous caller may list, computed in one
+    /// aggregate so no repo or rule row leaves the database. For a caller with no
+    /// identity the root decision reduces to: the deduped survivor is public and
+    /// none of its rules covers `/` (a root rule denies anonymous readers whatever
+    /// its reader list). Survivor selection and quarantine exclusion come from the
+    /// shared dedup CTE, so this agrees with `listable_at_root` over
+    /// `list_all_repos_deduped`.
+    pub async fn count_anonymously_listable_repos(&self) -> Result<i64> {
+        let sql = format!(
+            "{}
+             SELECT COUNT(*) AS cnt FROM deduped d
+             WHERE d.is_public
+               AND NOT EXISTS (
+                   SELECT 1 FROM visibility_rules v
+                   WHERE v.repo_id = d.id AND v.path_glob ~ $2
+               )",
+            Self::dedup_cte()
+        );
+        let row = sqlx::query(&sql)
+            .bind(None::<&str>)
+            .bind(ROOT_GLOB_SQL_REGEX)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>("cnt"))
+    }
+
+    /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
+    /// count. The lock is held across the query, so concurrent misses share one
+    /// count instead of each running it; an anonymous flood therefore costs at most
+    /// one aggregate per window. A caller that arrived before a refresh completed
+    /// receives that refresh's result even when the query outlasted `ttl`; a
+    /// caller arriving after completion still treats the expired value as expired.
+    /// The refresh runs in its own task that owns the lock, so a caller dropped
+    /// mid-count (client reset) neither releases the lock early nor discards the
+    /// result. A failed count is returned and never cached.
+    pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let ticket = self
+            .anon_listable_count_arrivals
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let mut slot = self.anon_listable_count.clone().lock_owned().await;
+        if let Some((at, count)) = slot.cached {
+            if at.elapsed() < ttl || ticket <= slot.served_through {
+                return Ok(count);
+            }
+        }
+        #[cfg(test)]
+        {
+            slot.recounts += 1;
+        }
+        let db = self.clone();
+        let arrivals = self.anon_listable_count_arrivals.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let count = db.count_anonymously_listable_repos().await?;
+            slot.cached = Some((started, count));
+            slot.served_through = arrivals.load(Ordering::SeqCst);
+            Ok(count)
+        })
+        .await
+        .context("anonymous repo count task")?
     }
 
     /// Resolve only the requested repository ids through the same canonical
@@ -4264,28 +4473,15 @@ impl Db {
                  d.default_branch, d.created_at, d.updated_at, d.disk_path,
                  d.forked_from, d.machine_id
              FROM deduped d
-             LEFT JOIN LATERAL (
-                 SELECT reader_dids FROM visibility_rules v
-                 WHERE v.repo_id = d.id AND v.path_glob ~ '^/*([*][*])*$'
-                 ORDER BY v.path_glob DESC LIMIT 1
-             ) root_rule ON TRUE
-             WHERE (
-                 ($2::text IS NOT NULL AND ({key}) = $2)
-                 OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
-                    WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
-                    WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
-                        COALESCE(root_rule.reader_dids::jsonb ? $3::text, FALSE)
-                        AND NOT EXISTS (
-                            SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
-                            WHERE jsonb_typeof(reader) <> 'string'
-                        )
-                    ELSE FALSE END
-             )
+             {root_join}
+             WHERE {root_read}
              AND ($4::text IS NULL OR (({key}) COLLATE \"C\", d.name COLLATE \"C\") > ($4, $5::text))
              ORDER BY ({key}) COLLATE \"C\", d.name COLLATE \"C\"
              LIMIT $6",
             Self::dedup_cte(),
             key = OWNER_KEY_CASE_SQL,
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$2", "$3"),
         );
         let rows = sqlx::query(&sql)
             .bind(None::<&str>)
@@ -4299,20 +4495,36 @@ impl Db {
         Ok(rows.into_iter().map(row_to_repo).collect())
     }
 
-    /// Repos currently quarantined (admitted as mirrors but withheld from every
-    /// listing surface). `list_all_repos_deduped` excludes these (its `DEDUP_CTE`
-    /// filters `quarantined = FALSE`), so a gate that resolves a slug against the
-    /// deduped set must also match against these and fail closed, or a quarantined
-    /// repo's row is misclassified as remote/gossip-only and served.
-    pub async fn list_quarantined_repos(&self) -> Result<Vec<RepoRecord>> {
-        let rows = sqlx::query(
-            "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id
-             FROM repos WHERE quarantined = TRUE",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(row_to_repo).collect())
+    /// The ref-update feed gate's repo inputs for the given repo names, in one
+    /// statement: the deduped active survivors with those names (the same rule as
+    /// `list_all_repos_deduped`) and the quarantined rows with those names.
+    /// Quarantined rows are excluded from the deduped set, so the gate must also
+    /// match a slug against them and fail closed, or a quarantined repo's row is
+    /// misclassified as remote/gossip-only and served. A record this leaves out is
+    /// served as remote rather than denied, so the result must equal the full sets
+    /// restricted to `names`. Empty input returns empty without a query.
+    pub async fn list_ref_update_gate_repos_by_names(
+        &self,
+        names: &[String],
+    ) -> Result<RefUpdateGateRepos> {
+        let mut out = RefUpdateGateRepos::default();
+        if names.is_empty() {
+            return Ok(out);
+        }
+        let rows = sqlx::query(&Self::ref_update_gate_by_names_sql())
+            .bind(names)
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            let quarantined: bool = row.get("gate_quarantined");
+            let record = row_to_repo(row);
+            if quarantined {
+                out.quarantined.push(record);
+            } else {
+                out.active.push(record);
+            }
+        }
+        Ok(out)
     }
 
     /// Count of distinct logical repos (mirror + canonical collapsed). Uses the
@@ -4640,9 +4852,11 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        let (inserted, live, already_spent): (i64, i64, bool) = sqlx::query_as(
-            r#"WITH live AS (
-                   SELECT COUNT(*) AS n FROM consumed_signatures
+        let (inserted, oldest_expires_at, already_spent): (i64, Option<i64>, bool) =
+            sqlx::query_as(
+                r#"WITH live AS (
+                   SELECT COUNT(*) AS n, MIN(expires_at) AS oldest_expires_at
+                   FROM consumed_signatures
                    WHERE keyid = $2 AND expires_at >= $4
                ), ins AS (
                    INSERT INTO consumed_signatures (sig_hash, keyid, expires_at)
@@ -4651,18 +4865,18 @@ impl Db {
                    RETURNING 1
                )
                SELECT (SELECT COUNT(*) FROM ins) AS inserted,
-                      (SELECT n FROM live)       AS live_count,
+                      (SELECT oldest_expires_at FROM live WHERE n >= $5) AS oldest_expires_at,
                       EXISTS(
                           SELECT 1 FROM consumed_signatures WHERE sig_hash = $1
                       )                          AS already_spent"#,
-        )
-        .bind(sig_hash)
-        .bind(identity)
-        .bind(expires_at)
-        .bind(now)
-        .bind(MAX_LIVE_SIGNATURES_PER_KEYID)
-        .fetch_one(&mut *tx)
-        .await?;
+            )
+            .bind(sig_hash)
+            .bind(identity)
+            .bind(expires_at)
+            .bind(now)
+            .bind(MAX_LIVE_SIGNATURES_PER_KEYID)
+            .fetch_one(&mut *tx)
+            .await?;
 
         tx.commit().await?;
 
@@ -4670,8 +4884,8 @@ impl Db {
             Ok(ConsumeSignature::Inserted)
         } else if already_spent {
             Ok(ConsumeSignature::Replayed)
-        } else if live >= MAX_LIVE_SIGNATURES_PER_KEYID {
-            Ok(ConsumeSignature::IdentityLedgerFull)
+        } else if let Some(oldest_expires_at) = oldest_expires_at {
+            Ok(ConsumeSignature::IdentityLedgerFull { oldest_expires_at })
         } else {
             Ok(ConsumeSignature::Replayed)
         }
@@ -4877,6 +5091,15 @@ impl Db {
         Ok(filter_discoverable(agents, capability))
     }
 
+    pub async fn find_active_agent_dids(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT did FROM agents WHERE status = 'active' AND starts_with(did, $1) LIMIT 2",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn get_agent(&self, did: &str) -> Result<Option<AgentRow>> {
         let row = sqlx::query(
             "SELECT did, trust_score, capabilities, registered_at, last_seen, status \
@@ -5005,6 +5228,7 @@ pub struct SyncQueueItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MirrorOriginRow {
     pub(crate) id: String,
+    pub(crate) owner_did: String,
     pub(crate) disk_path: String,
 }
 
@@ -5028,7 +5252,7 @@ impl Db {
         });
         let alternate_id = legacy_id.as_deref().unwrap_or(&canonical_id);
         let rows = sqlx::query(
-            "SELECT id, disk_path, origin_node_did FROM repos WHERE id IN ($1, $2) ORDER BY id",
+            "SELECT id, owner_did, disk_path, origin_node_did FROM repos WHERE id IN ($1, $2) ORDER BY id",
         )
         .bind(&canonical_id)
         .bind(alternate_id)
@@ -5042,6 +5266,7 @@ impl Db {
         };
         let mirror_row = MirrorOriginRow {
             id: row.get("id"),
+            owner_did: row.get("owner_did"),
             disk_path: row.get("disk_path"),
         };
         Ok(match row.get::<Option<String>, _>("origin_node_did") {
@@ -5240,6 +5465,10 @@ impl Db {
 // ── Pull Requests ─────────────────────────────────────────────────────────────
 
 impl Db {
+    /// Insert a PR with a caller-supplied number (test seeding only).
+    /// Production callers must use `create_pr_next_number` so allocation and
+    /// insert happen under one per-repo lock.
+    #[cfg(any(test, feature = "test-harness"))]
     pub async fn create_pr(&self, pr: &PullRequest) -> Result<()> {
         sqlx::query(
             "INSERT INTO pull_requests
@@ -5262,14 +5491,52 @@ impl Db {
         Ok(())
     }
 
-    pub async fn next_pr_number(&self, repo_id: &str) -> Result<i64> {
-        let row = sqlx::query(
-            "SELECT COALESCE(MAX(number), 0) + 1 AS next FROM pull_requests WHERE repo_id = $1",
+    /// Allocate the next per-repo PR number and insert the row atomically.
+    ///
+    /// Takes `FOR NO KEY UPDATE` on the `repos` row so concurrent PR creates
+    /// for the same repository serialize without blocking unrelated repos or
+    /// foreign-key `FOR KEY SHARE` inserts on child tables. Returns `Ok(None)`
+    /// if the repository row does not exist (e.g. deleted concurrently).
+    pub async fn create_pr_next_number(&self, pr: &PullRequest) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        let locked: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM repos WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(&pr.repo_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let number: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM pull_requests WHERE repo_id = $1",
         )
-        .bind(repo_id)
-        .fetch_one(&self.pool)
+        .bind(&pr.repo_id)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(row.get::<i64, _>("next"))
+
+        sqlx::query(
+            "INSERT INTO pull_requests
+             (id, repo_id, number, title, body, author_did, source_branch, target_branch,
+              status, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10)",
+        )
+        .bind(&pr.id)
+        .bind(&pr.repo_id)
+        .bind(number)
+        .bind(&pr.title)
+        .bind(&pr.body)
+        .bind(&pr.author_did)
+        .bind(&pr.source_branch)
+        .bind(&pr.target_branch)
+        .bind(&pr.created_at)
+        .bind(&pr.updated_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(number))
     }
 
     pub async fn list_prs(&self, repo_id: &str) -> Result<Vec<PullRequest>> {
@@ -5282,6 +5549,64 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(row_to_pr).collect())
+    }
+
+    pub async fn list_prs_page(
+        &self,
+        repo_id: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<PullRequest>, bool)> {
+        if limit <= 0 {
+            return Ok((Vec::new(), false));
+        }
+        let fetch_limit = limit.saturating_add(1);
+        let mut rows =
+            match before {
+                Some(cursor) => sqlx::query(
+                    "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
+                            status,merged_by_did,merged_at,head_commit,created_at,updated_at
+                     FROM pull_requests
+                     WHERE repo_id=$1 AND number<$2
+                     ORDER BY number DESC
+                     LIMIT $3",
+                )
+                .bind(repo_id)
+                .bind(cursor)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?,
+                None => sqlx::query(
+                    "SELECT id,repo_id,number,title,body,author_did,source_branch,target_branch,
+                            status,merged_by_did,merged_at,head_commit,created_at,updated_at
+                     FROM pull_requests
+                     WHERE repo_id=$1
+                     ORDER BY number DESC
+                     LIMIT $2",
+                )
+                .bind(repo_id)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await?,
+            };
+        let has_more = rows.len() > limit as usize;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        Ok((rows.into_iter().map(row_to_pr).collect(), has_more))
+    }
+
+    /// The changelog's stable timestamp sort uses descending PR number for ties.
+    pub(crate) async fn list_changelog_prs(&self, repo_id: &str) -> Result<Vec<ChangelogPr>> {
+        Ok(sqlx::query_as(
+            "SELECT number,title,author_did,source_branch,target_branch,merged_by_did,
+                    merged_at,updated_at
+             FROM pull_requests WHERE repo_id=$1 AND status='merged'
+             ORDER BY number DESC",
+        )
+        .bind(repo_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn get_pr(&self, repo_id: &str, number: i64) -> Result<Option<PullRequest>> {
@@ -6238,51 +6563,6 @@ impl Db {
 
     // ── request-level surface (#26 Split PR 1 step 2) ────────────
 
-    /// Insert a `receive_pack_requests` row in state `received`. Step 2
-    /// calls this from the handler's intent path BEFORE
-    /// `smart_http::receive_pack` runs; a node crash after this point
-    /// and before the live outcomes commit leaves the row in
-    /// `received` and its children in `prepared`, which the reconcile
-    /// step (already on this branch) handles via on-disk SHA + reflog
-    /// proof.
-    ///
-    /// Prefer [`Db::insert_receive_pack_request_with_children`] for new
-    /// code: it writes the parent and all children in one transaction
-    /// so a refused pre-Git request cannot strand a payload-only
-    /// parent.
-    #[allow(dead_code)]
-    pub async fn insert_receive_pack_request(&self, req: &ReceivePackRequest) -> Result<()> {
-        sqlx::query(
-            r#"INSERT INTO receive_pack_requests
-               (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
-                state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
-                last_error, next_attempt_at, created_at, completed_at,
-                signature_header, signature_input, content_digest)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#,
-        )
-        .bind(&req.id)
-        .bind(&req.repo_id)
-        .bind(&req.pusher_did)
-        .bind(&req.node_did)
-        .bind(&req.request_bytes)
-        .bind(&req.request_bytes_hash)
-        .bind(&req.state)
-        .bind(req.git_exit_ok)
-        .bind(req.parsed_report.as_ref())
-        .bind(req.accepted_ordinal)
-        .bind(req.attempt_count)
-        .bind(req.last_error.as_deref())
-        .bind(req.next_attempt_at.as_deref())
-        .bind(&req.created_at)
-        .bind(req.completed_at.as_deref())
-        .bind(req.signature_header.as_deref())
-        .bind(req.signature_input.as_deref())
-        .bind(req.content_digest.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Atomic durable-intent write: parent request plus all ordered
     /// ref children in one transaction. Either all exist or none
     /// exist, so the reconcile/executor never sees a payload-only
@@ -6427,62 +6707,6 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(row_to_receive_pack_request))
-    }
-
-    /// `received → outcomes_committed`. The handler calls this once
-    /// per request, with the parsed report, the git exit, and the
-    /// ordinal of the first ref the report proves landed. The state
-    /// gate in the WHERE clause means a concurrent drain cannot
-    /// re-flip a row the handler is mid-update.
-    #[allow(dead_code)]
-    pub async fn mark_request_outcomes_committed(
-        &self,
-        request_id: &str,
-        git_exit_ok: bool,
-        parsed_report: &serde_json::Value,
-        accepted_ordinal: Option<i32>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = $3, parsed_report = $4,
-                   accepted_ordinal = $5
-               WHERE id = $1 AND state = $6"#,
-        )
-        .bind(request_id)
-        .bind(request_state::OUTCOMES_COMMITTED)
-        .bind(git_exit_ok)
-        .bind(parsed_report)
-        .bind(accepted_ordinal)
-        .bind(request_state::RECEIVED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// `received → rejected_at_git`. Step 2 calls this when git
-    /// returned non-zero with no parseable report. The children
-    /// stay in `prepared` and the reconcile step decides their
-    /// fate via on-disk SHA + reflog proof.
-    #[allow(dead_code)]
-    pub async fn mark_request_rejected_at_git(
-        &self,
-        request_id: &str,
-        last_error: Option<&str>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = FALSE, last_error = $3,
-                   completed_at = $4
-               WHERE id = $1 AND state = $5"#,
-        )
-        .bind(request_id)
-        .bind(request_state::REJECTED_AT_GIT)
-        .bind(last_error)
-        .bind(Utc::now().to_rfc3339())
-        .bind(request_state::RECEIVED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
     }
 
     /// Pre-git refusal after durable intent was written: atomically move the
@@ -6783,33 +7007,6 @@ impl Db {
         Ok(row.0)
     }
 
-    /// Backoff helper for the step-3 effect executor. Step 3
-    /// introduces the helper but does not call it; a future
-    /// refinement (per-attempt exponential backoff) will land the
-    /// call site. Pinning the contract here means the helper cannot
-    /// drift away from what the next slice will use.
-    #[allow(dead_code)] // call site lands in a follow-up; the helper signature is pinned here
-    pub async fn update_request_attempt(
-        &self,
-        request_id: &str,
-        attempt_count: i32,
-        next_attempt_at: &str,
-        last_error: &str,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET attempt_count = $2, next_attempt_at = $3, last_error = $4
-               WHERE id = $1"#,
-        )
-        .bind(request_id)
-        .bind(attempt_count)
-        .bind(next_attempt_at)
-        .bind(last_error)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// #26 Split PR 1 step 4 — bounded retirement. Deletes terminal
     /// `receive_pack_requests` rows whose `completed_at` is older
     /// than `older_than_iso`. Only `complete` and `rejected_at_git`
@@ -6911,43 +7108,10 @@ impl Db {
         Ok(res.rows_affected())
     }
 
-    /// Reconcile promotion of the request aggregate: `received` or
-    /// `rejected_at_git` → `outcomes_committed` with the normalized
-    /// accepted-ref outcome the executor consumes. Called by startup
-    /// reconcile after on-disk proof promotes children; without this
-    /// the child is `applied` but the parent can never schedule
-    /// effects. Returns rows affected (0 means the parent already
-    /// moved on — the caller must not treat that as success).
-    #[allow(dead_code)]
-    pub async fn promote_reconciled_request_outcomes(
-        &self,
-        request_id: &str,
-        git_exit_ok: bool,
-        parsed_report: &serde_json::Value,
-        accepted_ordinal: Option<i32>,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"UPDATE receive_pack_requests
-               SET state = $2, git_exit_ok = $3, parsed_report = $4,
-                   accepted_ordinal = $5
-               WHERE id = $1 AND state IN ($6, $7)"#,
-        )
-        .bind(request_id)
-        .bind(request_state::OUTCOMES_COMMITTED)
-        .bind(git_exit_ok)
-        .bind(parsed_report)
-        .bind(accepted_ordinal)
-        .bind(request_state::RECEIVED)
-        .bind(request_state::REJECTED_AT_GIT)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Idempotent version of promote_reconciled_request_outcomes that merges
-    /// later-page children into an already-executable parent without changing
-    /// the request's event identity. The first promotion sets both the report
-    /// and `accepted_ordinal` (min applied ordinal → push event id). Later
+    /// Promote the request aggregate and merge later-page children into an
+    /// already-executable parent without changing the request's event identity.
+    /// The first promotion sets both the report and `accepted_ordinal`
+    /// (min applied ordinal → push event id). Later
     /// pages only widen `parsed_report.ref_results` to the superset; the
     /// stored `accepted_ordinal` is preserved so the `(request_id,
     /// accepted_ordinal)` event key never rewrites after effects have used it.
@@ -7411,39 +7575,6 @@ impl Db {
         Ok(res.rows_affected())
     }
 
-    /// Per-ref variant of [`mark_pending_ref_transitions_uncertain`]:
-    /// flip to `uncertain` only the rows whose `ref_name` is in
-    /// `ref_names`. Used by the live handler for refs that are not
-    /// mentioned in the report-status output and need reconcile to
-    /// sort out which actually landed.
-    #[allow(dead_code)]
-    pub async fn mark_pending_ref_transitions_uncertain_for_names(
-        &self,
-        request_id: &str,
-        ref_names: &[&str],
-    ) -> Result<u64> {
-        if ref_names.is_empty() {
-            return Ok(0);
-        }
-        // P2 (reviewer-2 round 4): `cancelled_at` is reserved for rows
-        // that were *decided* not to land. An uncertain row is by
-        // definition undecided, so leave `cancelled_at` null and let
-        // any audit reason about it from `created_at`.
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1
-               WHERE request_id = $2 AND state IN ($3, $4) AND ref_name = ANY($5)"#,
-        )
-        .bind(pending_state::UNCERTAIN)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .bind(pending_state::APPLIED)
-        .bind(ref_names)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Count the `applied` rows remaining in the table. Used by the
     /// startup drain to decide whether the residual pass has work
     /// left or whether the backlog was fully consumed.
@@ -7670,27 +7801,6 @@ impl Db {
         Ok(row.map(|r| r.get::<String, _>("id")))
     }
 
-    /// Delete only `applied` rows for a `request_id` after their
-    /// durable effects have completed. `uncertain` rows are
-    /// reconciliation evidence and must survive live completion;
-    /// deleting them before startup reconcile runs loses landed-
-    /// but-unreported refs on mixed/partial reports.
-    #[allow(dead_code)]
-    pub async fn delete_pending_ref_transitions_by_request_id(
-        &self,
-        request_id: &str,
-    ) -> Result<u64> {
-        let res = sqlx::query(
-            r#"DELETE FROM pending_ref_transitions
-               WHERE request_id = $1 AND state = $2"#,
-        )
-        .bind(request_id)
-        .bind(pending_state::APPLIED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Delete specific applied children by id after their effects
     /// complete. Preserves uncertain/cancelled siblings.
     pub async fn delete_pending_ref_transitions_by_ids(&self, ids: &[String]) -> Result<u64> {
@@ -7757,26 +7867,6 @@ impl Db {
         .bind(pending_state::UNCERTAIN)
         .bind(request_id)
         .bind(pending_state::PREPARED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Flip every `uncertain` row for a `request_id` to `cancelled`.
-    /// Called after the reconcile step has confirmed none of the refs
-    /// landed on disk (all rows still have state `uncertain`).
-    #[allow(dead_code)]
-    pub async fn mark_uncertain_rows_cancelled(&self, request_id: &str) -> Result<u64> {
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, cancelled_at = $2
-               WHERE request_id = $3 AND state = $4"#,
-        )
-        .bind(pending_state::CANCELLED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::UNCERTAIN)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
@@ -8118,22 +8208,6 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(res.rows_affected())
-    }
-
-    /// Enqueue a marker tombstone. Idempotent. Used by tests/direct calls;
-    /// production purge enqueues atomically inside `purge_terminal_batch`.
-    #[allow(dead_code)]
-    pub async fn enqueue_marker_cleanup(&self, request_id: &str, repo_id: &str) -> Result<()> {
-        sqlx::query(
-            r#"INSERT INTO marker_cleanup_queue (request_id, repo_id, attempts, created_at, last_error)
-               VALUES ($1,$2,0,$3,NULL) ON CONFLICT (request_id) DO NOTHING"#,
-        )
-        .bind(request_id)
-        .bind(repo_id)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn list_marker_cleanup_due(&self, limit: i64) -> Result<Vec<MarkerCleanup>> {
@@ -9825,21 +9899,7 @@ impl Db {
         Ok(row.map(|r| r.get("recipients_tag")))
     }
 
-    /// Every pinned object this node ADVERTISES (`GET /api/v1/ipfs/pins`).
-    ///
-    /// #218: the contract is "every row that has something to advertise". A
-    /// row is surfaced as a local pin only when `local_ipfs_provenance` is
-    /// set AND the stored `cid` parses as a raw CIDv1; legacy rows (v35
-    /// left them unproven) and non-CIDv1 `cid` values stay hidden until the
-    /// sweep re-derives them. A row with `cid IS NULL` and `pinata_cid` set
-    /// is surfaced as a Pinata-only pin so the handler can project
-    /// `effective_cid = pinata_cid`. A row with both columns NULL has
-    /// nothing to serve and is dropped. A corrupt `cid` column surfaces as
-    /// a decode error through `?` instead of being silently misread as a
-    /// Pinata-only row — the previous `try_get().ok()` conflated the two.
-    /// The handler at `api/ipfs.rs::list_pins` is the seam that decides
-    /// what to do with a legacy-shape row (it hands it to the resolver and
-    /// the resolver 404s on mismatch, the documented #173 U4 behavior).
+    /// The underlying pin inventory, independent of read authorization.
     pub async fn list_pinned_cids(&self) -> Result<Vec<PinnedCidRecord>> {
         let rows = sqlx::query(
             "SELECT sha256_hex, cid, pinned_at, pinata_cid, local_ipfs_provenance
@@ -9847,6 +9907,47 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
+        Self::decode_pinned_cids(rows)
+    }
+
+    /// List a pin only if at least one recorded source is readable at root.
+    /// Sources retain their exact repo IDs, but the canonical survivor supplies
+    /// the read policy. Neither a quarantined source nor survivor can qualify.
+    /// Missing provenance does not grant access or trigger a resolver scan.
+    pub async fn list_readable_pinned_cids(&self, caller: &str) -> Result<Vec<PinnedCidRecord>> {
+        let source_owner = owner_key_case_sql("src.owner_did");
+        let canonical = canonical_repo_sql(
+            "id, owner_did, is_public, quarantined",
+            &format!("({source_owner})"),
+            "src.name",
+        );
+        let sql = format!(
+            "WITH readable AS (
+                 SELECT src.id FROM repos src
+                 JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+                 {root_join}
+                 WHERE NOT src.quarantined AND {root_read}
+             )
+             SELECT p.sha256_hex, p.cid, p.pinned_at, p.pinata_cid, p.local_ipfs_provenance
+             FROM pinned_cids p
+             WHERE p.repo_id IN (SELECT id FROM readable)
+                OR EXISTS (
+                    SELECT 1 FROM pin_repo_sources s JOIN readable d ON d.id = s.repo_id
+                    WHERE s.sha256_hex = p.sha256_hex
+                )
+             ORDER BY p.pinned_at DESC",
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$1", "$2"),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(normalize_owner_key(caller))
+            .bind(caller)
+            .fetch_all(&self.pool)
+            .await?;
+        Self::decode_pinned_cids(rows)
+    }
+
+    fn decode_pinned_cids(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<PinnedCidRecord>> {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // `try_get::<Option<String>>` maps only SQL NULL to None (a
@@ -10884,26 +10985,36 @@ impl Db {
     pub async fn list_arweave_anchors(
         &self,
         repo: Option<&str>,
+        caller: &str,
         limit: i64,
     ) -> Result<Vec<ArweaveAnchor>> {
-        let rows = if let Some(repo) = repo {
-            sqlx::query(
-                "SELECT id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at
-                 FROM arweave_anchors WHERE repo=$1 ORDER BY anchored_at DESC LIMIT $2",
-            )
+        let anchor_owner = owner_key_case_sql("a.owner_did");
+        let slug_owner = owner_key_case_sql("split_part(a.repo, '/', 1)");
+        let canonical = canonical_repo_sql(
+            "id, owner_did, is_public, quarantined",
+            &format!("({anchor_owner})"),
+            "substr(a.repo, strpos(a.repo, '/') + 1)",
+        );
+        let sql = format!(
+            "SELECT a.id, a.repo, a.owner_did, a.ref_name, a.old_sha, a.new_sha, a.cid,
+                    a.irys_tx_id, a.arweave_url, a.node_did, a.anchored_at
+             FROM arweave_anchors a
+             JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+             {root_join}
+             WHERE ($1::text IS NULL OR a.repo = $1)
+               AND strpos(a.repo, '/') > 0 AND ({slug_owner}) = ({anchor_owner})
+               AND {root_read}
+             ORDER BY a.anchored_at DESC, a.id DESC LIMIT $4",
+            root_join = root_rule_join_sql(),
+            root_read = root_read_predicate_sql("$2", "$3"),
+        );
+        let rows = sqlx::query(&sql)
             .bind(repo)
+            .bind(normalize_owner_key(caller))
+            .bind(caller)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at
-                 FROM arweave_anchors ORDER BY anchored_at DESC LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -12233,17 +12344,6 @@ impl Db {
             .await?;
         Ok(row.get::<i64, _>("cnt"))
     }
-
-    /// Check whether a specific agent has starred a repo.
-    #[allow(dead_code)]
-    pub async fn is_starred(&self, repo_id: &str, agent_did: &str) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM repo_stars WHERE repo_id = $1 AND agent_did = $2")
-            .bind(repo_id)
-            .bind(agent_did)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.is_some())
-    }
 }
 
 // ── Bounties ─────────────────────────────────────────────────────────────────
@@ -12394,48 +12494,86 @@ impl Db {
 
     // ── Visibility-filtered bounty aggregates (#477) ─────────────────────
 
-    /// Count bounties by status, restricted to repos whose `(owner_did, name)`
-    /// pairs are in `visible`.  Owner keys are normalized on both sides so
-    /// `did:key:` and bare-key forms match.  An empty set returns 0.
-    pub async fn count_bounties_by_status_visible(
-        &self,
-        status: &str,
-        visible: &[(String, String)],
-    ) -> Result<i64> {
-        if visible.is_empty() {
-            return Ok(0);
-        }
-        let owners: Vec<String> = visible.iter().map(|(o, _)| o.clone()).collect();
-        let names: Vec<String> = visible.iter().map(|(_, n)| n.clone()).collect();
-        let sql = format!(
-            "SELECT COUNT(*) as c FROM bounties b \
-             WHERE b.status = $1 \
-             AND EXISTS ( \
-                 SELECT 1 FROM unnest($2::text[], $3::text[]) AS v(o, n) \
-                 WHERE ({bounty_owner}) = v.o AND b.repo_name = v.n \
+    /// Resolve only the logical repos referenced by candidate bounties.
+    /// The indexed owner-key/name lookup must select the same survivor as
+    /// `dedup_cte` before testing visibility, so a public mirror cannot make
+    /// a private or root-restricted canonical twin listable.
+    fn anonymous_bounty_cte(candidate_filter: &str) -> String {
+        format!(
+            "WITH candidate_bounties AS (
+                 SELECT {bounty_owner} AS owner_key, repo_name, status, claimant_did, amount
+                 FROM bounties WHERE {candidate_filter}
+             ),
+             bounty_repos AS (
+                 SELECT DISTINCT owner_key, repo_name FROM candidate_bounties
+             ),
+             visible_repos AS MATERIALIZED (
+                 SELECT owner_key, repo_name FROM bounty_repos br
+                 WHERE (
+                     SELECT r.is_public AND NOT EXISTS (
+                         SELECT 1 FROM visibility_rules v
+                         WHERE v.repo_id = r.id AND v.path_glob ~ $1
+                     )
+                     FROM (
+                         SELECT id, is_public FROM repos
+                         WHERE ({repo_owner}) = br.owner_key AND name = br.repo_name
+                           AND quarantined = FALSE
+                         ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
+                             created_at ASC, id ASC
+                         LIMIT 1
+                     ) r
+                 )
+             ),
+             visible_bounties AS (
+                 SELECT status, claimant_did, amount
+                 FROM candidate_bounties JOIN visible_repos USING (owner_key, repo_name)
              )",
             bounty_owner = BOUNTY_OWNER_CASE_SQL,
-        );
-        let row = sqlx::query(&sql)
-            .bind(status)
-            .bind(&owners)
-            .bind(&names)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("c"))
+            repo_owner = OWNER_KEY_CASE_SQL,
+        )
     }
 
-    /// Per-agent bounty stats restricted to visible repos.  `b.repo_owner` is
-    /// normalized and `b.claimant_did` is matched against both spellings of the
-    /// agent key, so `did:key:` and bare-key forms match.
-    pub async fn agent_bounty_stats_visible(
-        &self,
-        agent_did: &str,
-        visible: &[(String, String)],
-    ) -> Result<(i64, i64)> {
-        if visible.is_empty() {
-            return Ok((0, 0));
-        }
+    pub(crate) async fn anonymous_bounty_stats(&self, limit: i64) -> Result<AnonymousBountyStats> {
+        let sql = format!(
+            "{},
+             counts AS (
+                 SELECT COUNT(*) FILTER (WHERE status = 'open') AS open,
+                        COUNT(*) FILTER (WHERE status = 'claimed') AS claimed,
+                        COUNT(*) FILTER (WHERE status = 'completed') AS completed
+                 FROM visible_bounties
+             ),
+             leaders AS (
+                 SELECT MIN(claimant_did) AS did, COUNT(*) AS cnt, SUM(amount)::BIGINT AS total
+                 FROM visible_bounties
+                 WHERE status = 'completed' AND claimant_did IS NOT NULL
+                 GROUP BY ({claimant_case}) ORDER BY total DESC LIMIT $2
+             )
+             SELECT open, claimed, completed, did, cnt, total
+             FROM counts LEFT JOIN leaders ON TRUE ORDER BY total DESC",
+            Self::anonymous_bounty_cte("status IN ('open', 'claimed', 'completed')"),
+            claimant_case = BOUNTY_CLAIMANT_CASE_SQL,
+        );
+        let rows = sqlx::query(&sql)
+            .bind(ROOT_GLOB_SQL_REGEX)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        let counts = &rows[0];
+        Ok(AnonymousBountyStats {
+            open: counts.get("open"),
+            claimed: counts.get("claimed"),
+            completed: counts.get("completed"),
+            leaders: rows
+                .iter()
+                .filter_map(|row| {
+                    let did = row.get::<Option<String>, _>("did")?;
+                    Some((did, row.get("cnt"), row.get("total")))
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) async fn anonymous_agent_bounty_stats(&self, agent_did: &str) -> Result<(i64, i64)> {
         // Index-friendly form of `normalize(claimant_did) = N`: a claimant
         // normalizes to N only when stored as N or as `did:key:N` (the latter
         // only when N has no ':', else the prefix is not stripped). Matching
@@ -12445,67 +12583,18 @@ impl Db {
         if !normalized_agent.contains(':') {
             claimants.push(format!("did:key:{normalized_agent}"));
         }
-        let owners: Vec<String> = visible.iter().map(|(o, _)| o.clone()).collect();
-        let names: Vec<String> = visible.iter().map(|(_, n)| n.clone()).collect();
         let sql = format!(
-            "SELECT COUNT(*) as cnt, COALESCE(SUM(amount), 0)::BIGINT as total FROM bounties b \
-             WHERE b.claimant_did = ANY($1::text[]) \
-             AND b.status = 'completed' \
-             AND EXISTS ( \
-                 SELECT 1 FROM unnest($2::text[], $3::text[]) AS v(o, n) \
-                 WHERE ({bounty_owner}) = v.o AND b.repo_name = v.n \
-             )",
-            bounty_owner = BOUNTY_OWNER_CASE_SQL,
+            "{}
+             SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0)::BIGINT AS total
+             FROM visible_bounties",
+            Self::anonymous_bounty_cte("status = 'completed' AND claimant_did = ANY($2::text[])"),
         );
         let row = sqlx::query(&sql)
+            .bind(ROOT_GLOB_SQL_REGEX)
             .bind(&claimants)
-            .bind(&owners)
-            .bind(&names)
             .fetch_one(&self.pool)
             .await?;
         Ok((row.get::<i64, _>("cnt"), row.get::<i64, _>("total")))
-    }
-
-    /// Leaderboard restricted to visible repos.  Owner and claimant keys are
-    /// normalized so `did:key:` and bare-key forms match and group together.
-    pub async fn bounty_leaderboard_visible(
-        &self,
-        limit: i64,
-        visible: &[(String, String)],
-    ) -> Result<Vec<(String, i64, i64)>> {
-        if visible.is_empty() {
-            return Ok(Vec::new());
-        }
-        let owners: Vec<String> = visible.iter().map(|(o, _)| o.clone()).collect();
-        let names: Vec<String> = visible.iter().map(|(_, n)| n.clone()).collect();
-        let sql = format!(
-            "SELECT MIN(claimant_did) as claimant_did, COUNT(*) as cnt, COALESCE(SUM(amount), 0)::BIGINT as total \
-             FROM bounties b \
-             WHERE b.status = 'completed' AND b.claimant_did IS NOT NULL \
-             AND EXISTS ( \
-                 SELECT 1 FROM unnest($1::text[], $2::text[]) AS v(o, n) \
-                 WHERE ({bounty_owner}) = v.o AND b.repo_name = v.n \
-             ) \
-             GROUP BY ({claimant_case}) ORDER BY total DESC LIMIT $3",
-            claimant_case = BOUNTY_CLAIMANT_CASE_SQL,
-            bounty_owner = BOUNTY_OWNER_CASE_SQL,
-        );
-        let rows = sqlx::query(&sql)
-            .bind(&owners)
-            .bind(&names)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .iter()
-            .map(|r| {
-                (
-                    r.get::<String, _>("claimant_did"),
-                    r.get::<i64, _>("cnt"),
-                    r.get::<i64, _>("total"),
-                )
-            })
-            .collect())
     }
 
     fn bounty_from_row(&self, r: &sqlx::postgres::PgRow) -> BountyRecord {
@@ -12672,6 +12761,267 @@ impl Db {
 #[cfg(test)]
 mod migration_tests {
     use super::{MIGRATIONS, MIGRATION_V1_NAME};
+
+    /// SHA-256 over a migration's version, name and statements, NUL-separated.
+    fn migration_digest(m: &super::Migration) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(m.version.to_le_bytes());
+        h.update(m.name.as_bytes());
+        for stmt in m.stmts {
+            h.update([0u8]);
+            h.update(stmt.as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// Digest of every merged migration. Operators deploy from main and the runner
+    /// skips a version it has already recorded, so an edit to a merged entry never
+    /// reaches an existing node while a fresh test database applies it. Change a
+    /// schema by appending a new version. Add a row here only for a NEW migration.
+    /// This test pins the current contents; the migration pin CI check rejects
+    /// edits to rows that already exist on the base branch.
+    const MERGED_MIGRATION_DIGESTS: &[(i64, &str)] = &[
+        (
+            1,
+            "c4e8536e1d00f04568c9fa32ac8b92385e997f8af7ce4384b1fbdf323bea8bab",
+        ),
+        (
+            2,
+            "8b81c534a91c170dff24956eeb5740a60ac3cc0e17917f883381712085c9eb91",
+        ),
+        (
+            3,
+            "67612684736b25840535bed3b9f63a4aba007e9b7ed0128356c9ecd6ed4df72c",
+        ),
+        (
+            4,
+            "9c1fed237f918b90520937c8e117c3298604e391f0d776f8b7b14d7c814e8473",
+        ),
+        (
+            5,
+            "44037047c6f55d625c506716d322339242b8ba3d305a5754b49e489a5acddac0",
+        ),
+        (
+            6,
+            "588779247289421096efd27f30cd77222590ae048cbd0557c3ce4b68f6d5260f",
+        ),
+        (
+            7,
+            "3a3aeefe2c8b78655c67eca27c94ca5ee8e3847ab412d02f006a4ce50f149d46",
+        ),
+        (
+            8,
+            "46cbf40d546fd119cc69300d092232eb6c193fa1e1fba4ebbc0ceed21bd16084",
+        ),
+        (
+            9,
+            "4d4f4fe78f71da77582e70776debdb5910404c040eb64bd9e24e2e7bde15f3aa",
+        ),
+        (
+            10,
+            "e091d7b3f3d6628914ee1d6a479b098d1c1d56392fadee7f612bf4060a77493a",
+        ),
+        (
+            11,
+            "bd54dd6a8db326dd4808ba3d788af479a2f812aeed6855ab819193e1fc440725",
+        ),
+        (
+            16,
+            "edd64a7f16030955806c9e1e1ea81a158c3c74268cda4daac84e861e195c35f5",
+        ),
+        (
+            17,
+            "1092ee4fed3fa435851684332a0f6a43a70462bcb2ea2eae574aac57182e6a47",
+        ),
+        (
+            18,
+            "e641c11ebbc564d87f9713e82d90c19199c297de6c961d99c6aa6b35d3e713e2",
+        ),
+        (
+            19,
+            "285be59c43dc1225ae7476b8c26e399b191fc54291df567cafcca4495fc1ad1e",
+        ),
+        (
+            20,
+            "e10ba674ae5ff23ec0777a4f27cc713c382b57b911dabe825d8f5684dbec5412",
+        ),
+        (
+            21,
+            "cce72a34aa56c4820d365fd12b546882f875c9bd4e8cb2df22bd7c78ee90d6f5",
+        ),
+        (
+            22,
+            "6a9561aa9d5e22c4519a0e5bcf1f4d89505508df7eed9502d00ab2094438dad3",
+        ),
+        (
+            23,
+            "1d5eb714e41f63474abd139b32d40ceb81fdaa28f9e6f45cff4a67e882344684",
+        ),
+        (
+            24,
+            "8ab6132a35a616f5791eb6480e4553dd29fd3d9f46124f832e214e129cd4e485",
+        ),
+        (
+            25,
+            "068686142daa7a9e0b008c3961c82a44aad8e976afb5bce58a0849568672ab13",
+        ),
+        (
+            26,
+            "ac4c7ae387d580be1f7740e1f3cd7c804bc4a2f18907b99f910d8db0633542ff",
+        ),
+        (
+            27,
+            "5c33888712d5dd1ebb8cdc383bb3e53b8a19d5c4b8ea11d5b80a727ad326a25a",
+        ),
+        (
+            28,
+            "9e7f22e7d469ded905e4da81dc04b568bff834b0d0f2313c6f1fd37698dffe78",
+        ),
+        (
+            29,
+            "b270bc1b03da34c4959a68bc67389dc3c138967cc2b513943e9e984e08773a14",
+        ),
+        (
+            30,
+            "28eac367a1fbbfb03f23dfe3f4ad42a5d3aec2dbf6e8f9eb003a38c0043c0b34",
+        ),
+        (
+            31,
+            "f338852189ace3d09690ddee0cff59002b422cd2000f95464d87c7fb38fe0441",
+        ),
+        (
+            32,
+            "adbfe1aca8f06bd9fd65981b9103f25210e62d7ce94a20aa2973b2054f820b75",
+        ),
+        (
+            33,
+            "9b3dcd00f0608f592ed62b3e425f7bf8e745a1bc42e8b629c6a1c7b8375df9da",
+        ),
+        (
+            34,
+            "35fbed0085bc25bc2eb0dee442098af66faa4b6083071368d216b20ce354eab3",
+        ),
+        (
+            35,
+            "e029663cd5d181cae33629f5b4cb4a7a06d796f3c173427c0790e16248fda2a9",
+        ),
+        (
+            36,
+            "3d243d47975c8ad39fad3acd00131e68081cf515fd22cc898dd725200c31defd",
+        ),
+        (
+            37,
+            "b78ab1c70b44d8f8eae67c6a91bb0a5fa32f8a1cb898323980301547598edd66",
+        ),
+        (
+            38,
+            "4fb10bcdf704664ecd60ba38ac54ab2bc9c601bb86504201aac9826ba8d2fc05",
+        ),
+        (
+            39,
+            "8ff9c1ea04f1da96575c0b39f87a3a5661b679378b57a491cfea2740b52393a8",
+        ),
+        (
+            40,
+            "e15428e13ec8facf18dd9a460a22f9f958a3f3f4a739b540f424dda6110561d8",
+        ),
+        (
+            41,
+            "57a27dcf40a5f77ffde51bb460dcab1630f4ad1bff400e8833d58df3d8685e76",
+        ),
+        (
+            42,
+            "de96405cecb986b738628ce563a1454e0ec1403ef4bf587ee81685f383d777f1",
+        ),
+        (
+            43,
+            "8c8e425fda0a04e561a3044953e3a1ca8f60cd8b34f546392356a9b2cdb0249a",
+        ),
+        (
+            44,
+            "86eb084358d3df0c529f54d1c5da2d49a372e7295090a965c220ee766671fc73",
+        ),
+        (
+            45,
+            "4ff5eb870d21fc7ba25cd1422e58542d6cbc7490f7c790135270e74eb1e1aa07",
+        ),
+        (
+            46,
+            "dbd9d3f11f851bec54bb71a7aa7c5edb7b425f3dcdff1a0f6305b5cb7a395e20",
+        ),
+        (
+            47,
+            "2fa674c448311fbbc33ccf924d98ab330f11145f5fdfdb563f9471e49e170178",
+        ),
+        (
+            48,
+            "2dc0381e5d23a199bc4afafa68c1b6aba689230ed84a13595fa5c740bdb9a884",
+        ),
+        (
+            49,
+            "6e19dccf092a99ac4c5d1304cabe972624c725b5d49d20f975be362e7f57567b",
+        ),
+        (
+            50,
+            "27c7e30b9a636842e244a977d2cd82c165bf2ef60d9665f2e7e994b446b7f411",
+        ),
+        (
+            51,
+            "e6e2fdc78e73a57b2ff3592ba36506db2e8cb09af793f927be370567029bb619",
+        ),
+        (
+            52,
+            "c871d7b31f999ec44dc5df39174f4c0422c3331df443195fc3e94adc92bf1ce9",
+        ),
+        (
+            53,
+            "d6dda4570e3d434b834c8db230354384ca30025bc57df944ca0aa145268f046a",
+        ),
+        (
+            54,
+            "0a36cc41717c97a815d997d2a489a472cd2314d2171ba5dc079f8bf771282d84",
+        ),
+        (
+            55,
+            "ee11c3a365725daed0158e3ae270774c3b98f9484a7287b52b82a0966e3c3445",
+        ),
+        (
+            56,
+            "9d8cd60ec26a939c028e5794255e269ec9244f649316469972ead28aceaab4ce",
+        ),
+    ];
+
+    #[test]
+    fn merged_migrations_are_append_only() {
+        let mut unpinned = Vec::new();
+        for m in MIGRATIONS {
+            let got = migration_digest(m);
+            match MERGED_MIGRATION_DIGESTS
+                .iter()
+                .find(|(v, _)| *v == m.version)
+            {
+                Some((_, want)) => assert_eq!(
+                    got, *want,
+                    "migration v{} ({}) changed after merge. Existing nodes will never \
+                     re-run it. Revert the edit and append a new migration instead.",
+                    m.version, m.name
+                ),
+                None => unpinned.push(format!("        ({}, \"{}\"),", m.version, got)),
+            }
+        }
+        for (v, _) in MERGED_MIGRATION_DIGESTS {
+            assert!(
+                MIGRATIONS.iter().any(|m| m.version == *v),
+                "merged migration v{v} was removed from MIGRATIONS; never delete a merged entry"
+            );
+        }
+        assert!(
+            unpinned.is_empty(),
+            "new migration(s) not pinned in MERGED_MIGRATION_DIGESTS; append:\n{}",
+            unpinned.join("\n")
+        );
+    }
 
     #[test]
     fn migrations_are_non_empty() {
@@ -18316,6 +18666,281 @@ mod scoped_repo_lookup_plan_tests {
         let generic_plan = explain_scoped_repo_lookup(&pool, true).await;
         assert_scoped_repo_plan(&generic_plan, "generic-plan");
     }
+
+    /// The ref-update feed gate loads repos by the names a page of feed rows
+    /// names, on an anonymous route. Its cost claim holds only if the database
+    /// reaches those rows through the name index rather than reading the whole
+    /// table, which a count of returned rows cannot see.
+    #[sqlx::test]
+    async fn ref_update_gate_lookup_uses_the_name_index(pool: PgPool) {
+        let db = Db::for_testing(pool.clone());
+        db.migrate().await.unwrap();
+        seed_populated_repos(&pool).await;
+
+        for force_generic in [false, true] {
+            let mut conn = pool.acquire().await.unwrap();
+            let mode = if force_generic {
+                "force_generic_plan"
+            } else {
+                "force_custom_plan"
+            };
+            sqlx::query(&format!("SET plan_cache_mode = {mode}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let sql = format!(
+                "PREPARE gate_plan(text[]) AS {}",
+                Db::ref_update_gate_by_names_sql()
+            );
+            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            for name_count in [1usize, 128] {
+                let names = (1..=name_count)
+                    .map(|i| format!("'repo-name-{i}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let execute = format!(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE gate_plan(ARRAY[{names}]::text[])"
+                );
+                let explained = sqlx::query_scalar::<_, Value>(&execute)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = explained
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.get("Plan"))
+                    .cloned()
+                    .expect("EXPLAIN (FORMAT JSON) returns [{\"Plan\": ...}]");
+                // Both halves of the query (survivors and quarantined rows) must reach
+                // `repos` through the name index, as a plain or bitmap index scan, and
+                // must not filter away a meaningful number of unrelated rows.
+                let mut seqscan = false;
+                let mut name_index_scans = 0;
+                let mut discarded = 0.0_f64;
+                plan_walk(&plan, &mut |node| {
+                    let node_type = node.get("Node Type").and_then(Value::as_str).unwrap_or("");
+                    let relation = node
+                        .get("Relation Name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if node_type == "Seq Scan" && relation == "repos" {
+                        seqscan = true;
+                    }
+                    if node.get("Index Name").and_then(Value::as_str) == Some("idx_repos_name") {
+                        name_index_scans += 1;
+                    }
+                    discarded += node
+                        .get("Rows Removed by Filter")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                });
+                let shape = format!("{mode}/{name_count}-names");
+                assert!(
+                    !seqscan,
+                    "{shape}: gate lookup scanned all of repos: {plan}"
+                );
+                assert_eq!(
+                    name_index_scans, 2,
+                    "{shape}: both halves must use idx_repos_name: {plan}"
+                );
+                assert!(
+                    discarded < 100.0,
+                    "{shape}: gate lookup discarded unrelated rows: {discarded}: {plan}"
+                );
+            }
+            sqlx::query("DEALLOCATE gate_plan")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("RESET plan_cache_mode")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ref_update_gate_repo_tests {
+    use super::{Db, RepoRecord};
+    use chrono::{DateTime, Utc};
+    use sqlx::PgPool;
+    use std::collections::BTreeSet;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn repo(id: &str, owner_did: &str, name: &str, is_public: bool, created: &str) -> RepoRecord {
+        RepoRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public,
+            default_branch: "main".to_string(),
+            created_at: at(created),
+            updated_at: at(created),
+            disk_path: format!("/srv/{id}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    fn key(r: &RepoRecord) -> (String, bool, DateTime<Utc>) {
+        (r.id.clone(), r.is_public, r.updated_at)
+    }
+
+    /// A corpus covering every survivor rule the dedup applies: canonical and
+    /// mirror pairs, a private canonical with a public mirror twin, bare and full
+    /// did:key owners, two owners sharing one name, a mirror with no twin, and
+    /// quarantined mirrors (one sharing a name with an active repo).
+    async fn seed(db: &Db) {
+        for r in [
+            repo(
+                "c-widget-a",
+                "did:key:z6MkA",
+                "widget",
+                true,
+                "2026-01-01T00:00:00Z",
+            ),
+            repo(
+                "c-widget-b",
+                "did:web:host:team",
+                "widget",
+                false,
+                "2026-01-02T00:00:00Z",
+            ),
+            repo(
+                "c-secret",
+                "did:key:z6MkPriv",
+                "secret",
+                false,
+                "2026-01-03T00:00:00Z",
+            ),
+            repo(
+                "c-other",
+                "did:key:z6MkA",
+                "other",
+                true,
+                "2026-01-04T00:00:00Z",
+            ),
+        ] {
+            db.create_repo(&r).await.unwrap();
+        }
+        // Public mirror twins: the private canonical must still win its group.
+        db.upsert_mirror_repo("z6MkPriv", "secret", "/srv/m1", None, false)
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkA", "widget", "/srv/m2", None, false)
+            .await
+            .unwrap();
+        // Mirror with no canonical twin.
+        db.upsert_mirror_repo("z6MkLone", "lonely", "/srv/m3", None, false)
+            .await
+            .unwrap();
+        // Quarantined mirrors, one sharing the name "widget".
+        db.upsert_mirror_repo("z6MkQuar", "widget", "/srv/q1", None, true)
+            .await
+            .unwrap();
+        db.upsert_mirror_repo("z6MkQuar", "jail", "/srv/q2", None, true)
+            .await
+            .unwrap();
+    }
+
+    async fn all_quarantined(db: &Db) -> Vec<RepoRecord> {
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM repos WHERE quarantined = TRUE")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(db.get_repo_by_id(&id).await.unwrap().unwrap());
+        }
+        out
+    }
+
+    /// The name-scoped load must return exactly the full deduped and quarantined
+    /// sets restricted to the requested names. A record it leaves out is not
+    /// denied by the feed gate but treated as remote and served, so any drift
+    /// from the full dedup (survivor order, a leftover owner filter, a missing
+    /// quarantined half) fails open.
+    #[sqlx::test]
+    async fn gate_lookup_matches_full_sets_filtered_by_name(pool: PgPool) {
+        let db = db(pool).await;
+        seed(&db).await;
+        let full_active = db.list_all_repos_deduped().await.unwrap();
+        let full_quarantined = all_quarantined(&db).await;
+
+        let name_sets: [&[&str]; 6] = [
+            &["widget"],
+            &["secret"],
+            &["lonely", "jail"],
+            &["widget", "secret", "other", "lonely", "jail"],
+            &["absent"],
+            &["WIDGET"],
+        ];
+        for names in name_sets {
+            let wanted: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let got = db
+                .list_ref_update_gate_repos_by_names(&wanted)
+                .await
+                .unwrap();
+            let expect_active: BTreeSet<_> = full_active
+                .iter()
+                .filter(|r| names.contains(&r.name.as_str()))
+                .map(key)
+                .collect();
+            let expect_quarantined: BTreeSet<_> = full_quarantined
+                .iter()
+                .filter(|r| names.contains(&r.name.as_str()))
+                .map(|r| r.id.clone())
+                .collect();
+            let got_active: BTreeSet<_> = got.active.iter().map(key).collect();
+            let got_quarantined: BTreeSet<_> =
+                got.quarantined.iter().map(|r| r.id.clone()).collect();
+            assert_eq!(got_active, expect_active, "active set for {names:?}");
+            assert_eq!(
+                got_quarantined, expect_quarantined,
+                "quarantined set for {names:?}"
+            );
+        }
+
+        // Spot-check the corpus actually exercises the rules the differential
+        // relies on, so a corpus edit cannot make it vacuous.
+        let secret = db
+            .list_ref_update_gate_repos_by_names(&["secret".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(secret.active.len(), 1);
+        assert_eq!(
+            secret.active[0].id, "c-secret",
+            "private canonical beats public mirror"
+        );
+        assert!(!secret.active[0].is_public);
+        let widget = db
+            .list_ref_update_gate_repos_by_names(&["widget".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(widget.active.len(), 2, "two owners share the name");
+        assert_eq!(widget.quarantined.len(), 1);
+        assert!(widget.active.iter().all(|r| r.id != "z6MkQuar/widget"));
+    }
+
+    #[sqlx::test]
+    async fn gate_lookup_with_no_names_returns_empty(pool: PgPool) {
+        let db = db(pool).await;
+        seed(&db).await;
+        let got = db.list_ref_update_gate_repos_by_names(&[]).await.unwrap();
+        assert!(got.active.is_empty());
+        assert!(got.quarantined.is_empty());
+    }
 }
 
 /// Exercises the iCaptcha single-use proof ledger (`icaptcha_consumed_proofs`),
@@ -18553,7 +19178,9 @@ mod signature_ledger_tests {
                 db.consume_signature(&key(&format!("flood-{i}")), flooder, now, exp)
                     .await
                     .unwrap(),
-                ConsumeSignature::IdentityLedgerFull,
+                ConsumeSignature::IdentityLedgerFull {
+                    oldest_expires_at: exp,
+                },
                 "signature {i} is over the cap and must be refused distinctly"
             );
         }
@@ -22845,6 +23472,405 @@ mod policy_fence_tests {
         );
         // A different request's rows never leak into this request's instant.
         assert_eq!(db.request_push_landed_at("req-other").await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod anon_listable_count_tests {
+    use super::{Db, RepoRecord, VisibilityMode, VisibilityRule, ROOT_GLOB_SQL_REGEX};
+    use chrono::Utc;
+    use sqlx::PgPool;
+    use std::time::Duration;
+
+    const OWNER: &str = "did:key:z6MkAnonCountOwnerAAAAAAAAAAAAAAAAAAAAAA";
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    fn repo(id: &str, owner_did: &str, name: &str, is_public: bool) -> RepoRecord {
+        RepoRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public,
+            default_branch: "main".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            disk_path: format!("/srv/{id}"),
+            forked_from: None,
+            machine_id: None,
+        }
+    }
+
+    fn rule(glob: &str) -> VisibilityRule {
+        VisibilityRule {
+            id: "r".to_string(),
+            repo_id: "x".to_string(),
+            path_glob: glob.to_string(),
+            mode: VisibilityMode::B,
+            reader_dids: Vec::new(),
+            created_by: OWNER.to_string(),
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Every string of length 0..=5 over the characters the root decision cares
+    /// about. The SQL predicate must agree with the Rust matcher on each one.
+    fn glob_corpus() -> Vec<String> {
+        let alphabet = ['/', '*', 'a', ' '];
+        let mut out = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for prefix in &layer {
+                for c in alphabet {
+                    next.push(format!("{prefix}{c}"));
+                }
+            }
+            out.extend(next.iter().cloned());
+            layer = next;
+        }
+        out
+    }
+
+    #[sqlx::test]
+    async fn root_glob_sql_regex_matches_rust_matcher(pool: PgPool) {
+        let db = db(pool).await;
+        let corpus = glob_corpus();
+        assert_eq!(corpus.len(), 1365);
+        let rows: Vec<(String, bool)> =
+            sqlx::query_as("SELECT g, g ~ $1 FROM unnest($2::text[]) AS g")
+                .bind(ROOT_GLOB_SQL_REGEX)
+                .bind(&corpus)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), corpus.len());
+        for (glob, sql_matches_root) in rows {
+            let rust_hides =
+                !crate::visibility::listable_at_root(&[rule(&glob)], true, OWNER, None);
+            assert_eq!(
+                sql_matches_root, rust_hides,
+                "SQL root predicate and listable_at_root disagree on glob {glob:?}"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn anon_count_root_rule_with_readers_hides(pool: PgPool) {
+        let db = db(pool).await;
+        let r = repo("uuid-root-readers", OWNER, "hidden", true);
+        db.create_repo(&r).await.unwrap();
+        db.set_visibility_rule(
+            &r.id,
+            "/",
+            VisibilityMode::A,
+            &["did:key:z6MkSomeReaderBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string()],
+            OWNER,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_non_root_rule_does_not_hide(pool: PgPool) {
+        let db = db(pool).await;
+        let r = repo("uuid-subpath", OWNER, "open", true);
+        db.create_repo(&r).await.unwrap();
+        let readers: Vec<String> = (0..500)
+            .map(|i| format!("did:key:z6MkReader{i:040}"))
+            .collect();
+        db.set_visibility_rule(&r.id, "/secret", VisibilityMode::A, &readers, OWNER)
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_excludes_quarantined(pool: PgPool) {
+        let db = db(pool).await;
+        let r = repo("uuid-quarantined", OWNER, "quarantined", true);
+        db.create_repo(&r).await.unwrap();
+        db.set_repo_quarantine(&r.id, true).await.unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_mirror_pair_uses_survivor_rules(pool: PgPool) {
+        let db = db(pool).await;
+        let short = "z6MkAnonCountMirrorCCCCCCCCCCCCCCCCCCCCCC";
+        let canonical = repo("uuid-canonical", &format!("did:key:{short}"), "pair", true);
+        db.create_repo(&canonical).await.unwrap();
+        db.upsert_mirror_repo(short, "pair", "/srv/mirror", None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.count_anonymously_listable_repos().await.unwrap(),
+            1,
+            "a mirror and canonical pair is one logical repo"
+        );
+
+        // A root rule on the non-surviving mirror row leaves the survivor listable,
+        // exactly as the per-row filter did.
+        db.set_visibility_rule(&format!("{short}/pair"), "/", VisibilityMode::B, &[], OWNER)
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
+
+        db.set_visibility_rule(&canonical.id, "/**", VisibilityMode::B, &[], OWNER)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.count_anonymously_listable_repos().await.unwrap(),
+            0,
+            "a root rule on the survivor hides the group"
+        );
+    }
+
+    const LONG: Duration = Duration::from_secs(3600);
+
+    #[sqlx::test]
+    async fn anon_count_cached_within_ttl(pool: PgPool) {
+        let db = db(pool).await;
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(LONG)
+                .await
+                .unwrap(),
+            1
+        );
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(LONG)
+                .await
+                .unwrap(),
+            1,
+            "a second request inside the window must be served without a recount"
+        );
+        assert_eq!(db.anon_listable_count.lock().await.recounts, 1);
+    }
+
+    #[sqlx::test]
+    async fn anon_count_recomputes_after_ttl(pool: PgPool) {
+        let db = db(pool).await;
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(Duration::ZERO)
+                .await
+                .unwrap(),
+            1
+        );
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(Duration::ZERO)
+                .await
+                .unwrap(),
+            2,
+            "an expired value must be recounted"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_concurrent_misses_share_one_query(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        let calls: Vec<_> = (0..16)
+            .map(|_| {
+                let db = db.clone();
+                tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap().unwrap(), 1);
+        }
+        assert_eq!(
+            db.anon_listable_count.lock().await.recounts,
+            1,
+            "concurrent cold requests must share one count query"
+        );
+    }
+
+    /// A waiter that joined a slow refresh receives that refresh's result even
+    /// when the query outlasted the TTL. A later request, arriving after the
+    /// refresh completed, still treats the expired value as expired.
+    #[sqlx::test]
+    async fn anon_count_waiter_reuses_slow_refresh_even_after_ttl(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        let ttl = Duration::from_millis(100);
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cold = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
+        };
+        while db.anon_listable_count.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let waiter = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
+        };
+        while db
+            .anon_listable_count_arrivals
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 2
+        {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        blocker.commit().await.unwrap();
+        assert_eq!(cold.await.unwrap().unwrap(), 1);
+        assert_eq!(waiter.await.unwrap().unwrap(), 1);
+        assert_eq!(
+            db.anon_listable_count.lock().await.recounts,
+            1,
+            "a waiter that joined the slow refresh must not start a second count"
+        );
+
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(ttl)
+                .await
+                .unwrap(),
+            2,
+            "a request arriving after the expired refresh completes must recount"
+        );
+        assert_eq!(db.anon_listable_count.lock().await.recounts, 2);
+    }
+
+    /// A caller dropped mid-count (client reset) must not release the
+    /// single-flight lock with nothing cached, or a request-then-reset loop runs
+    /// one count per request.
+    #[sqlx::test]
+    async fn anon_count_cancelled_caller_still_fills_cache(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        // Block the count query on a table lock so the cold call is mid-query.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cold = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
+        };
+        while db.anon_listable_count.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        cold.abort();
+        let _ = cold.await;
+        blocker.commit().await.unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(LONG)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.anon_listable_count.lock().await.recounts,
+            1,
+            "a cancelled caller must not cause a second count"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_ttl_anchors_at_refresh_start(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        db.create_repo(&repo("uuid-a", OWNER, "a", true))
+            .await
+            .unwrap();
+        let ttl = Duration::from_millis(100);
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let cold = {
+            let db = db.clone();
+            tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
+        };
+        while db.anon_listable_count.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        blocker.commit().await.unwrap();
+        assert_eq!(cold.await.unwrap().unwrap(), 1);
+        let elapsed = db
+            .anon_listable_count
+            .lock()
+            .await
+            .cached
+            .expect("a successful count is cached")
+            .0
+            .elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "the cached timestamp must include the blocked refresh duration, elapsed was {elapsed:?}"
+        );
+        db.create_repo(&repo("uuid-b", OWNER, "b", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.anonymously_listable_repo_count_cached(ttl)
+                .await
+                .unwrap(),
+            2,
+            "a value cached for longer than the TTL must be recounted immediately"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_error_not_cached(pool: PgPool) {
+        let db = db(pool).await;
+        db.pool().close().await;
+        assert!(db
+            .anonymously_listable_repo_count_cached(LONG)
+            .await
+            .is_err());
+        assert!(
+            db.anon_listable_count.lock().await.cached.is_none(),
+            "a failed count must not be cached"
+        );
+    }
+
+    #[sqlx::test]
+    async fn anon_count_private_and_empty(pool: PgPool) {
+        let db = db(pool).await;
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+        db.create_repo(&repo("uuid-private", OWNER, "private", false))
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 0);
+        db.create_repo(&repo("uuid-public", OWNER, "public", true))
+            .await
+            .unwrap();
+        assert_eq!(db.count_anonymously_listable_repos().await.unwrap(), 1);
     }
 }
 

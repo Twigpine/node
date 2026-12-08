@@ -349,11 +349,12 @@ fn f2_pinata_enqueues_refs_not_retained_object_lists() {
     );
 
     // (b) the re-derivation runs AFTER the pin permit is acquired. Anchor on the
-    // Pinata pin-admission clone so the window is the Pinata task, not the sibling
-    // IPFS/encrypt spawn (which shares `pin_semaphore` but never re-derives).
+    // Pinata worker's permit-holding function so the window is the Pinata task, not
+    // the sibling IPFS/encrypt spawn (which shares `pin_semaphore` but never
+    // re-derives).
     let anchor = production
-        .find("let pin_sem_pinata")
-        .expect("F2 gate stale: the Pinata pin-admission clone (pin_sem_pinata) moved");
+        .find("async fn pin_to_pinata_under_permit(")
+        .expect("F2 gate stale: the Pinata pin worker (pin_to_pinata_under_permit) moved");
     let tail = &production[anchor..];
     let acquire = tail
         .find(".acquire_owned()")
@@ -374,10 +375,10 @@ fn f2_pinata_enqueues_refs_not_retained_object_lists() {
         tail[rederive..].starts_with("pinata_object_list_for_refs(")
             && tail[rederive..]
                 .get(..400)
-                .map(|w| w.contains("ref_updates_clone"))
+                .map(|w| w.contains("&ctx.ref_updates"))
                 .unwrap_or(false),
         "F2 gate: pinata_object_list_for_refs must re-derive from the push's ref tuples \
-         (ref_updates_clone), the small unit the parked task retains"
+         (ctx.ref_updates), the small unit the parked task retains"
     );
 }
 
@@ -1138,5 +1139,82 @@ fn inv26_claimed_hook_delivery_never_relists() {
     assert!(
         already_claimed < worker_list,
         "the claimed branch must be selected before list_webhooks_for_event can run"
+    );
+}
+
+/// #287: the push tail must hand the Pinata worker the production pin budget. The
+/// worker's tests drive it with short budgets of their own, so nothing behavioral
+/// notices if the tail passes a different one, and the pin permit's whole hold is
+/// bounded only by this value.
+#[test]
+fn pinata_worker_runs_on_the_production_pin_budget() {
+    let repos = src("api/repos.rs");
+    let production = repos
+        .split("\nmod tests {")
+        .next()
+        .expect("split always yields a first chunk");
+    let spawn = production
+        .find("tokio::spawn(run_pinata_task(PinataTaskCtx {")
+        .expect("pin budget gate stale: the tail no longer spawns run_pinata_task");
+    let ctx = &production[spawn..];
+    let end = ctx
+        .find("}));")
+        .expect("pin budget gate stale: the PinataTaskCtx literal has no end");
+    assert!(
+        ctx[..end].contains("batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,"),
+        "the push tail must bound the Pinata worker's pin permit hold by PIN_BATCH_BUDGET"
+    );
+}
+
+/// #225: the replication object-set visibility filter (`withheld -> candidates ->
+/// full_scan-vs-delta`) must live in one shared helper (`resolve_replication_object_list`)
+/// in the production half of `api/repos.rs`. Re-inlining the candidate/full-scan/delta
+/// pipeline in `resolve_drain_object_list`, `pinata_object_list_for_refs`, or the
+/// receive-pack tail reopens fail-closed visibility drift between replication paths.
+#[test]
+fn issue_225_replication_object_filter_is_unified() {
+    let repos = src("api/repos.rs");
+    let production = repos
+        .split("\nmod tests {")
+        .next()
+        .expect("split always yields a first chunk");
+
+    assert_eq!(
+        production
+            .matches("crate::git::visibility_pack::replicable_objects(")
+            .count(),
+        1,
+        "#225 regression: replicable_objects must be called in one shared helper \
+         (resolve_replication_object_list) in production api/repos.rs"
+    );
+    assert_eq!(
+        production
+            .matches("crate::git::push_delta::resolve_candidates_for_push")
+            .count(),
+        1,
+        "#225 regression: resolve_candidates_for_push* must be called in one shared helper \
+         (resolve_replication_object_list) in production api/repos.rs"
+    );
+    // One `async fn fail_closed_full_scan_objects_capped(` definition + one call site
+    // inside `resolve_replication_object_list` + one test-only wrapper forwarding call.
+    let call_sites = production
+        .matches("fail_closed_full_scan_objects_capped(")
+        .count();
+    assert_eq!(
+        call_sites, 3,
+        "#225 regression: expected only the fn definition, test wrapper, and single \
+         resolve_replication_object_list call site for fail_closed_full_scan_objects_capped \
+         (found {call_sites})"
+    );
+    // One `async fn resolve_replication_object_list(` definition + three production callers:
+    // `resolve_drain_object_list`, `pinata_object_list_for_refs`, and `git_receive_pack`.
+    let helper_refs = production
+        .matches("resolve_replication_object_list(")
+        .count();
+    assert_eq!(
+        helper_refs, 4,
+        "#225 regression: resolve_drain_object_list, pinata_object_list_for_refs, and \
+         git_receive_pack must all delegate to resolve_replication_object_list \
+         (found {helper_refs} occurrences)"
     );
 }
