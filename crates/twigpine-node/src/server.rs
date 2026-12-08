@@ -8,7 +8,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures::StreamExt as _;
 use serde_json::json;
+use std::time::Duration;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer};
 use tracing::Level;
@@ -97,22 +99,55 @@ async fn graphql_ws_handler(
     protocol: GraphQLProtocol,
     upgrade: WebSocketUpgrade,
 ) -> axum::response::Response {
+    let key = state.client_key(&headers, peer);
+    let Some(permit) = state.graphql_ws_per_client.try_acquire(&key) else {
+        // A shed is retried by clients, so it refunds the upgrade the middleware
+        // already charged, as the encrypted blob serve path does.
+        state.graphql_ws_rate_limiter.refund(&key).await;
+        return crate::error::AppError::Overloaded(
+            "GraphQL WebSocket connections at capacity for this source, retry shortly".into(),
+        )
+        .into_response();
+    };
     let mut data = async_graphql::Data::default();
     if let Some(axum::Extension(did)) = auth {
         data.insert(did);
     }
     data.insert(rate_limit::TaskReadBrake {
         limiter: state.task_read_rate_limiter.clone(),
-        key: state.client_key(&headers, peer),
+        key,
         request_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     let schema = state.graphql_ws_schema.as_ref().clone();
+    let idle_timeout = Duration::from_secs(state.config.graphql_ws_idle_timeout_secs);
     upgrade
         .protocols(ALL_WEBSOCKET_PROTOCOLS)
-        .on_upgrade(move |stream| {
-            GraphQLWebSocket::new(stream, schema, protocol)
-                .with_data(data)
-                .serve()
+        .on_upgrade(move |stream| async move {
+            let _permit = permit;
+            let (sink, input) = stream.split();
+            let (activity, last_activity) =
+                tokio::sync::watch::channel(tokio::time::Instant::now());
+            let input = input.inspect(move |message| {
+                if message.is_ok() {
+                    activity.send_replace(tokio::time::Instant::now());
+                }
+            });
+            let idle = async {
+                loop {
+                    let deadline = *last_activity.borrow() + idle_timeout;
+                    tokio::time::sleep_until(deadline).await;
+                    if *last_activity.borrow() + idle_timeout <= tokio::time::Instant::now() {
+                        break;
+                    }
+                }
+            };
+            // The deadline also runs while sending is stalled and before connection_init.
+            tokio::select! {
+                () = GraphQLWebSocket::new_with_pair(sink, input, schema, protocol)
+                    .with_data(data)
+                    .serve() => {}
+                () = idle => {}
+            }
         })
         .into_response()
 }
@@ -218,23 +253,27 @@ pub fn build_router(state: AppState) -> Router {
 
     let graphql_http = Router::new()
         .route("/graphql", get(graphql_playground).post(graphql_handler))
-        // Attach the verified DID to /graphql when a signature is present. The
-        // layer covers only routes added before it, so /graphql/ws (mounted on
-        // its own router below, read-only subscriptions) gets no brake. The
-        // per-IP write brake covers /graphql (KTD-5: an HTTP-layer brake cannot
-        // tell a query POST from a mutation POST, so it counts every /graphql
-        // request — acceptable, both cost work); /graphql/ws stays unbraked.
+        // Attach the verified DID when a signature is present. The write brake
+        // counts every /graphql request because it cannot tell a query POST from
+        // a mutation POST. WebSocket upgrades have their own budget below.
         .layer(middleware::from_fn_with_state(
             auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
         ))
         .write_braked(&write_ip_limiter);
+    let graphql_ws_limiter = rate_limit::IpRateLimiter {
+        limiter: state.graphql_ws_rate_limiter.clone(),
+        trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
+    };
     let graphql_ws = Router::new()
         .route("/graphql/ws", get(graphql_ws_handler))
         .layer(middleware::from_fn_with_state(
             auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
-        ));
+        ))
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(graphql_ws_limiter));
     let graphql_routes = graphql_http.merge(graphql_ws);
 
     // ── Task routes (write — require HTTP Signature + per-IP write brake) ──
@@ -1275,6 +1314,142 @@ mod tests {
         assert!(ack.contains("connection_ack"));
 
         stream
+    }
+
+    async fn ws_limits_listener(upgrades_per_minute: usize) -> std::net::SocketAddr {
+        let mut state = crate::test_support::test_state_lazy();
+        state.graphql_ws_per_client = rate_limit::PerCallerConcurrency::with_default_max_keys(1);
+        state.graphql_ws_rate_limiter =
+            rate_limit::RateLimiter::new(upgrades_per_minute, Duration::from_secs(60));
+        std::sync::Arc::make_mut(&mut state.config).graphql_ws_idle_timeout_secs = 1;
+        state.push_limiter_trust = rate_limit::TrustedProxy::XForwardedFor;
+        state.push_limiter_trusted_peers =
+            rate_limit::TrustedProxyPeers::from_env_value("127.0.0.1").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        addr
+    }
+
+    async fn ws_upgrade(
+        addr: std::net::SocketAddr,
+        client_ip: &str,
+        expected_status: u16,
+    ) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /graphql/ws HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: graphql-transport-ws\r\n\
+             X-Forwarded-For: {client_ip}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut headers = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .expect("upgrade response headers");
+        let headers = String::from_utf8(headers).unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{headers}"
+        );
+        if expected_status == 429 {
+            assert!(headers.contains("\r\nx-twigpine-error: rate_limited\r\n"));
+            assert!(headers.contains("\r\nretry-after: "));
+        }
+        stream
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_limits_concurrent_sockets_per_resolved_client() {
+        let addr = ws_limits_listener(10).await;
+        let mut first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        ws_upgrade(addr, "192.0.2.1", 503).await;
+        let _other = ws_upgrade(addr, "192.0.2.2", 101).await;
+
+        first.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            first.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("closed socket")
+        .unwrap();
+        ws_upgrade(addr, "192.0.2.1", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_concurrency_shed_does_not_spend_the_upgrade_budget() {
+        let addr = ws_limits_listener(2).await;
+        let mut first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        for _ in 0..5 {
+            ws_upgrade(addr, "192.0.2.1", 503).await;
+        }
+
+        first.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            first.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("closed socket")
+        .unwrap();
+        ws_upgrade(addr, "192.0.2.1", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_limits_upgrade_rate_per_resolved_client() {
+        let addr = ws_limits_listener(1).await;
+        let _first = ws_upgrade(addr, "192.0.2.1", 101).await;
+        ws_upgrade(addr, "192.0.2.1", 429).await;
+        ws_upgrade(addr, "192.0.2.2", 101).await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_limits_idle_sockets_and_releases_the_slot() {
+        let addr = ws_limits_listener(10).await;
+        let mut idle = ws_upgrade(addr, "192.0.2.1", 101).await;
+        let mut remainder = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            idle.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("idle socket should close without connection_init")
+        .unwrap();
+        let mut active = ws_upgrade(addr, "192.0.2.1", 101).await;
+        ws_send_text(&mut active, r#"{"type":"connection_init"}"#).await;
+        assert!(ws_recv_text(&mut active).await.contains("connection_ack"));
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ws_send_text(&mut active, r#"{"type":"ping"}"#).await;
+            assert!(ws_recv_text(&mut active).await.contains("pong"));
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            active.read_to_end(&mut remainder),
+        )
+        .await
+        .expect("initialized socket should close after heartbeats stop")
+        .unwrap();
     }
 
     #[sqlx::test]

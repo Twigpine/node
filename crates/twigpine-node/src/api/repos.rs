@@ -20460,10 +20460,9 @@ exit 0
         }
     }
 
-    // /graphql/ws (subscriptions) is deliberately mounted AFTER the write brake
-    // layer, so it must stay unbraked even when the write bucket is exhausted.
+    // /graphql/ws has its own upgrade budget, independent of the write bucket.
     #[sqlx::test]
-    async fn graphql_ws_is_not_braked(pool: sqlx::PgPool) {
+    async fn graphql_ws_does_not_share_the_write_brake(pool: sqlx::PgPool) {
         use axum::body::Body;
         use axum::http::{Method, StatusCode};
         use std::net::SocketAddr;

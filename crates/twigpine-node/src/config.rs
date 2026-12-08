@@ -1,13 +1,11 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
-/// Upper bound on `git_service_timeout_secs`, `ipfs_request_budget_secs`, and
-/// `ipfs_resolve_budget_secs`, in seconds (100 years).
+/// Upper bound on git, IPFS, and GraphQL WebSocket timeout settings, in seconds
+/// (100 years).
 ///
-/// Three consumers now, so a future tightening moves all of them. `ipfs_request_budget_secs`
-/// and `ipfs_resolve_budget_secs` derive only the `Instant` addition in `get_by_cid`, not the
-/// lease-steal multiply below, but they share this ceiling because the defect class and the
-/// "set it very large to disable" contract are the same.
+/// The IPFS and WebSocket settings only derive an `Instant` deadline, not the
+/// lease-steal multiply below, but they share the same representability ceiling.
 ///
 /// The knob is not just stored, it is arithmetic input: the write path derives the
 /// per-repo lease steal bound from it (`* 2 + 60`), and #174 routed it into
@@ -128,10 +126,10 @@ pub struct Config {
     )]
     pub require_signed_peer_writes: bool,
 
-    /// Require an RFC 9421 `nonce` parameter on signatures that authorize a
-    /// mutation. Keep false until every client signs one: nodes fall back to
-    /// keying the replay ledger on the signing-string hash without it, which
-    /// rejects a byte-identical mutation repeated inside the same second.
+    /// Require an RFC 9421 `nonce` of at least 16 characters on signatures
+    /// that authorize a mutation. This checks length, not entropy or uniqueness.
+    /// Keep false until every client signs a nonce that meets the floor. Until
+    /// then, absent and short nonces fall back to the signing-string hash.
     /// Enforced on write routes only, so signed reads are never affected.
     #[arg(
         long,
@@ -1109,6 +1107,32 @@ pub struct Config {
     /// operations, share this per-IP budget with REST task reads.
     #[arg(long, env = "TWIGPINE_TASK_READ_RATE_LIMIT", default_value_t = 1200)]
     pub task_read_rate_limit: usize,
+
+    /// Maximum open GraphQL WebSocket connections per resolved client IP.
+    /// Excess upgrades receive HTTP 503. Default: 8.
+    #[arg(
+        long,
+        env = "TWIGPINE_MAX_GRAPHQL_WS_CONNECTIONS_PER_CLIENT",
+        default_value_t = 8,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=1_048_576)
+    )]
+    pub max_graphql_ws_connections_per_client: usize,
+
+    /// Close a GraphQL WebSocket after this many seconds without an inbound
+    /// message, including before GraphQL initialization. Clients can send
+    /// heartbeats to keep quiet subscriptions open. Default: 120s.
+    #[arg(
+        long,
+        env = "TWIGPINE_GRAPHQL_WS_IDLE_TIMEOUT_SECS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=GIT_SERVICE_TIMEOUT_SECS_MAX)
+    )]
+    pub graphql_ws_idle_timeout_secs: u64,
+
+    /// GraphQL WebSocket upgrade requests per minute per resolved client IP.
+    /// Excess requests receive HTTP 429. `0` disables the rate limit. Default: 60.
+    #[arg(long, env = "TWIGPINE_GRAPHQL_WS_RATE_LIMIT", default_value_t = 60)]
+    pub graphql_ws_rate_limit: usize,
 
     /// Per-client-IP rate limit for the HF-compatible model read routes
     /// (`/hf/api/models/...` and `/hf/.../resolve/...`), in requests per hour.
@@ -2715,6 +2739,83 @@ mod tests {
             .max_concurrent_reads_per_caller,
             1_048_576
         );
+    }
+
+    #[test]
+    fn fly_deploy_wait_covers_db_startup() {
+        use clap::CommandFactory;
+
+        fn seconds(item: &toml_edit::Item) -> u64 {
+            item.as_str()
+                .and_then(|value| value.strip_suffix('s'))
+                .and_then(|value| value.parse().ok())
+                .expect("Fly duration must be in seconds")
+        }
+
+        let command = Config::command();
+        let default_secs = |id: &str| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .unwrap()
+                .get_default_values()[0]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let connect_default = default_secs("db_connect_timeout_secs");
+        let first_backoff = default_secs("db_retry_initial_secs");
+
+        for (name, source, retry) in [
+            (
+                "fly.toml",
+                include_str!("../../../infra/fly/fly.toml"),
+                true,
+            ),
+            (
+                "gitlawb-node-2.fly.toml",
+                include_str!("../../../infra/fly/gitlawb-node-2.fly.toml"),
+                false,
+            ),
+            (
+                "gitlawb-node-3.fly.toml",
+                include_str!("../../../infra/fly/gitlawb-node-3.fly.toml"),
+                false,
+            ),
+        ] {
+            let config = source.parse::<toml_edit::DocumentMut>().unwrap();
+            let attempt = config["env"]
+                .get("TWIGPINE_DB_CONNECT_TIMEOUT_SECS")
+                .map_or(connect_default, |item| {
+                    item.as_str().unwrap().parse().unwrap()
+                });
+            let startup = if retry {
+                let backoff = config["env"]
+                    .get("TWIGPINE_DB_RETRY_INITIAL_SECS")
+                    .map_or(first_backoff, |item| {
+                        item.as_str().unwrap().parse().unwrap()
+                    });
+                attempt * 2 + backoff
+            } else {
+                attempt
+            };
+            let check = config["http_service"]["checks"]
+                .as_array_of_tables()
+                .unwrap()
+                .iter()
+                .find(|check| check["path"].as_str() == Some("/ready"))
+                .unwrap_or_else(|| panic!("{name} must check /ready"));
+            let grace = seconds(&check["grace_period"]);
+            assert!(grace <= 60, "{name}: Fly caps grace at 60s");
+
+            let minimum_wait =
+                startup.max(grace) + seconds(&check["interval"]) + seconds(&check["timeout"]);
+            assert!(
+                seconds(&config["deploy"]["wait_timeout"]) > minimum_wait,
+                "{name}: deploy wait must cover {minimum_wait}s of startup and probe time"
+            );
+        }
     }
 
     /// #174 F1: concurrent git writes pin the dedicated lock pool, not the main

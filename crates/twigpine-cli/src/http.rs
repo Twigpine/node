@@ -573,7 +573,7 @@ fn signature_rejection(resp: &reqwest::Response) -> Option<SignatureRejection> {
              one. The write did not happen; upgrade `twigpine` and run the command again"
         }
         NodeDenial::NonceTooShort => {
-            "this node rejected the nonce in the request signature as too short to be unique. \
+            "this node rejected the nonce in the request signature because it was too short. \
              The write did not happen; upgrade `twigpine` and run the command again"
         }
         NodeDenial::Replayed => {
