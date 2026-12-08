@@ -955,13 +955,17 @@ fn scan_source(file_name: &str, raw_text: &str) -> Vec<Finding> {
             )
             .is_empty()
                 || tail_expression(&c.body).is_some_and(|tail| {
-                    // `s.to_owned()` hands the parameter straight back.
-                    // `match`/`if` tails are left to the `format` scan above,
-                    // as in the leak check.
+                    // `s.to_owned()` hands the parameter straight back, and so
+                    // does an `if` branch that returns it. `match` tails are
+                    // left to the `format` scan above, as in the leak check:
+                    // arm patterns rebind names (`Ok(current) =>` in cert.rs),
+                    // which this text-level check cannot tell from the param.
                     let tail = strip_sanitized_calls(tail);
                     let t = tail.trim_start();
+                    if t.starts_with("if ") {
+                        return !is_clean_if_expr(t, &params, &fns);
+                    }
                     !t.starts_with("match ")
-                        && !t.starts_with("if ")
                         && !is_non_string_projection(&tail)
                         && !is_clean_local_call(&tail, &fns)
                         && params.iter().any(|p| references_var(&tail, p))
@@ -1232,6 +1236,7 @@ fn scan_range(
                                 || is_clean_match_expr(rhs, &currently_tainted, fns);
                             let rhs_tainted = !rhs_clean
                                 && (is_wire_string_source(rhs, fns)
+                                    || captures_tainted(rhs, &currently_tainted)
                                     || (!is_non_string_projection(rhs)
                                         && currently_tainted
                                             .iter()
@@ -1511,6 +1516,16 @@ fn check_printed_expr(
     check_format_args(at, &["\"\"", expr], tainted, fns, findings);
 }
 
+/// True if `expr` is a `format!(..)` whose format string captures a tainted
+/// variable (`format!("{wire}")`); [`references_var`] skips string literals.
+fn captures_tainted(expr: &str, tainted: &HashSet<String>) -> bool {
+    format_call_args(expr).is_some_and(|inner| {
+        split_top_level_commas(inner)
+            .first()
+            .is_some_and(|fmt| extract_format_vars(fmt).iter().any(|v| tainted.contains(v)))
+    })
+}
+
 /// The argument list of `expr` when it is a `format!(..)` call (`&` allowed).
 fn format_call_args(expr: &str) -> Option<&str> {
     let t = expr.trim().trim_start_matches('&').trim_start();
@@ -1646,7 +1661,19 @@ fn cfg_test_file_modules(raw_text: &str) -> Vec<String> {
     let src = strip_comments_preserve_lines(raw_text);
     let mut out = Vec::new();
     for (at, _) in src.match_indices(ATTR) {
-        let rest = src[at + ATTR.len()..].trim_start();
+        // Further attributes on the same item (`#[allow(dead_code)]`).
+        let mut k = skip_ws(&src, at + ATTR.len());
+        while src.as_bytes().get(k) == Some(&b'#') {
+            let open = skip_ws(&src, k + 1);
+            match (src.as_bytes().get(open) == Some(&b'['))
+                .then(|| find_matching_delim(&src, open, b'[', b']'))
+                .flatten()
+            {
+                Some(close) => k = skip_ws(&src, close + 1),
+                None => break,
+            }
+        }
+        let rest = &src[k..];
         let rest = rest
             .strip_prefix("pub(crate)")
             .or_else(|| rest.strip_prefix("pub"))
@@ -2278,9 +2305,46 @@ fn show(v: &Value) {
 "#;
     assert!(detail_names(&scan_source("nested_fmt.rs", nested), "wire"));
 
-    // Out-of-line test modules are found so the walk can refuse unknown ones.
+    // An `if` tail that returns its parameter passes it through; one whose
+    // branches sanitize it does not.
+    let if_tail = r#"
+fn copy_text(s: &str) -> String {
+    if s.is_empty() { "empty".to_owned() } else { s.to_owned() }
+}
+fn clean_text(s: &str) -> String {
+    if s.is_empty() { "empty".to_owned() } else { sanitize_node_msg(s) }
+}
+fn show(v: &Value) {
+    let wire = v["x"].as_str().unwrap_or("?");
+    let text = copy_text(wire);
+    let shown_text = clean_text(wire);
+    println!("{text} {shown_text}");
+}
+"#;
+    let hits = scan_source("if_tail.rs", if_tail);
+    assert!(detail_names(&hits, "text"), "{hits:?}");
+    assert!(!detail_names(&hits, "shown_text"), "{hits:?}");
+
+    // A `format!` capture taints the binding, whatever else it formats.
+    let capture = r#"
+fn show(v: &Value) {
+    let wire = v["x"].as_str().unwrap_or("?");
+    let both = format!("{wire} {}", sanitize_node_msg("safe"));
+    let only = format!("{wire}");
+    println!("{both} {only}");
+}
+"#;
+    let hits = scan_source("capture.rs", capture);
+    assert!(detail_names(&hits, "both"), "{hits:?}");
+    assert!(detail_names(&hits, "only"), "{hits:?}");
+
+    // Out-of-line test modules are found so the walk can refuse unknown ones,
+    // including behind further attributes.
     assert_eq!(
-        cfg_test_file_modules("#[cfg(test)]\nmod tests;\n#[cfg(test)]\npub(crate) mod fixture;\n"),
-        ["tests", "fixture"]
+        cfg_test_file_modules(
+            "#[cfg(test)]\nmod tests;\n#[cfg(test)]\npub(crate) mod fixture;\n\
+             #[cfg(test)]\n#[allow(dead_code)]\nmod other;\n"
+        ),
+        ["tests", "fixture", "other"]
     );
 }
