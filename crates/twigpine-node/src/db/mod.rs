@@ -8712,8 +8712,8 @@ impl Db {
             // FromStr only runs validate(), which accepts key/web/gitlawb and
             // never looks at the key material, so `did:key:notarealkey` passes
             // is_did_key() and creates exactly the permanently uncorrectable
-            // row this gate exists to prevent. to_verifying_key() is the same
-            // resolution auth/mod.rs performs on the keyid.
+            // row this gate exists to prevent. decode_did_key() is the same
+            // offline decode auth/mod.rs performs on the keyid.
             //
             // The refusal is split by cause, because methodNotSupported is only
             // a true statement about a foreign method: a did:key whose key
@@ -8750,7 +8750,7 @@ impl Db {
                         .into());
                     }
                     Ok(d) => {
-                        if let Err(e) = d.to_verifying_key() {
+                        if let Err(e) = d.decode_did_key() {
                             return Err(PeerWriteDenied::UnresolvableDid {
                                 did: did.to_string(),
                                 reason: e.to_string(),

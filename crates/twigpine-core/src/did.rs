@@ -28,7 +28,7 @@ const ED25519_MULTICODEC: &[u8] = &[0xed, 0x01];
 /// gates, allowlists, and database rows compare DIDs as strings — one
 /// identity would read as several. Rejecting the alternatives here keeps the
 /// mapping from `did:key` to key single-valued for every caller of
-/// [`Did::to_verifying_key`] (HTTP signatures, UCAN, ref certs, peer
+/// [`Did::decode_did_key`] (HTTP signatures, UCAN, ref certs, peer
 /// announces). `twigpine-attest` enforces the same rule for attestation
 /// signers.
 const DID_KEY_MULTIBASE_PREFIX: char = 'z';
@@ -83,7 +83,12 @@ impl Did {
         self.method() == "gitlawb"
     }
 
-    /// Resolve the Ed25519 verifying key from a `did:key`.
+    /// Decode the Ed25519 verifying key from a `did:key`, without resolution.
+    ///
+    /// The key comes only from the DID string. Keep this path permanently
+    /// offline: callers rely on that binding for signatures and encryption.
+    /// Other methods must use a separate resolver with an explicit trust
+    /// anchor chosen by the caller.
     ///
     /// Only the canonical base58btc (`z`) spelling is accepted. Other
     /// multibase encodings decode to the same key but spell a different DID
@@ -93,22 +98,22 @@ impl Did {
     /// Returns `Err` if the DID is not a `did:key`, uses a non-canonical
     /// multibase prefix, the key bytes are invalid, or the key is a
     /// small-order (weak) point.
-    pub fn to_verifying_key(&self) -> Result<VerifyingKey> {
-        if !self.is_did_key() {
+    pub fn decode_did_key(&self) -> Result<VerifyingKey> {
+        let Some(method_id) = self.0.strip_prefix("did:key:") else {
             return Err(Error::InvalidDid(format!(
                 "expected did:key, got did:{}",
                 self.method()
             )));
-        }
+        };
 
         // Refuse an oversized id before decoding. base58 decoding is quadratic
-        // in its input, and both callers of this function take the string from
-        // an untrusted request: the unauthenticated peer-announce gate, and the
-        // HTTP-signature keyid. An ed25519 did:key method-id is a fixed 48
+        // in its input, and callers take the string from untrusted requests,
+        // including peer announces and HTTP-signature keyids. An Ed25519
+        // did:key method-id is a fixed 48
         // characters, so this bound is slack rather than a behavior change, and
         // it has to sit ahead of the decode to be worth anything.
         const MAX_METHOD_ID_LEN: usize = 64;
-        if self.method_id().len() > MAX_METHOD_ID_LEN {
+        if method_id.len() > MAX_METHOD_ID_LEN {
             return Err(Error::InvalidDid(
                 "did:key method-specific id too long".to_string(),
             ));
@@ -120,14 +125,14 @@ impl Did {
         // leading `z` only to `Base58Btc` — but it states the requirement
         // directly instead of relying on that mapping, and `twigpine-attest`
         // makes the same pair of checks.
-        if !self.method_id().starts_with(DID_KEY_MULTIBASE_PREFIX) {
+        if !method_id.starts_with(DID_KEY_MULTIBASE_PREFIX) {
             return Err(Error::InvalidDid(
                 "did:key must use base58btc (z-prefix)".to_string(),
             ));
         }
 
         let (base, bytes) =
-            multibase::decode(self.method_id()).map_err(|e| Error::InvalidDid(e.to_string()))?;
+            multibase::decode(method_id).map_err(|e| Error::InvalidDid(e.to_string()))?;
 
         if base != Base::Base58Btc {
             return Err(Error::InvalidDid(
@@ -164,6 +169,11 @@ impl Did {
         }
 
         Ok(key)
+    }
+
+    /// Alias for [`Self::decode_did_key`]. This never performs DID resolution.
+    pub fn to_verifying_key(&self) -> Result<VerifyingKey> {
+        self.decode_did_key()
     }
 
     /// Return the full DID string as a `&str`.
@@ -302,6 +312,23 @@ mod tests {
         let s = did.to_string();
         let parsed: Did = s.parse().unwrap();
         assert_eq!(did, parsed);
+    }
+
+    #[test]
+    fn decode_did_key_requires_the_full_did_key_prefix() {
+        let key = Keypair::generate().verifying_key();
+        let did = Did::from_verifying_key(&key);
+        assert_eq!(did.decode_did_key().unwrap(), key);
+
+        for prefix in ["did:gitlawb:", "did:twigpine:", "did:web:", "not-did:key:"] {
+            let wire = serde_json::json!(format!("{prefix}{}", did.method_id()));
+            let other: Did = serde_json::from_value(wire).unwrap();
+            assert!(matches!(other.decode_did_key(), Err(Error::InvalidDid(_))));
+            assert!(matches!(
+                other.to_verifying_key(),
+                Err(Error::InvalidDid(_))
+            ));
+        }
     }
 
     #[test]
