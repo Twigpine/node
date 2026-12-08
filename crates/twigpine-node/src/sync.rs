@@ -1444,9 +1444,21 @@ async fn publish_peer_pins(
             let key = "http.curloptResolve";
             match update {
                 PinUpdate::RetainExisting => {
-                    for pin in &pins {
-                        edit(&["--unset-all", "--fixed-value", key, pin], true)?;
+                    // Only hostname peers have pins, so the second colon ends
+                    // the host:port prefix even when the address itself is IPv6.
+                    let (end, _) = pins[0]
+                        .match_indices(':')
+                        .nth(1)
+                        .context("pin is missing its host:port prefix")?;
+                    let mut endpoint = String::with_capacity(end);
+                    for ch in pins[0][..end].chars() {
+                        if r"\.^$*+?()[{|".contains(ch) {
+                            endpoint.push('\\');
+                        }
+                        endpoint.push(ch);
                     }
+                    let pattern = format!("^([+-]?{endpoint}:|-{endpoint}$)");
+                    edit(&["--unset-all", key, &pattern], true)?;
                 }
                 PinUpdate::Replace => edit(&["--unset-all", key], true)?,
             }
@@ -1873,8 +1885,8 @@ async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> an
 
     // Publish the hardening and the new pins before the new URL, so a lazy
     // fetch that reads the mirror config between the two never sees the new
-    // origin without its pin. Existing pins stay until the post-fetch
-    // persist below replaces them with the new set.
+    // origin without its pin. Pins for other endpoints stay until the
+    // post-fetch persist below replaces them with the new set.
     persist_generic_git_config(net, local_str)
         .await
         .map_err(defer_config_write)?;
@@ -6097,6 +6109,67 @@ git "$@"
         assert_eq!(
             pins.lines().collect::<Vec<_>>(),
             ["a.invalid:1:127.0.0.1", full, pin, full]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_replaces_superseded_pins_for_the_same_host_and_port() {
+        let td = TempDir::new().unwrap();
+        let bin = td.path().join("fake-git");
+        write_fake_git(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'git version 2.37.0'; exit 0; fi\n\
+             echo 'test fetch failure' >&2\n\
+             exit 1\n",
+        );
+        let (resolver, _) = answering(&[PUBLIC_V4, PUBLIC_V6]);
+        let net = NetworkGit::prepare(
+            "https://peer.example:8443",
+            "owner/repo",
+            &resolver,
+            bin.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mirror = td.path().join("m.git");
+        g(
+            &["init", "-q", "--bare", mirror.to_str().unwrap()],
+            td.path(),
+        );
+        g(&["remote", "add", "origin", net.remote()], &mirror);
+
+        let full = format!("peer.example:8443:{PUBLIC_V4},[{PUBLIC_V6}]");
+        let single = format!("peer.example:8443:{PUBLIC_V4}");
+        let old_full = "peer.example:8443:8.8.4.4,8.8.8.8";
+        let other_host = "peerXexample:8443:8.8.4.4";
+        let other_port = "peer.example:8444:8.8.8.8";
+        for pin in [
+            other_host,
+            old_full,
+            "peer.example:8443:8.8.4.4",
+            old_full,
+            "+peer.example:8443:8.8.8.8",
+            "-peer.example:8443",
+            other_port,
+        ] {
+            g(&["config", "--add", "http.curloptResolve", pin], &mirror);
+        }
+
+        let err = fetch_repo(&mirror, &net, MirrorMode::Plain)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("test fetch failure"), "{err}");
+        let out = Command::new("git")
+            .current_dir(&mirror)
+            .args(["config", "--local", "--get-all", "http.curloptResolve"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pins = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            pins.lines().collect::<Vec<_>>(),
+            [other_host, other_port, &full, &single, &full]
         );
     }
 }
