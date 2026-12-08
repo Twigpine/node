@@ -83,8 +83,8 @@ pub async fn get_changelog(
     // ── Merged PRs ───────────────────────────────────────────────────────
     // Same for the DB half: an outage must surface as an error (503 when the
     // pool is unreachable), not an empty timeline (#400).
-    let prs = state.db.list_prs(&record.id).await?;
-    for pr in prs.iter().filter(|p| p.status == "merged") {
+    let prs = state.db.list_changelog_prs(&record.id).await?;
+    for pr in prs {
         let timestamp = pr.merged_at.as_deref().unwrap_or(&pr.updated_at);
         let sort_key = DateTime::parse_from_rfc3339(timestamp)
             .ok()
@@ -332,6 +332,92 @@ mod tests {
         assert_eq!(&v["events"][0], commit);
     }
 
+    #[sqlx::test]
+    async fn changelog_preserves_response_bytes_at_ordering_edges(pool: PgPool) {
+        let owner = "did:key:zCHANGELOGPARITYAAAAAAAAAAAAAAAAAAAAA";
+        let name = "ordering-edges";
+        let dir = TempDir::new().unwrap();
+        let state = seeded_state(&pool, dir.path(), owner, name).await;
+        let repo_path = bare_repo_with_commit(dir.path(), owner, name);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_path)
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        let head = std::str::from_utf8(&head.stdout).unwrap().trim();
+        let repo = state.db.get_repo(owner, name).await.unwrap().unwrap();
+
+        let tied = "2025-01-01T00:00:00Z";
+        let offset_tied = "2024-12-31T19:00:00-05:00";
+        let one_ns = "2025-01-01T00:00:00.000000001Z";
+        let two_ns = "2025-01-01T00:00:00.000000002Z";
+        let later = "2025-02-01T00:00:00Z";
+        for (number, status, merged_at, updated_at) in [
+            (1_i64, "merged", Some(two_ns), later),
+            (2, "merged", Some(offset_tied), later),
+            (3, "merged", None, tied),
+            (4, "merged", Some(one_ns), later),
+            (5, "merged", Some("bad merge time"), later),
+            (6, "merged", None, "bad update time"),
+            (7, "open", Some(later), later),
+            (8, "closed", Some(later), later),
+        ] {
+            sqlx::query(
+                "INSERT INTO pull_requests
+                 (id, repo_id, number, title, body, author_did, source_branch, target_branch,
+                  status, merged_by_did, merged_at, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'PR title', 'Not part of the changelog', $4, 'feature',
+                         'release', $5, $6, $7, $8, $8)",
+            )
+            .bind(format!("pr-{number}"))
+            .bind(&repo.id)
+            .bind(number)
+            .bind(owner)
+            .bind(status)
+            .bind(merged_at.map(|_| owner))
+            .bind(merged_at)
+            .bind(updated_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let pr_event = |number, timestamp, merged_by: Option<&str>| {
+            serde_json::json!({
+                "type": "pr_merged", "number": number, "title": "PR title", "author": owner,
+                "merged_by": merged_by, "timestamp": timestamp, "source_branch": "feature",
+                "target_branch": "release",
+            })
+        };
+        let events = [
+            pr_event(1, two_ns, Some(owner)),
+            pr_event(4, one_ns, Some(owner)),
+            serde_json::json!({
+                "type": "commit", "sha": head, "message": "initial", "author": "t",
+                "timestamp": COMMIT_TIMESTAMP, "branch": "main",
+            }),
+            pr_event(3, tied, None),
+            pr_event(2, offset_tied, Some(owner)),
+            pr_event(6, "bad update time", None),
+            pr_event(5, "bad merge time", Some(owner)),
+        ];
+        for limit in [0, 1, 3, 4, 6, 20, 101] {
+            let uri = format!("/api/v1/repos/{owner}/{name}/changelog?limit={limit}");
+            let response = request_changelog(state.clone(), &uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "limit={limit}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let visible = &events[..limit.min(events.len())];
+            let expected = serde_json::to_vec(&serde_json::json!({
+                "repo": format!("{owner}/{name}"), "count": visible.len(), "events": visible,
+            }))
+            .unwrap();
+            assert_eq!(bytes.as_ref(), expected.as_slice(), "limit={limit}");
+        }
+    }
+
     /// The git half of the fold: a repo whose HEAD resolves but whose object
     /// store is corrupt must be a 500, not a 200 with zero events.
     #[sqlx::test]
@@ -377,8 +463,8 @@ mod tests {
         );
     }
 
-    /// The DB half of the fold: with the pull_requests table gone, list_prs
-    /// fails and the endpoint must surface it (503) rather than answering a
+    /// The DB half of the fold: with the pull_requests table gone, the query
+    /// fails and the endpoint must surface it (500) rather than answering a
     /// 200 with only the git-derived events.
     #[sqlx::test]
     async fn changelog_on_pr_table_failure_returns_error_not_empty_200(pool: PgPool) {
@@ -396,6 +482,14 @@ mod tests {
             resp.status().is_server_error(),
             "a DB failure must not answer a 200 empty timeline; got {}",
             resp.status()
+        );
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            br#"{"error":"db_error","message":"a database error occurred"}"#
         );
     }
 

@@ -19,6 +19,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::db::Db;
+use crate::state::{AppState, PrMergeTasks};
 use twigpine_core::legacy_headers;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -77,6 +78,29 @@ pub fn fire_event(
     );
 }
 
+pub(crate) fn fire_tracked_pr_merge(state: &AppState, repo_id: &str, payload: serde_json::Value) {
+    let db = Arc::clone(&state.db);
+    let client = Arc::clone(&state.http_client);
+    let secret_key = Arc::clone(&state.webhook_secret_key);
+    let repo_id = repo_id.to_owned();
+    let tasks = state.pr_merge_tasks.clone();
+    state.pr_merge_tasks.spawn(async move {
+        fire_event_async_occurrence(
+            db,
+            client,
+            secret_key,
+            &repo_id,
+            "pull_request.merged",
+            payload,
+            None,
+            None,
+            None,
+            Some(&tasks),
+        )
+        .await;
+    });
+}
+
 /// Occurrence-keyed variant: at most one delivery per
 /// `(request_id, ref_name, hook)` is spawned; concurrent executors
 /// collapse via the `webhook_deliveries` ledger. Best-effort on crash
@@ -112,6 +136,7 @@ pub fn fire_event_occurrence(
             request_id.as_deref(),
             ref_name.as_deref(),
             None,
+            None,
         )
         .await;
     });
@@ -145,6 +170,7 @@ pub fn fire_event_occurrence_with_claimed_hooks(
             request_id.as_deref(),
             ref_name.as_deref(),
             Some(claimed_hooks),
+            None,
         )
         .await;
     });
@@ -211,6 +237,7 @@ async fn fire_event_async_occurrence(
     request_id: Option<&str>,
     ref_name: Option<&str>,
     claimed_hooks: Option<Vec<crate::db::Webhook>>,
+    pr_merge_tasks: Option<&PrMergeTasks>,
 ) {
     // A caller that already claimed deliveries hands the claimed hook rows
     // through; the send path must not re-list, because a list failure here
@@ -267,7 +294,7 @@ async fn fire_event_async_occurrence(
 
         let db_for_mark = db.clone();
         let secret_key = Arc::clone(&secret_key);
-        tokio::spawn(async move {
+        let deliver = async move {
             // Policy skip, not a delivery failure: the stored URL predates the
             // create-time gate. The "invalid_url" label is documented on
             // record_webhook_delivery in metrics.rs.
@@ -345,7 +372,12 @@ async fn fire_event_async_occurrence(
                     )
                 }
             }
-        });
+        };
+        if let Some(tasks) = pr_merge_tasks {
+            tasks.spawn(deliver);
+        } else {
+            tokio::spawn(deliver);
+        }
     }
 }
 
