@@ -178,14 +178,8 @@ impl RepoStore {
             // whose PUT outcome was never resolved carries this node's refs with
             // no confirmed generation behind them, and serving it would publish a
             // possibly-refused write to every reader for as long as the directory
-            // survives. Reconcile the quarantine FIRST, before the migration
+            // survives. Reconcile the quarantine before the migration
             // bookkeeping and before the path is handed out.
-            //
-            // FIRST is load-bearing, not tidiness. The lazy migration below
-            // backfills this very tree to object storage on an IfAbsent PUT. A
-            // gate that only sat at the returns would refuse the read and, on the
-            // same call, publish the unconfirmed refs it refused to serve, which
-            // is a worse outcome than the ungated read.
             let confirmed = self
                 .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
                 .await?;
@@ -199,11 +193,12 @@ impl RepoStore {
                     let key = format!("{owner_slug}/{repo_name}");
                     let already_migrated = self.migrated.lock().await.contains(&key);
                     if !already_migrated {
+                        let store = self.clone();
                         let tigris = tigris.clone();
+                        let owner = owner_did.to_string();
                         let slug = owner_slug.clone();
                         let name = repo_name.to_string();
                         let path = local_path.clone();
-                        let migrated = Arc::clone(&self.migrated);
                         tokio::spawn(async move {
                             // Check if already in Tigris before uploading
                             match tigris.exists(&slug, &name).await {
@@ -211,6 +206,17 @@ impl RepoStore {
                                     debug!(repo = %name, "repo already in tigris — skipping migration");
                                 }
                                 Ok(false) => {
+                                    let archive = match store
+                                        .archive_for_backfill(&tigris, &owner, &name, path)
+                                        .await
+                                    {
+                                        Ok(Some(archive)) => archive,
+                                        Ok(None) => return,
+                                        Err(e) => {
+                                            warn!(repo = %name, err = %e, "failed to capture a repo archive for backfill");
+                                            return;
+                                        }
+                                    };
                                     info!(repo = %name, "migrating local repo to tigris");
                                     // Create-only. This backfill was decided on a
                                     // negative existence check that is already
@@ -221,7 +227,14 @@ impl RepoStore {
                                     // archive, which is the exact bug this fence
                                     // exists to close.
                                     match tigris
-                                        .upload(&slug, &name, &path, UploadPrecondition::IfAbsent)
+                                        .upload_archive(
+                                            &slug,
+                                            &name,
+                                            archive,
+                                            UploadPrecondition::IfAbsent,
+                                            PublishAttemptId::new(),
+                                            None,
+                                        )
                                         .await
                                     {
                                         Ok(_) => {
@@ -246,7 +259,7 @@ impl RepoStore {
                                     return;
                                 }
                             }
-                            migrated.lock().await.insert(format!("{slug}/{name}"));
+                            store.migrated.lock().await.insert(key);
                         });
                     }
                 }
@@ -286,6 +299,34 @@ impl RepoStore {
             .confirm_live_tree(&owner_slug, repo_name, local_path)
             .await?
             .into_path_buf())
+    }
+
+    async fn archive_for_backfill(
+        &self,
+        tigris: &TigrisClient,
+        owner_did: &str,
+        repo_name: &str,
+        local_path: ValidatedRepoDiskPath,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(guard) = self.lock_repo_blocking(owner_did, repo_name).await? else {
+            return Ok(None);
+        };
+        let tigris = tigris.clone();
+        // The worker owns the lock so cancellation cannot let a writer in
+        // while compression is still walking the live tree.
+        let (guard, archive) = tokio::task::spawn_blocking(move || {
+            // A writer may have invalidated or quarantined the tree since acquire().
+            let archive = if local_path.exists() && read_quarantine(&local_path).is_none() {
+                tigris.archive_repo(&local_path).map(Some)
+            } else {
+                Ok(None)
+            };
+            (guard, archive)
+        })
+        .await
+        .context("backfill archive task failed")?;
+        guard.release().await;
+        archive
     }
 
     /// The one confirming hand-out of a live tree inside this store.
@@ -7779,6 +7820,96 @@ pub(crate) mod tests {
         );
         assert!(!disk_path.exists(), "this attempt's clone must be gone");
 
+        mock.shutdown();
+    }
+
+    #[sqlx::test]
+    async fn lazy_backfill_waits_for_the_writer_before_archiving(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let store = RepoStore::for_testing_with_tigris(
+            repos.path().to_path_buf(),
+            pool,
+            mock_tigris(&mock),
+        );
+        let owner = "did:key:z6MkBackfillWait";
+        let repo = "repo";
+        let writer = store.acquire_write(owner, repo).await.expect("writer lock");
+        marked_repo(&writer.local_path, "mid-write");
+
+        store.acquire(owner, repo).await.expect("local read");
+        let published_during_write = tokio::time::timeout(Duration::from_secs(1), async {
+            while mock.object().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .is_ok();
+        std::fs::write(writer.local_path.join("MARKER"), "finished").unwrap();
+        writer.release(false).await.into_result().unwrap();
+
+        assert!(
+            !published_during_write,
+            "backfill published while the writer held the lock"
+        );
+        wait_until(|| mock.object().is_some(), "backfill publication").await;
+        assert_eq!(
+            stored_marker(&mock, &owner_slug_of(owner), repo).await,
+            "finished"
+        );
+        mock.shutdown();
+    }
+
+    #[sqlx::test]
+    async fn lazy_backfill_holds_the_lock_only_through_archive_capture(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let store = RepoStore::for_testing_with_tigris(
+            repos.path().to_path_buf(),
+            pool,
+            mock_tigris(&mock).with_compress_gate(gate.clone()),
+        );
+        let owner = "did:key:z6MkBackfillCapture";
+        let repo = "repo";
+        let (slug, local_path) = store.local_path(owner, repo).unwrap();
+        marked_repo(&local_path, "legacy");
+        mock.park_next_put();
+        store.acquire(owner, repo).await.expect("local read");
+
+        let entered = tokio::time::timeout(RELEASE_POLL_DEADLINE, gate.wait_until_entered()).await;
+        let during_capture = if entered.is_ok() {
+            store.try_lock_repo(owner, repo).await
+        } else {
+            Ok(None)
+        };
+        gate.open();
+        entered.expect("backfill began compressing");
+        assert!(
+            during_capture.unwrap().is_none(),
+            "backfill compressed without the writer lock"
+        );
+
+        wait_until(|| mock.captured_put().is_some(), "parked backfill PUT").await;
+        let writer = store
+            .try_lock_repo(owner, repo)
+            .await
+            .unwrap()
+            .expect("lock released before PUT");
+        std::fs::write(local_path.join("MARKER"), "new writer").unwrap();
+        mock_tigris(&mock)
+            .upload(&slug, repo, &local_path, UploadPrecondition::IfAbsent)
+            .await
+            .expect("writer publishes first");
+        writer.release().await;
+
+        assert_eq!(
+            mock.captured_put().unwrap().if_none_match.as_deref(),
+            Some("*")
+        );
+        assert_eq!(mock.replay_captured(), 412);
+        assert_eq!(stored_marker(&mock, &slug, repo).await, "new writer");
+        mock.open_gate();
         mock.shutdown();
     }
 
