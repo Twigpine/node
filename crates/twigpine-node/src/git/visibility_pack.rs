@@ -129,28 +129,17 @@ fn child_terminated_without_reaping(pid: i32) -> bool {
 
 #[cfg(unix)]
 fn run_bounded_git_raw_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
-    let (status, err, _stopped) = run_bounded_git_sink_impl(
-        git_bin,
-        args,
-        repo_path,
-        stdin_bytes,
-        deadline,
-        isolated_https,
-        isolated_config,
-        &mut |chunk| {
+    let (status, err, _stopped) =
+        run_bounded_git_sink_impl(command, label, stdin_bytes, deadline, &mut |chunk| {
             out.extend_from_slice(chunk);
             true
-        },
-    )?;
+        })?;
     Ok((status, out, err))
 }
 
@@ -159,23 +148,17 @@ fn run_bounded_git_raw_impl(
 /// call returns `stopped == true` with whatever status the killed child had. A
 /// stop is a result, never a timeout.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn run_bounded_git_sink_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    mut command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc::RecvTimeoutError;
 
-    let label = args.first().copied().unwrap_or("git");
-    let mut command = git_child_command(git_bin, args, repo_path, isolated_https, isolated_config);
     let mut child = command
         .process_group(0)
         .spawn()
@@ -314,7 +297,12 @@ pub(crate) fn run_bounded_git_raw(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(git_bin, args, repo_path, stdin_bytes, deadline, false, &[])
+    run_bounded_git_raw_impl(
+        git_child_command(git_bin, args, repo_path, false, &[]),
+        args.first().copied().unwrap_or("git"),
+        stdin_bytes,
+        deadline,
+    )
 }
 
 /// Bounded git whose stdout is handed to `on_chunk` as it arrives instead of
@@ -333,13 +321,10 @@ pub(crate) fn run_bounded_git_streaming(
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
     run_bounded_git_sink_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, false, &[]),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        false,
-        &[],
         on_chunk,
     )
 }
@@ -361,8 +346,9 @@ pub(crate) fn run_bounded_git_streaming(
 }
 
 /// Run a bounded Git child without inheriting ambient Git/proxy/credential
-/// configuration. Reserved for owner-selected external HTTPS destinations;
-/// ordinary local Git operations retain their existing environment.
+/// configuration. Use for owner-selected HTTPS destinations, including reads
+/// that can trigger a lazy fetch from a mirror's promisor remote. The repository's
+/// local Git config, including any remote pin, remains in effect.
 pub(crate) fn run_bounded_git_raw_isolated_https(
     git_bin: &str,
     args: &[&str],
@@ -370,7 +356,14 @@ pub(crate) fn run_bounded_git_raw_isolated_https(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_bounded_git_raw_impl(git_bin, args, repo_path, stdin_bytes, deadline, true, &[])
+    run_bounded_git_raw_isolated_https_with_config(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        &[],
+    )
 }
 
 /// Isolated HTTPS runner with command-scope Git configuration supplied as
@@ -385,13 +378,10 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
     config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     run_bounded_git_raw_impl(
-        git_bin,
-        args,
-        repo_path,
+        git_child_command(git_bin, args, repo_path, true, config),
+        args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
-        true,
-        config,
     )
 }
 
@@ -399,7 +389,6 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
 /// wrapper the walk callers use. Probes that must distinguish exit classes —
 /// `git cat-file` absence vs an object-store access failure — call
 /// [`run_bounded_git_raw`] and classify the status/stderr themselves.
-#[cfg(unix)]
 pub(crate) fn run_bounded_git(
     git_bin: &str,
     args: &[&str],
@@ -407,8 +396,21 @@ pub(crate) fn run_bounded_git(
     stdin_bytes: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>> {
+    run_bounded_git_with_env(git_bin, args, repo_path, stdin_bytes, deadline, &[])
+}
+
+pub(crate) fn run_bounded_git_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>> {
     let label = args.first().copied().unwrap_or("git");
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
+    let mut command = git_child_command(git_bin, args, repo_path, false, &[]);
+    command.envs(env.iter().copied());
+    let (status, out, err) = run_bounded_git_raw_impl(command, label, stdin_bytes, deadline)?;
     if !status.success() {
         anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
     }
@@ -429,19 +431,15 @@ pub(crate) fn run_bounded_git(
 /// targets (#174).
 #[cfg(not(unix))]
 fn run_bounded_git_raw_impl(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
+    mut command: std::process::Command,
+    label: &str,
     stdin_bytes: &[u8],
     deadline: Instant,
-    isolated_https: bool,
-    isolated_config: &[(&str, &str)],
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     use std::io::{Read, Write};
     use std::sync::mpsc::RecvTimeoutError;
 
-    let label = args.first().copied().unwrap_or("git");
-    let mut child = git_child_command(git_bin, args, repo_path, isolated_https, isolated_config)
+    let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn git {label}"))?;
 
@@ -499,23 +497,6 @@ fn run_bounded_git_raw_impl(
         return Err(crate::git::smart_http::GitServiceTimeout.into());
     }
     Ok((status, out, err))
-}
-
-/// Non-Unix thin wrapper matching the Unix [`run_bounded_git`] semantics.
-#[cfg(not(unix))]
-pub(crate) fn run_bounded_git(
-    git_bin: &str,
-    args: &[&str],
-    repo_path: &Path,
-    stdin_bytes: &[u8],
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let label = args.first().copied().unwrap_or("git");
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
-    if !status.success() {
-        anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
-    }
-    Ok(out)
 }
 
 /// Fail closed unless every ref ultimately resolves to a commit (a ref pointing

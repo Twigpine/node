@@ -290,7 +290,12 @@ pub struct Config {
 
     /// How often to post the operator heartbeat, in hours. Must be less than
     /// the contract's HEARTBEAT_WINDOW (24h) with headroom. Default: 20h.
-    #[arg(long, env = "TWIGPINE_HEARTBEAT_INTERVAL_HOURS", default_value_t = 20)]
+    #[arg(
+        long,
+        env = "TWIGPINE_HEARTBEAT_INTERVAL_HOURS",
+        default_value_t = 20,
+        value_parser = clap::value_parser!(u64).range(1..=23)
+    )]
     pub heartbeat_interval_hours: u64,
 
     /// Tigris (S3-compatible) bucket for repo storage.
@@ -415,9 +420,8 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_METRICS_ADDR", default_value = "")]
     pub metrics_addr: String,
 
-    /// Shutdown grace setting, in seconds. Currently not enforced: the value
-    /// is logged at startup and axum drains in-flight requests on the shutdown
-    /// signal with no upper bound. Default: 30s.
+    /// Seconds before logging that PR merge finalization is delaying shutdown.
+    /// Axum and PR merges continue draining rather than aborting. Default: 30s.
     #[arg(long, env = "TWIGPINE_SHUTDOWN_GRACE_SECS", default_value_t = 30)]
     pub shutdown_grace_secs: u64,
 
@@ -1501,6 +1505,28 @@ pub(crate) fn validate_web_url(raw: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_interval_hours_enforces_contract_window() {
+        assert_eq!(
+            Config::parse_from(["twigpine-node"]).heartbeat_interval_hours,
+            20
+        );
+        for (value, hours) in [("1", 1), ("23", 23)] {
+            assert_eq!(
+                Config::parse_from(["twigpine-node", "--heartbeat-interval-hours", value])
+                    .heartbeat_interval_hours,
+                hours
+            );
+        }
+        for value in ["0", "24"] {
+            assert!(
+                Config::try_parse_from(["twigpine-node", "--heartbeat-interval-hours", value])
+                    .is_err(),
+                "heartbeat interval of {value} hours must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn model_hosting_is_off_by_default_with_expected_budgets() {

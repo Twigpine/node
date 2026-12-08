@@ -15,6 +15,10 @@ use crate::auth::AuthenticatedDid;
 use crate::pinata;
 use crate::state::AppState;
 
+const MAX_URL_BYTES: usize = 2048;
+const MAX_SOCIAL_BYTES: usize = 128;
+const MAX_PIN_BYTES: usize = 32 * 1024;
+
 #[derive(Debug, Deserialize)]
 pub struct SetProfileRequest {
     pub display_name: Option<String>,
@@ -26,11 +30,62 @@ pub struct SetProfileRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SocialsInput {
     pub twitter: Option<String>,
     pub github: Option<String>,
     pub farcaster: Option<String>,
     pub telegram: Option<String>,
+}
+
+fn validate_profile(req: &SetProfileRequest) -> Result<(), String> {
+    if req.bio.as_ref().is_some_and(|bio| bio.len() > 280) {
+        return Err("bio must be 280 characters or fewer".into());
+    }
+    if req
+        .display_name
+        .as_ref()
+        .is_some_and(|name| name.len() > 50)
+    {
+        return Err("display_name must be 50 characters or fewer".into());
+    }
+    for (field, value, schemes) in [
+        (
+            "avatar_url",
+            req.avatar_url.as_deref(),
+            &["http", "https", "ipfs"][..],
+        ),
+        ("website", req.website.as_deref(), &["http", "https"][..]),
+    ] {
+        if let Some(value) = value {
+            if value.len() > MAX_URL_BYTES {
+                return Err(format!("{field} must be {MAX_URL_BYTES} bytes or fewer"));
+            }
+            if !url::Url::parse(value)
+                .is_ok_and(|url| schemes.contains(&url.scheme()) && url.has_host())
+            {
+                return Err(format!(
+                    "{field} must be an absolute URL with one of these schemes: {}",
+                    schemes.join(", ")
+                ));
+            }
+        }
+    }
+    if let Some(socials) = &req.socials {
+        for (field, value) in [
+            ("twitter", socials.twitter.as_deref()),
+            ("github", socials.github.as_deref()),
+            ("farcaster", socials.farcaster.as_deref()),
+            ("telegram", socials.telegram.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.len() > MAX_SOCIAL_BYTES) {
+                return Err(format!(
+                    "socials.{field} must be {MAX_SOCIAL_BYTES} bytes or fewer"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn set_profile(
@@ -40,23 +95,8 @@ pub async fn set_profile(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let did = auth.0;
 
-    if let Some(ref bio) = req.bio {
-        if bio.len() > 280 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "message": "bio must be 280 characters or fewer" })),
-            ));
-        }
-    }
-
-    if let Some(ref name) = req.display_name {
-        if name.len() > 50 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "message": "display_name must be 50 characters or fewer" })),
-            ));
-        }
-    }
+    validate_profile(&req)
+        .map_err(|message| (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))))?;
 
     let socials_json = req
         .socials
@@ -92,32 +132,25 @@ pub async fn set_profile(
                 }
             }
 
-            if req.pin_to_ipfs.unwrap_or(false) && !state.config.pinata_jwt.is_empty() {
-                let profile_json = serde_json::to_vec(&resp).unwrap_or_default();
-                // The Pinata endpoint is operator-configured and may be private,
-                // so it takes the operator client, not the peer-traffic policy one.
-                match pinata::pin_object(
-                    crate::operator_http_client(),
-                    &state.config.pinata_upload_url,
-                    &state.config.pinata_jwt,
-                    &format!("profile-{}", did),
-                    &profile_json,
-                )
-                .await
-                {
-                    Ok(cid) if !cid.is_empty() => {
+            let pin_requested = req.pin_to_ipfs.unwrap_or(false);
+            if pin_requested && !state.config.pinata_jwt.is_empty() {
+                match pin_profile(&state, &did, &resp).await {
+                    Ok(cid) => {
                         if let Err(e) = state.db.set_profile_cid(&did, &cid).await {
                             tracing::warn!(did = %did, err = %e, "failed to store profile CID");
                         }
                         resp["profile_cid"] = json!(cid);
+                        resp["pin_status"] = json!("pinned");
                     }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(did = %did, err = %e, "IPFS pin failed — profile saved without CID");
-                    }
+                    Err(status) => resp["pin_status"] = json!(status),
                 }
-            } else if let Some(cid) = profile.profile_cid {
-                resp["profile_cid"] = json!(cid);
+            } else {
+                if pin_requested {
+                    resp["pin_status"] = json!("disabled");
+                }
+                if let Some(cid) = profile.profile_cid {
+                    resp["profile_cid"] = json!(cid);
+                }
             }
 
             Ok((StatusCode::OK, Json(resp)))
@@ -128,6 +161,32 @@ pub async fn set_profile(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "message": "failed to save profile" })),
             ))
+        }
+    }
+}
+
+async fn pin_profile(state: &AppState, did: &str, profile: &Value) -> Result<String, &'static str> {
+    let _permit = state.pin_semaphore.try_acquire().map_err(|_| "busy")?;
+    let payload = serde_json::to_vec(profile).map_err(|_| "failed")?;
+    if payload.len() > MAX_PIN_BYTES {
+        return Err("too_large");
+    }
+
+    // The Pinata endpoint is operator-configured and may be private.
+    match pinata::pin_object(
+        crate::operator_http_client(),
+        &state.config.pinata_upload_url,
+        &state.config.pinata_jwt,
+        &format!("profile-{did}"),
+        &payload,
+    )
+    .await
+    {
+        Ok(cid) if !cid.is_empty() => Ok(cid),
+        Ok(_) => Err("failed"),
+        Err(e) => {
+            tracing::warn!(did = %did, err = %e, "profile saved but IPFS pin failed");
+            Err("failed")
         }
     }
 }
@@ -176,7 +235,313 @@ pub async fn get_profile(
 mod tests {
     use super::*;
     use crate::isolated_child::{in_child, run_isolated};
+    use axum::{body::Body, http::Request, response::Response, Router};
     use std::str::FromStr;
+    use tower::ServiceExt;
+    use twigpine_core::{http_sig::sign_request, identity::Keypair};
+
+    async fn put_profile(router: &Router, key: &Keypair, payload: Value) -> Response {
+        let path = "/api/v1/profile";
+        let payload = serde_json::to_vec(&payload).unwrap();
+        let signed = sign_request(key, "PUT", path, &payload);
+        router
+            .clone()
+            .oneshot(
+                Request::put(path)
+                    .header("content-type", "application/json")
+                    .header("content-digest", signed.content_digest)
+                    .header("signature-input", signed.signature_input)
+                    .header("signature", signed.signature)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[sqlx::test]
+    async fn profile_fields_are_validated_before_storage(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let router = crate::server::build_router(state.clone());
+        for (payload, status) in [
+            (
+                json!({"avatar_url": format!("https://example.org/{}", "a".repeat(2048))}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"website": format!("https://example.org/{}", "w".repeat(2048))}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"avatar_url": "data:image/png;base64,AAAA"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"website": "//example.org/"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"website": "ftp://example.org/"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"website": "ipfs://bafkreigh2akiscaildcngbmqg4caxm5zuokk7obimmxx3kcfothonb57cq"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"socials": {"discord": "extra"}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                json!({"display_name": "x".repeat(51)}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (json!({"bio": "x".repeat(281)}), StatusCode::BAD_REQUEST),
+        ]
+        .into_iter()
+        .chain(["twitter", "github", "farcaster", "telegram"].map(|field| {
+            (
+                json!({"socials": {(field): "é".repeat(65)}}),
+                StatusCode::BAD_REQUEST,
+            )
+        })) {
+            let key = Keypair::generate();
+            let did = key.did().to_string();
+            let label = payload.as_object().unwrap().keys().next().unwrap().clone();
+            let response = put_profile(&router, &key, payload).await;
+            assert_eq!(response.status(), status, "invalid {label}");
+            assert!(state.db.get_profile(&did).await.unwrap().is_none());
+        }
+
+        let key = Keypair::generate();
+        let payload = json!({
+            "display_name": "x".repeat(50),
+            "bio": "x".repeat(280),
+            "avatar_url": format!("http://example.org/{}", "a".repeat(2029)),
+            "website": "https://example.org/",
+            "socials": {"twitter": "é".repeat(64), "github": "g", "farcaster": "f", "telegram": "t"},
+        });
+        let response = put_profile(&router, &key, payload.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        for (field, value) in payload.as_object().unwrap() {
+            assert_eq!(&body[field], value);
+        }
+    }
+
+    #[sqlx::test]
+    async fn profile_accepts_ipfs_avatar(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let router = crate::server::build_router(state.clone());
+        let key = Keypair::generate();
+        let avatar_url = "ipfs://bafkreigh2akiscaildcngbmqg4caxm5zuokk7obimmxx3kcfothonb57cq";
+
+        let response = put_profile(&router, &key, json!({"avatar_url": avatar_url})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["avatar_url"], avatar_url);
+        let saved = state
+            .db
+            .get_profile(&key.did().to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.avatar_url.as_deref(), Some(avatar_url));
+    }
+
+    #[sqlx::test]
+    async fn profile_writes_are_throttled_per_did(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        std::sync::Arc::make_mut(&mut state.config).rate_limit_max_requests = 1;
+        let router = crate::server::build_router(state.clone());
+        let first = Keypair::generate();
+        let second = Keypair::generate();
+
+        let response = put_profile(&router, &first, json!({"display_name": "first"})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = put_profile(&router, &first, json!({"display_name": "throttled"})).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key("retry-after"));
+        let response = put_profile(&router, &second, json!({"display_name": "second"})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = state
+            .db
+            .get_profile(&first.did().to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.display_name.as_deref(), Some("first"));
+    }
+
+    fn configure_pinata(state: &mut AppState, pinata: &mockito::Server) {
+        let cfg = std::sync::Arc::make_mut(&mut state.config);
+        cfg.pinata_jwt = "profile-test-jwt".into();
+        cfg.pinata_upload_url = pinata.url();
+    }
+
+    #[sqlx::test]
+    async fn profile_write_returns_stored_cid_when_pinning_is_disabled(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        std::sync::Arc::make_mut(&mut state.config)
+            .pinata_jwt
+            .clear();
+        let key = Keypair::generate();
+        let did = key.did().to_string();
+        let cid = "bafystoredprofile";
+        state
+            .db
+            .upsert_profile(&did, None, None, None, None, None)
+            .await
+            .unwrap();
+        state.db.set_profile_cid(&did, cid).await.unwrap();
+        let router = crate::server::build_router(state);
+
+        let response = put_profile(
+            &router,
+            &key,
+            json!({"display_name": "saved", "pin_to_ipfs": true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["profile_cid"], cid);
+        assert_eq!(body["pin_status"], "disabled");
+    }
+
+    #[sqlx::test]
+    async fn profile_write_saves_without_waiting_for_pin_capacity(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        let mut pinata = mockito::Server::new_async().await;
+        configure_pinata(&mut state, &pinata);
+        let mock = pinata
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(r#"{"data":{"cid":"bafyprofile"}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let permit = state
+            .pin_semaphore
+            .clone()
+            .try_acquire_many_owned(state.pin_semaphore.available_permits().try_into().unwrap())
+            .unwrap();
+        let key = Keypair::generate();
+        let did = key.did().to_string();
+        let router = crate::server::build_router(state.clone());
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            put_profile(
+                &router,
+                &key,
+                json!({"display_name": "saved", "pin_to_ipfs": true}),
+            ),
+        )
+        .await
+        .expect("profile write must not wait for a pin slot");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(
+            body.get("profile_cid").is_none(),
+            "pin ran without a slot: {body}"
+        );
+        assert_eq!(body["pin_status"], "busy");
+        let saved = state.db.get_profile(&did).await.unwrap().unwrap();
+        assert_eq!(saved.display_name.as_deref(), Some("saved"));
+        assert!(saved.profile_cid.is_none());
+
+        drop(permit);
+        let response = put_profile(
+            &router,
+            &key,
+            json!({"display_name": "pinned", "pin_to_ipfs": true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["pin_status"], "pinned");
+        assert_eq!(body["profile_cid"], "bafyprofile");
+        let saved = state.db.get_profile(&did).await.unwrap().unwrap();
+        assert_eq!(saved.profile_cid.as_deref(), Some("bafyprofile"));
+        mock.assert_async().await;
+    }
+
+    #[sqlx::test]
+    async fn profile_pin_size_includes_inherited_fields(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        let mut pinata = mockito::Server::new_async().await;
+        configure_pinata(&mut state, &pinata);
+        let mock = pinata
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(r#"{"data":{"cid":"bafyoversize"}}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let key = Keypair::generate();
+        let did = key.did().to_string();
+        state
+            .db
+            .upsert_profile(
+                &did,
+                None,
+                None,
+                None,
+                Some(&format!("https://example.org/{}", "w".repeat(40_000))),
+                None,
+            )
+            .await
+            .unwrap();
+        let router = crate::server::build_router(state.clone());
+
+        let response =
+            put_profile(&router, &key, json!({"bio": "saved", "pin_to_ipfs": true})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body.get("profile_cid").is_none(), "oversized pin ran");
+        assert_eq!(body["pin_status"], "too_large");
+        let saved = state.db.get_profile(&did).await.unwrap().unwrap();
+        assert_eq!(saved.bio.as_deref(), Some("saved"));
+        assert!(saved.profile_cid.is_none());
+        mock.assert_async().await;
+    }
+
+    #[sqlx::test]
+    async fn profile_write_succeeds_when_pinata_fails(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        let mut pinata = mockito::Server::new_async().await;
+        configure_pinata(&mut state, &pinata);
+        let mock = pinata
+            .mock("POST", "/")
+            .with_status(503)
+            .expect(1)
+            .create_async()
+            .await;
+        let key = Keypair::generate();
+        let router = crate::server::build_router(state.clone());
+
+        let response =
+            put_profile(&router, &key, json!({"bio": "saved", "pin_to_ipfs": true})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["pin_status"], "failed");
+        assert!(body.get("profile_cid").is_none());
+        let saved = state
+            .db
+            .get_profile(&key.did().to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.bio.as_deref(), Some("saved"));
+        assert!(saved.profile_cid.is_none());
+        mock.assert_async().await;
+    }
 
     /// A profile pin reaches an operator-configured Pinata endpoint whose hostname
     /// resolves to loopback, as the push tail and the reconciliation sweep do. The

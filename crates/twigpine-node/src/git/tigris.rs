@@ -118,6 +118,7 @@ pub struct TigrisClient {
 pub struct BlockingGate {
     open: Mutex<bool>,
     opened: std::sync::Condvar,
+    entered: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -129,12 +130,17 @@ impl BlockingGate {
 
     fn wait(&self) {
         let mut open = self.open.lock().expect("compression gate poisoned");
+        self.entered.notify_one();
         while !*open {
             open = self
                 .opened
                 .wait(open)
                 .expect("compression gate poisoned while waiting");
         }
+    }
+
+    pub(crate) async fn wait_until_entered(&self) {
+        self.entered.notified().await;
     }
 
     /// Let every parked compression through. Call this at teardown so the
@@ -376,8 +382,7 @@ impl TigrisClient {
         attempt: PublishAttemptId,
         stage: Option<&PublishStageCell>,
     ) -> std::result::Result<UploadReceipt, UploadError> {
-        let key = Self::repo_key(owner_slug, repo_name);
-        debug!(key = %key, path = %local_path.display(), attempt = %attempt, "uploading repo to tigris");
+        debug!(repo = %repo_name, path = %local_path.display(), attempt = %attempt, "preparing repo archive");
 
         if let Some(stage) = stage {
             stage.set(PublishStage::PreparingArchive);
@@ -389,20 +394,8 @@ impl TigrisClient {
         // non-publication.
         let compressed = {
             let local_path = local_path.to_path_buf();
-            #[cfg(test)]
-            let gate = self.compress_gate.clone();
-            tokio::task::spawn_blocking(move || {
-                // Test-only seam: park INSIDE the blocking compression, which is
-                // the window a handler can be cancelled in while
-                // `PublishStage::PreparingArchive` still holds.
-                #[cfg(test)]
-                if let Some(gate) = gate {
-                    // Blocks until the test opens the gate.
-                    gate.wait();
-                }
-                compress_repo(&local_path)
-            })
-            .await
+            let tigris = self.clone();
+            tokio::task::spawn_blocking(move || tigris.archive_repo(&local_path)).await
         };
         let archive_bytes = match compressed {
             Ok(Ok(bytes)) => bytes,
@@ -422,6 +415,35 @@ impl TigrisClient {
             }
         };
 
+        self.upload_archive(
+            owner_slug,
+            repo_name,
+            archive_bytes,
+            precondition,
+            attempt,
+            stage,
+        )
+        .await
+    }
+
+    pub(crate) fn archive_repo(&self, local_path: &Path) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(gate) = &self.compress_gate {
+            gate.wait();
+        }
+        compress_repo(local_path)
+    }
+
+    pub(crate) async fn upload_archive(
+        &self,
+        owner_slug: &str,
+        repo_name: &str,
+        archive_bytes: Vec<u8>,
+        precondition: UploadPrecondition,
+        attempt: PublishAttemptId,
+        stage: Option<&PublishStageCell>,
+    ) -> std::result::Result<UploadReceipt, UploadError> {
+        let key = Self::repo_key(owner_slug, repo_name);
         let body = aws_sdk_s3::primitives::ByteStream::from(archive_bytes);
 
         let mut req = self

@@ -8,11 +8,13 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::time::Duration;
 
 use twigpine_core::did::Did;
 use twigpine_core::node_denial::NodeDenial;
 use twigpine_core::ucan::Ucan;
 
+use crate::error::{AppError, LedgerRejection};
 use crate::state::AppState;
 
 /// The authenticated agent's DID, injected into request extensions by `require_signature`.
@@ -175,16 +177,39 @@ use twigpine_core::http_sig::{
 };
 use twigpine_core::identity::verify;
 
-/// Per-route-group ceiling on how much request body [`require_signature`] will
-/// buffer BEFORE it has authenticated anything.
+/// Per-route-group ceiling on how much request body [`require_signature`] (and
+/// [`optional_signature`]) will buffer BEFORE it has authenticated anything,
+/// and how long it will wait for that body to finish arriving.
 ///
-/// This is middleware state rather than a constant because a single number cannot
-/// serve both a 2 GB git push and a 2 MB profile update: the git write group
-/// passes `TWIGPINE_MAX_PACK_BYTES`, every other signed group passes
-/// [`crate::server::SIGNED_BODY_LIMIT`]. Making it a required piece of state means
-/// a new signed route group cannot be wired up without choosing a limit.
+/// This is middleware state rather than a constant because a single pair of
+/// bounds cannot serve both a 2 GB git push and a 2 MB profile update: the git
+/// groups pass `TWIGPINE_MAX_PACK_BYTES` and `TWIGPINE_GIT_SERVICE_TIMEOUT_SECS`,
+/// every other signed group passes [`crate::server::SIGNED_BODY_LIMIT`] and
+/// [`crate::server::SIGNED_BODY_READ_TIMEOUT`]. Making it a required piece of
+/// state means a new signed route group cannot be wired up without choosing
+/// both bounds.
 #[derive(Clone, Copy, Debug)]
-pub struct SignatureBodyLimit(pub usize);
+pub struct SignatureBodyLimit {
+    pub max_bytes: usize,
+    pub read_timeout: Duration,
+}
+
+impl SignatureBodyLimit {
+    pub const fn new(max_bytes: usize, read_timeout: Duration) -> Self {
+        Self {
+            max_bytes,
+            read_timeout,
+        }
+    }
+
+    /// Standard bounds for non-git signed route groups.
+    pub const fn standard() -> Self {
+        Self {
+            max_bytes: crate::server::SIGNED_BODY_LIMIT,
+            read_timeout: crate::server::SIGNED_BODY_READ_TIMEOUT,
+        }
+    }
+}
 
 /// The hint for an unresolvable DID, chosen by method. The hint is only true
 /// for a method we have no resolver for: a did:key that parsed and then failed
@@ -222,7 +247,7 @@ fn bounded_did_echo(key_id: &str) -> String {
 ///   5. Rebuilds the signing string and verifies the Ed25519 signature
 ///   6. Verifies Content-Digest matches the request body
 pub async fn require_signature(
-    State(SignatureBodyLimit(limit)): State<SignatureBodyLimit>,
+    State(limit): State<SignatureBodyLimit>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -230,43 +255,68 @@ pub async fn require_signature(
 }
 
 /// The signature check itself, shared by [`require_signature`] and the optional
-/// variant. `limit` bounds the pre-auth buffer; see [`SignatureBodyLimit`].
-async fn verify_signature(limit: usize, request: Request, next: Next) -> Response {
+/// variant. `limit` bounds the pre-auth buffer size and read duration; see
+/// [`SignatureBodyLimit`].
+async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Next) -> Response {
     // Buffer the body so we can verify content-digest and pass it downstream.
     //
-    // The buffer is bounded, because this runs BEFORE any identity check: an
-    // unauthenticated caller with no DID, no signature and no repo reaches this
-    // line. Nothing upstream supplies the bound. On the git write routes
-    // `RequestBodyLimitLayer` sits on the inner router, and a later `.layer()` is
-    // the OUTER service, so this middleware runs first and sees the raw body. On
-    // every other signed group axum's 2 MB `DefaultBodyLimit` is enforced by the
-    // `Bytes`/`Json` extractors through a request extension, which collecting the
-    // body here bypasses. `Limited` stops reading at the limit rather than reading
-    // everything and then measuring it, which is the property that matters.
+    // Both size and duration are bounded, because this runs BEFORE any identity
+    // check: an unauthenticated caller with no DID, no signature and no repo
+    // reaches this line. Nothing upstream supplies the bound. On the git write
+    // routes `RequestBodyLimitLayer` sits on the inner router, and a later
+    // `.layer()` is the OUTER service, so this middleware runs first and sees
+    // the raw body. On every other signed group axum's 2 MB `DefaultBodyLimit`
+    // is enforced by the `Bytes`/`Json` extractors through a request extension,
+    // which collecting the body here bypasses. `Limited` stops reading at the
+    // byte limit rather than reading everything and then measuring it, and
+    // `tokio::time::timeout` caps total wall-clock collection time so a stalled
+    // or trickled sender cannot hold the buffer or worker open indefinitely.
     let (parts, body) = request.into_parts();
-    let body_bytes = match http_body_util::Limited::new(body, limit).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        // Over the limit: a distinct status from the 401 an unsigned request gets
-        // and the 400 below, so a client can tell "too big" from "not authenticated"
-        // and from "your body did not arrive".
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({
-                "error": "body_too_large",
-                "message": format!("request body exceeds the {limit}-byte limit for this route"),
-            })),
+    let body_bytes =
+        match tokio::time::timeout(
+            limit.read_timeout,
+            http_body_util::Limited::new(body, limit.max_bytes).collect(),
         )
-            .into_response(),
-        Err(_) => {
-            return (
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            // Over the limit: a distinct status from the 401 an unsigned request gets
+            // and the 400 below, so a client can tell "too big" from "not authenticated"
+            // and from "your body did not arrive".
+            Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({
+                        "error": "body_too_large",
+                        "message": format!(
+                            "request body exceeds the {}-byte limit for this route",
+                            limit.max_bytes
+                        ),
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(Err(_)) => return (
                 StatusCode::BAD_REQUEST,
                 Json(
                     json!({ "error": "unreadable_body", "message": "could not read request body" }),
                 ),
             )
-                .into_response()
-        }
-    };
+                .into_response(),
+            // Deadline elapsed before the body finished arriving: distinct from 413
+            // (too big), 401 (not authenticated), and 400 (stream error). Dropping
+            // the `Limited` collector releases any buffered chunks and stops polling.
+            Err(_) => {
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    Json(json!({
+                        "error": "body_read_timeout",
+                        "message": "request body did not finish arriving before the read deadline",
+                    })),
+                )
+                    .into_response()
+            }
+        };
 
     let sig_input = parts
         .headers
@@ -498,7 +548,7 @@ async fn verify_signature(limit: usize, request: Request, next: Next) -> Respons
 /// RFC 9421 signature headers are present, but allow legacy unsigned requests to
 /// continue when no signature attempt was made.
 pub async fn optional_signature(
-    State(SignatureBodyLimit(limit)): State<SignatureBodyLimit>,
+    State(limit): State<SignatureBodyLimit>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -729,16 +779,7 @@ fn ledger_key(identity: &SignatureIdentity) -> String {
 /// exhaustively, so the two halves cannot drift: adding a variant there is a
 /// compile error in the client until it handles it.
 fn ledger_rejection(denial: NodeDenial, message: &str) -> Response {
-    let code = denial.as_str();
-    (
-        // Infallible: every `NodeDenial::status` is a real HTTP status,
-        // which `denial_statuses_are_valid_http_codes` proves over every
-        // variant.
-        StatusCode::from_u16(denial.status()).expect("NodeDenial status is a valid HTTP code"),
-        [("X-Twigpine-Error", code)],
-        Json(json!({ "error": code, "message": message })),
-    )
-        .into_response()
+    AppError::from(LedgerRejection::new(denial, message)).into_response()
 }
 
 /// Marks a route group whose handler owns a replay defense at least as strong as
@@ -792,13 +833,13 @@ impl LedgerTicket {
 
     /// Spend the signature. A replay, a full identity ledger and a ledger fault
     /// each refuse with the same wire code the layer would have used.
-    pub async fn spend(self, state: &AppState) -> std::result::Result<(), crate::error::AppError> {
+    pub async fn spend(self, state: &AppState) -> std::result::Result<(), AppError> {
         let Some(identity) = self.0 else {
             return Ok(());
         };
         spend_signature(state, &identity)
             .await
-            .map_err(|(denial, message)| crate::error::AppError::LedgerDenial { denial, message })
+            .map_err(AppError::from)
     }
 }
 
@@ -889,7 +930,7 @@ pub async fn consume_signature(
 
     match spend_signature(&state, &identity).await {
         Ok(()) => next.run(request).await,
-        Err((denial, message)) => ledger_rejection(denial, &message),
+        Err(rejection) => AppError::from(rejection).into_response(),
     }
 }
 
@@ -899,7 +940,7 @@ pub async fn consume_signature(
 pub(crate) async fn spend_signature(
     state: &AppState,
     identity: &SignatureIdentity,
-) -> std::result::Result<(), (NodeDenial, String)> {
+) -> std::result::Result<(), LedgerRejection> {
     // Staged rollout of R6: once every client signs a nonce, an operator closes
     // the signing-string fallback here. This runs before the ledger is charged,
     // so a refused request spends nothing.
@@ -912,10 +953,9 @@ pub(crate) async fn spend_signature(
             None => {
                 crate::metrics::record_signature_ledger("nonce_required");
                 tracing::warn!(did = %identity.keyid, "rejected a nonce-less signature: a nonce is required");
-                (
+                LedgerRejection::new(
                     NodeDenial::NonceRequired,
-                    "this node requires a `nonce` parameter in Signature-Input — upgrade your client"
-                        .to_string(),
+                    "this node requires a `nonce` parameter in Signature-Input — upgrade your client",
                 )
             }
             Some(nonce) => {
@@ -925,7 +965,7 @@ pub(crate) async fn spend_signature(
                     len = nonce.chars().count(),
                     "rejected a signature whose nonce is too short to be unique",
                 );
-                (
+                LedgerRejection::new(
                     NodeDenial::NonceTooShort,
                     format!(
                         "the `nonce` parameter in Signature-Input must be at least \
@@ -962,20 +1002,24 @@ pub(crate) async fn spend_signature(
         Ok(crate::db::ConsumeSignature::Replayed) => {
             crate::metrics::record_signature_ledger("replayed");
             tracing::warn!(did = %identity.keyid, "rejected a replayed HTTP signature");
-            Err((
+            Err(LedgerRejection::new(
                 NodeDenial::Replayed,
-                "this signature has already been used — sign a fresh request".to_string(),
+                "this signature has already been used — sign a fresh request",
             ))
         }
-        Ok(crate::db::ConsumeSignature::IdentityLedgerFull) => {
+        Ok(crate::db::ConsumeSignature::IdentityLedgerFull { oldest_expires_at }) => {
             // A rate condition, not a permanent rejection: the caller's live
             // rows drain as they expire, so this is retryable.
             crate::metrics::record_signature_ledger("identity_ledger_full");
             tracing::warn!(did = %identity.keyid, "signature ledger full for this identity");
-            Err((
+            // Rows count through their expiry second, inclusive.
+            let retry_after_secs = (oldest_expires_at - chrono::Utc::now().timestamp() + 1).max(1);
+            let mut rejection = LedgerRejection::new(
                 NodeDenial::LedgerFull,
-                "too many unexpired signatures for this identity — retry shortly".to_string(),
-            ))
+                "too many unexpired signatures for this identity — retry shortly",
+            );
+            rejection.retry_after_secs = Some(retry_after_secs);
+            Err(rejection)
         }
         Err(e) => {
             // Fail closed (KTD5). An outage is exactly when a holder of a
@@ -983,9 +1027,9 @@ pub(crate) async fn spend_signature(
             // the same database anyway.
             crate::metrics::record_signature_ledger("unavailable");
             tracing::error!(did = %identity.keyid, err = %e, "signature ledger unavailable");
-            Err((
+            Err(LedgerRejection::new(
                 NodeDenial::LedgerUnavailable,
-                "the signature ledger is unavailable — retry shortly".to_string(),
+                "the signature ledger is unavailable — retry shortly",
             ))
         }
     }
@@ -1288,6 +1332,7 @@ mod tests {
             peer_write_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
             federated_rate_limiter: RateLimiter::new_bounded(12, Duration::from_secs(60), 10_000),
             shutdown_tx: tokio::sync::watch::channel(false).0,
+            pr_merge_tasks: Default::default(),
             git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_push_advert_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -1544,6 +1589,98 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn nonce_ledger_rejects_reuse_under_another_keyid_for_the_same_resolved_key(
+        pool: sqlx::PgPool,
+    ) {
+        let state = crate::test_support::test_state(pool).await;
+        let nonce = Some("0123456789abcdef");
+        let first = ledger_identity("first", nonce);
+        let mut alias = ledger_identity("alias", nonce);
+        let other = alias.clone();
+        // Only canonical did:key spellings verify on the wire, so exercise
+        // aliases at the boundary where the verified identity enters the ledger.
+        alias.key_fingerprint.clone_from(&first.key_fingerprint);
+        let app = ledger_app(state);
+
+        for (identity, expected) in [
+            (first, StatusCode::OK),
+            (alias, StatusCode::CONFLICT),
+            (other, StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(ledger_request(Some(identity)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(!response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER));
+        }
+    }
+
+    #[sqlx::test]
+    async fn nonce_ledger_full_retries_after_the_oldest_live_row(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let identity = ledger_identity("retry-after", Some("0123456789abcdef"));
+        let oldest = chrono::Utc::now().timestamp() + 90;
+        sqlx::query(
+            "INSERT INTO consumed_signatures (sig_hash, keyid, expires_at)
+             SELECT md5(i::text) || md5((i + 1)::text), $1,
+                    CASE i WHEN 0 THEN $2::bigint - 120 WHEN 1 THEN $2 ELSE $2 + 200 END
+             FROM generate_series(0::bigint, $3) AS i",
+        )
+        .bind(&identity.key_fingerprint)
+        .bind(oldest)
+        .bind(crate::db::MAX_LIVE_SIGNATURES_PER_KEYID)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let deferred = Router::new()
+            .route(
+                "/probe",
+                axum::routing::post(
+                    |State(state): State<AppState>, ticket: LedgerTicket| async move {
+                        ticket.spend(&state).await.map(|()| StatusCode::OK)
+                    },
+                ),
+            )
+            .with_state(state.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                consume_signature,
+            ))
+            .layer(axum::Extension(SpendsSignatureInHandler));
+        let before = chrono::Utc::now().timestamp();
+        let mut delays = Vec::new();
+        for app in [ledger_app(state), deferred] {
+            let response = app
+                .oneshot(ledger_request(Some(identity.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.headers()["x-twigpine-error"],
+                "signature_ledger_full"
+            );
+            delays.push(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<i64>().ok()),
+            );
+        }
+        let after = chrono::Utc::now().timestamp();
+        let expected = (oldest - after + 1)..=(oldest - before + 1);
+        assert!(
+            delays.iter().all(|delay| delay.is_some_and(|delay| expected.contains(&delay))),
+            "middleware and deferred handler must both advertise {expected:?} seconds, got {delays:?}"
+        );
+    }
+
+    #[sqlx::test]
     async fn ledger_metrics_count_a_full_identity_ledger(pool: sqlx::PgPool) {
         crate::metrics::init("0.0.0-test", "did:key:test");
         let state = crate::test_support::test_state(pool.clone()).await;
@@ -1614,7 +1751,10 @@ mod tests {
         let marked = Router::new()
             .route("/", axum::routing::post(report_body))
             .layer(middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(65536),
+                crate::auth::SignatureBodyLimit::new(
+                    65536,
+                    crate::server::SIGNED_BODY_READ_TIMEOUT,
+                ),
                 require_signature,
             ))
             .layer(axum::Extension(PersistsSignedBody));
@@ -1630,7 +1770,10 @@ mod tests {
         let unmarked = Router::new()
             .route("/", axum::routing::post(report_body))
             .layer(middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(65536),
+                crate::auth::SignatureBodyLimit::new(
+                    65536,
+                    crate::server::SIGNED_BODY_READ_TIMEOUT,
+                ),
                 require_signature,
             ));
         let resp = unmarked.oneshot(signed_post("/", body)).await.unwrap();
@@ -1659,7 +1802,10 @@ mod tests {
         let app = Router::new()
             .route("/", axum::routing::post(report_marker))
             .layer(middleware::from_fn_with_state(
-                crate::auth::SignatureBodyLimit(65536),
+                crate::auth::SignatureBodyLimit::new(
+                    65536,
+                    crate::server::SIGNED_BODY_READ_TIMEOUT,
+                ),
                 require_signature,
             ))
             .layer(axum::Extension(PersistsSignedBody));
@@ -1805,7 +1951,7 @@ mod tests {
                 }),
             )
             .layer(middleware::from_fn_with_state(
-                SignatureBodyLimit(crate::server::SIGNED_BODY_LIMIT),
+                SignatureBodyLimit::standard(),
                 require_signature,
             ));
 
@@ -1833,6 +1979,260 @@ mod tests {
             !REACHED.load(Ordering::SeqCst),
             "the handler must never see a request whose body no signature covers"
         );
+    }
+
+    fn stalled_body() -> (Body, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dropped.clone();
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let guard = DropFlag(flag);
+        let stream = futures::stream::unfold((false, guard), |(sent_first, guard)| async move {
+            if !sent_first {
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"x")),
+                    (true, guard),
+                ))
+            } else {
+                let _keep_alive = guard;
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        });
+        (Body::from_stream(stream), dropped)
+    }
+
+    fn trickled_body(
+        chunks: Vec<bytes::Bytes>,
+        interval: Duration,
+    ) -> (Body, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = sent.clone();
+        let stream = futures::stream::unfold(
+            (chunks.into_iter(), counter),
+            move |(mut iter, counter)| async move {
+                let chunk = iter.next()?;
+                tokio::time::sleep(interval).await;
+                counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+                Some((Ok::<_, std::convert::Infallible>(chunk), (iter, counter)))
+            },
+        );
+        (Body::from_stream(stream), sent)
+    }
+
+    #[tokio::test]
+    async fn stalled_body_times_out_with_408_before_auth() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reached = std::sync::Arc::new(AtomicBool::new(false));
+        let reached_handler = reached.clone();
+        let app = Router::new()
+            .route(
+                "/x",
+                axum::routing::post(move || {
+                    let reached_handler = reached_handler.clone();
+                    async move {
+                        reached_handler.store(true, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                SignatureBodyLimit::new(65536, Duration::from_millis(80)),
+                require_signature,
+            ));
+
+        let (body, dropped) = stalled_body();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .body(body)
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(2), app.oneshot(req))
+            .await
+            .expect("stalled body must be aborted at the middleware deadline, not hang")
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let bytes = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"], "body_read_timeout");
+        assert!(
+            !reached.load(Ordering::SeqCst),
+            "handler must not run after a body-read timeout"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "timed-out body stream must be dropped to release buffered memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn trickled_body_exceeding_deadline_times_out_with_408() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reached = std::sync::Arc::new(AtomicBool::new(false));
+        let reached_handler = reached.clone();
+        let app = Router::new()
+            .route(
+                "/x",
+                axum::routing::post(move || {
+                    let reached_handler = reached_handler.clone();
+                    async move {
+                        reached_handler.store(true, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                SignatureBodyLimit::new(65536, Duration::from_millis(90)),
+                require_signature,
+            ));
+
+        // 200 bytes total, well under the 64 KiB cap, but 1 byte every 15ms takes 3s.
+        let chunks = vec![bytes::Bytes::from_static(b"a"); 200];
+        let (body, sent) = trickled_body(chunks, Duration::from_millis(15));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .body(body)
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(2), app.oneshot(req))
+            .await
+            .expect("trickled slow-loris body must hit the total read deadline")
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let bytes = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"], "body_read_timeout");
+        assert!(
+            sent.load(Ordering::SeqCst) < 200,
+            "middleware must stop polling the trickled body once the deadline expires"
+        );
+        assert!(!reached.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn optional_signature_bounds_stalled_body_when_headers_present_and_passes_unsigned() {
+        let app = Router::new()
+            .route("/x", axum::routing::post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                SignatureBodyLimit::new(65536, Duration::from_millis(80)),
+                optional_signature,
+            ));
+
+        let (body, dropped) = stalled_body();
+        let req_with_sig = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .header("signature-input", "sig1=()")
+            .body(body)
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(req_with_sig))
+            .await
+            .expect("optional_signature must bound body reads when signature headers are present")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let bytes = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"], "body_read_timeout");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Without signature headers, optional_signature must not buffer the body.
+        let (unsigned_body, _dropped) = stalled_body();
+        let req_unsigned = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .body(unsigned_body)
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), app.oneshot(req_unsigned))
+            .await
+            .expect("unsigned request on optional_signature must pass straight through")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn trickled_signed_body_within_deadline_still_authenticates() {
+        use twigpine_core::http_sig::sign_request;
+        use twigpine_core::identity::Keypair;
+
+        let kp = Keypair::generate();
+        let full_body = b"hello trickled signed world";
+        let signed = sign_request(&kp, "POST", "/x", full_body);
+
+        let app = Router::new()
+            .route(
+                "/x",
+                axum::routing::post(|body: axum::body::Bytes| async move { body }),
+            )
+            .layer(middleware::from_fn_with_state(
+                SignatureBodyLimit::new(65536, Duration::from_secs(2)),
+                require_signature,
+            ));
+
+        let chunks: Vec<bytes::Bytes> = full_body
+            .chunks(5)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let (body, _sent) = trickled_body(chunks, Duration::from_millis(10));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .header("content-digest", signed.content_digest)
+            .header("signature-input", signed.signature_input)
+            .header("signature", signed.signature)
+            .body(body)
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let received = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        assert_eq!(&received[..], full_body);
+    }
+
+    #[tokio::test]
+    async fn body_limit_and_stream_error_semantics_are_preserved() {
+        let app = Router::new()
+            .route("/x", axum::routing::post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                SignatureBodyLimit::new(16, Duration::from_secs(2)),
+                require_signature,
+            ));
+
+        // Over the byte limit still returns 413 body_too_large.
+        let over_limit = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .body(Body::from(vec![b'a'; 32]))
+            .unwrap();
+        let resp = app.clone().oneshot(over_limit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"], "body_too_large");
+
+        // Underlying body stream error still returns 400 unreadable_body.
+        let failing_stream = futures::stream::once(async {
+            Err::<bytes::Bytes, std::io::Error>(std::io::Error::other("connection reset"))
+        });
+        let errored = Request::builder()
+            .method("POST")
+            .uri("/x")
+            .body(Body::from_stream(failing_stream))
+            .unwrap();
+        let resp = app.oneshot(errored).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 2048).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"], "unreadable_body");
     }
 }
 
