@@ -92,7 +92,6 @@ libp2p-swarm = { version = "0.48", features = ["macros", "tokio"] }
 futures = "0.3"
 aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
-async-compression = { version = "0.4", features = ["tokio", "zstd"] }
 same-file = "1"
 tar = "0.4"
 zstd = "0.13"
