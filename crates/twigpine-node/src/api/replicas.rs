@@ -19,6 +19,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 
+use crate::api::peers::{is_public_http_url, PUBLIC_HTTP_URL_REQUIREMENT};
 use crate::auth::AuthenticatedDid;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
@@ -133,7 +134,7 @@ pub async fn list_replicas(
     })))
 }
 
-/// Basic URL hygiene — must be http(s), parseable, length-bounded.
+/// Check the advertised URL is length-bounded and uses a public HTTP(S) host.
 fn validate_replica_url(url: &str) -> Result<()> {
     if url.is_empty() {
         return Err(AppError::BadRequest("replica url is empty".into()));
@@ -152,6 +153,11 @@ fn validate_replica_url(url: &str) -> Result<()> {
             "replica url contains whitespace or control characters".into(),
         ));
     }
+    if !is_public_http_url(url) {
+        return Err(AppError::BadRequest(format!(
+            "replica url {PUBLIC_HTTP_URL_REQUIREMENT}"
+        )));
+    }
     Ok(())
 }
 
@@ -163,7 +169,35 @@ mod tests {
     fn url_accepts_normal_https() {
         validate_replica_url("https://node.example.com").unwrap();
         validate_replica_url("https://my-node.example.com:7545").unwrap();
-        validate_replica_url("http://localhost:7545").unwrap();
+    }
+
+    #[test]
+    fn url_accepts_public_http() {
+        validate_replica_url("http://node.example.com:7545").unwrap();
+    }
+
+    #[test]
+    fn url_rejects_non_public_hosts() {
+        for bad in [
+            "http://localhost:7545",
+            "http://127.0.0.1:7545",
+            "http://[::1]:7545",
+            "http://10.0.0.1:7545",
+            "https://node.internal",
+        ] {
+            assert!(
+                matches!(validate_replica_url(bad), Err(AppError::BadRequest(_))),
+                "{bad:?} must reject"
+            );
+        }
+    }
+
+    #[test]
+    fn url_rejects_unparseable_http() {
+        assert!(matches!(
+            validate_replica_url("https://"),
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     #[test]

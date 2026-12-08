@@ -216,6 +216,8 @@ fn build_state(
         close_issue_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         federated_rate_limiter: RateLimiter::new(12, Duration::from_secs(60)),
         task_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+        graphql_ws_rate_limiter: RateLimiter::new(60, Duration::from_secs(60)),
+        graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(8),
         ipfs_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         ipfs_work_rate_limiter: RateLimiter::new(600, Duration::from_secs(3600)),
         ipfs_max_history_walks: crate::api::ipfs::MAX_HISTORY_WALKS_PER_REQUEST,

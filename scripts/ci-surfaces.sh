@@ -16,12 +16,12 @@
 # scripts/test-ci-surfaces.sh pins the mapping.
 #
 # Prints GITHUB_OUTPUT lines (key=value). Each surface runs only for the paths
-# listed for it below, so a path no surface lists (docs, README, infra/, any
-# other workflow) runs no PR Checks job. Within the Rust surface, a change this
-# script cannot attribute to specific crates widens rather than narrows: a
-# global Rust input or an unknown crate directory runs the Rust jobs on the
-# whole workspace. The CI wiring itself (pr-checks.yml, codeql.yml, this
-# script) runs every surface.
+# listed for it below, so a path no surface lists (docs, README, infra/ other
+# than the embedded Fly configs, any other workflow) runs no PR Checks job.
+# Within the Rust surface, a change this script cannot attribute to specific
+# crates widens rather than narrows: a global Rust input or an unknown crate
+# directory runs the Rust jobs on the whole workspace. The CI wiring itself
+# (pr-checks.yml, codeql.yml, this script) runs every surface.
 # Non-PR events (push to main, merge_group, workflow_dispatch, schedule) are
 # expected to pass --all, so main and the merge queue keep full coverage.
 #
@@ -67,6 +67,9 @@ done
 #   git grep -nE 'include_(str|bytes)!\("(\.\./){2,}' crates
 declare -A embedded_in=(
   [bootstrap-peers.json]=twigpine-node
+  [infra/fly/fly.toml]=twigpine-node
+  [infra/fly/gitlawb-node-2.fly.toml]=twigpine-node
+  [infra/fly/gitlawb-node-3.fly.toml]=twigpine-node
 )
 
 # Mark a crate dir as touched; a dir this checkout does not know (removed or
