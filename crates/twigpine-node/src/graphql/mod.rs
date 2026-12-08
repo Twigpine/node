@@ -1,3 +1,30 @@
+//! Resolver errors must be mapped before returning them to the client. The
+//! `custom-error-conversion` feature disables async-graphql's blanket conversion
+//! from displayable errors, so bare `?` cannot bypass the error helpers.
+//!
+//! ```compile_fail,E0277
+//! fn resolver(result: Result<(), sqlx::Error>) -> async_graphql::Result<()> {
+//!     result?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn resolver(result: anyhow::Result<()>) -> async_graphql::Result<()> {
+//!     result?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn resolver(
+//!     result: Result<(), twigpine_node::error::AppError>,
+//! ) -> async_graphql::Result<()> {
+//!     result?;
+//!     Ok(())
+//! }
+//! ```
+
 pub mod mutation;
 pub mod query;
 pub mod subscription;
