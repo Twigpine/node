@@ -271,10 +271,11 @@ async fn cmd_list(
             println!("No bounties found.");
         } else {
             for b in arr {
-                let id = crate::http::sanitize_node_msg(b["id"].as_str().unwrap_or("?"));
+                let id = b["id"].as_str().unwrap_or("?");
                 let title = b["title"].as_str().unwrap_or("?");
                 let amount = b["amount"].as_i64().unwrap_or(0);
                 let st = crate::http::sanitize_node_msg(b["status"].as_str().unwrap_or("?"));
+                let id = crate::http::sanitize_node_msg(id);
                 let short_id = crate::text::truncate(&id, 8);
                 println!("{short_id}  {st:<10}  {amount:>12} $GITLAWB  {title}");
             }

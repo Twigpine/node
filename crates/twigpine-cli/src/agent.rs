@@ -137,14 +137,17 @@ async fn cmd_show(did: String, node: String) -> Result<()> {
                 .join(", ")
         })
         .unwrap_or_default();
-    let registered = crate::http::sanitize_node_msg(agent["registered_at"].as_str().unwrap_or("?"));
+    let registered = agent["registered_at"].as_str().unwrap_or("?");
     let model = agent["model"].as_str().unwrap_or("(none)");
 
     println!("Agent: {full_did}");
     println!("  Trust score:  {trust:.2}");
     println!("  Capabilities: {caps}");
     println!("  Model:        {model}");
-    println!("  Registered:   {registered}");
+    println!(
+        "  Registered:   {}",
+        crate::http::sanitize_node_msg(registered)
+    );
     Ok(())
 }
 
