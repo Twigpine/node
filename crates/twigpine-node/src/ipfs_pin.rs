@@ -1866,15 +1866,11 @@ pub(crate) fn batch_budget_gate(
 /// per object, because the next iteration's first statement is `batch_budget_gate`,
 /// which breaks the batch, so the overrun is one iteration's worth however many
 /// objects the push carried. Against the 120s `PIN_BATCH_BUDGET` that is roughly a 5%
-/// overrun for the batch, not an unbounded hold. One thing inside that region still is
-/// not bounded at all, and the gate cannot fix it:
-///
-/// - the pool. `api::repos` acquires the same `pin_semaphore` for the Pinata
-///   replication task and holds it across `pinata_object_list_for_refs`, a full git
-///   re-derivation that runs BEFORE `pinata::pin_new_objects` is entered and whose
-///   per-child timeouts carry no aggregate deadline. What is bounded is each pin
-///   loop's own hold, not the permit's total hold and not the semaphore's worst-case
-///   queue.
+/// overrun for the batch, not an unbounded hold. The Pinata worker in `api::repos`
+/// shares this `pin_semaphore` and gates its hold, re-derivation included, against
+/// one deadline from acquire (#287); as above, an upload started before the
+/// deadline can run to the shared client ceiling plus record grace. The
+/// semaphore's worst-case queue is not bounded.
 ///
 /// # Truncation semantics
 ///
@@ -1917,7 +1913,7 @@ pub(crate) fn batch_budget_gate(
 ///   planned vector: the tail may never have been visited, and
 ///   promoting it would rotate an untouched suffix behind the backlog
 ///   forever.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PinBatchOutcome {
     pub confirmed: Vec<(String, String)>,
     pub last_attempted: Option<String>,

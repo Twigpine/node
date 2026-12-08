@@ -3538,7 +3538,7 @@ mod tests {
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let remote = format!("http://{}/owner/repo", socket.local_addr().unwrap());
         let net = NetworkGit {
-            config: peer_git_config(&remote, None),
+            config: peer_git_config(&remote, &[]),
             ..NetworkGit::unhardened(&remote)
         };
         let dir = TempDir::new().unwrap();
@@ -3556,7 +3556,7 @@ mod tests {
             let (_stream, _) = listener.accept().await.unwrap();
             std::future::pending::<()>().await;
         });
-        let mut config = peer_git_config(&remote, None);
+        let mut config = peer_git_config(&remote, &[]);
         config.push(("http.lowSpeedLimit".to_string(), "1".to_string()));
         config.push(("http.lowSpeedTime".to_string(), "1".to_string()));
         let net = NetworkGit {

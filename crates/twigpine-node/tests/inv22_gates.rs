@@ -349,11 +349,12 @@ fn f2_pinata_enqueues_refs_not_retained_object_lists() {
     );
 
     // (b) the re-derivation runs AFTER the pin permit is acquired. Anchor on the
-    // Pinata pin-admission clone so the window is the Pinata task, not the sibling
-    // IPFS/encrypt spawn (which shares `pin_semaphore` but never re-derives).
+    // Pinata worker's permit-holding function so the window is the Pinata task, not
+    // the sibling IPFS/encrypt spawn (which shares `pin_semaphore` but never
+    // re-derives).
     let anchor = production
-        .find("let pin_sem_pinata")
-        .expect("F2 gate stale: the Pinata pin-admission clone (pin_sem_pinata) moved");
+        .find("async fn pin_to_pinata_under_permit(")
+        .expect("F2 gate stale: the Pinata pin worker (pin_to_pinata_under_permit) moved");
     let tail = &production[anchor..];
     let acquire = tail
         .find(".acquire_owned()")
@@ -374,10 +375,10 @@ fn f2_pinata_enqueues_refs_not_retained_object_lists() {
         tail[rederive..].starts_with("pinata_object_list_for_refs(")
             && tail[rederive..]
                 .get(..400)
-                .map(|w| w.contains("ref_updates_clone"))
+                .map(|w| w.contains("&ctx.ref_updates"))
                 .unwrap_or(false),
         "F2 gate: pinata_object_list_for_refs must re-derive from the push's ref tuples \
-         (ref_updates_clone), the small unit the parked task retains"
+         (ctx.ref_updates), the small unit the parked task retains"
     );
 }
 
@@ -1138,5 +1139,29 @@ fn inv26_claimed_hook_delivery_never_relists() {
     assert!(
         already_claimed < worker_list,
         "the claimed branch must be selected before list_webhooks_for_event can run"
+    );
+}
+
+/// #287: the push tail must hand the Pinata worker the production pin budget. The
+/// worker's tests drive it with short budgets of their own, so nothing behavioral
+/// notices if the tail passes a different one, and the pin permit's whole hold is
+/// bounded only by this value.
+#[test]
+fn pinata_worker_runs_on_the_production_pin_budget() {
+    let repos = src("api/repos.rs");
+    let production = repos
+        .split("\nmod tests {")
+        .next()
+        .expect("split always yields a first chunk");
+    let spawn = production
+        .find("tokio::spawn(run_pinata_task(PinataTaskCtx {")
+        .expect("pin budget gate stale: the tail no longer spawns run_pinata_task");
+    let ctx = &production[spawn..];
+    let end = ctx
+        .find("}));")
+        .expect("pin budget gate stale: the PinataTaskCtx literal has no end");
+    assert!(
+        ctx[..end].contains("batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,"),
+        "the push tail must bound the Pinata worker's pin permit hold by PIN_BATCH_BUDGET"
     );
 }

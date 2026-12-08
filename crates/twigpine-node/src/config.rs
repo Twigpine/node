@@ -308,6 +308,18 @@ pub struct Config {
     )]
     pub tigris_bucket: String,
 
+    /// Maximum compressed Tigris repo archive size accepted on download, in bytes.
+    /// Independent of the per-push pack ceiling: a repository accumulated over
+    /// many pushes can be larger than any one push. Default: 2 GiB. `global` so
+    /// admin subcommands accept it wherever they accept `--tigris-bucket`.
+    #[arg(
+        long,
+        env = "TWIGPINE_MAX_TIGRIS_ARCHIVE_BYTES",
+        default_value_t = crate::git::tigris::DEFAULT_MAX_ARCHIVE_BYTES,
+        global = true
+    )]
+    pub max_tigris_archive_bytes: u64,
+
     /// Maximum pack body size for git-receive-pack and git-upload-pack, in bytes.
     /// Applies only to git smart-HTTP routes — all other API routes keep the 2 MB default.
     /// Default: 2 GB.  Set lower on resource-constrained nodes.
@@ -1587,6 +1599,30 @@ mod tests {
         // The shipped defaults satisfy the rule.
         let mut defaults = Config::parse_from(["twigpine-node"]);
         defaults.validate().unwrap();
+    }
+
+    #[test]
+    fn tigris_archive_cap_defaults_and_parses() {
+        assert_eq!(
+            Config::parse_from(["twigpine-node"]).max_tigris_archive_bytes,
+            crate::git::tigris::DEFAULT_MAX_ARCHIVE_BYTES
+        );
+        assert_eq!(
+            Config::parse_from(["twigpine-node", "--max-tigris-archive-bytes", "12345"])
+                .max_tigris_archive_bytes,
+            12_345
+        );
+        // The bucket is global for admin subcommands, so its archive ceiling is too.
+        assert_eq!(
+            Config::parse_from([
+                "twigpine-node",
+                "purge-spam",
+                "--max-tigris-archive-bytes",
+                "12345",
+            ])
+            .max_tigris_archive_bytes,
+            12_345
+        );
     }
 
     #[test]

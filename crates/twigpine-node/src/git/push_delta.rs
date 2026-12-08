@@ -82,7 +82,7 @@ pub fn resolve_push_delta(
 }
 
 /// Whether the force-full-scan kill-switch env var is set.
-fn force_full_scan() -> bool {
+pub(crate) fn force_full_scan() -> bool {
     std::env::var_os(FORCE_FULL_SCAN_ENV).is_some()
 }
 
@@ -298,6 +298,17 @@ pub struct PinCandidateSet {
     pub full_scan: bool,
 }
 
+/// A scan's own git bound, clamped to the caller's pin deadline when it has one,
+/// or `None` once that deadline has passed (the scan then starts no git and
+/// fails closed). Computed after the scan permit is granted, so time spent
+/// waiting on the scan pool comes out of the cap rather than adding to it.
+pub(crate) fn scan_bound(cap: Option<Instant>, own: Duration) -> Option<Duration> {
+    match cap {
+        None => Some(own),
+        Some(cap) => crate::git::repo_store::hold_bounded(cap, own),
+    }
+}
+
 /// Resolve the pin candidate OID set for a push, off the async worker.
 ///
 /// Runs [`resolve_push_delta`] in `spawn_blocking` (git subprocess) and applies
@@ -336,6 +347,33 @@ pub async fn resolve_candidates_for_push(
     timeout: Duration,
     force_full_scan: bool,
 ) -> PinCandidateSet {
+    resolve_candidates_for_push_capped(
+        scan_sem,
+        repo_path,
+        new_tips,
+        old_tips,
+        git_bin,
+        timeout,
+        force_full_scan,
+        None,
+    )
+    .await
+}
+
+/// [`resolve_candidates_for_push`] whose git stops at `cap` as well as at
+/// `timeout`, for a caller holding a pin permit. A cap that has already passed
+/// resolves no candidates without starting any git.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_candidates_for_push_capped(
+    scan_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    repo_path: PathBuf,
+    new_tips: Vec<String>,
+    old_tips: Vec<String>,
+    git_bin: String,
+    timeout: Duration,
+    force_full_scan: bool,
+    cap: Option<Instant>,
+) -> PinCandidateSet {
     let force = force_full_scan || self::force_full_scan();
     // No-git fast path: a deletion-only push resolves to an empty delta without
     // spawning any git child, so it must not park on the scan pool. A forced
@@ -353,10 +391,28 @@ pub async fn resolve_candidates_for_push(
     // `acquire_scan_permit`.
     let permit =
         crate::state::acquire_scan_permit(scan_sem, &repo_path, "pin-candidate scan").await;
+    let Some(timeout) = scan_bound(cap, timeout) else {
+        tracing::warn!(repo = %repo_path.display(), "pin deadline passed before the pin-candidate scan started; pinning nothing this push");
+        return PinCandidateSet {
+            candidates: Vec::new(),
+            full_scan: false,
+        };
+    };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // Re-clamp: a closure queued behind a busy blocking pool can start after
+        // the cap, and its git bound would otherwise run from now.
+        let Some(timeout) = scan_bound(cap, timeout) else {
+            tracing::warn!(repo = %repo_path.display(), "pin deadline passed while the pin-candidate scan waited for a blocking thread; pinning nothing this push");
+            return PinCandidateSet { candidates: Vec::new(), full_scan: false };
+        };
         // ONE shared deadline for the whole scan, per jatmn ("the same deadline").
-        let deadline = Instant::now() + timeout;
+        // Clamp to `cap` after reading the clock so a thread delay between
+        // `scan_bound` and `Instant::now()` cannot push the deadline past `cap`.
+        let deadline = match cap {
+            Some(c) => (Instant::now() + timeout).min(c),
+            None => Instant::now() + timeout,
+        };
         let new_refs: Vec<&str> = new_tips.iter().map(String::as_str).collect();
         let old_refs: Vec<&str> = old_tips.iter().map(String::as_str).collect();
         // `force` already folds in the env kill-switch, so the forced arm skips the
@@ -374,6 +430,10 @@ pub async fn resolve_candidates_for_push(
                 PinCandidateSet { candidates: objs, full_scan: false }
             }
             PinCandidates::FullScanRequired => {
+                if Instant::now() >= deadline {
+                    tracing::warn!(repo = %repo_path.display(), "pin deadline passed before full-scan fallback; pinning nothing this push (reconciliation sweep backstops)");
+                    return PinCandidateSet { candidates: Vec::new(), full_scan: false };
+                }
                 tracing::warn!(repo = %repo_path.display(), "pin delta unavailable (non-commit tip, git error, or force-full-scan) — full-scan fallback");
                 match list_all_objects(&repo_path, &git_bin, deadline) {
                     Ok(objs) => PinCandidateSet { candidates: objs, full_scan: true },
@@ -1052,6 +1112,58 @@ mod tests {
         assert!(
             returns_within(move || list_all_objects_with_type(&p, &g, d)).is_err(),
             "list_all_objects_with_type must error out on a hung cat-file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_delta_scan_skips_full_scan_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new();
+        let tip = repo.commit_file("a.txt", "hello\n");
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("git.log");
+        let fake = dir.path().join("fakegit");
+        // Let `cat-file -t` (peeled_object_type) succeed via real git, stall `rev-list`
+        // past the cap, and log every invocation so we can assert `--batch-all-objects`
+        // is never started once the cap has expired.
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{log}\"\n\
+                 case \"$1\" in\n\
+                   rev-list) exec sleep 10 ;;\n\
+                 esac\n\
+                 exec git \"$@\"\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&fake).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&fake, perm).unwrap();
+
+        let cap = Instant::now() + Duration::from_millis(300);
+        let out = resolve_candidates_for_push_capped(
+            std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            repo.path.clone(),
+            vec![tip],
+            Vec::new(),
+            fake.to_str().unwrap().to_string(),
+            Duration::from_secs(30),
+            false,
+            Some(cap),
+        )
+        .await;
+        assert!(
+            out.candidates.is_empty() && !out.full_scan,
+            "an expired delta scan must fail closed without falling back to a full scan; got {out:?}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !calls.contains("--batch-all-objects"),
+            "full-scan fallback must not spawn cat-file --batch-all-objects after the cap expires; log:\n{calls}"
         );
     }
 }
