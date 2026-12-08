@@ -56,6 +56,7 @@ pub enum NodeCmd {
 
     // ── On-chain PoS ──────────────────────────────────────────────────────
     /// Stake $GITLAWB and register this node on-chain (Base L2)
+    #[command(after_help = "Set TWIGPINE_OPERATOR_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     Register {
         /// Amount of $GITLAWB to stake (whole tokens, e.g. 10000)
         #[arg(long)]
@@ -80,6 +81,7 @@ pub enum NodeCmd {
     },
 
     /// Manually post a heartbeat (usually automatic once the node is running)
+    #[command(after_help = "Set TWIGPINE_OPERATOR_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     Heartbeat {
         #[command(flatten)]
         signing_key: SigningKeyArgs,
@@ -102,6 +104,7 @@ pub enum NodeCmd {
     },
 
     /// Claim accumulated PoS rewards without unstaking
+    #[command(after_help = "Set TWIGPINE_OPERATOR_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     Claim {
         #[command(flatten)]
         signing_key: SigningKeyArgs,
@@ -114,6 +117,7 @@ pub enum NodeCmd {
     },
 
     /// Request unstake — starts the 7-day cooldown
+    #[command(after_help = "Set TWIGPINE_OPERATOR_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     UnstakeRequest {
         #[command(flatten)]
         signing_key: SigningKeyArgs,
@@ -126,6 +130,7 @@ pub enum NodeCmd {
     },
 
     /// Complete unstake after the 7-day cooldown — returns stake + pending rewards
+    #[command(after_help = "Set TWIGPINE_OPERATOR_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     Unstake {
         #[command(flatten)]
         signing_key: SigningKeyArgs,

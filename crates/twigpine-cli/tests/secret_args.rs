@@ -38,6 +38,30 @@ fn ethereum_signing_commands_reject_private_keys_in_argv() {
 }
 
 #[test]
+fn signing_command_help_names_the_key_environment_variable() {
+    for (command, env) in [
+        (&["name", "register"][..], "ETH_PRIVATE_KEY"),
+        (&["name", "register-did"], "ETH_PRIVATE_KEY"),
+        (&["node", "register"], "TWIGPINE_OPERATOR_PRIVATE_KEY"),
+        (&["node", "heartbeat"], "TWIGPINE_OPERATOR_PRIVATE_KEY"),
+        (&["node", "claim"], "TWIGPINE_OPERATOR_PRIVATE_KEY"),
+        (
+            &["node", "unstake-request"],
+            "TWIGPINE_OPERATOR_PRIVATE_KEY",
+        ),
+        (&["node", "unstake"], "TWIGPINE_OPERATOR_PRIVATE_KEY"),
+    ] {
+        let output = twigpine(&[command, &["--help"]].concat());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{command:?}");
+        assert!(
+            stdout.contains(&format!("Set {env} or pass --private-key-file <PATH>.")),
+            "{command:?}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn task_create_rejects_tokens_in_argv() {
     for flag in ["--ucan-token", "--ucan_token"] {
         let output = twigpine(&["task", "create", "review", flag, "test-placeholder"]);
