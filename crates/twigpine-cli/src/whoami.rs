@@ -5,7 +5,10 @@ use clap::Args;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-use crate::http::{read_body_capped, sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, read_body_capped, read_json, sanitize_node_msg, NodeClient,
+    API_JSON_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -39,7 +42,9 @@ pub(crate) async fn run_to_writer(args: WhoamiArgs, w: &mut impl std::io::Write)
         let client = NodeClient::new(node, None);
         match client.get(&format!("/api/v1/agents/{did}")).await {
             Ok(resp) if resp.status().is_success() => {
-                let info: Value = resp.json().await.unwrap_or_default();
+                let info: Value = decode_success_json(resp, "agent info", API_JSON_BODY_CAP)
+                    .await
+                    .unwrap_or_default();
                 registered = Some(true);
                 trust_score = info["trust_score"].as_f64();
                 if let Some(caps) = info["capabilities"].as_array() {
@@ -50,7 +55,7 @@ pub(crate) async fn run_to_writer(args: WhoamiArgs, w: &mut impl std::io::Write)
                 }
                 // Try to get repo count
                 if let Ok(repos_resp) = client.get(&format!("/api/v1/repos?owner={short}")).await {
-                    if let Ok(repos) = repos_resp.json::<Value>().await {
+                    if let Ok(repos) = read_json(repos_resp, "repos").await {
                         repo_count = repos.as_array().map(|a| a.len() as u64);
                     }
                 }

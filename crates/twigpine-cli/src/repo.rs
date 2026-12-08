@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use twigpine_core::identity::Keypair;
 
-use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, json_or_denial, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -545,7 +547,9 @@ async fn cmd_info(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
         .await
     {
         if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>().await {
+            if let Ok(json) =
+                decode_success_json::<Value>(resp, "replicas", API_JSON_BODY_CAP).await
+            {
                 if let Some(count) = json["replica_count"].as_i64() {
                     println!("  Replicas:   {count}");
                 }
@@ -878,7 +882,7 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
     if !resp.status().is_success() {
         anyhow::bail!("repo not found: {owner}/{name}");
     }
-    let info: Value = resp.json().await.context("invalid JSON")?;
+    let info: Value = decode_success_json(resp, "repo", API_JSON_BODY_CAP).await?;
     let owner_did = info["owner_did"].as_str().unwrap_or(&owner).to_string();
     let owner_short = owner_did
         .split(':')
@@ -893,7 +897,9 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
         .await
     {
         Ok(resp) if resp.status().is_success() => {
-            let val: Value = resp.json().await.unwrap_or_default();
+            let val: Value = decode_success_json(resp, "protected branches", API_JSON_BODY_CAP)
+                .await
+                .unwrap_or_default();
             parse_protected_branches(&val)
         }
         _ => Vec::new(),

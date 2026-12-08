@@ -460,7 +460,7 @@ async fn recover_encrypted_blobs(
 ) -> Result<Vec<String>> {
     use std::collections::HashMap;
     use std::io::Write;
-    use twigpine_core::encrypt::open_blob;
+    use twigpine_core::encrypt::{open_blob, MAX_ENCRYPTED_ENVELOPE_BYTES};
 
     let dest_str = dest.to_str().context("dest path not utf-8")?;
     let client = NodeClient::new(node, Some(keypair.clone()));
@@ -530,7 +530,7 @@ async fn recover_encrypted_blobs(
                 continue;
             }
         };
-        let envelope = match env_resp.bytes().await {
+        let envelope = match read_protocol_body(env_resp, MAX_ENCRYPTED_ENVELOPE_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 warn_skip(oid, &format!("reading the envelope failed: {e}"));
@@ -590,6 +590,9 @@ const MAX_DETAILED_WARNINGS: usize = 20;
 /// a body of exactly `cap` bytes is accepted, while anything larger (or a body
 /// that died mid-read) is rejected before it is parsed or allocated further.
 async fn read_protocol_body(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|len| len > cap as u64) {
+        bail!("response body exceeds the {cap}-byte protocol cap");
+    }
     let raw = read_body_capped_bytes(resp, cap + 1).await;
     if raw.read_failed {
         bail!("response body could not be read completely");
@@ -3803,6 +3806,50 @@ mod tests {
             .with_body(serde_json::json!({ "blobs": [{ "oid": oid }] }).to_string())
             .create_async()
             .await
+    }
+
+    #[tokio::test]
+    async fn bounded_success_body_skips_oversized_node_envelope_before_decryption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use twigpine_core::encrypt::MAX_ENCRYPTED_ENVELOPE_BYTES;
+
+        reset_warnings();
+        let (_td, dest, oid) = clone_missing_secret_blob();
+        let reader = twigpine_core::identity::Keypair::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let inventory = serde_json::json!({ "blobs": [{ "oid": oid }] }).to_string();
+        let server = tokio::spawn(async move {
+            for (path, size, body) in [
+                ("encrypted-blobs", inventory.len(), inventory.as_str()),
+                ("encrypted-blob/", MAX_ENCRYPTED_ENVELOPE_BYTES + 1, ""),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request
+                    .starts_with(format!("GET /api/v1/repos/alice/myrepo/{path}").as_bytes()));
+                stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let recovered = recover_encrypted_blobs(&url, "alice", "myrepo", &dest, &reader)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(recovered.is_empty());
+        assert!(
+            warnings().contains(&format!(
+                "response body exceeds the {MAX_ENCRYPTED_ENVELOPE_BYTES}-byte protocol cap"
+            )),
+            "{}",
+            warnings()
+        );
     }
 
     /// A shed (503 or 429 with `Retry-After`) on the envelope fetch is retried, and

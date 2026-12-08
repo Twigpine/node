@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use uuid::Uuid;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{read_body_capped, sanitize_node_msg, NodeClient, DENIAL_BODY_CAP};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -114,9 +114,9 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
         .context("failed to connect to node")?;
 
     let status = resp.status();
-    let payload: Value = resp.json().await.unwrap_or_default();
-
     if !status.is_success() {
+        let raw = read_body_capped(resp, DENIAL_BODY_CAP).await;
+        let payload: Value = serde_json::from_str(&raw.text).unwrap_or_default();
         let msg = sanitize_node_msg(payload["message"].as_str().unwrap_or("unknown error"));
         bail!("failed to create repo ({status}): {msg}");
     }
