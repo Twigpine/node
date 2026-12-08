@@ -132,7 +132,8 @@ pub async fn set_profile(
                 }
             }
 
-            if req.pin_to_ipfs.unwrap_or(false) {
+            let pin_requested = req.pin_to_ipfs.unwrap_or(false);
+            if pin_requested && !state.config.pinata_jwt.is_empty() {
                 match pin_profile(&state, &did, &resp).await {
                     Ok(cid) => {
                         if let Err(e) = state.db.set_profile_cid(&did, &cid).await {
@@ -143,8 +144,13 @@ pub async fn set_profile(
                     }
                     Err(status) => resp["pin_status"] = json!(status),
                 }
-            } else if let Some(cid) = profile.profile_cid {
-                resp["profile_cid"] = json!(cid);
+            } else {
+                if pin_requested {
+                    resp["pin_status"] = json!("disabled");
+                }
+                if let Some(cid) = profile.profile_cid {
+                    resp["profile_cid"] = json!(cid);
+                }
             }
 
             Ok((StatusCode::OK, Json(resp)))
@@ -160,9 +166,6 @@ pub async fn set_profile(
 }
 
 async fn pin_profile(state: &AppState, did: &str, profile: &Value) -> Result<String, &'static str> {
-    if state.config.pinata_jwt.is_empty() {
-        return Err("disabled");
-    }
     let _permit = state.pin_semaphore.try_acquire().map_err(|_| "busy")?;
     let payload = serde_json::to_vec(profile).map_err(|_| "failed")?;
     if payload.len() > MAX_PIN_BYTES {
@@ -380,6 +383,35 @@ mod tests {
         let cfg = std::sync::Arc::make_mut(&mut state.config);
         cfg.pinata_jwt = "profile-test-jwt".into();
         cfg.pinata_upload_url = pinata.url();
+    }
+
+    #[sqlx::test]
+    async fn profile_write_returns_stored_cid_when_pinning_is_disabled(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        std::sync::Arc::make_mut(&mut state.config)
+            .pinata_jwt
+            .clear();
+        let key = Keypair::generate();
+        let did = key.did().to_string();
+        let cid = "bafystoredprofile";
+        state
+            .db
+            .upsert_profile(&did, None, None, None, None, None)
+            .await
+            .unwrap();
+        state.db.set_profile_cid(&did, cid).await.unwrap();
+        let router = crate::server::build_router(state);
+
+        let response = put_profile(
+            &router,
+            &key,
+            json!({"display_name": "saved", "pin_to_ipfs": true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["profile_cid"], cid);
+        assert_eq!(body["pin_status"], "disabled");
     }
 
     #[sqlx::test]
