@@ -6267,9 +6267,33 @@ impl Db {
 
 // ── Webhooks ──────────────────────────────────────────────────────────────────
 
+const MAX_WEBHOOKS_PER_REPO: i64 = 20;
+
+pub(crate) struct WebhookClaim(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("repository webhook limit reached ({MAX_WEBHOOKS_PER_REPO}); delete a hook before creating another")]
+pub(crate) struct WebhookQuotaExceeded;
+
 impl Db {
     pub async fn create_webhook(&self, hook: &Webhook) -> Result<()> {
         let events_json = serde_json::to_string(&hook.events)?;
+        let mut tx = self.pool.begin().await?;
+        // Separate statements: the count sees the previous lock holder's commit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('webhook-quota:' || $1, 0))")
+            .bind(&hook.repo_id)
+            .execute(&mut *tx)
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM webhooks WHERE repo_id = $1 LIMIT $2) AS hooks",
+        )
+        .bind(&hook.repo_id)
+        .bind(MAX_WEBHOOKS_PER_REPO)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count == MAX_WEBHOOKS_PER_REPO {
+            return Err(WebhookQuotaExceeded.into());
+        }
         sqlx::query(
             "INSERT INTO webhooks (id, repo_id, url, secret, events, created_by_did, created_at, active)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -6282,8 +6306,9 @@ impl Db {
         .bind(&hook.created_by_did)
         .bind(&hook.created_at)
         .bind(hook.active)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -8319,68 +8344,71 @@ impl Db {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Occurrence delivery ledger for external effects. Claims a stable
-    /// `(request, ref, hook)` delivery key as pending; returns true when
-    /// this caller won the race, false when another executor already
-    /// recorded it. A stale pending claim (crashed between claim and
-    /// HTTP send) older than `stale_secs` is reclaimable so recovery
-    /// re-fires instead of suppressing forever. Sent deliveries are
-    /// never re-claimed.
-    pub async fn claim_webhook_delivery(
+    /// Reserve a pending occurrence, or take over a stale pending claim.
+    /// The database-issued timestamp also fences the claimant at send time.
+    pub(crate) async fn claim_webhook_delivery(
         &self,
         delivery_id: &str,
         request_id: &str,
         repo_id: &str,
         event: &str,
-    ) -> Result<bool> {
-        self.claim_webhook_delivery_with_stale(delivery_id, request_id, repo_id, event, 300)
-            .await
-    }
-
-    pub async fn claim_webhook_delivery_with_stale(
-        &self,
-        delivery_id: &str,
-        request_id: &str,
-        repo_id: &str,
-        event: &str,
-        stale_secs: i64,
-    ) -> Result<bool> {
-        let now = Utc::now();
-        let now_iso = now.to_rfc3339();
-        let stale_before = (now - chrono::Duration::seconds(stale_secs.max(1))).to_rfc3339();
-        // Reclaim stale pending claims so a crash between claim and send
-        // does not permanently suppress the webhook.
-        let _ = sqlx::query(
-            r#"DELETE FROM webhook_deliveries
-               WHERE delivery_id = $1 AND sent_at IS NULL AND created_at < $2"#,
-        )
-        .bind(delivery_id)
-        .bind(&stale_before)
-        .execute(&self.pool)
-        .await?;
-        let res = sqlx::query(
+    ) -> Result<Option<WebhookClaim>> {
+        let claim = sqlx::query_scalar(
             r#"INSERT INTO webhook_deliveries
                (delivery_id, request_id, repo_id, event, created_at, sent_at)
-               VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (delivery_id) DO NOTHING"#,
+               VALUES ($1,$2,$3,$4,to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),NULL)
+               ON CONFLICT (delivery_id) DO UPDATE
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE webhook_deliveries.sent_at IS NULL
+                 AND webhook_deliveries.created_at::timestamptz
+                     < clock_timestamp() - INTERVAL '300 seconds'
+               RETURNING created_at"#,
         )
         .bind(delivery_id)
         .bind(request_id)
         .bind(repo_id)
         .bind(event)
-        .bind(&now_iso)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(res.rows_affected() == 1)
+        Ok(claim.map(WebhookClaim))
+    }
+
+    /// Recheck ownership and renew for the HTTP attempt in one update.
+    pub(crate) async fn start_webhook_delivery(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<Option<WebhookClaim>> {
+        let renewed = sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL
+               RETURNING created_at"#,
+        )
+        .bind(delivery_id)
+        .bind(claim.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(renewed.map(WebhookClaim))
     }
 
     /// Mark a claimed delivery sent after the HTTP response. Recovery
     /// treats unmarked rows as pending and re-fires them past the stale
     /// threshold instead of asserting a delivery that never happened.
-    pub async fn mark_webhook_sent(&self, delivery_id: &str) -> Result<u64> {
+    pub(crate) async fn mark_webhook_sent(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<u64> {
         let res = sqlx::query(
-            r#"UPDATE webhook_deliveries SET sent_at = $2 WHERE delivery_id = $1 AND sent_at IS NULL"#,
+            r#"UPDATE webhook_deliveries SET sent_at = $3
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL"#,
         )
         .bind(delivery_id)
+        .bind(claim.0)
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -23930,5 +23958,80 @@ mod did_point_read_tests {
             .await
             .expect("case-varied point read succeeds")
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod webhook_claim_tests {
+    use super::{Db, WebhookClaim};
+    use sqlx::PgPool;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    async fn age_claim(db: &Db, id: &str, minutes: i32) -> String {
+        sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC'
+                                        - make_interval(mins => $2),
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 RETURNING created_at"#,
+        )
+        .bind(id)
+        .bind(minutes)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The stale window only lets another claimant take the row over. The worker
+    /// that holds the claim keeps it, and renews it for the HTTP attempt, however
+    /// long it waited in admission, as long as nobody reclaimed the row.
+    #[sqlx::test]
+    async fn an_old_unreclaimed_claim_still_starts_its_delivery(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let renewed = db
+            .start_webhook_delivery("d", WebhookClaim(aged.clone()))
+            .await
+            .unwrap()
+            .expect("an unreclaimed claim starts regardless of its age");
+        assert_ne!(renewed.0, aged);
+        assert!(db.mark_webhook_sent("d", renewed).await.unwrap() == 1);
+    }
+
+    /// A takeover after the stale window is what invalidates the old claimant.
+    #[sqlx::test]
+    async fn a_reclaimed_row_rejects_the_old_claimant_and_serves_the_new_one(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let takeover = db
+            .claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("a stale pending row can be taken over");
+        assert!(db
+            .start_webhook_delivery("d", WebhookClaim(aged))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .start_webhook_delivery("d", takeover)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

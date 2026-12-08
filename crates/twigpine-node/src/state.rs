@@ -247,6 +247,7 @@ pub struct AppState {
     /// webhook delivery path opens a secret with it only at signing time; the
     /// `webhooks.secret` column stores the ciphertext (see `webhook_secret`).
     pub webhook_secret_key: Arc<[u8; 32]>,
+    pub(crate) webhook_dispatch: Arc<crate::webhooks::WebhookDispatch>,
     /// Hard ceiling on the byte size of an object `GET /ipfs/{cid}` will buffer and
     /// serve (default `api::ipfs::MAX_SERVED_OBJECT_BYTES`). The serve reads via a
     /// blocking `git cat-file` and buffers the whole object; without a bound a large

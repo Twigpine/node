@@ -12,7 +12,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::AuthenticatedDid;
-use crate::db::Webhook;
+use crate::db::{Webhook, WebhookQuotaExceeded};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
@@ -70,7 +70,13 @@ pub async fn create_webhook(
         active: true,
     };
 
-    state.db.create_webhook(&hook).await?;
+    state.db.create_webhook(&hook).await.map_err(|err| {
+        if err.is::<WebhookQuotaExceeded>() {
+            AppError::Conflict(err.to_string())
+        } else {
+            err.into()
+        }
+    })?;
     Ok((StatusCode::CREATED, Json(hook)))
 }
 
@@ -136,6 +142,8 @@ pub async fn delete_webhook(
 #[cfg(test)]
 mod tests {
     use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
     use axum::Json;
     use chrono::Utc;
     use sqlx::PgPool;
@@ -176,6 +184,62 @@ mod tests {
     fn webhook_url_gate_allows_public_targets() {
         assert!(is_public_http_url("https://hooks.example.com/gitlawb"));
         assert!(is_public_http_url("http://203.0.113.10:7545/"));
+    }
+
+    #[sqlx::test]
+    async fn webhook_bounds_concurrent_creation_per_repo(pool: PgPool) {
+        const QUOTA: usize = 20;
+        let state = test_state(pool).await;
+        let owner = Keypair::generate().did().to_string();
+        for name in ["hook-quota", "other-repo"] {
+            state
+                .db
+                .create_repo(&RepoRecord {
+                    id: name.into(),
+                    name: name.into(),
+                    owner_did: owner.clone(),
+                    description: None,
+                    is_public: true,
+                    default_branch: "main".into(),
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                    disk_path: format!("/tmp/{name}.git"),
+                    forked_from: None,
+                    machine_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        let create = |name: &str| {
+            create_webhook(
+                State(state.clone()),
+                Extension(AuthenticatedDid(owner.clone())),
+                Path((owner.clone(), name.into())),
+                Json(CreateWebhookRequest {
+                    url: "https://hooks.example.com/".into(),
+                    secret: None,
+                    events: None,
+                }),
+            )
+        };
+        let results = futures::future::join_all((0..QUOTA + 8).map(|_| create("hook-quota"))).await;
+        let hooks = state.db.list_webhooks("hook-quota").await.unwrap();
+        assert_eq!(hooks.len(), QUOTA, "concurrent creates exceeded hook quota");
+        let mut created = 0;
+        for result in results {
+            match result {
+                Ok((StatusCode::CREATED, _)) => created += 1,
+                Err(error) => assert_eq!(error.into_response().status(), StatusCode::CONFLICT),
+                other => panic!(
+                    "unexpected create status: {:?}",
+                    other.map(|(status, _)| status)
+                ),
+            }
+        }
+        assert_eq!(created, QUOTA);
+        assert_eq!(create("other-repo").await.unwrap().0, StatusCode::CREATED);
+        state.db.delete_webhook(&hooks[0].id).await.unwrap();
+        assert_eq!(create("hook-quota").await.unwrap().0, StatusCode::CREATED);
     }
 
     #[sqlx::test]

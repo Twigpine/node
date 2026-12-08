@@ -15,6 +15,7 @@
 //!     `gitlawb_sync_queue_processed_total{status}`
 //!   * are webhooks reaching their endpoints? —
 //!     `gitlawb_webhook_deliveries_total{result}`
+//!     `gitlawb_webhook_events_dropped_total`
 //!   * is inbound gossip being admitted or shed, and for which reason?
 //!     `gitlawb_gossip_ingest_events_total{outcome}`
 //!   * is the gossip replay seen-set full, and therefore admitting events it
@@ -109,6 +110,7 @@ static AUTH_FAILURES: OnceLock<IntCounterVec> = OnceLock::new();
 static SIGNATURE_LEDGER: OnceLock<IntCounterVec> = OnceLock::new();
 static SYNC_PROCESSED: OnceLock<IntCounterVec> = OnceLock::new();
 static WEBHOOK_DELIVERIES: OnceLock<IntCounterVec> = OnceLock::new();
+static WEBHOOK_EVENTS_DROPPED: OnceLock<IntCounter> = OnceLock::new();
 static GOSSIP_INGEST: OnceLock<IntCounterVec> = OnceLock::new();
 static GOSSIP_REPLAY_GUARD_SATURATED: OnceLock<IntCounter> = OnceLock::new();
 static PACK_SIZE: OnceLock<Histogram> = OnceLock::new();
@@ -298,6 +300,18 @@ fn init_inner(version: &str, node_did: &str) {
     WEBHOOK_DELIVERIES
         .set(webhook_deliveries)
         .expect("set WEBHOOK_DELIVERIES once");
+
+    let webhook_events_dropped = IntCounter::new(
+        "gitlawb_webhook_events_dropped_total",
+        "Total webhook events dropped before delivery because the node or repository queue was full",
+    )
+    .expect("gitlawb_webhook_events_dropped_total definition");
+    registry
+        .register(Box::new(webhook_events_dropped.clone()))
+        .expect("register gitlawb_webhook_events_dropped_total");
+    WEBHOOK_EVENTS_DROPPED
+        .set(webhook_events_dropped)
+        .expect("set WEBHOOK_EVENTS_DROPPED once");
 
     let gossip_ingest = IntCounterVec::new(
         Opts::new(
@@ -510,6 +524,12 @@ pub fn record_sync_processed(status: &str) {
 pub fn record_webhook_delivery(result: &str) {
     if let Some(c) = WEBHOOK_DELIVERIES.get() {
         c.with_label_values(&[result]).inc();
+    }
+}
+
+pub(crate) fn record_webhook_event_dropped() {
+    if let Some(c) = WEBHOOK_EVENTS_DROPPED.get() {
+        c.inc();
     }
 }
 
@@ -728,6 +748,7 @@ mod tests {
             body.contains("gitlawb_reconciliation_gaps_filled_total 3"),
             "expected the reconciliation gaps-filled counter to be visible in: {body}"
         );
+        assert!(body.contains("# TYPE gitlawb_webhook_events_dropped_total counter"));
     }
 
     /// #192 F4: `init` is idempotent and safe to call repeatedly. The panic that
@@ -759,6 +780,7 @@ mod tests {
         record_signature_ledger("test_outcome");
         record_sync_processed("done");
         record_webhook_delivery("ok");
+        record_webhook_event_dropped();
         // `record_gossip_replay_guard_saturated` is deliberately NOT called
         // here. It is a label-less process-wide counter and the seen-set test
         // that asserts it asserts a before/after delta, so an increment from a
