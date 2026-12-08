@@ -27,7 +27,8 @@ use crate::state::AppState;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
-/// The git all-zeros object id — the create/delete sentinel in a ref update.
+/// The sha1 all-zeros object id, the create/delete sentinel in test ref updates.
+#[cfg(test)]
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 /// Promote `prepared` rows whose `new_sha` matches the on-disk ref to
@@ -229,7 +230,7 @@ async fn reconcile_prepared_page(
             // same tuple, is indistinguishable). Leave for attended
             // recovery rather than signing attribution the node
             // cannot prove.
-            let is_deletion = row.new_sha == ZERO_SHA;
+            let is_deletion = crate::git::is_zero_oid(&row.new_sha);
             if is_deletion {
                 // Deletions are fail-closed with a terminating attended
                 // lifecycle: quarantine the parent (cancelling prepared
@@ -1456,7 +1457,7 @@ async fn run_effect_bundle(
                         "ref": child.ref_name,
                         "before": child.old_sha,
                         "after": child.new_sha,
-                        "created": child.old_sha == "0000000000000000000000000000000000000000",
+                        "created": crate::git::is_zero_oid(&child.old_sha),
                         "forced": false,
                         "pusher": {
                             "did": req.pusher_did,
@@ -1487,7 +1488,7 @@ async fn run_effect_bundle(
                     "ref": child.ref_name,
                     "before": child.old_sha,
                     "after": child.new_sha,
-                    "created": child.old_sha == "0000000000000000000000000000000000000000",
+                    "created": crate::git::is_zero_oid(&child.old_sha),
                     "forced": false,
                     "pusher": {
                         "did": req.pusher_did,
@@ -3985,6 +3986,59 @@ mod drain_tests {
             request_state::COMPLETE,
             "operator resolve lands complete"
         );
+    }
+
+    // #511: a sha256 repo spells the deletion sentinel with 64 zeros. Before
+    // the fix only the 40-zero form counted as a deletion, so a landed sha256
+    // deletion skipped the fail-closed quarantine.
+    #[sqlx::test]
+    async fn reconcile_quarantines_a_landed_sha256_deletion(pool: sqlx::PgPool) {
+        use std::process::Command;
+        let state = crate::test_support::test_state(pool).await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bare = tmp.path().join("repo.git");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q", "--object-format=sha256"])
+            .arg(&bare)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "sha256 init failed");
+        let doomed_sha = seed_ref_on_bare(&bare, "refs/heads/doomed");
+        assert_eq!(doomed_sha.len(), 64, "the fixture repo is sha256");
+        let out = Command::new("git")
+            .args(["update-ref", "-d", "refs/heads/doomed"])
+            .current_dir(&bare)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("git update-ref -d");
+        assert!(out.status.success(), "update-ref -d failed");
+
+        let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
+        let zero = "0".repeat(64);
+        let mut row = make_row(&repo_id, "refs/heads/doomed", &doomed_sha, &zero);
+        row.state = pending_state::PREPARED.to_string();
+        row.applied_at = None;
+        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x34; 32]).await;
+        stage_marker(&bare, &row.request_id, &[0x34; 32]).await;
+        state
+            .db
+            .insert_pending_ref_transition_for_test(&row)
+            .await
+            .unwrap();
+
+        let n = reconcile_prepared_from_disk(state.clone(), 100)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "a sha256 deletion fails closed like a sha1 one");
+        let parent = state
+            .db
+            .get_receive_pack_request(&row.request_id)
+            .await
+            .unwrap()
+            .expect("parent exists");
+        assert_eq!(parent.state, crate::db::request_state::QUARANTINED);
     }
 
     // ----- P2 (reviewer round 3): the multi-pass reconcile must WALK -----
