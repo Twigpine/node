@@ -4503,14 +4503,23 @@ mod tests {
                 .exists(),
             "a tree whose orphan ref could not be removed must be quarantined"
         );
-        // The session went back with the drop: a second write on the same repo
-        // must get the advisory lock rather than shed as busy.
-        let second = state
+        let lock = state
             .repo_store
-            .acquire_write(owner, repo_name)
+            .try_lock_repo(owner, repo_name)
             .await
+            .expect("probe the advisory lock")
             .expect("the advisory lock must be free after the failed create");
-        let _ = second.release(false).await;
+        lock.release().await;
+
+        // The next writer must refuse the quarantined tree rather than publish
+        // its orphaned ref with no stored replacement.
+        let Err(err) = state.repo_store.acquire_write(owner, repo_name).await else {
+            panic!("the next writer must not reuse a quarantined tree");
+        };
+        assert!(
+            err.is::<crate::git::repo_store::RepoUnavailable>(),
+            "{err:#}"
+        );
         mock.shutdown();
     }
 

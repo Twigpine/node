@@ -8,6 +8,7 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use twigpine_core::did::Did;
@@ -172,8 +173,8 @@ pub fn ucan_grants_push(record: &crate::db::RepoRecord, verified: &VerifiedUcan)
 }
 
 use twigpine_core::http_sig::{
-    build_signing_string, compute_content_digest, HttpSignature, COVERED_COMPONENTS,
-    MAX_FUTURE_SKEW_SECS, MAX_SIGNATURE_AGE_SECS,
+    build_signing_string, compute_content_digest, HttpSignature, AUTHORITY_COMPONENT,
+    COVERED_COMPONENTS, MAX_FUTURE_SKEW_SECS, MAX_SIGNATURE_AGE_SECS,
 };
 use twigpine_core::identity::verify;
 
@@ -207,6 +208,28 @@ impl SignatureBodyLimit {
         Self {
             max_bytes: crate::server::SIGNED_BODY_LIMIT,
             read_timeout: crate::server::SIGNED_BODY_READ_TIMEOUT,
+        }
+    }
+}
+
+/// The `@authority` values this node checks a bound signature against, and
+/// whether an unbound one is refused. Installed once, outermost, by
+/// `build_router`, so every signed route sees the same set.
+///
+/// The set comes from the node's own configuration, never from the request:
+/// a replaying operator chooses the `Host` header, so trusting it would let a
+/// signature made for one node verify on another.
+#[derive(Clone, Debug)]
+pub struct SignatureAuthorities {
+    accepted: Arc<[String]>,
+    require: bool,
+}
+
+impl SignatureAuthorities {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            accepted: config.accepted_signature_authorities().into(),
+            require: config.require_signature_authority,
         }
     }
 }
@@ -381,6 +404,29 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             .into_response();
     }
 
+    let authorities = parts.extensions.get::<SignatureAuthorities>().cloned();
+    let covers_authority = sig.components.iter().any(|c| c == AUTHORITY_COMPONENT);
+    if !covers_authority && authorities.as_ref().is_some_and(|a| a.require) {
+        return ledger_rejection(
+            NodeDenial::AuthorityRequired,
+            "this node requires the signature to cover @authority",
+        );
+    }
+    let candidates: Vec<Option<String>> = if covers_authority {
+        match authorities.as_ref().map(|a| &a.accepted) {
+            Some(accepted) if !accepted.is_empty() => accepted.iter().cloned().map(Some).collect(),
+            _ => {
+                return ledger_rejection(
+                    NodeDenial::AuthorityUnconfigured,
+                    "the signature covers @authority but this node has no configured \
+                     authority to check it against",
+                )
+            }
+        }
+    } else {
+        vec![None]
+    };
+
     if sig.alg != "ed25519" {
         return (
             StatusCode::BAD_REQUEST,
@@ -454,9 +500,13 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
 
     let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
 
-    let signing_string =
+    let mut signing_strings = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if let Some(authority) = candidate {
+            request_values.insert(AUTHORITY_COMPONENT.to_string(), authority);
+        }
         match build_signing_string(&components_ref, sig_params_value, &request_values) {
-            Ok(s) => s,
+            Ok(s) => signing_strings.push(s),
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -464,7 +514,8 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
                 )
                     .into_response()
             }
-        };
+        }
+    }
 
     // Verify Ed25519 signature
     let sig_array: [u8; 64] = match sig.signature_bytes.as_slice().try_into() {
@@ -481,16 +532,25 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
         }
     };
 
-    if let Err(e) = verify(&verifying_key, signing_string.as_bytes(), &sig_array) {
+    let Some(signing_string) = signing_strings
+        .into_iter()
+        .find(|s| verify(&verifying_key, s.as_bytes(), &sig_array).is_ok())
+    else {
+        // Generic on purpose: the accepted authorities are not echoed, so an
+        // unauthenticated caller cannot enumerate this node's aliases.
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "error": "invalid_signature",
-                "message": format!("Ed25519 verification failed: {e}"),
+                "message": if covers_authority {
+                    "Ed25519 verification failed, or the signature was made for a different node"
+                } else {
+                    "Ed25519 verification failed"
+                },
             })),
         )
             .into_response();
-    }
+    };
 
     // Verify Content-Digest matches the actual request body. Unconditional: the
     // header's presence was established above, so there is no branch here that
@@ -1735,6 +1795,49 @@ mod tests {
             .header("signature", signed.signature)
             .body(axum::body::Body::from(body.to_vec()))
             .unwrap()
+    }
+
+    /// A router that never installed the authority set cannot check a bound
+    /// signature, so it refuses it rather than trusting the `Host` header. An
+    /// unbound signature on the same router is unaffected.
+    #[tokio::test]
+    async fn a_bound_signature_is_refused_where_no_authority_set_is_installed() {
+        let router = Router::new()
+            .route("/", axum::routing::post(|| async { "ran" }))
+            .layer(middleware::from_fn_with_state(
+                crate::auth::SignatureBodyLimit::new(
+                    65536,
+                    crate::server::SIGNED_BODY_READ_TIMEOUT,
+                ),
+                require_signature,
+            ));
+        let kp = Keypair::generate();
+        let signed = twigpine_core::http_sig::sign_request_for(
+            &kp,
+            "POST",
+            "/",
+            b"{}",
+            "https://node.example",
+        )
+        .unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("host", "node.example")
+            .header("content-digest", signed.content_digest)
+            .header("signature-input", signed.signature_input)
+            .header("signature", signed.signature)
+            .body(axum::body::Body::from(&b"{}"[..]))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers().get("X-Twigpine-Error").unwrap(),
+            "signature_authority_unconfigured"
+        );
+
+        let resp = router.oneshot(signed_post("/", b"{}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// The body handle travels only on a route that asked for it.

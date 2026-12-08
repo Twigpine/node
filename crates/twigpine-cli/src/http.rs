@@ -12,6 +12,7 @@ use serde_json::Value;
 use twigpine_core::http_sig::sign_request;
 use twigpine_core::identity::Keypair;
 use twigpine_core::node_denial::NodeDenial;
+use twigpine_core::redirect::SignedWriteRedirectRefusal;
 
 /// Max times we'll fetch a fresh proof and retry a 403-iCaptcha response
 /// (absorbs proof expiry / first-seen replay).
@@ -163,9 +164,7 @@ fn insecure_http_allowed() -> bool {
 /// identical request-target, and only for as long as the chain bound allows.
 ///
 /// The decision itself is [`twigpine_core::redirect::may_follow`], shared with
-/// `git-remote-twigpine` so the two signing clients cannot drift apart on it. Refusal
-/// is `stop`, not `error`: the 3xx comes back as an ordinary response and each caller
-/// reports it through the status path it already has.
+/// `git-remote-twigpine` so the two signing clients cannot drift apart on it.
 ///
 /// `Policy::custom` replaces reqwest's built-in limit, so the chain bound is restated
 /// here. Same-origin redirects can cycle, and this is what stops a node answering 302
@@ -182,6 +181,13 @@ fn insecure_http_allowed() -> bool {
 pub(crate) fn same_origin_redirect(
     attempt: reqwest::redirect::Attempt<'_>,
 ) -> reqwest::redirect::Action {
+    node_redirect(attempt, false)
+}
+
+fn node_redirect(
+    attempt: reqwest::redirect::Attempt<'_>,
+    signed_write: bool,
+) -> reqwest::redirect::Action {
     let Some(previous) = attempt.previous().last() else {
         // No previous URL to compare against. Unreachable through reqwest, which
         // pushes the redirecting URL before consulting the policy, but the safe
@@ -191,15 +197,21 @@ pub(crate) fn same_origin_redirect(
     if attempt.previous().len() > twigpine_core::redirect::MAX_REDIRECTS {
         return attempt.stop();
     }
-    if twigpine_core::redirect::may_follow(previous, attempt.url()) {
-        attempt.follow()
-    } else {
-        attempt.stop()
+    if !twigpine_core::redirect::may_follow(previous, attempt.url()) {
+        return attempt.stop();
     }
+    if let Some(reason) = signed_write
+        .then_some(attempt.status().as_u16())
+        .and_then(twigpine_core::redirect::signed_write_redirect_refusal)
+    {
+        return attempt.error(reason);
+    }
+    attempt.follow()
 }
 
 pub struct NodeClient {
     inner: reqwest::Client,
+    signed_write: Option<reqwest::Client>,
     pub node_url: String,
     keypair: Option<Keypair>,
 }
@@ -218,20 +230,26 @@ impl NodeClient {
         timeout: std::time::Duration,
     ) -> Self {
         let node_url = node_url.into();
-        let mut builder = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::custom(same_origin_redirect))
-            .user_agent(format!("twigpine/{}", env!("CARGO_PKG_VERSION")));
         // A loopback node is reached directly, ignoring HTTP_PROXY/ALL_PROXY, so
         // a proxy can never carry its signed requests off this machine and the
         // guard needs no model of the proxy environment. Redirects cannot leave
         // the origin (`same_origin_redirect`), so the direct route covers them.
-        if is_loopback_http(&node_url) {
-            builder = builder.no_proxy();
-        }
-        let inner = builder.build().expect("failed to build HTTP client");
+        let bypass_proxy = is_loopback_http(&node_url);
+        let build_client = |signed_write| {
+            let mut builder = reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    node_redirect(attempt, signed_write)
+                }))
+                .user_agent(format!("twigpine/{}", env!("CARGO_PKG_VERSION")));
+            if bypass_proxy {
+                builder = builder.no_proxy();
+            }
+            builder.build().expect("failed to build HTTP client")
+        };
         Self {
-            inner,
+            inner: build_client(false),
+            signed_write: keypair.as_ref().map(|_| build_client(true)),
             node_url,
             keypair,
         }
@@ -412,8 +430,8 @@ impl NodeClient {
         if self.keypair.is_some() {
             ensure_signing_transport(&self.node_url, insecure_http_allowed())?;
         }
-        let mut req = self
-            .inner
+        let client = self.signed_write.as_ref().unwrap_or(&self.inner);
+        let mut req = client
             .request(method.parse().expect("valid HTTP method"), &url)
             .header("Content-Type", "application/json")
             .body(body.to_vec());
@@ -429,7 +447,16 @@ impl NodeClient {
             req = req.header(icaptcha_client::PROOF_HEADER, p);
         }
 
-        req.send().await.with_context(|| format!("{method} {url}"))
+        req.send().await.map_err(|err| {
+            let err = anyhow::Error::new(err);
+            if let Some(refusal) = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<SignedWriteRedirectRefusal>())
+            {
+                return anyhow::anyhow!("{method} {url}: {refusal}");
+            }
+            err.context(format!("{method} {url}"))
+        })
     }
 
     /// If `headers` describe an iCaptcha 403, build the solve config (binding the
@@ -570,6 +597,17 @@ fn signature_rejection(resp: &reqwest::Response) -> Option<SignatureRejection> {
         NodeDenial::RateLimited => {
             "a rate limit on the node refused this request. The write did not happen; \
              re-signing will not help, so wait and try again"
+        }
+        NodeDenial::AuthorityRequired => {
+            "this node requires the request signature to name the node it is for, and this \
+             build does not sign that yet. The request did not happen; ask the node operator \
+             whether the requirement is meant to be on. If so, use a client that supports \
+             @authority and a URL allowed by TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES"
+        }
+        NodeDenial::AuthorityUnconfigured => {
+            "the node has no configured authority to check the request signature against, so \
+             it refused the request. The request did not happen; ask the node operator to set \
+             TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES to a URL clients use"
         }
     };
     Some(SignatureRejection { denial, hint })
@@ -1188,6 +1226,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_signed_authority_denials_name_both_url_settings() {
+        for (status, code) in [
+            (400, "signature_authority_required"),
+            (500, "signature_authority_unconfigured"),
+        ] {
+            let (resp, _server) =
+                send_signed_once(status, &[("x-twigpine-error", code)], "{}").await;
+            let err = resp.expect_err("authority denial must surface").to_string();
+            assert!(err.contains(code), "{err}");
+            assert!(err.contains("TWIGPINE_PUBLIC_URL"), "{err}");
+            assert!(err.contains("TWIGPINE_SIGNATURE_AUTHORITIES"), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn send_signed_errors_on_identity_missing_and_never_retries() {
         let (resp, _server) = send_signed_once(
             500,
@@ -1671,6 +1724,62 @@ mod tests {
     }
 
     // ── redirect policy ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn signed_write_redirects_preserve_method_and_body_or_stop() {
+        let mut node = Server::new_async().await;
+        let client = NodeClient::new(node.url(), Some(test_keypair()));
+        let body = br#"{"title":"hello"}"#;
+
+        for (method, status) in [
+            ("POST", 301),
+            ("POST", 302),
+            ("POST", 303),
+            ("PUT", 303),
+            ("DELETE", 303),
+            ("POST", 307),
+            ("POST", 308),
+        ] {
+            let path = format!("/api/v1/{method}/{status}?a=1");
+            let follow = matches!(status, 307 | 308);
+            let original = node
+                .mock(method, path.as_str())
+                .match_body(body.to_vec())
+                .match_header("signature-input", mockito::Matcher::Any)
+                .match_header("signature", mockito::Matcher::Any)
+                .match_header("content-digest", mockito::Matcher::Any)
+                .with_status(status)
+                .with_header("location", &path)
+                .expect(1 + usize::from(follow) * twigpine_core::redirect::MAX_REDIRECTS)
+                .create_async()
+                .await;
+            let rewritten = node
+                .mock("GET", path.as_str())
+                .with_status(200)
+                .expect(0)
+                .create_async()
+                .await;
+
+            let response = match method {
+                "POST" => client.post(&path, body).await,
+                "PUT" => client.put(&path, body).await,
+                "DELETE" => client.delete(&path, body).await,
+                _ => unreachable!(),
+            };
+
+            rewritten.assert_async().await;
+            original.assert_async().await;
+            if follow {
+                assert_eq!(response.unwrap().status().as_u16() as usize, status);
+            } else {
+                let error = response.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("HTTP {status} redirect for a signed write")),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     /// The signed headers must not survive a redirect off the node's origin.
     ///

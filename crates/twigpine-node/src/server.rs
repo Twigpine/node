@@ -1057,6 +1057,11 @@ pub fn build_router(state: AppState) -> Router {
         // Outermost, so it sees every response, including the ones the layers
         // above build themselves (auth, rate limits, body limits).
         .layer(middleware::from_fn(send_legacy_header_names))
+        // The authorities a signature may be bound to, read by the signature
+        // check on every signed route. Without it a bound signature is refused.
+        .layer(axum::Extension(auth::SignatureAuthorities::from_config(
+            &state.config,
+        )))
         .with_state(state)
 }
 
@@ -1838,6 +1843,347 @@ mod tests {
             .extensions_mut()
             .insert(crate::auth::AuthenticatedDid(did));
         next.run(request).await
+    }
+
+    /// A second, independent node database, so a test can stand up two nodes
+    /// that share nothing, the way two operators' nodes share nothing.
+    async fn second_node_pool() -> (PgPool, PgPool, String) {
+        use std::str::FromStr as _;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let admin = PgPool::connect(&url).await.unwrap();
+        let db_name = format!(
+            "second_node_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
+            .unwrap()
+            .database(&db_name);
+        let pool = PgPool::connect_with(opts).await.unwrap();
+        (admin, pool, db_name)
+    }
+
+    #[sqlx::test]
+    async fn a_signature_for_one_node_is_refused_by_another(pool: PgPool) {
+        let (admin, pool_b, db_b) = second_node_pool().await;
+        let node_a = authority_node(pool.clone(), Some("https://node-a.example"), &[], false).await;
+        let node_b =
+            authority_node(pool_b.clone(), Some("https://node-b.example"), &[], false).await;
+        let keypair = twigpine_core::identity::Keypair::generate();
+        let delegator_did = keypair.did().to_string();
+        let body =
+            serde_json::json!({ "query": graphql_mutation_query(&delegator_did) }).to_string();
+        // The client means this write for node A only.
+        let signed = twigpine_core::http_sig::sign_request_for(
+            &keypair,
+            "POST",
+            "/graphql",
+            body.as_bytes(),
+            "https://node-a.example",
+        )
+        .unwrap();
+
+        let at_a = node_a
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        assert_eq!(at_a.status(), StatusCode::OK);
+        assert_eq!(graphql_task_count(&pool, &delegator_did).await, 1);
+
+        // Node A's operator replays the captured bytes against node B.
+        let at_b = node_b
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        let status_at_b = at_b.status();
+        let replayed_on_b = graphql_task_count(&pool_b, &delegator_did).await;
+
+        pool_b.close().await;
+        sqlx::query(&format!(r#"DROP DATABASE "{db_b}" WITH (FORCE)"#))
+            .execute(&admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed_on_b, 0,
+            "a signature the client made for node A must not execute on node B"
+        );
+        assert_eq!(status_at_b, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn two_node_fixture_ignores_inherited_authority_aliases() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::a_signature_for_one_node_is_refused_by_another",
+            ])
+            .env("TWIGPINE_SIGNATURE_AUTHORITIES", "https://node-a.example")
+            .output()
+            .expect("run the two-node test with an inherited alias");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    /// A router for one node whose authority configuration the test states.
+    async fn authority_node(
+        pool: PgPool,
+        public_url: Option<&str>,
+        aliases: &[&str],
+        require: bool,
+    ) -> axum::Router {
+        let public_url = public_url.map(str::to_string);
+        let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
+        build_router(
+            crate::test_support::test_state_with(pool, |c| {
+                c.public_url = public_url;
+                c.signature_authorities = aliases;
+                c.require_signature_authority = require;
+            })
+            .await,
+        )
+    }
+
+    fn sign_graphql_for(
+        keypair: &twigpine_core::identity::Keypair,
+        body: &str,
+        target: &str,
+    ) -> twigpine_core::http_sig::SignedHeaders {
+        twigpine_core::http_sig::sign_request_for(
+            keypair,
+            "POST",
+            "/graphql",
+            body.as_bytes(),
+            target,
+        )
+        .unwrap()
+    }
+
+    fn with_host(mut req: Request<Body>, host: &str) -> Request<Body> {
+        req.headers_mut()
+            .insert(axum::http::header::HOST, host.parse().unwrap());
+        req
+    }
+
+    /// Send one signed createTask mutation; return the status, the JSON body
+    /// and how many tasks the caller's DID now has on this node.
+    async fn send_mutation(
+        router: axum::Router,
+        pool: &PgPool,
+        keypair: &twigpine_core::identity::Keypair,
+        signed: impl FnOnce(&str) -> twigpine_core::http_sig::SignedHeaders,
+        host: Option<&str>,
+    ) -> (StatusCode, serde_json::Value, i64) {
+        let did = keypair.did().to_string();
+        let body = serde_json::json!({ "query": graphql_mutation_query(&did) }).to_string();
+        let signed = signed(&body);
+        let mut req = build_graphql_request(&body, Some(&signed));
+        if let Some(host) = host {
+            req = with_host(req, host);
+        }
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let json = read_graphql_json(resp).await;
+        (status, json, graphql_task_count(pool, &did).await)
+    }
+
+    #[sqlx::test]
+    async fn a_host_header_naming_the_signed_node_does_not_bind_another(pool: PgPool) {
+        let node_b = authority_node(pool.clone(), Some("https://node-b.example"), &[], false).await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node_b,
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://node-a.example"),
+            Some("node-a.example"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(tasks, 0);
+        assert_eq!(json["error"], "invalid_signature");
+        let text = json.to_string();
+        assert!(
+            !text.contains("node-b.example"),
+            "a refusal must not list the node's accepted authorities: {text}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn an_alias_accepts_a_signature_for_that_name(pool: PgPool) {
+        let node = authority_node(
+            pool.clone(),
+            Some("https://node.example"),
+            &["https://node.fly.dev"],
+            false,
+        )
+        .await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node,
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://node.fly.dev"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+    }
+
+    #[sqlx::test]
+    async fn authority_case_and_default_port_normalize_but_other_ports_do_not(pool: PgPool) {
+        let kp = twigpine_core::identity::Keypair::generate();
+        let node = authority_node(pool.clone(), Some("https://node-a.example"), &[], false).await;
+        let (status, json, tasks) = send_mutation(
+            node.clone(),
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://Node-A.Example:443"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+
+        let other = twigpine_core::identity::Keypair::generate();
+        let (status, _, tasks) = send_mutation(
+            node,
+            &pool,
+            &other,
+            |b| sign_graphql_for(&other, b, "https://node-a.example:8443"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(tasks, 0, "a non-default port names a different node");
+    }
+
+    #[sqlx::test]
+    async fn a_node_with_no_authority_refuses_a_bound_signature_whatever_the_host(pool: PgPool) {
+        let node = authority_node(pool.clone(), None, &[], false).await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node.clone(),
+            &pool,
+            &kp,
+            |b| sign_graphql_for(&kp, b, "https://node-a.example"),
+            Some("node-a.example"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+        assert_eq!(json["error"], "signature_authority_unconfigured");
+        assert_eq!(tasks, 0);
+
+        // An unbound signature still verifies there while the flag is off.
+        let legacy = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            node,
+            &pool,
+            &legacy,
+            |b| sign_graphql_for_legacy(&legacy, b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+    }
+
+    fn sign_graphql_for_legacy(
+        keypair: &twigpine_core::identity::Keypair,
+        body: &str,
+    ) -> twigpine_core::http_sig::SignedHeaders {
+        twigpine_core::http_sig::sign_request(keypair, "POST", "/graphql", body.as_bytes())
+    }
+
+    #[sqlx::test]
+    async fn an_unbound_signature_passes_until_the_flag_requires_binding(pool: PgPool) {
+        let kp = twigpine_core::identity::Keypair::generate();
+        let off = authority_node(pool.clone(), Some("https://node.example"), &[], false).await;
+        let (status, json, tasks) =
+            send_mutation(off, &pool, &kp, |b| sign_graphql_for_legacy(&kp, b), None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+
+        let on = authority_node(pool.clone(), Some("https://node.example"), &[], true).await;
+        let ledger_before = graphql_ledger_rows(&pool).await;
+        let other = twigpine_core::identity::Keypair::generate();
+        let (status, json, tasks) = send_mutation(
+            on.clone(),
+            &pool,
+            &other,
+            |b| sign_graphql_for_legacy(&other, b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"], "signature_authority_required");
+        assert_eq!(tasks, 0);
+        assert_eq!(graphql_ledger_rows(&pool).await, ledger_before);
+
+        // A signed read is refused the same way: binding protects reads too.
+        let body = serde_json::json!({ "query": "query { __typename }" }).to_string();
+        let signed = sign_graphql_for_legacy(&other, &body);
+        let resp = on
+            .clone()
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers().get("x-twigpine-error").unwrap(),
+            "signature_authority_required"
+        );
+
+        // And a bound signature passes with the flag on.
+        let (status, json, tasks) = send_mutation(
+            on,
+            &pool,
+            &other,
+            |b| sign_graphql_for(&other, b, "https://node.example"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(tasks, 1);
+    }
+
+    #[sqlx::test]
+    async fn an_unknown_covered_component_is_still_rejected(pool: PgPool) {
+        use base64::Engine as _;
+        let node = authority_node(pool.clone(), Some("https://node.example"), &[], false).await;
+        let kp = twigpine_core::identity::Keypair::generate();
+        let did = kp.did().to_string();
+        let body = serde_json::json!({ "query": graphql_mutation_query(&did) }).to_string();
+        let content_digest = twigpine_core::http_sig::compute_content_digest(body.as_bytes());
+        let created = chrono::Utc::now().timestamp();
+        let signature_input = format!(
+            r#"sig1=("@method" "@path" "content-digest" "@target-uri");keyid="{did}";alg="ed25519";created={created}"#
+        );
+        let signed = twigpine_core::http_sig::SignedHeaders {
+            content_digest,
+            signature_input,
+            signature: format!(
+                "sig1=:{}:",
+                base64::engine::general_purpose::STANDARD.encode([0u8; 64])
+            ),
+            nonce: String::new(),
+        };
+        let resp = node
+            .oneshot(build_graphql_request(&body, Some(&signed)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = read_graphql_json(resp).await;
+        assert_eq!(json["error"], "signing_string_error");
+        assert_eq!(graphql_task_count(&pool, &did).await, 0);
     }
 
     #[sqlx::test]

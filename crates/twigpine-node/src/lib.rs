@@ -317,11 +317,20 @@ pub async fn run() -> Result<()> {
     });
     info!(addr = %config.bind_addr(), "database ready; starting full HTTP server");
 
+    if let Some(public_url) = config.public_url.as_deref() {
+        if let Err(e) = twigpine_core::http_sig::authority_from_url(public_url) {
+            warn!(err = %e, "ignoring TWIGPINE_PUBLIC_URL for signature authority checks; valid TWIGPINE_SIGNATURE_AUTHORITIES still apply");
+        }
+    }
+    if config.accepted_signature_authorities().is_empty() {
+        warn!("no signature authority configured: bound signatures will be refused until TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES names a URL clients use");
+    }
+
     // Prune peer rows that point back at this node (stale self-loop entries)
     if let Some(public_url) = config.public_url.as_deref() {
         match db.prune_self_peers(public_url).await {
             Ok(0) => {}
-            Ok(n) => info!(removed = n, public_url, "pruned self-loop peer rows"),
+            Ok(n) => info!(removed = n, "pruned self-loop peer rows"),
             Err(e) => warn!(err = %e, "prune_self_peers failed (non-fatal)"),
         }
     }
@@ -1088,6 +1097,36 @@ fn build_ip_limiter(var: &str, default: usize, label: &str) -> rate_limit::RateL
 /// p2p, no metrics) and runs the requested tool to completion, then exits.
 async fn run_admin_command(command: config::Command, config: &Config) -> Result<()> {
     match command {
+        config::Command::RecoverQuarantinedRepo {
+            owner_did,
+            repo_name,
+        } => {
+            anyhow::ensure!(
+                !config.tigris_bucket.is_empty(),
+                "recover-quarantined-repo requires the node's configured Tigris bucket"
+            );
+            let tigris = git::tigris::TigrisClient::new(
+                &config.tigris_bucket,
+                config.max_tigris_archive_bytes,
+                std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+            )
+            .await
+            .context("connecting to Tigris for repository recovery")?;
+            let lock_pool = Db::lock_pool(
+                &config.database_url,
+                config.db_lock_pool_max_connections,
+                std::time::Duration::from_secs(config.db_acquire_timeout_secs),
+            )?;
+            let repo_store = git::repo_store::RepoStore::new(
+                config.repos_dir.clone(),
+                Some(tigris),
+                lock_pool,
+                std::time::Duration::from_secs(config.lock_held_transfer_timeout_secs),
+            );
+            repo_store
+                .recover_quarantined_repo(&owner_did, &repo_name)
+                .await
+        }
         config::Command::PurgeSpam { execute } => {
             let acquire_timeout = std::time::Duration::from_secs(config.db_acquire_timeout_secs);
             let db = Db::connect(

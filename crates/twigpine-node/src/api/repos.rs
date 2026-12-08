@@ -17,6 +17,7 @@ use twigpine_core::node_denial::NodeDenial;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
+use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack, ObjectFormat};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
@@ -1209,9 +1210,8 @@ pub async fn get_tree(
 }
 
 /// The tree listing at `tree_path` in the served head, read under
-/// [`run_repo_git_read`]. A git read past the deadline is a 504. Any other
-/// failure (no commit yet, a path git cannot list, an unreadable repo) is an
-/// empty listing, as it was before the reads were bounded.
+/// [`run_repo_git_read`]. An absent archive or an unborn head yields an empty
+/// listing. Git failures are reported as 500, or 504 at the read deadline.
 async fn read_head_tree(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -1228,21 +1228,20 @@ async fn read_head_tree(
         record,
         "tree",
         move |git_bin, path, deadline| {
-            let listing = store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
-                .and_then(|head| match head {
-                    Some(head) => store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline),
-                    None => Ok(Vec::new()),
-                });
-            match listing {
-                Ok(entries) => Ok(entries),
-                Err(e) if e.is::<smart_http::GitServiceTimeout>() => {
-                    Err(git_read_app_error(&e, &repo))
-                }
-                Err(e) => {
-                    tracing::warn!(repo = %repo, err = %format!("{e:#}"), "tree read failed; listing empty");
-                    Ok(Vec::new())
-                }
+            let fail = |e: anyhow::Error| git_read_app_error(&e, &repo);
+            // Acquire can return a path for a repo with no local or stored copy.
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(fail(e.into())),
             }
+            let Some(head) =
+                store::resolve_head_id_bounded(git_bin, path, &default_branch, deadline)
+                    .map_err(fail)?
+            else {
+                return Ok(Vec::new());
+            };
+            store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline).map_err(fail)
         },
     )
     .await
@@ -2555,11 +2554,7 @@ pub async fn git_upload_pack(
     // "/" gate above already enforced repo-level access. Skip the per-blob
     // withheld walk and serve the pack directly.
     let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-    // The filtered serve path (upload_pack_excluding) replies NAK + a self-contained
-    // full pack regardless of negotiation, completing a fetch on the single POST that
-    // reaches it even when that POST carries no `done`. Track it so the completed-
-    // fetch metric counts that path too (#192 F1, filtered case).
-    let mut served_filtered_pack = false;
+    let mut used_filtered_serve = false;
     let (resp, served_pack) = if !visibility_pack::has_path_scoped_rule(&rules) {
         // Plain (non-path-scoped) serve: move both admission permits into the guard so
         // they release only after the spawned git group is reaped, on
@@ -2649,8 +2644,8 @@ pub async fn git_upload_pack(
             )
             .await
         } else {
-            served_filtered_pack = true;
-            tracing::info!(repo = %name, caller = ?caller, withheld = withheld.len(), "serving filtered pack");
+            used_filtered_serve = true;
+            tracing::info!(repo = %name, caller = ?caller, withheld = withheld.len(), "serving filtered upload-pack");
             // The guard threads through both filtered-pack stages (rev-list, then
             // pack-objects), so a disconnect mid-stage keeps the permits held until
             // that stage's process group is reaped (F1).
@@ -2681,12 +2676,11 @@ pub async fn git_upload_pack(
     // F1/F2). On the plain path that is the POST whose response delivered a pack:
     // this catches a `no-done` completion (server replies `ACK <oid> ready` + pack)
     // and skips a negotiation-only round (ACK/NAK, no pack), so an N-round
-    // stateless-RPC fetch counts exactly once. The filtered path always builds a
-    // self-contained pack and can't tell an accepted fresh clone from a rejected
-    // mid-negotiation response, so it is gated on the finalizing `done` round.
+    // stateless-RPC fetch counts exactly once. The filtered path requires an
+    // explicit `done` to send a pack, so its completion metric checks for it too.
     // NOTE: observe_pack_size still measures the request body, not the served pack;
     // that mislabel predates this change and is tracked as a follow-up.
-    if should_count_fetch(finalizes_fetch, served_filtered_pack, served_pack) {
+    if should_count_fetch(finalizes_fetch, used_filtered_serve, served_pack) {
         crate::metrics::record_fetch(&format!("{owner}/{name}"));
         crate::metrics::observe_fetch_duration(fetch_started.elapsed());
         crate::metrics::observe_pack_size(body_len as f64);
@@ -2696,80 +2690,14 @@ pub async fn git_upload_pack(
 
 /// Whether an upload-pack POST completed a fetch and should be counted once.
 ///
-/// Completion is signalled by the response outcome, split by serve path (#192
-/// F1/F2):
-///
-/// - Plain path (`served_filtered_pack == false`): count exactly when the
-///   response delivered a pack (`response_served_pack`). This counts a `no-done`
-///   completion (server streams `ACK <oid> ready` + pack even though the request
-///   carried no `done`) and does NOT count a negotiation-only round (ACK/NAK, no
-///   pack), so a multi-round fetch is one completion, not N.
-/// - Filtered path (`served_filtered_pack == true`): `upload_pack_excluding`
-///   always builds a self-contained pack, so `response_served_pack` can't
-///   distinguish an accepted fresh clone from a rejected mid-negotiation response.
-///   Gate on the finalizing `done` round: a fresh filtered clone carries
-///   `want`+`done`; the pre-#191 rejected two-POST scenario carries no `done`, so
-///   it is not counted (and not double-counted). Interim until #191 makes filtered
-///   negotiation valid.
-///
-/// The rule is one isolated expression: the filtered branch is
-/// `served_filtered_pack && finalizes_fetch` (reduces to `finalizes_fetch` here),
-/// the plain branch is `response_served_pack`.
+/// Plain Git can finish via `no-done`; the filtered path requires explicit
+/// `done` and never counts a mid-negotiation response (#192).
 fn should_count_fetch(
     finalizes_fetch: bool,
-    served_filtered_pack: bool,
+    used_filtered_serve: bool,
     response_served_pack: bool,
 ) -> bool {
-    if served_filtered_pack {
-        finalizes_fetch
-    } else {
-        response_served_pack
-    }
-}
-
-/// True when an upload-pack request body carries a `done` pkt-line, i.e. the
-/// client finished negotiation and is asking the server to stream the pack.
-///
-/// The HTTP smart protocol runs upload-pack as stateless RPC: the client sends one
-/// `git-upload-pack` POST per negotiation round, but only the finalizing round
-/// sends `done`; the earlier flush-terminated rounds negotiate common history and
-/// produce no pack. Counting a fetch only when this returns true keeps an N-round
-/// incremental fetch from being recorded as N completed fetches (#192 F1). Parses
-/// pkt-lines and fails closed (returns false) on a malformed body, so a garbled
-/// request is never counted.
-fn request_finalizes_fetch(body: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 4 <= body.len() {
-        let Ok(hdr) = std::str::from_utf8(&body[i..i + 4]) else {
-            return false;
-        };
-        let Ok(len) = usize::from_str_radix(hdr, 16) else {
-            return false;
-        };
-        // 0000/0001/0002 are flush/delim/response-end markers: a 4-byte header
-        // with no payload. 0003 is not a valid pkt-line length (a pkt-line is
-        // either one of those markers or has length >= 4), so reject it as
-        // malformed framing rather than treating it as a marker.
-        if len < 4 {
-            if len == 3 {
-                return false;
-            }
-            i += 4;
-            continue;
-        }
-        if i + len > body.len() {
-            return false; // truncated/malformed: do not over-count
-        }
-        let payload = &body[i + 4..i + len];
-        if payload.strip_suffix(b"\n").unwrap_or(payload) == b"done" {
-            // A `done` pkt-line finalizes the request; it must be the last thing
-            // in the body. Trailing bytes after it are malformed framing, so fail
-            // closed rather than count.
-            return i + len == body.len();
-        }
-        i += len;
-    }
-    false
+    response_served_pack && (!used_filtered_serve || finalizes_fetch)
 }
 
 /// Decide whether the owner-push gate rejects a `git-receive-pack` request.
@@ -6178,7 +6106,7 @@ pub async fn fork_repo(
     let clone_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
     let output = match tokio::time::timeout(
         clone_timeout,
-        tokio::process::Command::new("git")
+        tokio::process::Command::new(&state.git_bin)
             .args(fork_clone_args(
                 source_path.to_str().unwrap_or(""),
                 disk_path.to_str().unwrap_or(""),
@@ -6193,10 +6121,8 @@ pub async fn fork_repo(
             return Err(AppError::Git(format!("git clone --mirror failed: {e}")));
         }
         Err(_elapsed) => {
-            return Err(AppError::Git(format!(
-                "git clone --mirror timed out after {}s for {fork_name}",
-                clone_timeout.as_secs()
-            )));
+            tracing::warn!(fork = %fork_name, timeout_secs = clone_timeout.as_secs(), "git clone --mirror timed out");
+            return Err(AppError::Timeout("git service timed out".into()));
         }
     };
 
@@ -8059,6 +7985,7 @@ mod tests {
         assert!(!request_finalizes_fetch(b"000cwantdone"));
         // A malformed length prefix does not panic and does not count.
         assert!(!request_finalizes_fetch(b"zzzzdone\n"));
+        assert!(!request_finalizes_fetch(b"+009done\n"));
         // 0003 is a len<4 value that is NOT a valid marker (only 0000/0001/0002
         // are); treating it as a marker would skip 4 bytes and read the trailing
         // `0009done\n` as a finalizer. Reject the malformed framing.
@@ -8069,16 +7996,17 @@ mod tests {
 
     #[test]
     fn should_count_fetch_uses_response_outcome_split_by_path() {
-        // Plain path (served_filtered_pack = false): count == response_served_pack.
+        // Plain path: count when the response delivers a pack.
         assert!(should_count_fetch(false, false, true)); // no-done, pack in response
         assert!(should_count_fetch(true, false, true)); // done, pack in response
         assert!(!should_count_fetch(false, false, false)); // negotiation-only, no pack
         assert!(!should_count_fetch(true, false, false)); // no pack served -> not counted
 
-        // Filtered path (served_filtered_pack = true): count == finalizes_fetch.
+        // Filtered path: require both a pack and a finalizing request.
         assert!(should_count_fetch(true, true, true)); // fresh clone: want+done
         assert!(!should_count_fetch(false, true, true)); // rejected mid-negotiation: no done
         assert!(!should_count_fetch(false, true, false));
+        assert!(!should_count_fetch(true, true, false));
     }
 
     // (a) #192 F1 — a `no-done` fetch: the client finishes a flush-terminated
@@ -9624,7 +9552,11 @@ mod tests {
         let mut req = Request::builder()
             .method(Method::POST)
             .uri("/z6shared2/sv/git-upload-pack")
-            .body(Body::from(&b"0000"[..]))
+            .body(Body::from(format!(
+                "{}0000{}",
+                pkt(&format!("want {commit}\n")),
+                pkt("done\n")
+            )))
             .unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));
         let status = router.oneshot(req).await.unwrap().status();
@@ -12759,7 +12691,11 @@ mod tests {
             let mut req = Request::builder()
                 .method(Method::POST)
                 .uri(format!("/{owner}/{name}/git-upload-pack"))
-                .body(Body::from(&b"0000"[..]))
+                .body(Body::from(format!(
+                    "{}0000{}",
+                    pkt(&format!("want {commit}\n")),
+                    pkt("done\n")
+                )))
                 .unwrap();
             req.extensions_mut().insert(ConnectInfo(peer));
             req
@@ -18685,13 +18621,15 @@ mod tests {
             marker.exists(),
             "a push cancelled before its PUT was dispatched must leave a marker beside the live tree"
         );
-        // The read resolves the marker: a definite non-publication, so the tree
-        // is dropped and the stored generation (there is none here) is what
-        // would serve.
-        let _ = state.repo_store.acquire(&rec.owner_did, "c1").await;
+        let err = state
+            .repo_store
+            .acquire(&rec.owner_did, "c1")
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::git::repo_store::RepoUnavailable>());
         assert!(
-            !live.exists(),
-            "a push cancelled before its PUT was dispatched left its refs servable on the live path"
+            live.exists() && marker.exists(),
+            "a cancelled push with no stored replacement must preserve its only copy under quarantine"
         );
 
         server.abort();
@@ -18782,10 +18720,15 @@ exit 0
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        let _ = state.repo_store.acquire(&rec.owner_did, "c1").await;
+        let err = state
+            .repo_store
+            .acquire(&rec.owner_did, "c1")
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::git::repo_store::RepoUnavailable>());
         assert!(
-            !ref_path.exists(),
-            "refs applied by a disconnected push must not be served"
+            ref_path.exists() && marker.exists(),
+            "a disconnected push with no stored replacement must preserve its only copy under quarantine"
         );
 
         server.abort();
@@ -18896,7 +18839,6 @@ exit 0
         let marker_before = marker.exists();
         let served = state.repo_store.acquire(&rec.owner_did, "c1").await;
         let refs_after = ref_path.exists();
-        let served_ok = served.is_ok();
 
         assert!(
             locks_held.0 >= 1,
@@ -18913,14 +18855,10 @@ exit 0
             "the settlement must land at the disconnect, not at reaper exit: no quarantine \
              marker existed when the probe read inside the reap window (acquire={served:?})"
         );
-        // Unconditional on the refs, not `!(served_ok && refs_after)`. That form
-        // also passed when `acquire` failed for a reason unrelated to the
-        // withholding while the abandoned refs were still sitting on the live
-        // tree, which is a pass for the wrong reason.
+        assert!(served.is_err_and(|err| err.is::<crate::git::repo_store::RepoUnavailable>()));
         assert!(
-            !refs_after,
-            "a read inside the reap window left the abandoned refs on the live tree: \
-             marker_before={marker_before}, acquire={served:?}, served_ok={served_ok}"
+            refs_after && marker.exists(),
+            "a read inside the reap window must refuse the tree without deleting it"
         );
 
         server.abort();
@@ -20711,6 +20649,47 @@ exit 0
         );
         let clone_dir = store::repo_disk_path(&state.config.repos_dir, forker, fork_name);
         assert!(clone_dir.exists(), "cloned mirror present after the fork");
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fork_clone_timeout_returns_504_and_allows_retry(pool: sqlx::PgPool) {
+        use axum::response::IntoResponse;
+
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let repo_store = crate::git::repo_store::RepoStore::for_testing(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+        );
+        let mut state = fork_test_state(repos_dir.path(), repo_store, pool).await;
+        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 2;
+        let shim = repos_dir.path().join("git-shim");
+        crate::test_support::write_fake_git(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = clone ]; then mkdir -p \"$5\" && touch \"${0%/*}/clone-started\" && exec sleep 30; fi\nexec git \"$@\"\n",
+        );
+        state.git_bin = shim.to_str().unwrap().to_owned();
+        let forker = "did:key:z6MkForkTimeoutAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let fork_name = "slowfork";
+
+        let response = call_fork(&state, forker, fork_name)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(repos_dir.path().join("clone-started").is_file());
+        let clone_dir = store::repo_disk_path(&state.config.repos_dir, forker, fork_name);
+        assert!(!clone_dir.exists(), "partial clone must be removed");
+        assert!(state
+            .db
+            .get_repo(forker, fork_name)
+            .await
+            .unwrap()
+            .is_none());
+
+        state.git_bin = "git".into();
+        let retry = call_fork(&state, forker, fork_name).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::CREATED);
+        assert!(clone_dir.join("HEAD").is_file());
     }
 
     // R2: a target lock held past the fork's bounded wait must surface as the
@@ -25061,6 +25040,10 @@ mod commits_tags_tests {
         let (status, _, body) = get(&fx, "files", "tree/src").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(entry_paths(&body), ["lib.rs"]);
+
+        let (status, _, body) = get(&fx, "files", "tree/src/").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["lib.rs"]);
     }
 
     #[sqlx::test]
@@ -25087,10 +25070,76 @@ mod commits_tags_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(entry_paths(&body).is_empty(), "{body}");
 
+        let (status, _, body) = get(&fx, "files", "tree/README.md").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+
         fx.repo("unborn", true).await;
         let (status, _, body) = get(&fx, "unborn", "tree").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_of_a_gitlink_is_empty(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("submodule", true).await;
+        let target = tempfile::TempDir::new().unwrap();
+        git_at(target.path(), &["init", "-q", "-b", "main"], T0);
+        let commit = commit_at(target.path(), "submodule target", T0);
+        git_at(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},mods"),
+            ],
+            T0,
+        );
+        commit_at(&dir, "add submodule", T0 + 1);
+
+        let (status, _, body) = get(&fx, "submodule", "tree/mods").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_listing_propagates_git_errors_for_root_and_subtree(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        let head = git_at(&dir, &["rev-parse", "HEAD^{commit}"], T0);
+        let tree = git_at(&dir, &["rev-parse", "HEAD^{tree}"], T0);
+        let object = dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(object, b"corrupt loose tree").unwrap();
+        assert_eq!(git_at(&dir, &["rev-parse", "HEAD^{commit}"], T0), head);
+
+        let (root_status, _, root_body) = get(&fx, "files", "tree").await;
+        let (subtree_status, _, subtree_body) = get(&fx, "files", "tree/src").await;
+        assert_eq!(
+            [root_status, subtree_status],
+            [StatusCode::INTERNAL_SERVER_ERROR; 2],
+            "root: {root_body}; subtree: {subtree_body}"
+        );
+        for body in [root_body, subtree_body] {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error": "git_error", "message": "git read failed"})
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn tree_listing_propagates_git_errors_from_head_resolution(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("files", true).await;
+        blob_tree_fixture(&dir);
+        std::fs::write(dir.join(".git/refs/heads/main"), b"bad ref\n").unwrap();
+
+        let (status, _, body) = get(&fx, "files", "tree").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     }
 
     #[sqlx::test]
