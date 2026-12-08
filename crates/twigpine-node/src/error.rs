@@ -128,16 +128,21 @@ pub(crate) const GIT_SERVICE_FAILED_MESSAGE: &str = "git service failed";
 /// schema errors stay in logs; the HTTP body must not leak them (#226).
 pub const DB_ERROR_MESSAGE: &str = "a database error occurred";
 
-/// Connection-level sqlx failures that mean the database is unreachable right
-/// now (retryable, 503), as opposed to server-reported query errors.
+/// Pool and transport failures, plus server-reported Postgres shutdown/startup
+/// errors, mean the database is temporarily unavailable (retryable, 503).
+/// Other server-reported errors, such as query errors, are not retryable here.
 pub(crate) fn db_unavailable(e: &sqlx::Error) -> bool {
-    matches!(
-        e,
+    match e {
         sqlx::Error::PoolTimedOut
-            | sqlx::Error::PoolClosed
-            | sqlx::Error::Io(_)
-            | sqlx::Error::Tls(_)
-    )
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_) => true,
+        // admin_shutdown, crash_shutdown, cannot_connect_now
+        sqlx::Error::Database(db) => db
+            .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .is_some_and(|pg| matches!(pg.code(), "57P01" | "57P02" | "57P03")),
+        _ => false,
+    }
 }
 
 /// The db layer returns `anyhow::Result`, so sqlx errors reach handlers inside
@@ -541,6 +546,80 @@ mod tests {
                 "message": DB_UNAVAILABLE_MESSAGE,
             })
         );
+    }
+
+    async fn assert_postgres_sqlstate_response(
+        pool: &sqlx::PgPool,
+        code: &str,
+        status: StatusCode,
+        body: serde_json::Value,
+    ) {
+        let sql =
+            format!("DO $$ BEGIN RAISE EXCEPTION 'server detail' USING ERRCODE = '{code}'; END $$");
+        let err = sqlx::query(&sql).execute(pool).await.unwrap_err();
+        assert_eq!(
+            err.as_database_error()
+                .and_then(|err| err.code())
+                .as_deref(),
+            Some(code)
+        );
+
+        let err = AppError::from(anyhow::Error::new(err).context("running query"));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), status, "SQLSTATE {code}");
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("json body"),
+            body,
+            "SQLSTATE {code}"
+        );
+    }
+
+    async fn assert_postgres_shutdown_response(pool: &sqlx::PgPool, code: &str) {
+        assert_postgres_sqlstate_response(
+            pool,
+            code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": DB_UNAVAILABLE_CODE,
+                "message": DB_UNAVAILABLE_MESSAGE,
+            }),
+        )
+        .await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_admin_shutdown_is_retryable(pool: sqlx::PgPool) {
+        assert_postgres_shutdown_response(&pool, "57P01").await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_crash_shutdown_is_retryable(pool: sqlx::PgPool) {
+        assert_postgres_shutdown_response(&pool, "57P02").await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_cannot_connect_now_is_retryable(pool: sqlx::PgPool) {
+        assert_postgres_shutdown_response(&pool, "57P03").await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn postgres_sqlstate_other_errors_stay_opaque_500(pool: sqlx::PgPool) {
+        for code in ["57014", "57P04", "57P05", "08P01", "42703", "53300"] {
+            assert_postgres_sqlstate_response(
+                &pool,
+                code,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "error": "db_error",
+                    "message": DB_ERROR_MESSAGE,
+                }),
+            )
+            .await;
+        }
     }
 
     /// #251: bare `?` on anyhow-wrapped sqlx relies on this downcast so a
