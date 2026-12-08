@@ -338,9 +338,12 @@ pub struct AppState {
     ///
     /// A permit is taken only when its loop has work to do: the IPFS path skips the
     /// pool when no IPFS endpoint is configured, and the Pinata path when no Pinata JWT
-    /// is, or when the push will not announce. A push's announce decision never waits
-    /// here. The Pinata worker's whole hold, its re-derivation included, runs under one
-    /// deadline of `PIN_BATCH_BUDGET` from acquire (#287).
+    /// is, when the push will not announce, or when there are no new tips to pin. A
+    /// push's announcement fanout (gossip, GraphQL broadcast, Arweave anchor, peer
+    /// notify) runs before acquiring here, so announcements never wait on this pool
+    /// even when Pinata is configured. The Pinata worker gates its hold, re-derivation
+    /// included, against one deadline of `PIN_BATCH_BUDGET` from acquire (#287), with
+    /// an in-flight upload bounded by the client ceiling plus record grace.
     pub pin_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds the outstanding post-push encryption-task set to at most one PER REPO by
     /// coalescing (#174 P2-2). This is NOT a global cap: N distinct repos still admit N

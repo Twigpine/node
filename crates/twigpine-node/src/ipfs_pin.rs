@@ -1867,8 +1867,10 @@ pub(crate) fn batch_budget_gate(
 /// which breaks the batch, so the overrun is one iteration's worth however many
 /// objects the push carried. Against the 120s `PIN_BATCH_BUDGET` that is roughly a 5%
 /// overrun for the batch, not an unbounded hold. The Pinata worker in `api::repos`
-/// shares this `pin_semaphore` and bounds its whole hold, re-derivation included, by
-/// one deadline from acquire (#287). The semaphore's worst-case queue is not bounded.
+/// shares this `pin_semaphore` and gates its hold, re-derivation included, against
+/// one deadline from acquire (#287); as above, an upload started before the
+/// deadline can run to the shared client ceiling plus record grace. The
+/// semaphore's worst-case queue is not bounded.
 ///
 /// # Truncation semantics
 ///
