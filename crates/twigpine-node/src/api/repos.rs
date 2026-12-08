@@ -23604,6 +23604,30 @@ mod commits_tags_tests {
     }
 
     #[sqlx::test]
+    async fn tree_of_a_gitlink_is_empty(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("submodule", true).await;
+        let target = tempfile::TempDir::new().unwrap();
+        git_at(target.path(), &["init", "-q", "-b", "main"], T0);
+        let commit = commit_at(target.path(), "submodule target", T0);
+        git_at(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},mods"),
+            ],
+            T0,
+        );
+        commit_at(&dir, "add submodule", T0 + 1);
+
+        let (status, _, body) = get(&fx, "submodule", "tree/mods").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(entry_paths(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test]
     async fn tree_listing_propagates_git_errors_for_root_and_subtree(pool: sqlx::PgPool) {
         let fx = Fx::new(pool).await;
         let dir = fx.repo("files", true).await;

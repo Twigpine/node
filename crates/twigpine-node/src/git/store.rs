@@ -1819,14 +1819,14 @@ pub fn ls_tree_bounded(
         commit_id.to_string()
     } else {
         // Prove the path is a directory without treating a failed object read
-        // as absence. A literal, exact path match excludes files and prefixes.
+        // as absence. Require an exact tree match, not a file or gitlink.
         let dir = tree_path.strip_suffix('/').unwrap_or(tree_path);
         let pathspec = format!(":(literal)./{dir}");
         let trees = ls_tree(&["ls-tree", "-dz", "--full-tree", commit_id, "--", &pathspec])?;
-        if !trees
-            .split(|&b| b == 0)
-            .any(|row| row.splitn(2, |&b| b == b'\t').nth(1) == Some(dir.as_bytes()))
-        {
+        if !trees.split(|&b| b == 0).any(|row| {
+            row.starts_with(b"040000 tree ")
+                && row.splitn(2, |&b| b == b'\t').nth(1) == Some(dir.as_bytes())
+        }) {
             return Ok(Vec::new());
         }
         format!("{commit_id}:{tree_path}")
