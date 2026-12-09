@@ -150,6 +150,48 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  unused-deps:
+    name: unused dependencies
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
+        with:
+          key: unused-deps
+
+      - name: Install cargo-shear (pinned)
+        # Pin on this BLOCKING gate: an unpinned install floats to the latest
+        # release, so a regressed cargo-shear could red CI repo-wide with no
+        # code change. 1.14.1 already requires rustc 1.98 (stable here is
+        # 1.97.1), so 1.13.0 is the newest version that builds on the CI
+        # toolchain; bump this when stable reaches 1.98. `cargo shear -V`
+        # reports "dev" for the crates.io build, so the pin is the only
+        # version control and there is nothing to assert afterwards.
+        run: cargo install --locked --version 1.13.0 cargo-shear
+
+      # --locked: fail instead of silently rewriting Cargo.lock (a stale lock
+      # is a real finding: the manifest and the lock disagree). --deny-warnings:
+      # an unlinked file under tests/ is a dead file unless it is a known
+      # include_str!/include_bytes! input, and those are listed in
+      # [workspace.metadata.cargo-shear] in the root Cargo.toml. Rustc's
+      # dead_code lint is already a hard error via clippy above; this job adds
+      # the dependency-side check that clippy cannot make.
+      - name: cargo shear
+        run: cargo shear --locked --deny-warnings
+
   release-tag-validation:
     name: release tag validation
     needs: changes
