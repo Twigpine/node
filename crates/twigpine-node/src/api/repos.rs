@@ -1585,8 +1585,15 @@ struct EncryptTaskCtx {
     pin_sem: Arc<tokio::sync::Semaphore>,
 }
 
+enum EncryptSnapshot {
+    Deferred(crate::state::PendingWork),
+    SealOnly(Option<Vec<crate::db::VisibilityRule>>, bool),
+    #[cfg(test)]
+    Resolved(Vec<String>, Option<Vec<crate::db::VisibilityRule>>, bool),
+}
+
 /// The detached post-push pin/encrypt task (#174 P2-2 + F5): run this push's own
-/// pre-resolved snapshot through the pipeline, then loop-drain every push that
+/// work through the pipeline, then loop-drain every push that
 /// coalesced against the in-flight key until a finish attempt finds nothing
 /// pending (which releases the key in the same critical section).
 ///
@@ -1598,33 +1605,37 @@ struct EncryptTaskCtx {
 async fn run_encrypt_pin_task(
     ctx: EncryptTaskCtx,
     guard: crate::state::EncryptInflightGuard,
-    snapshot_objects: Vec<String>,
-    snapshot_rules: Option<Vec<crate::db::VisibilityRule>>,
-    snapshot_is_public: bool,
+    snapshot: EncryptSnapshot,
 ) {
-    // The snapshot is this push's own work, resolved before spawn, so it belongs
-    // to the id captured at spawn.
-    pin_and_encrypt_objects(
-        &ctx,
-        &ctx.repo_id,
-        snapshot_objects,
-        snapshot_rules,
-        snapshot_is_public,
-    )
-    .await;
+    match snapshot {
+        EncryptSnapshot::Deferred(work) => run_local_pin_work(&ctx, work).await,
+        EncryptSnapshot::SealOnly(rules, is_public) => {
+            seal_withheld_objects(&ctx, &ctx.repo_id, rules, is_public).await;
+        }
+        #[cfg(test)]
+        EncryptSnapshot::Resolved(objects, rules, is_public) => {
+            pin_new_objects_gated(
+                &ctx.pin_sem,
+                ctx.pin_backend.as_ref(),
+                &ctx.repo_path,
+                "git",
+                ctx.git_timeout,
+                objects,
+                &ctx.db,
+                &ctx.repo_id,
+                crate::ipfs_pin::PIN_BATCH_BUDGET,
+            )
+            .await;
+            seal_withheld_objects(&ctx, &ctx.repo_id, rules, is_public).await;
+        }
+    }
     let mut guard = guard;
     loop {
         match guard.finish_or_take_pending() {
             crate::state::FinishOutcome::Finished(_) => break,
             crate::state::FinishOutcome::Pending(g, pending) => {
                 guard = g;
-                // `drain_repo_id`, not ctx.repo_id: see resolve_drain_object_list.
-                if let Some((drain_repo_id, object_list, rules, is_public)) =
-                    resolve_drain_object_list(&ctx, pending).await
-                {
-                    pin_and_encrypt_objects(&ctx, &drain_repo_id, object_list, rules, is_public)
-                        .await;
-                }
+                run_local_pin_work(&ctx, pending).await;
             }
         }
     }
@@ -1703,9 +1714,7 @@ pub(crate) async fn run_encrypt_pin_task_for_test_with_irys(
     run_encrypt_pin_task(
         ctx,
         guard,
-        snapshot_objects,
-        snapshot_rules,
-        snapshot_is_public,
+        EncryptSnapshot::Resolved(snapshot_objects, snapshot_rules, snapshot_is_public),
     )
     .await;
 }
@@ -1889,7 +1898,7 @@ async fn commit_request_outcomes_seamed(
         .await
 }
 
-/// Attempts allowed for the drain re-read before the lap gives up. The coalesced
+/// Attempts allowed for the local pin re-read before the lap gives up. The coalesced
 /// push's work is already out of the pending slot (`finish_or_take_pending` took it
 /// in the same critical section that kept the key), so retry transient read errors.
 /// The bound keeps a sustained outage from spinning forever; on exhaustion the lap
@@ -1900,7 +1909,7 @@ const DRAIN_REREAD_MAX_ATTEMPTS: usize = 3;
 /// Backoff before the next re-read attempt. Doubles per attempt.
 const DRAIN_REREAD_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The outcome of the drain's fresh state re-read, keeping the three cases distinct
+/// The outcome of the local worker's state re-read, keeping the three cases distinct
 /// that a single `Err => None` collapses into one: a usable refresh, a repo that
 /// genuinely no longer exists (terminal, and NOT a retry), and a transient read
 /// failure (retryable).
@@ -1915,7 +1924,7 @@ enum DrainRefresh {
     Failed,
 }
 
-/// Re-read repo state for a drain lap, retrying transient read errors.
+/// Re-read repo state for a local pin batch, retrying transient read errors.
 ///
 /// Both reads are retryable and neither may be read as an absence: an `Err` from the
 /// repo row is not "the repo is gone", and an `Err` from the rule list is not "this
@@ -2039,17 +2048,8 @@ async fn resolve_replication_object_list(
     Some(objects)
 }
 
-/// Resolve a coalesced-drain iteration's replicable object list. Re-fetches the
-/// repo record and visibility rules FRESH — rules tightened between the coalesced
-/// push and its drain must be honored, fail closed: a newly-withheld blob is not
-/// pinned, and a repo that is no longer announceable (or whose record cannot be
-/// re-read) pins nothing at all (`None`). Returns the filtered object list plus
-/// the fresh rules/is_public snapshot for the encrypt stage — the same
-/// resolution → withheld-filter pipeline the receive-pack tail runs.
-/// The returned `String` is the repo id the drain's encrypt/anchor writes must
-/// use: the id from the FRESH re-fetch, never `ctx.repo_id` frozen at task spawn.
-/// A delete+recreate under the same slug gives the row a new id, and metadata
-/// written against the dead id is invisible to readers on the live row (#174 U3).
+/// Test seam: the coalesced drain resolves its batch as the local pin worker does.
+#[cfg(test)]
 async fn resolve_drain_object_list(
     ctx: &EncryptTaskCtx,
     pending: crate::state::PendingWork,
@@ -2059,18 +2059,43 @@ async fn resolve_drain_object_list(
     Option<Vec<crate::db::VisibilityRule>>,
     bool,
 )> {
-    // Both re-reads are bounded-retried: a transient blip must not discard the
-    // coalesced push's work (`finish_or_take_pending` already took it out of the
-    // pending slot). The rules come back from the same refresh, read against the
-    // FRESH record.id, never the spawn-time ctx.repo_id.
-    let (record, rules_opt) = match drain_refresh_state(ctx).await {
+    resolve_local_pin_batch(ctx, pending, true).await
+}
+
+/// Resolve against the current owner/name row and rules after pin admission.
+/// A replacement row uses its own rules and pin provenance, not the old id.
+async fn resolve_local_pin_batch(
+    ctx: &EncryptTaskCtx,
+    pending: crate::state::PendingWork,
+    resolve_candidates: bool,
+) -> Option<(
+    String,
+    Vec<String>,
+    Option<Vec<crate::db::VisibilityRule>>,
+    bool,
+)> {
+    // If we hold a global pin permit, a stalled refresh cannot park it indefinitely.
+    let refresh = if resolve_candidates {
+        match tokio::time::timeout(crate::ipfs_pin::PIN_BATCH_BUDGET, drain_refresh_state(ctx))
+            .await
+        {
+            Ok(refresh) => refresh,
+            Err(_) => {
+                tracing::warn!(repo = %ctx.repo_id, "local IPFS timed out refreshing repo state");
+                return None;
+            }
+        }
+    } else {
+        drain_refresh_state(ctx).await
+    };
+    let (record, rules_opt) = match refresh {
         // A mirror row's rules were never synced, so its empty snapshot means
         // "undetermined", not "nothing withheld": the drain fails closed the
         // same way the push tail does (#294).
         DrainRefresh::State { record, .. } if record.is_mirror_row() => {
             tracing::info!(
                 repo = %record.id,
-                "coalesced drain: repo is a mirror row whose visibility rules \
+                "local replication: repo is a mirror row whose visibility rules \
                  were never synced; pinning nothing (fail closed)"
             );
             (*record, None)
@@ -2079,14 +2104,14 @@ async fn resolve_drain_object_list(
         DrainRefresh::Gone => {
             tracing::warn!(
                 repo = %ctx.repo_id,
-                "coalesced drain: repo record is gone; dropping the pending work"
+                "local replication: repo record is gone; dropping the pin work"
             );
             return None;
         }
         DrainRefresh::Failed => {
             tracing::warn!(
                 repo = %ctx.repo_id,
-                "coalesced drain: repo state re-read exhausted retries; pinning and sealing nothing \
+                "local replication: repo state re-read exhausted retries; pinning and sealing nothing \
                  on this lap (fail closed); eligible repairs depend on a sweep visit or a later \
                  admitted push, which may miss dropped public pins"
             );
@@ -2112,6 +2137,32 @@ async fn resolve_drain_object_list(
         // empty delta and would pin nothing (the F5 silent loss again).
         crate::state::PendingWork::FullScan => (Vec::new(), Vec::new(), true),
     };
+    if !resolve_candidates {
+        // No pin permit: only decide whether the repo may replicate at all, so the
+        // seal stage still fails closed. No object list is built.
+        let (_announce, withheld) = replication_withheld_set_capped(
+            ctx.encrypt_sem.clone(),
+            rules_opt.clone(),
+            &record.owner_did,
+            record.is_public,
+            ctx.repo_path.clone(),
+            ctx.git_bin.clone(),
+            ctx.git_timeout,
+            None,
+            // The drained tips may already be off every ref; classify them too.
+            new_tips,
+        )
+        .await;
+        if withheld.is_none() {
+            tracing::info!(
+                repo = %ctx.repo_id,
+                "local replication: repo is not announceable under current rules; \
+                 pinning nothing (fail closed)"
+            );
+            return None;
+        }
+        return Some((record.id, Vec::new(), rules_opt, record.is_public));
+    }
     let Some(object_list) = resolve_replication_object_list(
         ctx.encrypt_sem.clone(),
         ctx.repo_path.clone(),
@@ -2129,7 +2180,7 @@ async fn resolve_drain_object_list(
     else {
         tracing::info!(
             repo = %ctx.repo_id,
-            "coalesced drain: repo is not announceable under current rules; \
+            "local replication: repo is not announceable under current rules; \
              pinning nothing (fail closed)"
         );
         return None;
@@ -2212,33 +2263,23 @@ async fn pinata_object_list_for_refs(
     .unwrap_or_default()
 }
 
-/// The pin/encrypt pipeline shared by the snapshot iteration and the
-/// coalesced-drain iterations: local IPFS pin, then (path-scoped rules only) the
-/// admission-gated recipients walk → encrypt-then-pin → Arweave manifest anchor.
-/// Pin `object_list` to the local IPFS node under the global pin-admission permit
-/// (#174 F6). `EncryptInflight` bounds the pin-task COUNT to one per repo, but each
-/// pin loop holds a full per-push object-id list while walking it; this permit bounds
-/// how many pin loops RUN CONCURRENTLY, and therefore how many such MB-scale lists are
-/// held WHILE BEING PINNED. DEFERS (waits) when the pool is full and never drops, since
-/// a dropped pin loses the replication copy.
-///
-/// What it does NOT bound, stated plainly rather than implied closed: on this path the
-/// caller materializes `object_list` BEFORE this function acquires, so a task that is
-/// parked here waiting for a permit is still holding its full list. The parked-task
-/// count is capped only per repo by `EncryptInflight`, so across distinct repos the
-/// retained list memory is not bounded by this pool. Bounding that is a real change to
-/// the capture shape and is deliberately not attempted here; the Pinata twin below
-/// avoids it by acquiring BEFORE it derives its list.
-// Nine because the merge of #173 and #174 landed both sets of arguments on one
-// signature: #174's pin-admission permit plus #173's git seam and pin provenance.
-// Each is a distinct value the pin loop needs and none is derivable from another, so
-// a wrapper struct here would only rename the same nine fields.
-//
-// `batch_budget` is the ninth and is passed rather than read from the constant so the
-// permit-release regression can drive a short budget. Hardcoding `PIN_BATCH_BUDGET`
-// here made that test cost 120s of wall clock, and the only cheaper shapes were
-// vacuous: a lock released before the budget returns at the same time whether or not
-// the loop is bounded, which proves nothing. Production passes the constant.
+async fn local_pin_permit<'a>(
+    pin_sem: &'a tokio::sync::Semaphore,
+    backend: &dyn PinningBackend,
+    has_candidates: bool,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    if !backend.is_enabled() || !has_candidates {
+        return None;
+    }
+    Some(
+        pin_sem
+            .acquire()
+            .await
+            .expect("pin_semaphore is never closed"),
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn pin_new_objects_gated(
     pin_sem: &Arc<tokio::sync::Semaphore>,
@@ -2251,21 +2292,9 @@ async fn pin_new_objects_gated(
     repo_id: &str,
     batch_budget: std::time::Duration,
 ) -> PinBatchOutcome {
-    // Nothing to pin: answer before taking a permit (#174 F2b). The permit bounds how
-    // many pin loops run concurrently, and an empty list does no pinning, so parking
-    // here would spend a global pin slot on no work. The pool DEFERS rather
-    // than sheds, so those calls stall pins for every other repo. Empty is the normal
-    // shape for a push whose walk failed or that may replicate nothing. An empty
-    // `ipfs_api` is the same case: the loop would return without pinning anything,
-    // and it is the stock configuration, so every push on such a node would park.
-    if object_list.is_empty() || !backend.is_enabled() {
+    let Some(_permit) = local_pin_permit(pin_sem, backend, !object_list.is_empty()).await else {
         return PinBatchOutcome::default();
-    }
-    let _permit = pin_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("pin_semaphore is never closed");
+    };
     backend
         .pin_batch(PinBatch {
             repo_path,
@@ -2280,43 +2309,61 @@ async fn pin_new_objects_gated(
         .await
 }
 
-/// `repo_id` is passed explicitly rather than read from `ctx` so the two callers
-/// stay honest about which id they mean: the snapshot iteration passes
-/// `ctx.repo_id` (its own push's row), while a coalesced drain passes the id from
-/// its fresh re-fetch, which differs after a delete+recreate (#174 U3).
-async fn pin_and_encrypt_objects(
+fn local_pin_has_candidates(work: &crate::state::PendingWork) -> bool {
+    crate::git::push_delta::force_full_scan()
+        || match work {
+            crate::state::PendingWork::Tips(pairs) => {
+                pairs.iter().any(|(_, new)| !is_zero_oid(new))
+            }
+            crate::state::PendingWork::FullScan => true,
+        }
+}
+
+/// Park with tip pairs only, then resolve and pin under the same permit (#296).
+async fn run_local_pin_work(ctx: &EncryptTaskCtx, work: crate::state::PendingWork) {
+    let permit = local_pin_permit(
+        &ctx.pin_sem,
+        ctx.pin_backend.as_ref(),
+        local_pin_has_candidates(&work),
+    )
+    .await;
+    let Some((repo_id, object_list, rules, is_public)) =
+        resolve_local_pin_batch(ctx, work, permit.is_some()).await
+    else {
+        return;
+    };
+    if !object_list.is_empty() {
+        let pinned = ctx
+            .pin_backend
+            .pin_batch(PinBatch {
+                repo_path: &ctx.repo_path,
+                // The configured walk binary need not implement the pin loop's cat-file.
+                git_bin: "git",
+                git_timeout: ctx.git_timeout,
+                object_list,
+                db: &ctx.db,
+                repo_id: &repo_id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
+        if !pinned.confirmed.is_empty() {
+            tracing::info!(count = pinned.confirmed.len(), "pinned git objects to IPFS");
+            for (sha, cid) in &pinned.confirmed {
+                tracing::info!(sha = %sha, %cid, "pinned");
+            }
+        }
+    }
+    drop(permit);
+    seal_withheld_objects(ctx, &repo_id, rules, is_public).await;
+}
+
+async fn seal_withheld_objects(
     ctx: &EncryptTaskCtx,
     repo_id: &str,
-    object_list: Vec<String>,
     rules: Option<Vec<crate::db::VisibilityRule>>,
     is_public: bool,
 ) {
-    let pinned = pin_new_objects_gated(
-        &ctx.pin_sem,
-        ctx.pin_backend.as_ref(),
-        &ctx.repo_path,
-        // The literal, not `ctx.git_bin`: that knob is the WALK binary, and tests point
-        // it at a fake that answers `rev-list` and friends. Routing the pin path's
-        // `cat-file` read through it would ask that fake to impersonate cat-file too.
-        // Same choice, for the same reason, as `api/ipfs`'s bounded call sites. The
-        // parameter stays so the seam is still drivable from a test.
-        "git",
-        ctx.git_timeout,
-        object_list,
-        &ctx.db,
-        // The drain's repo id, never `ctx.repo_id` frozen at spawn (#174 U3): pin
-        // provenance must name the row the reader will resolve against.
-        repo_id,
-        crate::ipfs_pin::PIN_BATCH_BUDGET,
-    )
-    .await;
-    if !pinned.confirmed.is_empty() {
-        tracing::info!(count = pinned.confirmed.len(), "pinned git objects to IPFS");
-        for (sha, cid) in &pinned.confirmed {
-            tracing::info!(sha = %sha, %cid, "pinned");
-        }
-    }
-
     // Option B1: encrypt-then-pin the withheld blobs so authorized readers can
     // recover them when the origin cannot serve them. No path-scoped rule can
     // withhold a blob, so withheld_blob_recipients would return an empty map
@@ -5107,51 +5154,40 @@ pub(crate) async fn post_receive_replication_tail(
         }
     }
 
-    // The walk feeds this push's own pin/encrypt snapshot, so it is skipped both
+    // The walk vets this push's announcement, so it is skipped both
     // when nothing may replicate and when this push coalesced (the in-flight
     // task drains its tips). Its verdict is handed to the Pinata worker as
     // `announce_verdict` below; a coalesced push has no walk here and its worker
     // runs one (#287).
-    let derived = if coalesced || !announce_at_root {
-        None
+    let vetted = if coalesced || !announce_at_root {
+        false
     } else {
-        let new_tips: Vec<String> = ref_updates
-            .iter()
-            .map(|u| u.new_sha.clone())
-            .filter(|s| !is_zero_oid(s))
-            .collect();
-        let old_tips: Vec<String> = ref_updates
-            .iter()
-            .map(|u| u.old_sha.clone())
-            .filter(|s| !is_zero_oid(s))
-            .collect();
-        resolve_replication_object_list(
+        replication_withheld_set_capped(
             state.git_encrypt_semaphore.clone(),
-            disk_path.clone(),
-            new_tips,
-            old_tips,
             rules_opt.clone(),
+            &record.owner_did,
             record.is_public,
-            record.owner_did.clone(),
+            disk_path.clone(),
             state.git_bin.clone(),
             std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            false,
             None,
+            // Candidates below come from this push's tips; walk them too.
+            ref_updates
+                .iter()
+                .map(|u| u.new_sha.clone())
+                .filter(|s| !is_zero_oid(s))
+                .collect(),
         )
         .await
+        .1
+        .is_some()
     };
 
     // The announce verdict this push hands its Pinata worker (#287). An admitted push
     // already knows it: its own walk ran above, and a failed walk means no announce
     // (#174 F2b). A coalesced push never walked, so `None` tells the worker to run
     // that walk itself, without holding a pin permit.
-    let announce_verdict = if coalesced {
-        None
-    } else {
-        Some(announce_at_root && derived.is_some())
-    };
-
-    let object_list: Vec<String> = derived.unwrap_or_default();
+    let announce_verdict = if coalesced { None } else { Some(vetted) };
 
     // Pin new git objects to the local IPFS node (no-op if ipfs_api is empty).
     // Skipped entirely when the public cannot read the repo (no key was taken).
@@ -5160,9 +5196,9 @@ pub(crate) async fn post_receive_replication_tail(
     // on `git_encrypt_semaphore` (which DEFERS when the pool is full rather than
     // dropping the recovery copy). To bound the OUTSTANDING task set, at most one
     // task per repo is in flight; a push arriving while one is in flight does NOT
-    // spawn a duplicate — and is NOT dropped either. The in-flight task pins only
-    // its own pre-spawn object-list snapshot, so this push's (old, new) tip pairs
-    // are merged into the in-flight key's pending slot in the same critical section
+    // spawn a duplicate — and is NOT dropped either. The in-flight task starts with
+    // its own tips, so this push's (old, new) tip pairs are merged into the in-flight
+    // key's pending slot in the same critical section
     // as the presence check, and the task loop-drains them (fresh rules, fail
     // closed) before releasing the key. Without the requeue a coalesced push's pins
     // and recovery copies would be silently absent until an unrelated later push
@@ -5170,14 +5206,28 @@ pub(crate) async fn post_receive_replication_tail(
     // a crashed walk never permanently locks the repo out.
     //
     // #174 F2a: the key was taken above, so this is only the spawn. An admitted
-    // push ALWAYS spawns, including when its own walk failed and `object_list` is
-    // therefore empty: pushes can have coalesced into the pending slot while that
-    // walk ran, and the task's drain loop is what consumes them. Releasing or
+    // push ALWAYS spawns, including when its own walk failed: pushes can have
+    // coalesced into the pending slot while that walk ran, and the task's drain
+    // loop is what consumes them. Releasing or
     // dropping the guard instead would discard that work with a warn (the F5 loss
     // class again), and the two are indistinguishable from outside (Drop removes
     // the key whenever the guard is still armed).
     let backends = PushBackends::from_config(&state.config);
     if let Some(inflight_guard) = inflight {
+        let snapshot = if vetted
+            && !state.config.ipfs_api.is_empty()
+            && (crate::git::push_delta::force_full_scan()
+                || ref_updates.iter().any(|u| !is_zero_oid(&u.new_sha)))
+        {
+            EncryptSnapshot::Deferred(crate::state::PendingWork::Tips(
+                ref_updates
+                    .iter()
+                    .map(|u| (u.old_sha.clone(), u.new_sha.clone()))
+                    .collect(),
+            ))
+        } else {
+            EncryptSnapshot::SealOnly(rules_opt.clone(), record.is_public)
+        };
         let ctx = EncryptTaskCtx {
             ipfs_api: state.config.ipfs_api.clone(),
             pin_backend: backends.recovery,
@@ -5195,13 +5245,7 @@ pub(crate) async fn post_receive_replication_tail(
             encrypt_sem: state.git_encrypt_semaphore.clone(),
             pin_sem: state.pin_semaphore.clone(),
         };
-        tokio::spawn(run_encrypt_pin_task(
-            ctx,
-            inflight_guard,
-            object_list,
-            rules_opt.clone(),
-            record.is_public,
-        ));
+        tokio::spawn(run_encrypt_pin_task(ctx, inflight_guard, snapshot));
     }
 
     // Pin new git objects to Pinata, then record branch→CID and gossip.
@@ -15347,6 +15391,7 @@ mod tests {
 
         let mut state =
             f4_state_with_repo(pool.clone(), tmp.path(), &git_bin, "z6f4burst1", "b1", true).await;
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
         // Second path-scoped repo on the same state/store.
         let rec2 =
             seed_canonical_repo(&state.db, "z6f4burst2", "b2", "/unused-z6f4burst2-b2").await;
@@ -15561,9 +15606,10 @@ mod tests {
     // The residual jatmn found is not the WALK (bounded by `git_encrypt_semaphore`,
     // proven by `encrypt_walk_defers_when_pool_exhausted` above) but the OUTER
     // `tokio::spawn` + its parked `acquire_owned().await` waiters: N rapid pushes to a
-    // repo spawn N tasks that each park holding cloned object lists/rules/keys — an
-    // unbounded outstanding set. U4 bounds it by coalescing per repo: before spawning,
-    // if a task for the repo is in flight, skip the duplicate. Crucially this DEFERS a
+    // repo spawned N tasks that each parked holding cloned object lists/rules/keys, an
+    // unbounded outstanding set (parked tasks now keep only tip pairs, #296). U4 bounds
+    // it by coalescing per repo: before spawning, if a task for the repo is in flight,
+    // skip the duplicate. Crucially this DEFERS a
     // duplicate walk (the newer push's objects are covered by the pending one) and does
     // NOT shed: dropping the job would leave any missing recovery copy to an eligible
     // sweep visit or a later admitted push's withheld-blob walk with local IPFS.
@@ -15748,7 +15794,7 @@ mod tests {
 
     // ---- #174 U5 (F5): a push that loses try_begin is REQUEUED, never dropped ----
     //
-    // F5: the in-flight task pins only its own pre-spawn object-list snapshot, so a
+    // F5: the in-flight task starts with only its own push's tip pairs, so a
     // push B arriving while task A is in flight used to be SKIPPED outright (the old
     // None arm) — B's pins and recovery copies were silently absent until an
     // unrelated later push re-walked the repo. U5 records B's (old, new) tip pairs
@@ -16417,7 +16463,7 @@ mod tests {
 
         tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            run_encrypt_pin_task(ctx, guard, Vec::new(), Some(rules), true),
+            run_encrypt_pin_task(ctx, guard, EncryptSnapshot::SealOnly(Some(rules), true)),
         )
         .await
         .expect(
@@ -16448,13 +16494,15 @@ mod tests {
         );
         let git_bin = write_fake_git(tmp.path(), &body);
         let rec = seed_canonical_repo(&state.db, "z6u5loop", "l", "/unused").await;
-        let ctx = u5_ctx(
+        let mut ctx = u5_ctx(
             &state,
             &rec,
             tmp.path().to_path_buf(),
             &git_bin,
             std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         );
+        ctx.ipfs_api = "http://127.0.0.1:1".to_string();
+        ctx.pin_backend = Box::new(crate::ipfs_pin::KuboBackend::new(ctx.ipfs_api.clone()));
 
         let inflight = crate::state::EncryptInflight::new();
         let guard = admit(&inflight, &rec.id);
@@ -16472,7 +16520,7 @@ mod tests {
 
         // Snapshot: empty object list, no rules — the snapshot iteration itself
         // spawns no git, so any git invocation below belongs to the DRAIN.
-        run_encrypt_pin_task(ctx, guard, Vec::new(), None, true).await;
+        run_encrypt_pin_task(ctx, guard, EncryptSnapshot::SealOnly(None, true)).await;
         assert!(
             marker.exists(),
             "the task must drain B's coalesced tips (candidate scan runs git) \
@@ -17947,6 +17995,116 @@ mod tests {
             .any(|l| l.starts_with("rev-list --objects") && l.contains(tip))
     }
 
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn local_ipfs_defers_object_lists_across_repos(pool: sqlx::PgPool) {
+        let bin = tempfile::TempDir::new().unwrap();
+        let log = bin.path().join("candidates");
+        let git_bin = write_fake_git(
+            bin.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   'rev-list --objects'*) git \"$@\" | tee -a \"{}\"; exit ;;\n\
+                 esac\n\
+                 exec git \"$@\"\n",
+                log.display(),
+            ),
+        );
+        let mut state = crate::test_support::test_state(pool).await;
+        state.git_bin = git_bin;
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
+        state.pin_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = state.pin_semaphore.acquire().await.unwrap();
+        let mut repos = Vec::new();
+        let large_ref = format!("refs/heads/{}", "a".repeat(65_000));
+        for name in ["first", "second", "third"] {
+            let repo = tempfile::TempDir::new().unwrap();
+            u5_init_repo(repo.path());
+            for i in 0..256 {
+                std::fs::write(repo.path().join(format!("file-{i}")), i.to_string()).unwrap();
+            }
+            u5_git(repo.path(), &["add", "."]);
+            let tip = u5_commit_file(repo.path(), "tip", name);
+            let record =
+                seed_canonical_repo(&state.db, "z6ipfs296", name, repo.path().to_str().unwrap())
+                    .await;
+            post_receive_replication_tail(
+                state.clone(),
+                record,
+                f2a_update(&large_ref, &tip),
+                repo.path().to_path_buf(),
+                F2A_PUSHER.to_string(),
+                None,
+                None,
+            )
+            .await;
+            repos.push(repo);
+        }
+
+        assert_eq!(
+            f2a_log(&log).len(),
+            0,
+            "parked local IPFS workers must resolve zero candidate bytes across all repos"
+        );
+
+        drop(held);
+        f2a_wait_for(
+            || f2a_log(&log).len() >= 3 * 256 * 41,
+            "each repo to resolve its object list after admission",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn local_ipfs_uses_live_repo_id_after_waiting_for_admission(pool: sqlx::PgPool) {
+        let raw = pool.clone();
+        let mut state = crate::test_support::test_state(pool).await;
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
+        state.pin_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = state.pin_semaphore.acquire().await.unwrap();
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let tip = u5_commit_file(repo.path(), "public.txt", "keep this pin");
+        let old = seed_canonical_repo(&state.db, "z6ipfs296", "rotate", "/unused").await;
+        state
+            .db
+            .record_pinned_cid(&tip, "legacy-cid", None)
+            .await
+            .unwrap();
+
+        post_receive_replication_tail(
+            state.clone(),
+            old.clone(),
+            f2a_update("refs/heads/main", &tip),
+            repo.path().to_path_buf(),
+            F2A_PUSHER.to_string(),
+            None,
+            None,
+        )
+        .await;
+
+        sqlx::query("DELETE FROM repos WHERE id = $1")
+            .bind(&old.id)
+            .execute(&raw)
+            .await
+            .unwrap();
+        let live = seed_canonical_repo(&state.db, "z6ipfs296", "rotate", "/unused").await;
+        assert_ne!(live.id, old.id);
+        drop(held);
+        f2a_wait_for(
+            || state.encrypt_inflight.is_empty(),
+            "local IPFS worker to finish",
+        )
+        .await;
+        assert_eq!(
+            state.db.provenance_for_oid(&tip).await.unwrap(),
+            Some(live.id),
+            "the deferred push must keep its pin and record it for the live repo"
+        );
+    }
+
     /// Scenario 2. The tip pairs a coalesced push queues are consumed by the
     /// in-flight task's drain, which is what makes coalescing lossless. Asserted on
     /// the drained WORK (the delta scan the drain runs for those tips), not on the
@@ -18059,7 +18217,8 @@ mod tests {
                 go = go.display(),
             ),
         );
-        let (state, rec) = f2a_state(pool, &git_bin, "z6f2afail", "f1", true).await;
+        let (mut state, rec) = f2a_state(pool, &git_bin, "z6f2afail", "f1", true).await;
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
 
         let tail = tokio::spawn(post_receive_replication_tail(
             state.clone(),
@@ -18451,6 +18610,7 @@ mod tests {
 
         let mut state = crate::test_support::test_state(pool.clone()).await;
         state.git_bin = git_bin;
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
         // Real (non-parked) store: release resolves and the tail gets its
         // publish-durability confirmation, so nothing parks.
@@ -19606,6 +19766,7 @@ exit 0
 
         let mut state = crate::test_support::test_state(pool).await;
         state.git_bin = git_bin.clone();
+        Arc::make_mut(&mut state.config).ipfs_api = "http://127.0.0.1:1".to_string();
         let rec = seed_canonical_repo(&state.db, "z6f2acanon", "c1", "/unused").await;
         assert!(
             !rec.id.contains('/'),
@@ -19628,6 +19789,11 @@ exit 0
             .await
             .expect("a canonical row over the same disk still announces its push")
             .expect("the broadcast channel is open");
+        f2a_wait_for(
+            || f2a_delta_scanned(&log, &c2),
+            "the canonical row's local IPFS delta scan",
+        )
+        .await;
         assert_ne!(
             f2a_log(&log),
             "",

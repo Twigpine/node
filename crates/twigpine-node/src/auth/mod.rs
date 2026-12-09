@@ -438,8 +438,7 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             .into_response();
     }
 
-    // Resolve did:key → VerifyingKey
-    let verifying_key = match sig.key_id.to_verifying_key() {
+    let verifying_key = match sig.key_id.decode_did_key() {
         Ok(vk) => vk,
         Err(e) => {
             return (
@@ -1382,6 +1381,7 @@ mod tests {
                 crate::api::ipfs::MAX_LEGACY_SCAN_RULE_BYTES_PER_REQUEST,
             ipfs_scan_token_key: Arc::new(scan_token_key),
             webhook_secret_key: Arc::new(webhook_secret_key),
+            webhook_dispatch: Arc::default(),
             ipfs_max_served_object_bytes: crate::api::ipfs::MAX_SERVED_OBJECT_BYTES,
             push_limiter_trust: crate::rate_limit::TrustedProxy::None,
             push_limiter_trusted_peers: crate::rate_limit::TrustedProxyPeers::default(),

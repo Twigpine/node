@@ -25,8 +25,10 @@
 //! reader) still authenticates when the node demands it.
 
 use anyhow::{bail, Context, Result};
-use std::io::{self, BufRead, Read, Write};
-use twigpine_core::http_sig::sign_request;
+use std::io::{self, BufRead, Read, Seek, Write};
+use twigpine_core::http_sig::{
+    refuses_authority_binding, sign_request, sign_request_for, SignedHeaders,
+};
 use twigpine_core::identity::Keypair;
 use twigpine_core::push_evidence::{PushEvidence, HEADER as PUSH_EVIDENCE_HEADER};
 use twigpine_core::receive_pack::parse_ref_updates;
@@ -327,7 +329,7 @@ fn handle_connect<R: Read>(
     let refs_url = format!("{}/info/refs?service={}", repo_base, service);
     tracing::debug!("GET {refs_url}");
 
-    let mut refs_resp = build_advertisement_request(&client, &refs_url, signing_key)
+    let mut refs_resp = build_advertisement_request(&client, &refs_url, signing_key, true)
         .send()
         .with_context(|| format!("GET {refs_url}"))?;
 
@@ -340,27 +342,34 @@ fn handle_connect<R: Read>(
     {
         tracing::debug!("anonymous info/refs returned 404; retrying signed");
         signing_key = keypair;
-        refs_resp = build_advertisement_request(&client, &refs_url, signing_key)
+        refs_resp = build_advertisement_request(&client, &refs_url, signing_key, true)
             .send()
             .with_context(|| format!("GET {refs_url} (signed retry)"))?;
     }
 
+    // A node that predates `@authority`, or has no authority configured, refuses
+    // a bound signature before it runs anything. Resend once without the binding
+    // and keep it off for the pack POSTs, which go to the same node.
+    let mut bind_authority = true;
     if !refs_resp.status().is_success() {
         let status = refs_resp.status();
         let body = read_error_body(refs_resp);
-        bail!(
-            "{}",
-            http_error_message(
-                "GET",
-                "/info/refs",
-                status,
-                &body,
-                Some("— is the repo registered on this node?")
-            )
-        );
+        if signing_key.is_none() || !refuses_authority_binding(status.as_u16(), body.as_bytes()) {
+            return Err(advertisement_error(status, &body));
+        }
+        tracing::debug!("node refused the @authority binding ({status}); resending without it");
+        bind_authority = false;
+        refs_resp = build_advertisement_request(&client, &refs_url, signing_key, false)
+            .send()
+            .with_context(|| format!("GET {refs_url} (signed without @authority)"))?;
+        if !refs_resp.status().is_success() {
+            let status = refs_resp.status();
+            return Err(advertisement_error(status, &read_error_body(refs_resp)));
+        }
     }
 
-    let refs_bytes = refs_resp.bytes().context("reading info/refs body")?;
+    let mut refs_bytes = Vec::new();
+    copy_success_body(refs_resp, GIT_REFS_BODY_CAP, "info/refs", &mut refs_bytes)?;
     tracing::debug!("ref advertisement: {} bytes (raw)", refs_bytes.len());
 
     // The HTTP smart protocol wraps the ref advertisement in:
@@ -401,6 +410,7 @@ fn handle_connect<R: Read>(
     let post_url = format!("{}/{}", repo_base, service);
     let pack_client = PackClient {
         normal: &client,
+        bind_authority,
         signed: signing_key
             .map(|key| {
                 build_http_client_with_policy(bypass_proxy, true).map(|client| (key, client))
@@ -509,6 +519,27 @@ fn same_origin_redirect(
 
 // ── Smart-protocol request builders ───────────────────────────────────────────
 
+/// Sign a request to `url`, covering `@authority` when `bind_authority` is set,
+/// so the signature is good only at the node the URL names. A URL with no
+/// authority to bind is signed without it rather than refused here: the request
+/// itself fails on that URL.
+fn sign_for(
+    kp: &Keypair,
+    method: &str,
+    url: &str,
+    body: &[u8],
+    bind_authority: bool,
+) -> SignedHeaders {
+    let path = url_path(url);
+    if bind_authority {
+        match sign_request_for(kp, method, &path, body, url) {
+            Ok(signed) => return signed,
+            Err(e) => tracing::debug!("signing without @authority: {e}"),
+        }
+    }
+    sign_request(kp, method, &path, body)
+}
+
 const USER_AGENT: &str = concat!("git/2.0 git-remote-twigpine/", env!("CARGO_PKG_VERSION"));
 
 /// Build the Phase-1 ref-advertisement GET, signing it when an identity is
@@ -518,15 +549,16 @@ const USER_AGENT: &str = concat!("git/2.0 git-remote-twigpine/", env!("CARGO_PKG
 /// neither fetch (upload-pack) nor push (receive-pack) it. Public repos still
 /// work anonymously (no keypair present, or the gate admits anonymous). Sign over
 /// the path *and* query (?service=...) because the node verifies the signature
-/// over its path_and_query.
+/// over its path_and_query. `bind_authority` is [`sign_for`]'s.
 fn build_advertisement_request(
     client: &reqwest::blocking::Client,
     refs_url: &str,
     keypair: Option<&Keypair>,
+    bind_authority: bool,
 ) -> reqwest::blocking::RequestBuilder {
     let mut req = client.get(refs_url).header("User-Agent", USER_AGENT);
     if let Some(kp) = keypair {
-        let signed = sign_request(kp, "GET", &url_path(refs_url), b"");
+        let signed = sign_for(kp, "GET", refs_url, b"", bind_authority);
         req = req
             .header("Content-Digest", signed.content_digest)
             .header("Signature-Input", signed.signature_input)
@@ -749,7 +781,12 @@ fn delegation_header(
         .header("User-Agent", USER_AGENT)
         .send()
         .ok()
-        .and_then(|r| r.json::<serde_json::Value>().ok())
+        .filter(|r| r.status().is_success())
+        .and_then(|r| {
+            let mut bytes = Vec::new();
+            copy_success_body(r, NODE_INFO_BODY_CAP, "node info", &mut bytes).ok()?;
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+        })
         .and_then(|v| v.get("did")?.as_str().map(str::to_owned))
         .or_else(|| {
             tracing::warn!("could not read the node DID from {origin}; pushing without X-Ucan");
@@ -773,13 +810,14 @@ fn build_pack_post_request(
     service: &str,
     body: &[u8],
     keypair: Option<&Keypair>,
+    bind_authority: bool,
 ) -> reqwest::blocking::RequestBuilder {
     let mut req = client
         .post(post_url)
         .header("Content-Type", format!("application/x-{}-request", service))
         .header("User-Agent", USER_AGENT);
     if let Some(kp) = keypair {
-        let signed = sign_request(kp, "POST", &url_path(post_url), body);
+        let signed = sign_for(kp, "POST", post_url, body, bind_authority);
         if service == "git-receive-pack" {
             if let (Some((_, owner, repo)), Ok(updates)) =
                 (split_pack_post_url(post_url), parse_ref_updates(body, true))
@@ -1025,6 +1063,9 @@ fn read_receive_pack_request<R: Read>(stdin: &mut R) -> Result<Vec<u8>> {
 
 struct PackClient<'a> {
     normal: &'a reqwest::blocking::Client,
+    /// Whether the signed POSTs cover `@authority`; off once the advertisement
+    /// found the node refuses it.
+    bind_authority: bool,
     signed: Option<(&'a Keypair, reqwest::blocking::Client)>,
 }
 
@@ -1045,7 +1086,14 @@ fn post_pack_round(
         Some((key, signed_client)) => (Some(*key), signed_client),
         None => (None, client.normal),
     };
-    let req = build_pack_post_request(client.normal, post_url, service, &body, signing_key);
+    let req = build_pack_post_request(
+        client.normal,
+        post_url,
+        service,
+        &body,
+        signing_key,
+        client.bind_authority,
+    );
     // Attach the body after signing so the bytes are moved, not cloned.
     let resp = req
         .body(body)
@@ -1063,9 +1111,8 @@ fn post_pack_round(
         );
     }
 
-    let bytes = resp.bytes().context("reading pack response")?;
-    tracing::debug!("pack response: {} bytes from node", bytes.len());
-    stdout.write_all(&bytes)?;
+    let bytes = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", stdout)?;
+    tracing::debug!("pack response: {bytes} bytes from node");
     stdout.flush()?;
     Ok(())
 }
@@ -1208,6 +1255,71 @@ fn url_path(url: &str) -> String {
 
 const MAX_ERROR_BODY_BYTES: u64 = 4096;
 const MAX_ERROR_BODY_CHARS: usize = 2000;
+const GIT_REFS_BODY_CAP: u64 = 256 * 1024;
+const NODE_INFO_BODY_CAP: u64 = 64 * 1024;
+// Independent client ceiling; the node's 2 GiB default bounds incoming requests.
+const GIT_PACK_BODY_CAP: u64 = 2 * 1024 * 1024 * 1024;
+
+fn copy_success_body(
+    mut resp: reqwest::blocking::Response,
+    cap: u64,
+    what: &str,
+    out: &mut impl Write,
+) -> Result<u64> {
+    anyhow::ensure!(
+        !resp.content_length().is_some_and(|len| len > cap),
+        "{what} response exceeds {cap} bytes"
+    );
+    let copied = io::copy(&mut (&mut resp).take(cap), out)
+        .with_context(|| format!("reading {what} response"))?;
+    let mut extra = [0];
+    anyhow::ensure!(
+        copied < cap
+            || resp
+                .read(&mut extra)
+                .with_context(|| format!("reading {what} response"))?
+                == 0,
+        "{what} response exceeds {cap} bytes"
+    );
+    Ok(copied)
+}
+
+/// Largest response kept in memory by [`forward_success_body`] before it spills
+/// to an anonymous temp file.
+const SPOOL_IN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// [`copy_success_body`] into a spool, forwarded to `out` only once the whole body
+/// has arrived within `cap`. An over-cap or broken response then sends git nothing,
+/// and git is never handed a partial pack ahead of the error. Small responses
+/// (ACK/NAK rounds) stay in memory; a large pack spills to an unnamed temp file
+/// that is gone when it closes.
+fn forward_success_body(
+    resp: reqwest::blocking::Response,
+    cap: u64,
+    what: &str,
+    out: &mut impl Write,
+) -> Result<u64> {
+    let mut spool = tempfile::SpooledTempFile::new(SPOOL_IN_MEMORY_BYTES);
+    let copied = copy_success_body(resp, cap, what, &mut spool)?;
+    spool
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("reading {what} response"))?;
+    io::copy(&mut spool, out)?;
+    Ok(copied)
+}
+
+fn advertisement_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        http_error_message(
+            "GET",
+            "/info/refs",
+            status,
+            body,
+            Some("— is the repo registered on this node?")
+        )
+    )
+}
 
 fn read_error_body(mut response: reqwest::blocking::Response) -> String {
     let mut body = Vec::new();
@@ -1589,6 +1701,125 @@ mod tests {
         (base_url, handle)
     }
 
+    #[test]
+    fn bounded_success_body_rejects_oversized_advertisement() {
+        rejects_oversized_git_response(true, "info/refs response exceeds 262144 bytes");
+    }
+
+    #[test]
+    fn bounded_success_body_rejects_oversized_pack() {
+        rejects_oversized_git_response(false, "pack response exceeds 2147483648 bytes");
+    }
+
+    fn rejects_oversized_git_response(oversized_refs: bool, expected: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let repo_base = format!("http://{}/repo", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_http_request(&mut stream).starts_with("GET /repo/info/refs?"));
+            if oversized_refs {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 262145\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000",
+                    )
+                    .unwrap();
+                drop(stream);
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(read_http_request(&mut stream).starts_with("POST /repo/git-upload-pack "));
+                stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2147483649\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+            }
+        });
+
+        let mut stdin = io::Cursor::new(b"0009done\n");
+        let err = handle_connect(&repo_base, "git-upload-pack", None, &mut stdin).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.to_string(), expected);
+    }
+
+    #[test]
+    fn bounded_success_body_checks_chunked_response_at_the_limit() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/")
+            .with_chunked_body(|w| w.write_all(b"PACK"))
+            .expect(2)
+            .create();
+        let client = build_http_client(true).unwrap();
+        for cap in [4, 3] {
+            let resp = client.get(server.url()).send().unwrap();
+            assert_eq!(resp.content_length(), None);
+            let mut sink = Vec::new();
+            let result = copy_success_body(resp, cap, "pack", &mut sink);
+            if cap == 4 {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(sink, b"PACK");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "pack response exceeds 3 bytes"
+                );
+                assert_eq!(sink, b"PAC");
+            }
+        }
+        mock.assert();
+    }
+
+    #[test]
+    fn forwarded_pack_body_sends_git_nothing_when_it_exceeds_the_cap() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/")
+            .with_chunked_body(|w| w.write_all(b"PACK"))
+            .expect(2)
+            .create();
+        let client = build_http_client(true).unwrap();
+        for cap in [4, 3] {
+            let resp = client.get(server.url()).send().unwrap();
+            assert_eq!(resp.content_length(), None);
+            let mut out = Vec::new();
+            let result = forward_success_body(resp, cap, "pack", &mut out);
+            if cap == 4 {
+                assert_eq!(result.unwrap(), 4);
+                assert_eq!(out, b"PACK");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "pack response exceeds 3 bytes"
+                );
+                assert!(
+                    out.is_empty(),
+                    "no pack bytes may reach git before the error"
+                );
+            }
+        }
+        mock.assert();
+    }
+
+    #[test]
+    fn forwarded_pack_body_survives_a_spill_to_disk_intact() {
+        let payload: Vec<u8> = (0..(SPOOL_IN_MEMORY_BYTES + 1024 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut server = mockito::Server::new();
+        let body = payload.clone();
+        let mock = server.mock("GET", "/").with_body(body).create();
+        let client = build_http_client(true).unwrap();
+        let resp = client.get(server.url()).send().unwrap();
+        let mut out = Vec::new();
+        let copied = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", &mut out).unwrap();
+        assert_eq!(copied as usize, payload.len());
+        assert!(out == payload, "a spilled body must arrive unaltered");
+        mock.assert();
+    }
+
     fn read_http_request(stream: &mut TcpStream) -> String {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 512];
@@ -1693,17 +1924,23 @@ mod tests {
             .create();
 
         let refs_url = format!("{repo_base}/info/refs?service=git-receive-pack");
-        let advertisement = build_advertisement_request(&client, &refs_url, Some(&kp))
+        let advertisement = build_advertisement_request(&client, &refs_url, Some(&kp), true)
             .send()
             .unwrap();
 
         let body = b"0009done\n".to_vec();
         let post_url = format!("{repo_base}/git-receive-pack");
-        let pack_post =
-            build_pack_post_request(&client, &post_url, "git-receive-pack", &body, Some(&kp))
-                .body(body.clone())
-                .send()
-                .unwrap();
+        let pack_post = build_pack_post_request(
+            &client,
+            &post_url,
+            "git-receive-pack",
+            &body,
+            Some(&kp),
+            true,
+        )
+        .body(body.clone())
+        .send()
+        .unwrap();
 
         // The other origin first: it is the assertion that names the leak, and it must
         // be the one that speaks when a followed redirect makes every one of these
@@ -1829,7 +2066,7 @@ mod tests {
             .create();
 
         let refs_url = format!("{}/zOwner/myrepo/info/refs", node.url());
-        let resp = build_advertisement_request(&client, &refs_url, Some(&kp))
+        let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
             .send()
             .unwrap();
 
@@ -1874,7 +2111,7 @@ mod tests {
             .create();
 
         let refs_url = format!("{}/zOwner/myrepo/info/refs", node.url());
-        let resp = build_advertisement_request(&client, &refs_url, Some(&kp))
+        let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
             .send()
             .expect("the bound must end the chain, not the timeout");
 
@@ -1939,10 +2176,11 @@ mod tests {
         sig_input: &str,
         sig_header: &str,
         content_digest: &str,
+        authority: &str,
     ) -> anyhow::Result<String> {
         use std::collections::HashMap;
         use twigpine_core::http_sig::{
-            build_signing_string, compute_content_digest, HttpSignature,
+            build_signing_string, compute_content_digest, HttpSignature, AUTHORITY_COMPONENT,
         };
         use twigpine_core::identity::verify;
 
@@ -1958,11 +2196,12 @@ mod tests {
             compute_content_digest(body),
             "content-digest must match the body"
         );
-        let vk = sig.key_id.to_verifying_key()?;
+        let vk = sig.key_id.decode_did_key()?;
         let mut values = HashMap::new();
         values.insert("@method".to_string(), method.to_uppercase());
         values.insert("@path".to_string(), path_and_query.to_string());
         values.insert("content-digest".to_string(), content_digest.to_string());
+        values.insert(AUTHORITY_COMPONENT.to_string(), authority.to_string());
         let sig_params_value = sig_input.strip_prefix("sig1=").unwrap_or(sig_input);
         let components: Vec<&str> = sig.components.iter().map(String::as_str).collect();
         let signing_string = build_signing_string(&components, sig_params_value, &values)?;
@@ -1996,6 +2235,7 @@ mod tests {
             &received_header(req, "signature-input"),
             &received_header(req, "signature"),
             &received_header(req, "content-digest"),
+            &received_header(req, "host"),
         ) {
             Ok(did) if did == expected_did => Verdict::Accepted,
             Ok(did) => Verdict::WrongIdentity {
@@ -2055,7 +2295,7 @@ mod tests {
             "{}/zOwner/myrepo/info/refs?service=git-upload-pack",
             node.url()
         );
-        let resp = build_advertisement_request(&client, &refs_url, Some(&kp))
+        let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
             .send()
             .unwrap();
 
@@ -2108,7 +2348,7 @@ mod tests {
             "{}/zOwner/myrepo/info/refs?service=git-upload-pack",
             node.url()
         );
-        let resp = build_advertisement_request(&client, &refs_url, Some(&kp))
+        let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
             .send()
             .unwrap();
         assert_eq!(resp.status(), 200);
@@ -2148,7 +2388,7 @@ mod tests {
                 .with_status(200)
                 .create();
             let refs_url = format!("{repo_base}/info/refs?service={service}");
-            let resp = build_advertisement_request(&client, &refs_url, Some(&kp))
+            let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
                 .send()
                 .unwrap();
             assert!(resp.status().is_success());
@@ -2167,7 +2407,7 @@ mod tests {
             // under the shared lock so the read cannot race a sibling's mutation
             // and cannot pick up a developer's real store.
             let req = crate::delegated_push_tests::with_identity_dir(empty.path(), || {
-                build_pack_post_request(&client, &post_url, service, &body, Some(&kp))
+                build_pack_post_request(&client, &post_url, service, &body, Some(&kp), true)
             });
             let resp = req.body(body.clone()).send().unwrap();
             assert!(resp.status().is_success());
@@ -2196,7 +2436,7 @@ mod tests {
                 .match_header("content-digest", mockito::Matcher::Missing)
                 .with_status(200)
                 .create();
-            let resp = build_pack_post_request(&client, &post_url, service, &body, None)
+            let resp = build_pack_post_request(&client, &post_url, service, &body, None, true)
                 .body(body.clone())
                 .send()
                 .unwrap();
@@ -2223,7 +2463,7 @@ mod tests {
             .match_header("content-digest", mockito::Matcher::Missing)
             .with_status(200)
             .create();
-        let resp = build_advertisement_request(&client, &refs_url, None)
+        let resp = build_advertisement_request(&client, &refs_url, None, true)
             .send()
             .unwrap();
         assert!(resp.status().is_success());
@@ -2413,6 +2653,7 @@ mod tests {
             "git-receive-pack",
             body.as_bytes(),
             Some(&key),
+            true,
         )
         .build()
         .unwrap();
@@ -2420,6 +2661,109 @@ mod tests {
             request.headers().contains_key("twigpine-push-evidence"),
             "receive-pack POST must carry a detached transition signature"
         );
+    }
+
+    /// What a node from before `@authority` answers a signature covering it.
+    const OLD_NODE_AUTHORITY_REFUSAL: &str = r#"{"error":"signing_string_error","message":"invalid HTTP signature: missing component '@authority'"}"#;
+
+    fn signed_authority_covered(request: &str) -> bool {
+        request
+            .lines()
+            .find(|line| line.to_lowercase().starts_with("signature-input:"))
+            .is_some_and(|line| line.contains("\"@authority\""))
+    }
+
+    #[test]
+    fn push_signatures_cover_the_node_authority() {
+        let kp = Keypair::generate();
+        let (base_url, server) = serve_http(vec![
+            TestResponse {
+                request_line: "GET /zOwner/myrepo/info/refs?service=git-receive-pack",
+                status: "200 OK",
+                body: "0000",
+            },
+            TestResponse {
+                request_line: "POST /zOwner/myrepo/git-receive-pack",
+                status: "200 OK",
+                body: "",
+            },
+        ]);
+        let repo_base = format!("{base_url}/zOwner/myrepo");
+        let mut stdin = std::io::Cursor::new(b"0000".to_vec());
+        handle_connect(&repo_base, "git-receive-pack", Some(&kp), &mut stdin)
+            .expect("push should succeed");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(signed_authority_covered(&requests[0]), "{}", requests[0]);
+        assert!(signed_authority_covered(&requests[1]), "{}", requests[1]);
+    }
+
+    /// A node that refuses the binding before running anything gets the
+    /// advertisement once more without it, and the pack POST skips it too.
+    #[test]
+    fn a_node_refusing_the_binding_gets_unbound_signatures() {
+        let refusals = [
+            ("400 Bad Request", OLD_NODE_AUTHORITY_REFUSAL),
+            (
+                "401 Unauthorized",
+                r#"{"error":"invalid_signature","message":"signature verification failed"}"#,
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"error":"signature_authority_unconfigured","message":"no authority"}"#,
+            ),
+        ];
+        for (status, body) in refusals {
+            let kp = Keypair::generate();
+            let (base_url, server) = serve_http(vec![
+                TestResponse {
+                    request_line: "GET /zOwner/myrepo/info/refs?service=git-receive-pack",
+                    status,
+                    body,
+                },
+                TestResponse {
+                    request_line: "GET /zOwner/myrepo/info/refs?service=git-receive-pack",
+                    status: "200 OK",
+                    body: "0000",
+                },
+                TestResponse {
+                    request_line: "POST /zOwner/myrepo/git-receive-pack",
+                    status: "200 OK",
+                    body: "",
+                },
+            ]);
+            let repo_base = format!("{base_url}/zOwner/myrepo");
+            let mut stdin = std::io::Cursor::new(b"0000".to_vec());
+            handle_connect(&repo_base, "git-receive-pack", Some(&kp), &mut stdin)
+                .unwrap_or_else(|e| panic!("{status}: the unbound resend should succeed: {e}"));
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3, "{status}");
+            assert!(signed_authority_covered(&requests[0]), "{status}");
+            for request in &requests[1..] {
+                assert!(
+                    request.to_lowercase().contains("signature-input"),
+                    "{status}"
+                );
+                assert!(!signed_authority_covered(request), "{status}: {request}");
+            }
+        }
+    }
+
+    /// Any other refusal is the node's answer, surfaced after one request.
+    #[test]
+    fn other_refusals_of_a_bound_signature_are_not_resent() {
+        let kp = Keypair::generate();
+        let (base_url, server) = serve_http(vec![TestResponse {
+            request_line: "GET /zOwner/myrepo/info/refs?service=git-receive-pack",
+            status: "403 Forbidden",
+            body: r#"{"error":"not_owner","message":"only the owner may push"}"#,
+        }]);
+        let repo_base = format!("{base_url}/zOwner/myrepo");
+        let mut stdin = std::io::Cursor::new(b"0000".to_vec());
+        let err = handle_connect(&repo_base, "git-receive-pack", Some(&kp), &mut stdin)
+            .expect_err("a 403 must surface");
+        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     /// Cross-crate seam: the signature the CLIENT actually emits (via the real
@@ -2455,7 +2799,7 @@ mod tests {
         for service in ["git-upload-pack", "git-receive-pack"] {
             // Phase-1 advertisement GET (empty body).
             let refs_url = format!("http://node.example/zOwner/myrepo/info/refs?service={service}");
-            let req = build_advertisement_request(&client, &refs_url, Some(&kp))
+            let req = build_advertisement_request(&client, &refs_url, Some(&kp), true)
                 .build()
                 .unwrap();
             node_verifies(
@@ -2465,12 +2809,26 @@ mod tests {
                 &header(&req, "signature-input"),
                 &header(&req, "signature"),
                 &header(&req, "content-digest"),
+                "node.example",
             )
             .expect("client GET signature must verify under the node's verifier");
+            assert!(
+                node_verifies(
+                    "GET",
+                    &path_and_query(&req),
+                    b"",
+                    &header(&req, "signature-input"),
+                    &header(&req, "signature"),
+                    &header(&req, "content-digest"),
+                    "other.example",
+                )
+                .is_err(),
+                "the GET signature must be bound to the node it was sent to"
+            );
 
             // Phase-2 pack POST (real body).
             let post_url = format!("http://node.example/zOwner/myrepo/{service}");
-            let req = build_pack_post_request(&client, &post_url, service, &body, Some(&kp))
+            let req = build_pack_post_request(&client, &post_url, service, &body, Some(&kp), true)
                 .body(body.clone())
                 .build()
                 .unwrap();
@@ -2482,6 +2840,7 @@ mod tests {
                 &header(&req, "signature-input"),
                 &header(&req, "signature"),
                 &header(&req, "content-digest"),
+                "node.example",
             )
             .expect("client POST signature must verify under the node's verifier");
 
@@ -2495,6 +2854,7 @@ mod tests {
                     &header(&req, "signature-input"),
                     &header(&req, "signature"),
                     &header(&req, "content-digest"),
+                    "node.example",
                 )
                 .is_err(),
                 "a tampered @path must fail verification"
@@ -2516,10 +2876,11 @@ mod tests {
         acc.extend_from_slice(&pkt(&format!("have {}\n", "2".repeat(40))));
         acc.extend_from_slice(&pkt("done\n"));
         let post_url = "http://node.example/zOwner/myrepo/git-upload-pack";
-        let req = build_pack_post_request(&client, post_url, "git-upload-pack", &acc, Some(&kp))
-            .body(acc.clone())
-            .build()
-            .unwrap();
+        let req =
+            build_pack_post_request(&client, post_url, "git-upload-pack", &acc, Some(&kp), true)
+                .body(acc.clone())
+                .build()
+                .unwrap();
         node_verifies(
             "POST",
             &path_and_query(&req),
@@ -2527,6 +2888,7 @@ mod tests {
             &header(&req, "signature-input"),
             &header(&req, "signature"),
             &header(&req, "content-digest"),
+            "node.example",
         )
         .expect("a multi-round accumulated POST body must verify under the node's verifier");
     }

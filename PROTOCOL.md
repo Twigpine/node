@@ -14,6 +14,23 @@ with **today**. Anything the node does not ship yet is explicitly marked
 - *Planned:* `did:web` and `did:gitlawb` resolution. Clients MUST NOT assume
   either is accepted anywhere yet.
 
+### Kademlia DID advertisements
+
+- The record key remains `/gitlawb/did/<did>`. A v1 value is a JSON object
+  with `version: 1`, `sig`, and the five DID record fields.
+- Sign the ASCII bytes `twigpine/dht-did-record/v1` followed by one NUL byte
+  and the compact UTF-8 JSON object with fields in this order:
+  `did`, `http_url`, `peer_id`, `p2p_port` (integer), `timestamp` (RFC 3339).
+  Encode the Ed25519 signature as unpadded base64url in `sig`.
+- Replicas and resolvers derive the verifying key from the `did:key` named
+  by the Kademlia key. Replicas don't replace a verified value with an older
+  one, and a node's own publish follows the same rule: if its store already
+  holds a newer verified value for the key, that value is published instead.
+  A lookup returns the newest verified value it received. The HTTP
+  resolve route only serves DHT URLs that pass its public HTTP URL check.
+- Legacy unsigned values aren't accepted. Legacy publishers must upgrade and
+  republish for DHT resolution; local peers-table resolution is unchanged.
+
 ## 2. Authentication (RFC 9421)
 
 - **Transport:** production deployments should run the node behind TLS
@@ -39,8 +56,11 @@ with **today**. Anything the node does not ship yet is explicitly marked
   A node started with
   `TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses a signature without it
   as `400 signature_authority_required`, peer-to-peer requests included. A
-  node that predates `@authority` rejects a signature covering it, so clients
-  only start covering it once the nodes they talk to support it.
+  node that predates `@authority` rejects a signature covering it with
+  `400 signing_string_error`. `twigpine` and `git-remote-twigpine` cover it,
+  and when a node refuses the binding before running the request (that 400,
+  `401 invalid_signature`, or `500 signature_authority_unconfigured`) they
+  send the request once more without it and stop covering it for that node.
 - **`@path` value:** the node binds `@path` to the path *and* query string of
   the request, not to the path-only value RFC 9421 defines for `@path`. A
   second implementation must sign the request exactly as it goes on the

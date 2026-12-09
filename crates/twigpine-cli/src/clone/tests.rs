@@ -593,6 +593,51 @@ async fn mock_inventory(server: &mut mockito::ServerGuard, oid: &str) -> mockito
         .await
 }
 
+#[tokio::test]
+async fn bounded_success_body_skips_oversized_node_envelope_before_decryption() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use twigpine_core::encrypt::MAX_ENCRYPTED_ENVELOPE_BYTES;
+
+    reset_warnings();
+    let (_td, dest, oid) = clone_missing_secret_blob();
+    let reader = twigpine_core::identity::Keypair::generate();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let inventory = serde_json::json!({ "blobs": [{ "oid": oid }] }).to_string();
+    let server = tokio::spawn(async move {
+        for (path, size, body) in [
+            ("encrypted-blobs", inventory.len(), inventory.as_str()),
+            ("encrypted-blob/", MAX_ENCRYPTED_ENVELOPE_BYTES + 1, ""),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(
+                request.starts_with(format!("GET /api/v1/repos/alice/myrepo/{path}").as_bytes())
+            );
+            stream
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let recovered = recover_encrypted_blobs(&url, "alice", "myrepo", &dest, &reader)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(recovered.is_empty());
+    assert!(
+        warnings().contains(&format!(
+            "response body exceeds the {MAX_ENCRYPTED_ENVELOPE_BYTES}-byte protocol cap"
+        )),
+        "{}",
+        warnings()
+    );
+}
+
 /// A shed (503 or 429 with `Retry-After`) on the envelope fetch is retried, and
 /// the next 200 recovers the blob instead of the clone silently dropping it.
 async fn envelope_shed_once_then_ok_recovers(shed_status: usize) {

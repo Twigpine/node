@@ -28,6 +28,7 @@ use std::net::Ipv6Addr;
 
 use crate::did::Did;
 use crate::identity::Keypair;
+use crate::node_denial::NodeDenial;
 use crate::{Error, Result};
 
 /// The component identifiers covered by every Twigpine signature.
@@ -381,6 +382,41 @@ pub fn sign_request_for(
         body,
         Some(&authority),
     ))
+}
+
+/// Whether a node's refusal of a request signed with [`sign_request_for`]
+/// means it did not take the `@authority` binding, so the same request signed
+/// with [`sign_request`] is the one to send. `body` is the response body.
+///
+/// Three refusals qualify, each read from the body's `error` field:
+/// - `500 signature_authority_unconfigured`: the node has no authority to check.
+/// - `400 signing_string_error` naming `@authority`: a node that predates the
+///   component cannot build a signing string for it.
+/// - `401 invalid_signature`: the node accepts authorities but not this one, or
+///   the key does not verify. The unbound resend tells the two apart.
+///
+/// The request did not run in any of these: each is answered before the
+/// signature ledger or the handler.
+pub fn refuses_authority_binding(status: u16, body: &[u8]) -> bool {
+    if !may_refuse_authority_binding(status) {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let message = body["message"].as_str().unwrap_or_default();
+    match (status, body["error"].as_str()) {
+        (500, Some(code)) => code == NodeDenial::AuthorityUnconfigured.as_str(),
+        (400, Some("signing_string_error")) => message.contains(AUTHORITY_COMPONENT),
+        (401, Some("invalid_signature")) => true,
+        _ => false,
+    }
+}
+
+/// The statuses [`refuses_authority_binding`] can accept, so a client reads a
+/// response body only when the answer could change.
+pub fn may_refuse_authority_binding(status: u16) -> bool {
+    matches!(status, 400 | 401 | 500)
 }
 
 fn sign_with(
@@ -1243,5 +1279,59 @@ mod tests {
         let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
         let s = build_signing_string(&components_ref, sig_params_value, &vals).unwrap();
         assert!(s.contains("\"@method\": POST"));
+    }
+
+    #[test]
+    fn refuses_authority_binding_reads_only_the_binding_refusals() {
+        let old_node_message = build_signing_string(&[AUTHORITY_COMPONENT], "", &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        let old_node = serde_json::json!({
+            "error": "signing_string_error",
+            "message": old_node_message,
+        })
+        .to_string();
+        let unconfigured = serde_json::json!({
+            "error": NodeDenial::AuthorityUnconfigured.as_str(),
+            "message": "no authority",
+        })
+        .to_string();
+        let refused = [
+            (400, old_node.as_str()),
+            (401, r#"{"error":"invalid_signature","message":"bad"}"#),
+            (500, unconfigured.as_str()),
+        ];
+        for (status, body) in refused {
+            assert!(
+                refuses_authority_binding(status, body.as_bytes()),
+                "{status} {body}"
+            );
+        }
+
+        let answered = [
+            (
+                400,
+                r#"{"error":"signing_string_error","message":"missing component '@path'"}"#,
+            ),
+            (
+                400,
+                r#"{"error":"signature_authority_required","message":"bind it"}"#,
+            ),
+            (
+                401,
+                r#"{"error":"not_an_agent","message":"register first"}"#,
+            ),
+            (409, r#"{"error":"signature_replayed","message":"used"}"#),
+            (404, r#"{"error":"invalid_signature","message":"bad"}"#),
+            (500, r#"{"error":"internal","message":"db down"}"#),
+            (500, "signature_authority_unconfigured"),
+            (401, ""),
+        ];
+        for (status, body) in answered {
+            assert!(
+                !refuses_authority_binding(status, body.as_bytes()),
+                "{status} {body}"
+            );
+        }
     }
 }

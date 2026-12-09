@@ -457,7 +457,7 @@ async fn recover_encrypted_blobs(
     keypair: &twigpine_core::identity::Keypair,
 ) -> Result<Vec<String>> {
     use std::collections::HashMap;
-    use twigpine_core::encrypt::open_blob;
+    use twigpine_core::encrypt::{open_blob, MAX_ENCRYPTED_ENVELOPE_BYTES};
 
     let dest_str = dest.to_str().context("dest path not utf-8")?;
     let client = NodeClient::new(node, Some(keypair.clone()));
@@ -527,7 +527,7 @@ async fn recover_encrypted_blobs(
                 continue;
             }
         };
-        let envelope = match env_resp.bytes().await {
+        let envelope = match read_protocol_body(env_resp, MAX_ENCRYPTED_ENVELOPE_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 warn_skip(oid, &format!("reading the envelope failed: {e}"));
@@ -583,6 +583,9 @@ const NODE_INFO_CAP_BYTES: usize = 64 * 1024;
 /// a body of exactly `cap` bytes is accepted, while anything larger (or a body
 /// that died mid-read) is rejected before it is parsed or allocated further.
 async fn read_protocol_body(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|len| len > cap as u64) {
+        bail!("response body exceeds the {cap}-byte protocol cap");
+    }
     let raw = read_body_capped_bytes(resp, cap + 1).await;
     if raw.read_failed {
         bail!("response body could not be read completely");

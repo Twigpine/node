@@ -1227,6 +1227,56 @@ mod tests { async fn t() { let _ = did_matches(x, y); } }
         out
     }
 
+    #[test]
+    fn http_handlers_do_not_use_unbounded_inventory_reads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = collect_rs_files(&root.join("api"));
+        paths.push(root.join("server.rs"));
+        let mut violations = Vec::new();
+        for path in paths {
+            let src = std::fs::read_to_string(&path).expect("read HTTP source");
+            // Check all top-level functions, including private helpers, so new
+            // anonymous handlers do not need to opt into the guard.
+            for line in src.lines() {
+                let name = [
+                    "pub async fn ",
+                    "pub(crate) async fn ",
+                    "async fn ",
+                    "pub fn ",
+                    "fn ",
+                ]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .and_then(|rest| rest.split_once('(').map(|(name, _)| name));
+                let Some(name) = name else { continue };
+                let body = fn_body(&src, name);
+                for method in [
+                    "list_all_repos_deduped",
+                    "list_all_repos_deduped_with_stars",
+                    "count_agents",
+                    "count_pushes",
+                ] {
+                    // The legacy inventory endpoint still returns all repos
+                    // when no limit is supplied, for peer and CLI callers.
+                    if method == "list_all_repos_deduped_with_stars"
+                        && name == "list_repos"
+                        && path == root.join("api/repos.rs")
+                    {
+                        continue;
+                    }
+                    if body.contains(&format!(".{method}(")) {
+                        violations.push(format!("{}::{name} calls {method}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "use a bounded read or cached count in HTTP handlers:\n{}",
+            violations.join("\n")
+        );
+    }
+
     /// The `.rs` files under `api_root` (as paths RELATIVE to it) that the
     /// completeness scan must inspect: everything except the top-level `mod.rs` (the
     /// guard file itself) and the top-level files already covered by the per-handler

@@ -3,10 +3,11 @@ use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use libp2p_kad as kad;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
-use super::DidRecord;
+use super::{did_records, DidRecord};
 
 pub const MAX_INFLIGHT_DID_LOOKUPS: usize = 16;
 pub const DID_LOOKUP_REAP_INTERVAL: Duration = Duration::from_secs(1);
@@ -32,6 +33,8 @@ struct PendingDidEntry {
     reply: Option<oneshot::Sender<DidOutcome>>,
     _permit: OwnedSemaphorePermit,
     cancelled: bool,
+    record_key: kad::RecordKey,
+    best: Option<did_records::VerifiedDidRecord>,
 }
 
 pub struct PendingDidLookups<K> {
@@ -50,6 +53,7 @@ impl<K: Eq + Hash + Copy> PendingDidLookups<K> {
     pub fn insert(
         &mut self,
         key: K,
+        record_key: kad::RecordKey,
         reply: oneshot::Sender<DidOutcome>,
         permit: OwnedSemaphorePermit,
     ) {
@@ -59,6 +63,8 @@ impl<K: Eq + Hash + Copy> PendingDidLookups<K> {
                 reply: Some(reply),
                 _permit: permit,
                 cancelled: false,
+                record_key,
+                best: None,
             },
         );
     }
@@ -67,25 +73,35 @@ impl<K: Eq + Hash + Copy> PendingDidLookups<K> {
     /// command drops its permit here and never starts a query.
     pub fn admit_live(
         &mut self,
+        record_key: kad::RecordKey,
         reply: oneshot::Sender<DidOutcome>,
         permit: OwnedSemaphorePermit,
-        start: impl FnOnce() -> K,
+        start: impl FnOnce(kad::RecordKey) -> K,
     ) -> bool {
         if reply.is_closed() {
             return false;
         }
-        self.insert(start(), reply, permit);
+        self.insert(start(record_key.clone()), record_key, reply, permit);
         true
     }
 
-    pub fn answer(&mut self, key: &K, outcome: DidOutcome) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
+    pub fn observe_record(&mut self, key: &K, record: &kad::Record) -> bool {
+        let Some(entry) = self.entries.get_mut(key).filter(|entry| !entry.cancelled) else {
             return false;
         };
-        if let Some(reply) = entry.reply.take() {
-            let _ = reply.send(outcome);
+        let Some(candidate) = did_records::verify_record(record, &entry.record_key, Instant::now())
+        else {
+            return false;
+        };
+        if entry
+            .best
+            .as_ref()
+            .is_none_or(|best| candidate.newer_than(best))
+        {
+            entry.best = Some(candidate);
+            return true;
         }
-        true
+        false
     }
 
     pub fn reap_closed(&mut self) -> Vec<K> {
@@ -100,8 +116,11 @@ impl<K: Eq + Hash + Copy> PendingDidLookups<K> {
     }
 
     pub fn complete(&mut self, key: &K, outcome: DidOutcome) {
-        if let Some(mut entry) = self.entries.remove(key) {
-            if let Some(reply) = entry.reply.take() {
+        if let Some(entry) = self.entries.remove(key) {
+            if let Some(reply) = entry.reply {
+                let outcome = entry
+                    .best
+                    .map_or(outcome, |best| DidOutcome::Found(best.record));
                 let _ = reply.send(outcome);
             }
         }
@@ -151,6 +170,11 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::Semaphore;
+    use twigpine_core::identity::Keypair;
+
+    fn lookup_key() -> kad::RecordKey {
+        crate::p2p::did_to_kad_key("did:key:zLookup")
+    }
 
     fn permit(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePermit {
         semaphore.clone().try_acquire_owned().unwrap()
@@ -182,21 +206,44 @@ mod tests {
     fn permit_is_not_released_when_the_caller_drops() {
         let (tx, rx, semaphore, permit) = entry();
         let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, tx, permit);
+        pending.insert(1_u64, lookup_key(), tx, permit);
         drop(rx);
         assert_eq!(semaphore.available_permits(), 0);
     }
 
     #[tokio::test]
-    async fn permit_survives_answer_and_is_freed_only_by_complete() {
+    async fn lookup_keeps_the_newest_verified_record_and_permit_until_complete() {
         let (tx, mut rx, semaphore, permit) = entry();
         let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, tx, permit);
-        assert!(pending.answer(&1, DidOutcome::NotFound));
-        assert!(matches!(rx.try_recv(), Ok(DidOutcome::NotFound)));
+        let owner = Keypair::generate();
+        let did = owner.did().to_string();
+        let expected_key = crate::p2p::did_to_kad_key(&did);
+        pending.insert(1_u64, expected_key.clone(), tx, permit);
+        let mut payload = DidRecord {
+            did,
+            http_url: "https://node.example.com".into(),
+            peer_id: libp2p_identity::PeerId::random().to_string(),
+            p2p_port: 9000,
+            timestamp: "2026-01-02T00:00:00Z".into(),
+        };
+        let unsigned = kad::Record::new(expected_key, serde_json::to_vec(&payload).unwrap());
+        assert!(!pending.observe_record(&1, &unsigned));
+        let old = did_records::sign(payload.clone(), &owner).unwrap();
+        assert!(pending.observe_record(&1, &old));
+        payload.timestamp = "2026-01-01T20:00:00-05:00".into();
+        let newest = did_records::sign(payload.clone(), &owner).unwrap();
+        assert!(pending.observe_record(&1, &newest));
+        assert!(!pending.observe_record(&1, &old));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         assert_eq!(pending.len(), 1);
         assert_eq!(semaphore.available_permits(), 0);
         pending.complete(&1, DidOutcome::NotFound);
+        assert!(
+            matches!(rx.try_recv(), Ok(DidOutcome::Found(record)) if record.timestamp == payload.timestamp)
+        );
         assert_eq!(pending.len(), 0);
         assert_eq!(semaphore.available_permits(), 1);
         pending.complete(&1, DidOutcome::NotFound);
@@ -210,7 +257,7 @@ mod tests {
         let (tx, rx, semaphore, permit) = entry();
         drop(rx);
         let mut started = false;
-        let admitted = pending.admit_live(tx, permit, || {
+        let admitted = pending.admit_live(lookup_key(), tx, permit, |_| {
             started = true;
             1
         });
@@ -228,7 +275,10 @@ mod tests {
     fn admit_live_starts_the_query_and_tracks_a_live_caller() {
         let mut pending = PendingDidLookups::<u32>::default();
         let (tx, _rx, semaphore, permit) = entry();
-        let admitted = pending.admit_live(tx, permit, || 7);
+        let admitted = pending.admit_live(lookup_key(), tx, permit, |key| {
+            assert_eq!(key, lookup_key());
+            7
+        });
         assert!(admitted);
         assert_eq!(pending.len(), 1);
         assert_eq!(
@@ -246,8 +296,8 @@ mod tests {
         let (first_tx, first_rx) = oneshot::channel();
         let (second_tx, second_rx) = oneshot::channel();
         let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, first_tx, first_permit);
-        pending.insert(2_u64, second_tx, second_permit);
+        pending.insert(1_u64, lookup_key(), first_tx, first_permit);
+        pending.insert(2_u64, lookup_key(), second_tx, second_permit);
         drop(first_rx);
         assert_eq!(pending.reap_closed(), vec![1_u64]);
         assert!(pending.reap_closed().is_empty());
@@ -262,7 +312,7 @@ mod tests {
     fn complete_removes_and_frees_the_permit() {
         let (tx, _rx, semaphore, permit) = entry();
         let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, tx, permit);
+        pending.insert(1_u64, lookup_key(), tx, permit);
         pending.complete(&1, DidOutcome::Failed);
         assert_eq!(pending.len(), 0);
         assert_eq!(semaphore.available_permits(), 1);
@@ -272,7 +322,7 @@ mod tests {
     async fn complete_delivers_the_outcome_if_the_reply_is_unsent() {
         let (tx, mut rx, _semaphore, permit) = entry();
         let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, tx, permit);
+        pending.insert(1_u64, lookup_key(), tx, permit);
         pending.complete(&1, DidOutcome::NotFound);
         assert!(matches!(rx.try_recv(), Ok(DidOutcome::NotFound)));
     }
