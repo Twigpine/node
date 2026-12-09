@@ -1,0 +1,58 @@
+# cargo-deny policy: advisories, licenses, bans, sources.
+# Run: cargo deny check   (also runs weekly in audit-schedule.yml)
+# Docs: https://embarkstudios.github.io/cargo-deny/
+#
+# Unlike cargo-audit, which scans every Cargo.lock entry, cargo-deny checks the
+# resolved dependency graph, so the two see different things. Keep both.
+
+[graph]
+# Check every target, including dev-dependencies, so a bad crate cannot hide
+# behind a test-only feature.
+all-features = true
+
+[advisories]
+version = 2
+# A yanked crate should not ship, even if no advisory covers it yet.
+yanked = "deny"
+# An unmaintained crate is a maintenance signal, not a vulnerability. Flag it
+# when it is one of our direct dependencies, not for every transitive one.
+unmaintained = "workspace"
+ignore = [
+    # Same waivers as .cargo/audit.toml, which carries the full rationale and
+    # the retirement conditions for each. Keep the two lists in sync and
+    # retire them together.
+    "RUSTSEC-2026-0387", # crypto-bigint timing variability (no compatible fix)
+    "RUSTSEC-2026-0543", # chrono unmaintained (direct dep); replacement tracked
+    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 backend (needs nightly)
+]
+
+[licenses]
+version = 2
+# Permissive licenses plus the weak-copyleft ones already in the tree. Anything
+# else needs a deliberate decision here, not a silent pass.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "CC0-1.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+# Workspace-internal path dependencies carry no version. Denying wildcards
+# would make every internal dep repeat a version it never resolves against,
+# so this stays a warning until the crates are versioned for publish.
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
