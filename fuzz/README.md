@@ -15,5 +15,6 @@ cargo +nightly fuzz run <target> -- -max_total_time=30
 | `icaptcha` | `icaptcha_client::Challenge` / `pow::PowChallenge` JSON and the deterministic solver prompts |
 
 Each corpus in `fuzz/corpus/<target>/` is seeded from the corresponding unit
-tests. The targets call only pure parsing functions, so a run is fast and needs
+tests. The seeds are committed and everything a run adds there is ignored, so
+a new seed needs `git add -f`. The targets call only pure parsing functions, so a run is fast and needs
 no database, network or filesystem.
