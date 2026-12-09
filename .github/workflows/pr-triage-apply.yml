@@ -16,8 +16,12 @@ permissions:
   pull-requests: write
   issues: write
 
+# One applier per PR head branch: a newer run cancels an older one that is
+# still pending or running, so stale signals do not land after fresh ones.
+# Keyed by head repo and branch because workflow_run.pull_requests is empty
+# for fork PRs.
 concurrency:
-  group: pr-triage-apply-${{ github.event.workflow_run.id }}
+  group: pr-triage-apply-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
@@ -51,16 +55,38 @@ jobs:
             const signals = JSON.parse(
               fs.readFileSync(`${process.env.RUNNER_TEMP}/pr-triage-signals.json`, "utf8")
             );
-            const prNumbers = (run.pull_requests || []).map(p => p.number);
-            if (!prNumbers.includes(signals.pr)) {
+            if (signals.head_sha !== run.head_sha) {
               core.setFailed(
-                `Signal PR #${signals.pr} is not one of this run's PRs: ${prNumbers.join(", ") || "none"}`
+                `Signal head ${signals.head_sha} does not match run head ${run.head_sha}.`
               );
               return;
             }
-            if (signals.head_sha !== run.head_sha) {
+            // workflow_run.pull_requests is empty for fork PRs, so when it has
+            // entries the signal PR must be one of them, and in every case the
+            // PR must come from the run's head repo. Its current head decides
+            // whether these signals are still the latest.
+            const prNumbers = (run.pull_requests || []).map(p => p.number);
+            if (prNumbers.length && !prNumbers.includes(signals.pr)) {
               core.setFailed(
-                `Signal head ${signals.head_sha} does not match run head ${run.head_sha}; a newer push supersedes it.`
+                `Signal PR #${signals.pr} is not one of this run's PRs: ${prNumbers.join(", ")}`
+              );
+              return;
+            }
+            if (!Number.isInteger(signals.pr) || signals.pr <= 0) {
+              core.setFailed(`Signal PR ${JSON.stringify(signals.pr)} is not a PR number.`);
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: signals.pr });
+            const headRepo = pr.head.repo && pr.head.repo.full_name;
+            if (headRepo !== run.head_repository.full_name) {
+              core.setFailed(
+                `PR #${pr.number} head repo ${headRepo || "(deleted)"} does not match run head repo ${run.head_repository.full_name}.`
+              );
+              return;
+            }
+            if (pr.state !== "open" || pr.head.sha !== run.head_sha) {
+              core.info(
+                `#${pr.number} is ${pr.state} at ${pr.head.sha}; signals for ${run.head_sha} are stale, skipping.`
               );
               return;
             }
