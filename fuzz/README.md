@@ -1,7 +1,14 @@
 # Fuzz targets
 
 libFuzzer targets for the parsers that consume attacker-controlled input.
-Run from the repository root:
+They need a nightly toolchain and the `cargo-fuzz` subcommand:
+
+```
+rustup toolchain install nightly
+cargo install cargo-fuzz
+```
+
+Then run from the repository root:
 
 ```
 cargo +nightly fuzz run <target> -- -max_total_time=30
@@ -12,9 +19,13 @@ cargo +nightly fuzz run <target> -- -max_total_time=30
 | `git_ref_updates` | `receive_pack::parse_ref_updates` (pkt-line ref commands, strict and permissive) |
 | `http_path` | `http_sig::authority_from_url`, `ucan::push::parse_repo_resource`, `url_scheme` helpers |
 | `http_signature` | `http_sig::HttpSignature::parse` (`Signature-Input` and `Signature` headers) |
-| `icaptcha` | `icaptcha_client::Challenge` / `pow::PowChallenge` JSON and the deterministic solver prompts |
+| `icaptcha` | `icaptcha_client::Challenge` / `pow::PowChallenge` JSON, plus `solvers::solve` for the arithmetic, algebra and sequence prompts (`pow::solve` is not called) |
 
 Each corpus in `fuzz/corpus/<target>/` is seeded from the corresponding unit
 tests. The seeds are committed and everything a run adds there is ignored, so
-a new seed needs `git add -f`. The targets call only pure parsing functions, so a run is fast and needs
-no database, network or filesystem.
+a new seed needs `git add -f`.
+
+`git_ref_updates`, `http_path` and `http_signature` call only parsing
+functions. `icaptcha` also runs the deterministic solvers on every UTF-8
+input, so it does more work per input than the others. None of the targets
+need a database, network or filesystem.
