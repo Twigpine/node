@@ -212,7 +212,8 @@ fn ref_update_valid_did_method(method: &str) -> bool {
 }
 
 /// A DNS hostname in the ASCII owner alphabet used by ref-update slugs.
-/// Allow one final root dot and enforce the DNS length limits without it.
+/// Allow a final root dot. IP literals, including legacy IPv4 spellings,
+/// are not did:web domains even when every label fits the DNS alphabet.
 fn ref_update_valid_web_host(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
     host.len() <= 253
@@ -224,13 +225,14 @@ fn ref_update_valid_web_host(host: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+        && matches!(url::Host::parse(host), Ok(url::Host::Domain(_)))
 }
 
 /// A non-key DID in the ref-update slug alphabet. A `web` DID must start
 /// with a DNS hostname. Every method-specific ID must be free of empty or
 /// dot-only `:` segments. `did:alice`, `did::alice`, `did:web:host:alice:`,
 /// `did:web:host::alice` and `did:web:host:.:alice` are not complete, so they
-/// stay on the trailing-segment fallback. `did:key` is excluded because it
+/// stay on the conservative prefix fallback. `did:key` is excluded because it
 /// collapses to the bare key, which is exactly the fallback's key:
 /// `did:key:alice` must fail closed like `alice`.
 fn ref_update_complete_did(owner: &str) -> bool {
@@ -287,10 +289,9 @@ fn ref_update_same_did(a: &str, b: &str) -> bool {
 /// * Otherwise the owner part is untrusted (a bare or `did:key:` key, a
 ///   method-stripped `alice`, a non-`did:` colon form such as `host:alice`, an
 ///   incomplete DID, or a URL-truncated prefix), or the record owner is a key
-///   or a legacy bare mirror owner. Both sides are reduced to their last `:`
-///   segment, then prefix-matched, so a hostile short slug still
-///   fail-closes against a private `did:web:host:alice` repo. Applying
-///   `did_matches` to that short form would miss the record and leak.
+///   or a legacy bare mirror owner. Compare the record's trailing key with
+///   each ambiguous owner segment in both prefix directions. A complete row
+///   compared to a legacy record needs only its trailing key.
 ///
 /// The node's emitter builds slugs via `normalize_owner_key` (bare key for
 /// `did:key`, the full DID for every other method). Stored slugs are still
@@ -302,20 +303,19 @@ fn ref_update_row_names_repo(record: &RepoRecord, row_repo: &str) -> bool {
     if record.name != name {
         return false;
     }
-    if ref_update_complete_did(owner_part) && ref_update_complete_did(&record.owner_did) {
+    let row_complete = ref_update_complete_did(owner_part);
+    if row_complete && ref_update_complete_did(&record.owner_did) {
         return ref_update_same_did(&record.owner_did, owner_part);
     }
-    // Reduce every other owner (`host:alice`, `alice`, `did:key:zABCDEF`, an
-    // incomplete DID) to its last segment before the prefix compare. Comparing
-    // the raw `host:alice` string against `alice` would miss the private repo
-    // and leak.
-    let row_key = owner_part.split(':').next_back().unwrap_or(owner_part);
-    let record_key = record
-        .owner_did
-        .split(':')
-        .next_back()
-        .unwrap_or(&record.owner_did);
-    record_key.starts_with(row_key) || row_key.starts_with(record_key)
+    let record_key = record.owner_did.rsplit(':').next().unwrap_or_default();
+    let matches_key = |part: &str| record_key.starts_with(part) || part.starts_with(record_key);
+    if row_complete {
+        return matches_key(owner_part.rsplit(':').next().unwrap_or_default());
+    }
+    // A did:key slug carries bare key material. For an ambiguous owner,
+    // appending another segment must not erase an earlier key collision.
+    let material = owner_part.strip_prefix("did:key:").unwrap_or(owner_part);
+    material.split(':').any(matches_key)
 }
 
 /// The subtree path globs that `caller` (None = anonymous) may NOT read, given
@@ -1071,6 +1071,14 @@ mod tests {
             RefUpdateRepoIndex::new(&[], &local),
         ] {
             for owner in [
+                "did:web:127.0.0.1:alice",
+                "did:web:127.1:alice",
+                "did:web:0x7f.1:alice",
+                "did:web:2130706433:alice",
+                "did:web:example.com:alice:.",
+                "did:web:example.com:alice::x",
+                "did:web:example.com:ali:.:other",
+                "did:web:example.com:alice2:.:other",
                 "did:web:bad_host:alice",
                 "did:web:sub.-invalid:alice",
                 "did:web:invalid-.test:alice",
@@ -1124,6 +1132,8 @@ mod tests {
             "did:web:example.com:alice2/widget",
             "did:web:example.com:Alice/widget",
             "did:web:other-host.test:alice/widget",
+            "did:web:127.example:alice/widget",
+            "did:web:example.com:bob:.:other/widget",
         ] {
             assert!(ref_update_row_visible(&web, &rules, None, slug), "{slug}");
             assert!(index.row_visible(&rules, None, slug), "{slug} quarantined");
