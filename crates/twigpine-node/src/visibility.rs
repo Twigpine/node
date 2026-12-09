@@ -283,9 +283,13 @@ fn ref_update_same_did(a: &str, b: &str) -> bool {
 /// one of two rules:
 ///
 /// * When the slug owner and the record owner are both complete non-`did:key`
-///   DIDs ([`ref_update_complete_did`]), the slug matches only the same whole
-///   DID ([`ref_update_same_did`]). That keeps `did:web:host:alice/widget` from
-///   hiding a remote `did:gitlawb:alice/widget` row (#144).
+///   DIDs ([`ref_update_complete_did`]) of different methods, they never
+///   match. That keeps `did:web:host:alice/widget` from hiding a remote
+///   `did:gitlawb:alice/widget` row (#144). Two `did:web` owners, or two
+///   identical owners, match only as the same whole DID
+///   ([`ref_update_same_did`]). Other same-method spellings may be aliases
+///   (`did:ethr:mainnet:0x…` and `did:ethr:0x…`), so each segment of the
+///   slug's method-specific ID is compared with the record's trailing key.
 /// * Otherwise the owner part is untrusted (a bare or `did:key:` key, a
 ///   method-stripped `alice`, a non-`did:` colon form such as `host:alice`, an
 ///   incomplete DID, or a URL-truncated prefix), or the record owner is a key
@@ -303,12 +307,20 @@ fn ref_update_row_names_repo(record: &RepoRecord, row_repo: &str) -> bool {
     if record.name != name {
         return false;
     }
-    let row_complete = ref_update_complete_did(owner_part);
-    if row_complete && ref_update_complete_did(&record.owner_did) {
-        return ref_update_same_did(&record.owner_did, owner_part);
-    }
     let record_key = record.owner_did.rsplit(':').next().unwrap_or_default();
     let matches_key = |part: &str| record_key.starts_with(part) || part.starts_with(record_key);
+    let row_complete = ref_update_complete_did(owner_part);
+    if row_complete && ref_update_complete_did(&record.owner_did) {
+        let row_method = owner_part.split(':').nth(1);
+        if row_method != record.owner_did.split(':').nth(1) {
+            return false;
+        }
+        if row_method == Some("web") || owner_part == record.owner_did {
+            return ref_update_same_did(&record.owner_did, owner_part);
+        }
+        // A non-web method may have several spellings of one owner.
+        return owner_part.split(':').skip(2).any(matches_key);
+    }
     if row_complete {
         return matches_key(owner_part.rsplit(':').next().unwrap_or_default());
     }
@@ -1104,6 +1116,38 @@ mod tests {
             RefUpdateRepoIndex::new(&[], &local),
         ] {
             assert!(!index.row_visible(&HashMap::new(), None, "did:gitlawb:alice/widget"));
+        }
+    }
+
+    #[test]
+    fn feed_same_method_non_web_alias_fail_closes_for_active_and_quarantined_repos() {
+        // Outside did:web, two spellings of one method can name the same
+        // owner: did:ethr accepts a network-less id, `mainnet`, or `0x1`.
+        // Bytes that differ within one non-web method are not proof of a
+        // distinct owner, so each id segment is checked against the record
+        // key, and an appended segment cannot hide the match. Another method
+        // with the same trailing key stays visible (#144).
+        let addr = "0xb9c5714089478a327f09197987f16f9e5d936e8a";
+        let local = [rec("e", &format!("did:ethr:{addr}"), "widget", false)];
+        for index in [
+            RefUpdateRepoIndex::new(&local, &[]),
+            RefUpdateRepoIndex::new(&[], &local),
+        ] {
+            for owner in [
+                format!("did:ethr:mainnet:{addr}"),
+                format!("did:ethr:0x1:{addr}"),
+                format!("did:ethr:{addr}:x"),
+            ] {
+                assert!(
+                    !index.row_visible(&HashMap::new(), None, &format!("{owner}/widget")),
+                    "{owner}"
+                );
+            }
+            assert!(index.row_visible(
+                &HashMap::new(),
+                None,
+                &format!("did:gitlawb:{addr}/widget")
+            ));
         }
     }
 
