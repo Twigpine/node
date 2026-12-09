@@ -517,6 +517,34 @@ fn seal_batch_budget() -> Duration {
     crate::ipfs_pin::PIN_BATCH_BUDGET
 }
 
+/// Consecutive passes that held the recovery cursor because the encrypted
+/// seal batch truncated. Without a bound, a backend that can never finish one
+/// window would wedge the lane on that window forever.
+static SEAL_TRUNCATION_HOLDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// After this many consecutive held passes, advance the cursor anyway.
+const MAX_SEAL_TRUNCATION_HOLDS: u32 = 3;
+
+/// Count one more truncated pass for `repo_id` and return the new count.
+fn note_seal_truncation(repo_id: &str) -> u32 {
+    let mut holds = SEAL_TRUNCATION_HOLDS.lock().unwrap();
+    let n = holds.entry(repo_id.to_string()).or_insert(0);
+    *n += 1;
+    *n
+}
+
+/// Forget the hold count after a pass whose seal batch completed.
+fn clear_seal_truncation(repo_id: &str) {
+    SEAL_TRUNCATION_HOLDS.lock().unwrap().remove(repo_id);
+}
+
+/// A truncated pass holds the cursor only while it is under the cap.
+fn seal_truncation_holds_cursor(holds: u32) -> bool {
+    holds <= MAX_SEAL_TRUNCATION_HOLDS
+}
+
 /// [`refilter_public_objects`] at the pin boundary — the last authorization
 /// stage before an irreversible public pin, and the one stage whose failure the
 /// continuation write has to distinguish from "nothing to do". Identical to the
@@ -1911,12 +1939,33 @@ async fn run_pass(
             // pass; already-sealed objects are cheap skips (stored tag match),
             // so progress is monotonic. Walk/panic/timeout failures above
             // `continue` past this site, preserving the cursor for a retry.
-            if seal_truncated {
-                tracing::warn!(
-                    repo = %repo_slug,
-                    skip = rskip,
-                    "encrypted seal batch truncated; holding the recovery cursor so this window is retried"
-                );
+            let hold_cursor = if seal_truncated {
+                let holds = note_seal_truncation(&repo.id);
+                if seal_truncation_holds_cursor(holds) {
+                    tracing::warn!(
+                        repo = %repo_slug,
+                        skip = rskip,
+                        holds,
+                        max = MAX_SEAL_TRUNCATION_HOLDS,
+                        "encrypted seal batch truncated; holding the recovery cursor so this window is retried"
+                    );
+                    true
+                } else {
+                    tracing::warn!(
+                        repo = %repo_slug,
+                        skip = rskip,
+                        holds,
+                        "encrypted seal batch truncated again; advancing the recovery cursor anyway so the lane cannot wedge"
+                    );
+                    clear_seal_truncation(&repo.id);
+                    false
+                }
+            } else {
+                clear_seal_truncation(&repo.id);
+                false
+            };
+            if hold_cursor {
+                // Cursor deliberately left in place: the window is retried.
             } else if recovery_exhausted {
                 if let Err(e) = db
                     .set_node_state(&recovery_cursor_key(&repo.id), None)
@@ -2104,6 +2153,19 @@ mod tests {
             "test-jwt",
         ]);
         assert!(super::should_spawn(&cfg));
+    }
+
+    /// The truncation hold is bounded: a backend that can never finish one
+    /// window must not wedge the recovery lane forever.
+    #[test]
+    fn seal_truncation_hold_is_capped() {
+        assert!(super::seal_truncation_holds_cursor(1));
+        assert!(super::seal_truncation_holds_cursor(
+            super::MAX_SEAL_TRUNCATION_HOLDS
+        ));
+        assert!(!super::seal_truncation_holds_cursor(
+            super::MAX_SEAL_TRUNCATION_HOLDS + 1
+        ));
     }
 
     #[test]
