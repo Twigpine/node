@@ -3929,6 +3929,13 @@ mod tests {
             "a truncated seal batch holds the recovery cursor instead of advancing it"
         );
 
+        // Passes 2 and 3 must complete their seal batch: under the default
+        // 120s budget a loaded runner can truncate the 1000-commit window, and
+        // the (correct) hold would then fail the cursor assertions below. A
+        // generous budget keeps those passes about the retry, not throughput,
+        // as in `sweep_recovery_cursor_pages_unlistable_history_across_restart`.
+        let _budget = SealBudgetGuard::set(std::time::Duration::from_secs(600));
+
         // Pass 2: the same window is retried; the object is sealed and the
         // cursor finally advances. The tail object still waits.
         let (_tx2, mut rx2) = watch::channel(false);
