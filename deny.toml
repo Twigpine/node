@@ -18,9 +18,13 @@ yanked = "deny"
 # when it is one of our direct dependencies, not for every transitive one.
 unmaintained = "workspace"
 ignore = [
-    # Same waivers as .cargo/audit.toml, which carries the full rationale and
-    # the retirement conditions for each. Keep the two lists in sync and
-    # retire them together.
+    # Only advisories cargo-deny reports against the resolved graph belong
+    # here. IDs shared with .cargo/audit.toml (0387, 0620) carry their full
+    # rationale and retirement conditions there; keep those aligned and
+    # retire them together. Lockfile-only waivers (2023-0071, 2026-0253,
+    # 2026-0459) stay in .cargo/audit.toml only; copy one here only if
+    # cargo deny starts reporting it. 0543 is a deny-only waiver for the
+    # unmaintained check above.
     "RUSTSEC-2026-0387", # crypto-bigint timing variability (no compatible fix)
     "RUSTSEC-2026-0543", # chrono unmaintained (direct dep); replacement tracked
     "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 backend (needs nightly)
