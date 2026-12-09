@@ -196,7 +196,7 @@ pub async fn run(args: UcanArgs) -> Result<()> {
 /// eight-link chain encodes to well under 32 KiB even though every nesting level
 /// re-escapes the one inside it, so this only stops a mistaken argument from
 /// slurping something enormous into memory.
-const MAX_TOKEN_FILE_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_TOKEN_FILE_BYTES: u64 = 1 << 20;
 
 /// The token a command was given: the argument itself when it is JSON, otherwise
 /// the contents of the file it names.
