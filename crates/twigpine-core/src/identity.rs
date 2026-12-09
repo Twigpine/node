@@ -291,6 +291,84 @@ mod tests {
         );
     }
 
+    /// Build a `Signed` JSON document with the given signature string.
+    fn signed_json_with_signature(kp: &Keypair, signature: &str) -> String {
+        serde_json::json!({
+            "payload": {"action": "push"},
+            "signer": kp.did().to_string(),
+            "signature": signature,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn signed_deserialize_preserves_signature_bytes() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let kp = Keypair::generate();
+        let payload = serde_json::json!({"action": "push"});
+        let sig = kp.sign(&serde_json::to_vec(&payload).unwrap());
+        let b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+        let signed: Signed<serde_json::Value> =
+            serde_json::from_str(&signed_json_with_signature(&kp, &b64)).unwrap();
+
+        // Exact bytes, not merely "some 64-byte array": a deserializer that
+        // substitutes zeros or ones must fail here.
+        assert_eq!(signed.signature, sig.to_bytes());
+        assert_eq!(signed.signer, kp.did());
+        signed.verify(&kp.verifying_key()).unwrap();
+    }
+
+    #[test]
+    fn signed_deserialize_rejects_invalid_base64() {
+        let kp = Keypair::generate();
+        for bad in ["!!!!", "not base64", "AAAA=", "AA AA"] {
+            let err = serde_json::from_str::<Signed<serde_json::Value>>(
+                &signed_json_with_signature(&kp, bad),
+            )
+            .expect_err("invalid base64 must be rejected");
+            assert!(
+                err.to_string().contains("Invalid"),
+                "expected a base64 error for {bad:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_deserialize_rejects_wrong_length() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        // 64 bytes is the only accepted length: empty, short, one byte short,
+        // one byte long, and double length must all fail.
+        let kp = Keypair::generate();
+        for len in [0usize, 1, 32, 63, 65, 128] {
+            let b64 = URL_SAFE_NO_PAD.encode(vec![0xABu8; len]);
+            let err = serde_json::from_str::<Signed<serde_json::Value>>(
+                &signed_json_with_signature(&kp, &b64),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("expected 64 bytes"),
+                "length {len} must be rejected with the length error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_deserialize_rejects_non_string_signature() {
+        let kp = Keypair::generate();
+        let json = serde_json::json!({
+            "payload": {"action": "push"},
+            "signer": kp.did().to_string(),
+            "signature": 123,
+        })
+        .to_string();
+        let err = serde_json::from_str::<Signed<serde_json::Value>>(&json).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid type"),
+            "non-string signature must be rejected, got: {err}"
+        );
+    }
+
     #[test]
     fn from_pem_invalid_input_fails() {
         let result = Keypair::from_pem("this is not valid PEM at all");

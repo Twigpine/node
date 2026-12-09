@@ -11,6 +11,7 @@
 //!   * `off`     (default) — gate is inert, nothing is checked.
 //!   * `shadow`  — verify and log would-be rejections, but always allow.
 //!   * `enforce` — reject requests without a valid, sufficiently-strong proof.
+//!     If the verification key cannot load at startup, reject gated writes.
 //!
 //! Config (env):
 //!   ICAPTCHA_MODE            off | shadow | enforce         (default off)
@@ -133,7 +134,7 @@ const KEY_MAX_BODY_BYTES: usize = 8 * 1024;
 
 /// Read at most [`KEY_MAX_BODY_BYTES`] bytes of a key response. Returns `None`
 /// when the body exceeds the cap, so an oversized document is treated as absent
-/// exactly like a network error or a timeout (fail safe, never a partial key).
+/// exactly like a network error or a timeout (never a partial key).
 async fn read_key_body(mut resp: reqwest::Response) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     loop {
@@ -154,7 +155,7 @@ async fn read_key_body(mut resp: reqwest::Response) -> Option<Vec<u8>> {
 async fn fetch_key(url: &str) -> Option<VerifyingKey> {
     let endpoint = format!("{}/v1/pubkey", url.trim_end_matches('/'));
     // Bounded request: a hung /v1/pubkey must never block node startup. On
-    // timeout/error we return None and the gate stays inert (fail safe).
+    // timeout/error we return None without blocking node startup.
     //
     // No redirects and a capped body read: the key this fetch produces is the
     // TRUST ANCHOR for the whole proof gate, so a 3xx must not be allowed to move
@@ -179,7 +180,8 @@ async fn fetch_key(url: &str) -> Option<VerifyingKey> {
 }
 
 /// Initialize the gate from the environment. Call once at startup. Never panics;
-/// if the gate is active but no key can be loaded, it stays inert and warns.
+/// if the gate is active but no key can be loaded, log the failure and keep
+/// the node running.
 pub async fn init() {
     let raw_mode = std::env::var("ICAPTCHA_MODE").unwrap_or_default();
     let mode = parse_mode(&raw_mode).unwrap_or_else(|| {
@@ -199,15 +201,15 @@ pub async fn init() {
         }
     };
 
-    if mode != Mode::Off {
-        if key.is_some() {
-            tracing::info!(mode = mode.as_str(), required_level, "iCaptcha gate active");
-        } else {
-            tracing::warn!(
-                mode = mode.as_str(),
-                "iCaptcha gate enabled but no public key could be loaded; staying inert"
-            );
-        }
+    match (mode, key.is_some()) {
+        (Mode::Off, _) => {}
+        (_, true) => tracing::info!(mode = mode.as_str(), required_level, "iCaptcha gate active"),
+        (Mode::Enforce, false) => tracing::error!(
+            "iCaptcha public key could not be loaded; gated writes will be rejected until the key is restored and the node is restarted"
+        ),
+        (Mode::Shadow, false) => tracing::warn!(
+            "iCaptcha public key could not be loaded; shadow mode will allow writes without verification"
+        ),
     }
 
     let _ = VERIFIER.set(Verifier {
@@ -221,8 +223,10 @@ pub async fn init() {
 /// Outcome of the synchronous, IO-free decision step.
 #[derive(Debug)]
 enum Decision {
-    /// Allow the request (off, shadow, inert/no-key, or verified non-enforcing).
+    /// Allow the request (off or shadow).
     Allow,
+    /// Enforce mode cannot verify any proof without a public key.
+    Unavailable,
     /// Enforce mode and verification failed; reject with this reason.
     Reject(String),
     /// Enforce mode and the proof verified; the caller must consume its `jti`
@@ -301,8 +305,18 @@ pub fn verify_request(headers: &HeaderMap, did: &str) -> Result<ProofGuard, AppE
         Some(v) => v,
         None => return Ok(ProofGuard(None)), // not initialized -> inert
     };
-    match decide(v, headers, did, now_secs()) {
+    verify_request_with(v, headers, did, now_secs())
+}
+
+fn verify_request_with(
+    v: &Verifier,
+    headers: &HeaderMap,
+    did: &str,
+    now: i64,
+) -> Result<ProofGuard, AppError> {
+    match decide(v, headers, did, now) {
         Decision::Allow => Ok(ProofGuard(None)),
+        Decision::Unavailable => Err(AppError::IcaptchaUnavailable),
         Decision::Reject(reason) => Err(reject_error(v, &reason)),
         Decision::Consume(proof) => Ok(ProofGuard(Some(proof))),
     }
@@ -331,16 +345,10 @@ fn url_and_level() -> (String, u32) {
 /// Mode-aware decision. Pure and IO-free (no DB; clock injected via `now`) so it
 /// is fully unit-testable. The caller performs jti consumption for `Consume`.
 fn decide(v: &Verifier, headers: &HeaderMap, did: &str, now: i64) -> Decision {
-    if v.mode == Mode::Off {
-        return Decision::Allow;
-    }
-
-    // Fail safe: if no public key could be loaded (e.g. iCaptcha was unreachable
-    // at startup), stay inert rather than rejecting every request. The operator
-    // already saw a startup warning. An iCaptcha hiccup must never break repo
-    // creation or registration.
-    if v.key.is_none() {
-        return Decision::Allow;
+    match (v.mode, v.key.is_some()) {
+        (Mode::Off, _) | (Mode::Shadow, false) => return Decision::Allow,
+        (Mode::Enforce, false) => return Decision::Unavailable,
+        (_, true) => {}
     }
 
     let token = headers.get(PROOF_HEADER).and_then(|h| h.to_str().ok());
@@ -606,18 +614,52 @@ mod tests {
     }
 
     #[test]
-    fn enforce_without_key_stays_inert() {
-        // iCaptcha unreachable at startup -> no key -> must not reject.
-        let v = Verifier {
-            mode: Mode::Enforce,
-            url: "https://icaptcha.gitlawb.com".to_string(),
-            required_level: 3,
-            key: None,
+    fn enforce_without_public_key_denies_requests() {
+        let mut v = verifier(3);
+        v.key = None;
+        for headers in [HeaderMap::new(), headers_with(PROOF)] {
+            let decision = decide(&v, &headers, SUB, IAT);
+            assert!(
+                !matches!(decision, Decision::Allow | Decision::Consume(_)),
+                "expected denial without a public key, got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_enforcing_modes_without_public_key_still_allow_requests() {
+        let mut v = verifier(3);
+        v.key = None;
+        for mode in [Mode::Off, Mode::Shadow] {
+            v.mode = mode;
+            assert!(matches!(
+                decide(&v, &HeaderMap::new(), SUB, IAT),
+                Decision::Allow
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn enforce_without_public_key_returns_503_without_challenge() {
+        use axum::response::IntoResponse;
+
+        let mut v = verifier(3);
+        v.key = None;
+        let Err(err) = verify_request_with(&v, &HeaderMap::new(), SUB, IAT) else {
+            panic!("expected request to fail without an iCaptcha public key");
         };
-        assert!(matches!(
-            decide(&v, &HeaderMap::new(), SUB, IAT),
-            Decision::Allow
-        ));
+        let response = err.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!response.headers().contains_key("x-icaptcha-url"));
+        assert!(!response.headers().contains_key("x-icaptcha-level"));
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "icaptcha_unavailable");
     }
 
     #[test]
@@ -806,8 +848,7 @@ mod tests {
         );
     }
 
-    /// An unreachable endpoint is the same fail-safe None as every other fetch
-    /// error: the gate stays inert rather than the node failing to start.
+    /// An unreachable endpoint is treated like any other key fetch failure.
     #[tokio::test]
     async fn fetch_key_returns_none_when_the_endpoint_is_unreachable() {
         assert!(fetch_key("http://127.0.0.1:1").await.is_none());
