@@ -532,6 +532,32 @@ jobs:
       - name: Check twigpine-core dependency allowlist
         run: bash scripts/check-twigpine-core-deps.sh
 
+  # The workspace's internal dependency graph is a design boundary: core is the
+  # foundation, the client/CLI/node crates sit above it, and nothing sits above
+  # the node. This gate reads `cargo metadata --no-deps` (no compilation) and
+  # fails on any internal edge the matrix in the script does not allow, so the
+  # layering cannot rot silently. A new crate is a failure until it is placed.
+  crate-boundaries:
+    name: crate dependency layering
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      # cargo metadata only parses manifests, so there is nothing to cache.
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # stable
+        with:
+          toolchain: stable
+
+      - name: Check workspace crate boundaries
+        run: python3 scripts/check-crate-boundaries.py
+
   # release-please only rewrites a crate's version when the line carries the
   # `# x-release-please-version` annotation AND the manifest is listed under
   # extra-files in release-please-config.json. Miss either half and the crate
