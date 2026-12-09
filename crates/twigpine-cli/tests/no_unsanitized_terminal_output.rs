@@ -106,6 +106,12 @@ const ALLOWLIST: &[AllowEntry] = &[
         detail: "prints raw serde_json output",
         _reason: "local JSON summary; its only node-supplied string field (capabilities) is sanitized via sanitize_node_msg before insertion",
     },
+    AllowEntry {
+        file: "mcp.rs",
+        snippet: "bail!(\"git_refs failed ({status})\")",
+        detail: "interpolates unsanitized wire variable `status`",
+        _reason: "`status` is the reqwest::StatusCode of the info/refs response; its Display is the numeric code plus a canonical reason from a static table, so no node-supplied text reaches the message. The taint comes only from the request path, which passes the MCP `name` argument through path_segment",
+    },
 ];
 
 #[derive(Debug, Clone)]

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{repo_api_path, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -82,7 +82,7 @@ async fn cmd_add(repo: String, node: String, dir: Option<PathBuf>) -> Result<()>
     let client = NodeClient::new(&node, Some(kp));
 
     let resp = client
-        .put(&format!("/api/v1/repos/{owner}/{name}/star"), b"")
+        .put(&format!("{}/star", repo_api_path(&owner, &name)?), b"")
         .await
         .context("failed to connect to node")?;
 
@@ -100,7 +100,7 @@ async fn cmd_remove(repo: String, node: String, dir: Option<PathBuf>) -> Result<
     let client = NodeClient::new(&node, Some(kp));
 
     let resp = client
-        .delete(&format!("/api/v1/repos/{owner}/{name}/star"), b"")
+        .delete(&format!("{}/star", repo_api_path(&owner, &name)?), b"")
         .await
         .context("failed to connect to node")?;
 
@@ -119,7 +119,7 @@ async fn cmd_count(repo: String, node: String, dir: Option<PathBuf>) -> Result<(
     let client = NodeClient::new(&node, load_keypair_from_dir(dir.as_deref()).ok());
 
     let resp = client
-        .get_authed(&format!("/api/v1/repos/{owner}/{name}/star"))
+        .get_authed(&format!("{}/star", repo_api_path(&owner, &name)?))
         .await
         .context("failed to connect to node")?;
 

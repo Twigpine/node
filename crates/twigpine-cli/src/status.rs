@@ -5,7 +5,9 @@ use clap::Args;
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{decode_success_json, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP};
+use crate::http::{
+    decode_success_json, repo_api_path, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -80,9 +82,8 @@ pub async fn run(args: StatusArgs) -> Result<()> {
     // ── Open PRs in current repo ──────────────────────────────────────────
     if let Some((owner_did, repo_name)) = &remote {
         let short_owner = owner_did.split(':').next_back().unwrap_or(owner_did);
-        let pr_resp = client
-            .get(&format!("/api/v1/repos/{short_owner}/{repo_name}/pulls"))
-            .await;
+        let repo_path = repo_api_path(short_owner, repo_name)?;
+        let pr_resp = client.get(&format!("{repo_path}/pulls")).await;
         if let Some(line) = section_unavailable_line("PRs", &pr_resp) {
             println!("{line}");
         } else if let Ok(r) = pr_resp {
@@ -109,9 +110,7 @@ pub async fn run(args: StatusArgs) -> Result<()> {
         }
 
         // ── Open issues ───────────────────────────────────────────────────
-        let issue_resp = client
-            .get(&format!("/api/v1/repos/{short_owner}/{repo_name}/issues"))
-            .await;
+        let issue_resp = client.get(&format!("{repo_path}/issues")).await;
         if let Some(line) = section_unavailable_line("issues", &issue_resp) {
             println!("{line}");
         } else if let Ok(r) = issue_resp {

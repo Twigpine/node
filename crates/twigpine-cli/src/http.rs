@@ -9,6 +9,7 @@
 use anyhow::{Context, Result};
 use icaptcha_client::IcaptchaCfg;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use twigpine_core::http_sig::{
     may_refuse_authority_binding, refuses_authority_binding, sign_request, sign_request_for,
@@ -17,6 +18,20 @@ use twigpine_core::http_sig::{
 use twigpine_core::identity::Keypair;
 use twigpine_core::node_denial::NodeDenial;
 use twigpine_core::redirect::SignedWriteRedirectRefusal;
+
+pub(crate) fn path_segment(value: &str) -> Result<Cow<'_, str>> {
+    // URL parsers normalize standalone dot segments even when percent-encoded.
+    anyhow::ensure!(!matches!(value, "." | ".."), "invalid URL dot segment");
+    Ok(urlencoding::encode(value))
+}
+
+pub(crate) fn repo_api_path(owner: &str, name: &str) -> Result<String> {
+    Ok(format!(
+        "/api/v1/repos/{}/{}",
+        path_segment(owner)?,
+        path_segment(name)?,
+    ))
+}
 
 /// Max times we'll fetch a fresh proof and retry a 403-iCaptcha response
 /// (absorbs proof expiry / first-seen replay).

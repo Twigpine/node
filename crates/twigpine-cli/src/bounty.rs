@@ -5,7 +5,7 @@ use clap::{Args, Subcommand};
 use std::path::PathBuf;
 use twigpine_core::sanitize::strip_terminal_controls_multiline;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{path_segment, repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
@@ -215,7 +215,7 @@ async fn cmd_create(
 
     let resp = client
         .post(
-            &format!("/api/v1/repos/{owner}/{name}/bounties"),
+            &format!("{}/bounties", repo_api_path(&owner, &name)?),
             &serde_json::to_vec(&body)?,
         )
         .await
@@ -239,23 +239,11 @@ async fn cmd_list(
 ) -> Result<()> {
     let client = signed_client(&node, dir.as_deref());
 
-    let url = if let Some(ref repo) = repo {
-        let (owner, name) = repo
-            .split_once('/')
-            .map(|(o, n)| (o.to_string(), n.to_string()))
-            .context("use owner/repo format")?;
-        let mut u = format!("/api/v1/repos/{owner}/{name}/bounties");
-        if let Some(ref s) = status {
-            u.push_str(&format!("?status={s}"));
-        }
-        u
-    } else {
-        let mut u = "/api/v1/bounties".to_string();
-        if let Some(ref s) = status {
-            u.push_str(&format!("?status={s}"));
-        }
-        u
-    };
+    let repo = repo
+        .as_deref()
+        .map(|repo| repo.split_once('/').context("use owner/repo format"))
+        .transpose()?;
+    let url = list_path(repo, status.as_deref())?;
 
     let body = crate::http::read_json(
         client
@@ -285,9 +273,22 @@ async fn cmd_list(
     Ok(())
 }
 
+pub(crate) fn list_path(repo: Option<(&str, &str)>, status: Option<&str>) -> Result<String> {
+    let mut path = match repo {
+        Some((owner, name)) => format!("{}/bounties", repo_api_path(owner, name)?),
+        None => "/api/v1/bounties".to_string(),
+    };
+    if let Some(status) = status {
+        path.push_str(&format!("?status={}", urlencoding::encode(status)));
+    }
+    Ok(path)
+}
+
 async fn cmd_show(id: String, node: String, dir: Option<PathBuf>) -> Result<()> {
     let client = signed_client(&node, dir.as_deref());
-    let resp = client.get_authed(&format!("/api/v1/bounties/{id}")).await?;
+    let resp = client
+        .get_authed(&format!("/api/v1/bounties/{}", path_segment(&id)?))
+        .await?;
 
     let body = crate::http::read_json(resp, "show bounty").await?;
 
@@ -309,7 +310,7 @@ async fn cmd_claim(
     let body = serde_json::json!({ "wallet": wallet });
     let resp = client
         .post(
-            &format!("/api/v1/bounties/{id}/claim"),
+            &format!("/api/v1/bounties/{}/claim", path_segment(&id)?),
             &serde_json::to_vec(&body)?,
         )
         .await?;
@@ -328,7 +329,7 @@ async fn cmd_submit(id: String, pr: String, node: String, dir: Option<PathBuf>) 
     let body = serde_json::json!({ "pr_id": pr });
     let resp = client
         .post(
-            &format!("/api/v1/bounties/{id}/submit"),
+            &format!("/api/v1/bounties/{}/submit", path_segment(&id)?),
             &serde_json::to_vec(&body)?,
         )
         .await?;
@@ -352,7 +353,7 @@ async fn cmd_approve(
     let body = serde_json::json!({ "tx_hash": tx_hash });
     let resp = client
         .post(
-            &format!("/api/v1/bounties/{id}/approve"),
+            &format!("/api/v1/bounties/{}/approve", path_segment(&id)?),
             &serde_json::to_vec(&body)?,
         )
         .await?;
@@ -371,7 +372,7 @@ async fn cmd_cancel(id: String, node: String, dir: Option<PathBuf>) -> Result<()
     let body = serde_json::json!({});
     let resp = client
         .post(
-            &format!("/api/v1/bounties/{id}/cancel"),
+            &format!("/api/v1/bounties/{}/cancel", path_segment(&id)?),
             &serde_json::to_vec(&body)?,
         )
         .await?;
@@ -470,6 +471,34 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("identity not found"));
+    }
+
+    #[tokio::test]
+    async fn remaining_url_encoding_bounty_status() {
+        let mut server = mockito::Server::new_async().await;
+        for (repo, path) in [
+            (None, "/api/v1/bounties"),
+            (Some("alice/demo?"), "/api/v1/repos/alice/demo%3F/bounties"),
+        ] {
+            let m = server
+                .mock("GET", path)
+                .match_query(mockito::Matcher::Exact(
+                    "status=open%26state%3Dtwo%2B".into(),
+                ))
+                .with_status(200)
+                .with_body(r#"{"bounties":[]}"#)
+                .create_async()
+                .await;
+            cmd_list(
+                repo.map(str::to_owned),
+                Some("open&state=two+".into()),
+                server.url(),
+                None,
+            )
+            .await
+            .unwrap();
+            m.assert_async().await;
+        }
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{json_or_denial, path_segment, repo_api_path, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::repo::resolve_owner_repo_pair;
 use twigpine_core::sanitize::{
@@ -193,7 +193,7 @@ async fn cmd_create(
     }))?;
 
     let client = NodeClient::new(&node, Some(keypair));
-    let path = format!("/api/v1/repos/{owner}/{name}/issues");
+    let path = format!("{}/issues", repo_api_path(&owner, &name)?);
     let resp = client
         .post(&path, &request_body)
         .await
@@ -214,7 +214,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
-    let path = format!("/api/v1/repos/{owner}/{name}/issues");
+    let path = format!("{}/issues", repo_api_path(&owner, &name)?);
     let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
 
     let issues = resp["issues"].as_array().cloned().unwrap_or_default();
@@ -249,7 +249,11 @@ async fn cmd_show(repo: String, id: String, node: String, dir: Option<PathBuf>) 
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
-    let path = format!("/api/v1/repos/{owner}/{name}/issues/{id}");
+    let path = format!(
+        "{}/issues/{}",
+        repo_api_path(&owner, &name)?,
+        path_segment(&id)?
+    );
     let resp = client
         .get_authed(&path)
         .await
@@ -280,7 +284,11 @@ async fn cmd_close(repo: String, id: String, node: String, dir: Option<PathBuf>)
     let client = NodeClient::new(&node, Some(keypair));
 
     let body = serde_json::to_vec(&json!({ "status": "closed" }))?;
-    let path = format!("/api/v1/repos/{owner}/{name}/issues/{id}");
+    let path = format!(
+        "{}/issues/{}",
+        repo_api_path(&owner, &name)?,
+        path_segment(&id)?
+    );
     let resp = client
         .post(&format!("{path}/close"), &body)
         .await
@@ -306,7 +314,11 @@ async fn cmd_issue_comment(
     let payload = serde_json::to_vec(&serde_json::json!({ "body": body }))?;
     let resp = client
         .post(
-            &format!("/api/v1/repos/{owner}/{name}/issues/{id}/comments"),
+            &format!(
+                "{}/issues/{}/comments",
+                repo_api_path(&owner, &name)?,
+                path_segment(&id)?
+            ),
             &payload,
         )
         .await
@@ -329,7 +341,9 @@ async fn cmd_issue_comments(
     let resp = crate::http::read_json(
         client
             .get_authed(&format!(
-                "/api/v1/repos/{owner}/{name}/issues/{id}/comments"
+                "{}/issues/{}/comments",
+                repo_api_path(&owner, &name)?,
+                path_segment(&id)?,
             ))
             .await?,
         "issue comments",
