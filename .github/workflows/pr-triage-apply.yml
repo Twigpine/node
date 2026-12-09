@@ -63,8 +63,8 @@ jobs:
             }
             // workflow_run.pull_requests is empty for fork PRs, so when it has
             // entries the signal PR must be one of them, and in every case the
-            // PR must come from the run's head repo. Its current head decides
-            // whether these signals are still the latest.
+            // PR must come from the run's head repo and branch. Its current
+            // head decides whether these signals are still the latest.
             const prNumbers = (run.pull_requests || []).map(p => p.number);
             if (prNumbers.length && !prNumbers.includes(signals.pr)) {
               core.setFailed(
@@ -78,9 +78,9 @@ jobs:
             }
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: signals.pr });
             const headRepo = pr.head.repo && pr.head.repo.full_name;
-            if (headRepo !== run.head_repository.full_name) {
+            if (headRepo !== run.head_repository.full_name || pr.head.ref !== run.head_branch) {
               core.setFailed(
-                `PR #${pr.number} head repo ${headRepo || "(deleted)"} does not match run head repo ${run.head_repository.full_name}.`
+                `PR #${pr.number} head ${headRepo || "(deleted)"}:${pr.head.ref} does not match run head ${run.head_repository.full_name}:${run.head_branch}.`
               );
               return;
             }
