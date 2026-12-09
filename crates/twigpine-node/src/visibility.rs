@@ -211,8 +211,24 @@ fn ref_update_valid_did_method(method: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
 }
 
-/// `did:<method>:<id>` for a method other than `key`, with no empty or
-/// dot-only `:` segment. `did:alice`, `did::alice`, `did:web:host:alice:`,
+/// A DNS hostname in the ASCII owner alphabet used by ref-update slugs.
+/// Allow one final root dot and enforce the DNS length limits without it.
+fn ref_update_valid_web_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// A non-key DID in the ref-update slug alphabet. A `web` DID must start
+/// with a DNS hostname. Every method-specific ID must be free of empty or
+/// dot-only `:` segments. `did:alice`, `did::alice`, `did:web:host:alice:`,
 /// `did:web:host::alice` and `did:web:host:.:alice` are not complete, so they
 /// stay on the trailing-segment fallback. `did:key` is excluded because it
 /// collapses to the bare key, which is exactly the fallback's key:
@@ -224,9 +240,19 @@ fn ref_update_complete_did(owner: &str) -> bool {
     let Some((method, id)) = rest.split_once(':') else {
         return false;
     };
-    method != "key"
-        && ref_update_valid_did_method(method)
-        && id.split(':').all(|s| !s.trim_end_matches('.').is_empty())
+    if method == "key" || !ref_update_valid_did_method(method) {
+        return false;
+    }
+    let mut segments = id.split(':');
+    if method == "web" && !ref_update_valid_web_host(segments.next().unwrap_or_default()) {
+        return false;
+    }
+    segments.all(|segment| {
+        !segment.trim_end_matches('.').is_empty()
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
 }
 
 /// Whether two complete DIDs name the same owner: the same string, except that
@@ -1036,6 +1062,44 @@ mod tests {
     }
 
     #[test]
+    fn feed_invalid_owner_id_falls_back_for_active_and_quarantined_repos() {
+        let local = [rec("w", "did:web:example.com:alice", "widget", false)];
+        let rules = HashMap::new();
+        let long_label = "a".repeat(64);
+        for index in [
+            RefUpdateRepoIndex::new(&local, &[]),
+            RefUpdateRepoIndex::new(&[], &local),
+        ] {
+            for owner in [
+                "did:web:bad_host:alice",
+                "did:web:sub.-invalid:alice",
+                "did:web:invalid-.test:alice",
+                "did:web:.example:alice",
+                "did:web:example..com:alice",
+                &format!("did:web:{long_label}.test:alice"),
+                "did:gitlawb:invalid!:alice",
+                "did:web:example.com:invalid!:alice",
+            ] {
+                assert!(
+                    !index.row_visible(&rules, None, &format!("{owner}/widget")),
+                    "{owner}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn feed_exact_non_web_owner_hidden_for_active_and_quarantined_repos() {
+        let local = [rec("r", "did:gitlawb:alice", "widget", false)];
+        for index in [
+            RefUpdateRepoIndex::new(&local, &[]),
+            RefUpdateRepoIndex::new(&[], &local),
+        ] {
+            assert!(!index.row_visible(&HashMap::new(), None, "did:gitlawb:alice/widget"));
+        }
+    }
+
+    #[test]
     fn feed_equivalent_did_web_spelling_fail_closes() {
         // DNS hostnames are case-insensitive and may carry a trailing root
         // dot, so these spell the private repo's own owner. An empty or
@@ -1055,10 +1119,11 @@ mod tests {
             assert!(!index.row_visible(&rules, None, slug), "{slug} quarantined");
         }
         // Only the host is case-insensitive: a path that differs in case is a
-        // different owner and stays visible, also next to a quarantined repo.
+        // different owner. A distinct DNS host with the same path stays visible too.
         for slug in [
             "did:web:example.com:alice2/widget",
             "did:web:example.com:Alice/widget",
+            "did:web:other-host.test:alice/widget",
         ] {
             assert!(ref_update_row_visible(&web, &rules, None, slug), "{slug}");
             assert!(index.row_visible(&rules, None, slug), "{slug} quarantined");
@@ -1084,9 +1149,7 @@ mod tests {
 
     #[test]
     fn feed_multi_segment_did_slug_kept_for_public() {
-        // Symmetric keep-side: a PUBLIC multi-segment-DID repo's row must still be
-        // returned to anon after the last-':'-segment normalization — guards
-        // against a regression that over-drops legitimate did:web rows.
+        // An exact full-DID match on a public repo stays visible to anonymous readers.
         let deduped = [rec("r1", "did:web:host:user", "widget", true)];
         let rules = HashMap::new();
         assert!(ref_update_row_visible(
