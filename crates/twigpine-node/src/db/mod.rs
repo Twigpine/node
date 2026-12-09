@@ -16355,6 +16355,10 @@ mod migration_tests {
             "a repeat handout must not restamp the already-stamped backlog"
         );
 
+        let fourth = db.dequeue_pending_sync_targets(1).await.unwrap();
+        assert_eq!(fourth.targets.len(), 1);
+        assert_eq!(fourth.targets[0].repo, "z6Mkfoo/other");
+
         db.enqueue_sync(
             "z6Mkfoo/backlog",
             origin,
