@@ -99,6 +99,9 @@ pub enum AppError {
     #[error("git error: {0}")]
     Git(String),
 
+    #[error("git error: {0}")]
+    GitClientMessage(&'static str),
+
     #[error("git service failed: {0}")]
     SmartHttpGit(anyhow::Error),
 
@@ -278,7 +281,19 @@ impl IntoResponse for AppError {
                 "diff_too_large",
                 format!("pull request diff exceeds the {limit}-byte limit"),
             ),
-            AppError::Git(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error", msg.clone()),
+            AppError::Git(msg) => {
+                tracing::error!(error = %msg, "git failure");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_error",
+                    GIT_SERVICE_FAILED_MESSAGE.into(),
+                )
+            }
+            AppError::GitClientMessage(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_error",
+                (*msg).into(),
+            ),
             AppError::SmartHttpGit(e) => {
                 tracing::error!(error = %format!("{e:#}"), "smart HTTP git failure");
                 (
@@ -446,6 +461,28 @@ mod tests {
         assert_eq!(
             AppError::Git("x".into()).into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn git_error_body_is_opaque() {
+        use serde_json::{json, Value};
+
+        let resp =
+            AppError::Git("git log failed for HEAD: fatal: loose object abc123 is corrupt".into())
+                .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(
+            v,
+            json!({
+                "error": "git_error",
+                "message": GIT_SERVICE_FAILED_MESSAGE,
+            })
         );
     }
 

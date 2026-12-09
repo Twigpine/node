@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use crate::http::{json_or_denial, path_segment, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::ucan_cmd::{decode_saved_ucan, MAX_TOKEN_FILE_BYTES};
 
 #[derive(Args)]
 pub struct TaskArgs {
@@ -33,9 +34,9 @@ pub enum TaskCmd {
         /// JSON payload for the task
         #[arg(long)]
         payload: Option<String>,
-        /// UCAN token granting the capability
-        #[arg(long)]
-        ucan_token: Option<String>,
+        /// Read the UCAN granting the capability from a private token file or saved ucan.json
+        #[arg(long, value_name = "PATH")]
+        ucan_token_file: Option<PathBuf>,
         /// ISO-8601 deadline for the task
         #[arg(long)]
         deadline: Option<String>,
@@ -133,7 +134,7 @@ pub async fn run(args: TaskArgs) -> Result<()> {
             repo_id,
             assignee_did,
             payload,
-            ucan_token,
+            ucan_token_file,
             deadline,
             node,
             dir,
@@ -144,7 +145,10 @@ pub async fn run(args: TaskArgs) -> Result<()> {
                 repo_id,
                 assignee_did,
                 payload,
-                ucan_token,
+                ucan_token_file
+                    .as_deref()
+                    .map(read_task_token)
+                    .transpose()?,
                 deadline,
                 node,
                 dir,
@@ -174,6 +178,17 @@ pub async fn run(args: TaskArgs) -> Result<()> {
             dir,
         } => cmd_fail(id, reason, node, dir).await,
     }
+}
+
+fn read_task_token(path: &std::path::Path) -> Result<String> {
+    let contents = crate::secret_file::read(path, MAX_TOKEN_FILE_BYTES)
+        .context("cannot read --ucan-token-file")?;
+    // Same rules as every other reader of a saved `ucan.json`: an envelope with a
+    // string `ucan`, else a bare token. Anything else is refused here rather than
+    // posted to the node as an opaque `ucan_token` the task can never use.
+    let ucan = decode_saved_ucan(&contents)
+        .context("--ucan-token-file does not contain a UCAN token or a saved ucan.json envelope")?;
+    Ok(ucan.encode()?)
 }
 
 #[allow(clippy::too_many_arguments)]

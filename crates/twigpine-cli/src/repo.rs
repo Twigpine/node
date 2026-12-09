@@ -861,19 +861,20 @@ async fn cmd_label_list(repo: String, node: String, dir: Option<PathBuf>) -> Res
 /// response. The endpoint returns `{"protected_branches": [...], "count": N}`
 /// (see `crates/twigpine-node/src/api/protect.rs`); each entry may be a plain
 /// branch-name string or an object carrying a `name` field.
-fn parse_protected_branches(val: &Value) -> Vec<String> {
-    val["protected_branches"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|b| {
-                    b.as_str()
-                        .map(String::from)
-                        .or_else(|| b["name"].as_str().map(String::from))
-                })
-                .collect()
+fn parse_protected_branches(val: &Value) -> Result<Vec<String>> {
+    let branches = val
+        .get("protected_branches")
+        .and_then(Value::as_array)
+        .context("protected branches response missing protected_branches array")?;
+    branches
+        .iter()
+        .map(|b| {
+            b.as_str()
+                .map(String::from)
+                .or_else(|| b.get("name").and_then(Value::as_str).map(String::from))
+                .context("protected branches response carries an entry without a branch name")
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: bool) -> Result<()> {
@@ -905,21 +906,15 @@ async fn cmd_owner(repo: String, node: String, dir: Option<PathBuf>, json_out: b
     let is_owner = my_did == owner_did || my_short == owner_short;
 
     // Fetch protected branches (read-visibility-gated; signed via the client).
-    let protected: Vec<String> = match client
+    let resp = client
         .get_maybe_signed(&format!(
             "{}/branches/protected",
             repo_api_path(&owner, &name)?
         ))
         .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            let val: Value = decode_success_json(resp, "protected branches", API_JSON_BODY_CAP)
-                .await
-                .unwrap_or_default();
-            parse_protected_branches(&val)
-        }
-        _ => Vec::new(),
-    };
+        .context("failed to connect to node")?;
+    let val = crate::http::read_json(resp, "protected branches").await?;
+    let protected = parse_protected_branches(&val)?;
 
     if json_out {
         let out = json!({
@@ -962,14 +957,21 @@ mod tests {
     fn parse_protected_branches_reads_node_shape() {
         use serde_json::json;
         assert_eq!(
-            parse_protected_branches(&json!({"protected_branches":["main","release"],"count":2})),
+            parse_protected_branches(&json!({"protected_branches":["main","release"],"count":2}))
+                .unwrap(),
             vec!["main".to_string(), "release".to_string()]
         );
-        assert!(parse_protected_branches(&json!({"count":0})).is_empty());
+        assert!(parse_protected_branches(&json!({"count":0})).is_err());
+        assert!(
+            parse_protected_branches(&json!({"protected_branches":[],"count":0}))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            parse_protected_branches(&json!({"protected_branches":[{"name":"main"}]})),
+            parse_protected_branches(&json!({"protected_branches":[{"name":"main"}]})).unwrap(),
             vec!["main".to_string()]
         );
+        assert!(parse_protected_branches(&json!({"protected_branches":[{}]})).is_err());
     }
 
     fn write_identity(dir: &TempDir) {
@@ -2062,6 +2064,126 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    async fn owner_repo_ok(server: &mut mockito::ServerGuard) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo$".to_string()),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"name":"myrepo","owner_did":"did:key:z6MkSomeOtherOwner","is_public":true}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn protected_branches_response(
+        server: &mut mockito::ServerGuard,
+        status: usize,
+        body: &'static str,
+    ) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/branches/protected$".to_string(),
+                ),
+            )
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn cmd_owner_surfaces_protected_branch_error_in_json() {
+        for (status, body, message) in [
+            (
+                500usize,
+                r#"{"message":"database unavailable"}"#,
+                "database unavailable",
+            ),
+            (403, r#"{"message":"forbidden"}"#, "forbidden"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            write_identity(&dir);
+
+            let mut server = mockito::Server::new_async().await;
+            let _repo = owner_repo_ok(&mut server).await;
+            let _prot = protected_branches_response(&mut server, status, body).await;
+
+            let err = cmd_owner(
+                "myrepo".to_string(),
+                server.url(),
+                Some(dir.path().to_path_buf()),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("protected branches failed ({status}")),
+                "got: {err}"
+            );
+            assert!(err.to_string().contains(message), "got: {err}");
+            _prot.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cmd_owner_surfaces_malformed_protected_branch_json() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+
+        let mut server = mockito::Server::new_async().await;
+        let _repo = owner_repo_ok(&mut server).await;
+        let _prot = protected_branches_response(&mut server, 200, "not json").await;
+
+        let err = cmd_owner(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid JSON in protected branches response"),
+            "got: {err}"
+        );
+        _prot.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn cmd_owner_surfaces_missing_protected_branch_array() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+
+        let mut server = mockito::Server::new_async().await;
+        let _repo = owner_repo_ok(&mut server).await;
+        let _prot = protected_branches_response(&mut server, 200, r#"{"count":0}"#).await;
+
+        let err = cmd_owner(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("missing protected_branches array"),
+            "got: {err}"
+        );
+        _prot.assert_async().await;
     }
 
     #[tokio::test]

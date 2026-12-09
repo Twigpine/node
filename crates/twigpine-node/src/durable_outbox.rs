@@ -1325,7 +1325,20 @@ async fn run_effect_bundle(
     //    landing history is recorded for A/B disambiguation and survives
     //    child cleanup.
     let mut first_error: Option<String> = None;
-    for child in accepted_children {
+    let request_proof = state.db.get_request_proof(&req.id).await?;
+    let disclose = request_proof
+        .as_ref()
+        .and_then(|proof| proof.push_evidence.as_ref())
+        .map(twigpine_core::push_evidence::PushEvidence::disclosures);
+    for (child, update) in accepted_children.iter().zip(&landed) {
+        let pusher_evidence = disclose
+            .as_ref()
+            .map(|disclose| {
+                disclose(update).ok_or_else(|| {
+                    anyhow::anyhow!("accepted ref is missing from the verified push evidence")
+                })
+            })
+            .transpose()?;
         let cert_id = crate::db::ref_cert_id_for(&req.id, child.ordinal);
         // Freshness is landing order, not intent order: `applied_at` is
         // stamped once, when the row is accepted (outcome commit or
@@ -1348,6 +1361,7 @@ async fn run_effect_bundle(
             &req.pusher_did,
             &cert_id,
             Some(issued_at),
+            pusher_evidence,
         )
         .await
         {
@@ -1493,7 +1507,7 @@ async fn run_effect_bundle(
     // block — the request-level columns still carry the envelope. A
     // failed ACK leaves the request retryable rather than completing
     // with an unacknowledged proof that purge would then retain forever.
-    if state.db.get_request_proof(&req.id).await?.is_some() {
+    if request_proof.is_some() {
         if let Err(e) = state.db.ack_request_proof(&req.id).await {
             tracing::warn!(
                 err = %e,
@@ -2954,6 +2968,7 @@ mod drain_tests {
                 content_digest: "d".to_string(),
                 created_at: Utc::now().to_rfc3339(),
                 acked_at: None,
+                push_evidence: None,
             })
             .await
             .unwrap();
@@ -4867,6 +4882,7 @@ mod drain_tests {
                 signature: "stale-signature".to_string(),
                 issued_at: stale_issued.clone(),
                 version: 1,
+                pusher_evidence: None,
             })
             .await
             .unwrap();
@@ -5034,6 +5050,7 @@ mod drain_tests {
                 signature: "b-live-signature".to_string(),
                 issued_at: chrono::Utc::now().to_rfc3339(),
                 version: 1,
+                pusher_evidence: None,
             })
             .await
             .unwrap();
@@ -5971,6 +5988,7 @@ mod drain_tests {
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -6072,6 +6090,7 @@ mod drain_tests {
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -6193,6 +6212,7 @@ mod drain_tests {
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();

@@ -4,7 +4,6 @@ use axum::response::Response;
 use axum::Json;
 use bytes::Bytes;
 use futures::{stream, StreamExt};
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,11 +13,16 @@ use crate::db::RepoRecord;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use twigpine_core::node_denial::NodeDenial;
+use twigpine_core::push_evidence::{PushEvidence, HEADER as PUSH_EVIDENCE_HEADER};
+pub use twigpine_core::receive_pack::RefUpdate;
+use twigpine_core::receive_pack::RefUpdateParseError;
+#[cfg(test)]
+use twigpine_core::receive_pack::MAX_REF_UPDATES;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::smart_http::request_finalizes_fetch;
-use crate::git::{is_zero_oid, smart_http, store, visibility_pack, ObjectFormat};
+use crate::git::{is_zero_oid, smart_http, store, visibility_pack};
 use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
 use crate::state::AppState;
 use crate::visibility::{visibility_check, withheld_globs, Decision};
@@ -508,20 +512,25 @@ pub async fn create_repo(
             };
             let dir_removed = std::fs::remove_dir_all(&disk_path).is_ok();
             repo_lock.release().await;
-            let residual = match (row_deleted, dir_removed) {
-                (true, true) => None,
-                (false, true) => Some("the repo row remains"),
-                (true, false) => Some("the on-disk directory remains"),
-                (false, false) => Some("the repo row and on-disk directory both remain"),
-            };
-            return Err(match residual {
-                None => AppError::Git(format!(
-                    "initial archive upload failed; the repo was rolled back: {e}"
-                )),
-                Some(what) => AppError::Git(format!(
-                    "initial archive upload failed and rollback is incomplete: {what}; operator cleanup required: {e}"
-                )),
-            });
+            // The caller needs to know what was left behind. The storage error
+            // itself is in the log line above and stays out of the body.
+            return Err(AppError::GitClientMessage(
+                match (row_deleted, dir_removed) {
+                    (true, true) => "initial archive upload failed; the repo was rolled back",
+                    (false, true) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the repo row remains; operator cleanup required"
+                    }
+                    (true, false) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the on-disk directory remains; operator cleanup required"
+                    }
+                    (false, false) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the repo row and on-disk directory both remain; operator cleanup required"
+                    }
+                },
+            ));
         }
     }
 
@@ -802,7 +811,7 @@ fn git_read_app_error(err: &anyhow::Error, repo: &str) -> AppError {
         AppError::Timeout("git service timed out".into())
     } else {
         tracing::error!(repo = %repo, err = %format!("{err:#}"), "git read failed");
-        AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+        AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
     }
 }
 
@@ -855,7 +864,7 @@ where
         if e.is::<crate::git::repo_store::RepoUnavailable>() {
             AppError::from(e)
         } else {
-            AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
         }
     })?;
 
@@ -885,11 +894,11 @@ where
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row re-check failed");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
         Err(_elapsed) => {
             tracing::warn!(repo = %record.name, "repo row re-check timed out");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
     }
 
@@ -910,7 +919,7 @@ where
         .map_err(|_| git_read_app_error(&smart_http::GitServiceTimeout.into(), &record.name))?
         .map_err(|e| {
             tracing::error!(repo = %record.name, err = %e, "git read task failed");
-            AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
         })?;
 
     // The pre-work re-check cannot cover a replacement that lands while the
@@ -940,11 +949,11 @@ where
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row post-read re-check failed");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
         Err(_elapsed) => {
             tracing::warn!(repo = %record.name, "repo row post-read re-check timed out");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
     }
     result
@@ -1483,7 +1492,7 @@ fn git_info_refs_acquire_app_error(err: anyhow::Error, repo: &str, service: &str
         if err.is::<crate::git::repo_store::RepoUnavailable>() {
             AppError::from(err)
         } else {
-            AppError::Git(GIT_SERVICE_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_SERVICE_FAILED_MESSAGE)
         }
     } else {
         AppError::SmartHttpGit(err.context(format!("{service} acquire failed for {repo}")))
@@ -3336,7 +3345,16 @@ pub async fn git_receive_pack(
     // Parse ref updates from pkt-line body before handing to git. The count
     // cap and duplicate-refusal live inside `parse_ref_updates`, so both fire
     // before any per-request materialization, gate, or durable write below.
-    let ref_updates = parse_ref_updates(&body)?;
+    let mut proof_headers = headers.get_all(PUSH_EVIDENCE_HEADER).iter();
+    let proof_header = proof_headers.next();
+    if proof_headers.next().is_some() {
+        return Err(invalid_push_evidence());
+    }
+    let ref_updates = if proof_header.is_some() {
+        parse_push_ref_updates(&body, true)?
+    } else {
+        parse_ref_updates(&body)?
+    };
     tracing::debug!(
         ref_count = ref_updates.len(),
         "parsed ref updates from pack"
@@ -3457,6 +3475,27 @@ pub async fn git_receive_pack(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let push_evidence = proof_header
+        .map(|header| {
+            let signed =
+                twigpine_core::http_sig::HttpSignature::parse(&signature_input, &signature_header)
+                    .map_err(|_| invalid_push_evidence())?;
+            let nonce = signed
+                .nonce
+                .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(invalid_push_evidence)?;
+            let pusher = auth.0.parse().map_err(|_| invalid_push_evidence())?;
+            PushEvidence::verify_request(
+                header.to_str().map_err(|_| invalid_push_evidence())?,
+                &pusher,
+                &record.owner_did,
+                &record.name,
+                &nonce,
+                &ref_updates,
+            )
+            .ok_or_else(invalid_push_evidence)
+        })
+        .transpose()?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let request_bytes_hash = {
@@ -3502,6 +3541,7 @@ pub async fn git_receive_pack(
             &signature_header,
             &signature_input,
             &content_digest,
+            push_evidence.as_ref(),
         ),
     )
     .await;
@@ -4320,7 +4360,7 @@ pub async fn git_receive_pack(
         } else {
             "git-receive-pack failed"
         };
-        return Err(AppError::Git(body_msg.to_string()));
+        return Err(AppError::GitClientMessage(body_msg));
     }
 
     // #174 F2/U5: the post-receive replication tail runs in an independently owned
@@ -6784,183 +6824,27 @@ fn ref_is_internal_namespace(ref_name: &str) -> bool {
     ref_name == "refs/gitlawb" || ref_name.starts_with("refs/gitlawb/")
 }
 
-/// Maximum ref commands accepted in one receive-pack body.
-///
-/// Every accepted entry costs a per-ref branch-protection SELECT plus a
-/// durable child row that rides the aggregate into reconcile/quarantine scans
-/// until retention. One body (`max_pack_bytes` allows gigabytes, ~24M command
-/// lines) could otherwise turn a single request into tens of thousands of
-/// pre-lease DB operations, an unbounded durable row set for one signer, and
-/// an equally unbounded `Vec<RefUpdate>` of three-String entries — so the cap
-/// fires inside the parse loop, bounding the allocation too, not just the
-/// downstream work. Sized well above a legitimate mirror push (branches + tags
-/// of any realistic repo) while keeping the worst-case pre-intent work at ~8k
-/// indexed SELECTs and ~8k child rows — comfortably inside the 30s
-/// intent-write guard. A repo needing to move more than this in one push
-/// pushes in batches. Pinned from both sides by
-/// `receive_pack_refuses_a_ref_update_count_over_the_cap` (over the cap is
-/// refused) and `receive_pack_admits_a_ref_update_count_at_the_cap` (exactly
-/// at the cap is not).
-const MAX_REF_UPDATES: usize = 8192;
-
-/// `Clone` so `git_receive_pack` can hand the parsed updates to the detached
-/// replication tail at the durability boundary while the certificate and webhook
-/// loops below still iterate their own copy (#174 U5).
-#[derive(Clone, Debug)]
-pub struct RefUpdate {
-    pub(crate) old_sha: String,
-    pub(crate) new_sha: String,
-    pub(crate) ref_name: String,
-}
-
 /// A git object id is 40 hex chars; length alone is not enough, since a peer
 /// can send 40 arbitrary bytes (#398).
 pub(crate) fn is_hex_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parse git receive-pack pkt-line ref updates from the request body.
-/// Format per line: `<old-oid> <new-oid> <refname>[NUL capabilities]\n`
-///
-/// Object ids are read at the push's negotiated object format: the
-/// `object-format` capability, or sha1 when the client sends none, which is
-/// what git assumes too. Git's receive-pack dies when that format differs from
-/// the repository's, so the width checked here is the width git parses with.
-/// A command whose ids are hex of the other width, or of two widths, refuses
-/// the whole push (`BadRequest`): dropping it would leave a ref update git
-/// might land with no intent row, no namespace gate, and no proof behind it
-/// (#511). An unknown format, or capability lines that disagree, refuse too.
-///
-/// Returns `Err` if any command line in the ref-update section is not valid
-/// UTF-8. Silently skipping non-UTF-8 lines would allow a pusher to plant
-/// refs/gitlawb/* refs (bytes ≥ 0x80 are accepted by git but invisible to
-/// the namespace gate and visibility_pack exemption), so the whole push must
-/// be refused instead.
-///
-/// Two more refusals/adjustments happen here so a hostile body is bounded
-/// before it is materialized, not after:
-/// - Past [`MAX_REF_UPDATES`] command lines the push is refused
-///   (`BadRequest`), counting every valid line — a body up to `max_pack_bytes`
-///   holds ~24M lines, and building three Strings per entry for all of them
-///   before checking would make the cap a post-parse bound only.
-/// - Identical commands in one push are dropped: they would derive the same
-///   deterministic intent child id, and `pending_ref_transitions` has no
-///   `ON CONFLICT`, so the duplicate would fail the whole intent transaction
-///   and answer a permanent shape as a retryable `Overloaded`. Git processes
-///   the second occurrence of a command as the same no-op anyway.
-///
-/// Pinned by `receive_pack_refuses_a_ref_update_count_over_the_cap`,
-/// `receive_pack_admits_a_ref_update_count_at_the_cap`, and
-/// `receive_pack_dedupes_identical_ref_commands_before_intent`.
 fn parse_ref_updates(body: &[u8]) -> Result<Vec<RefUpdate>> {
-    let mut updates = Vec::new();
-    let mut commands = 0usize;
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
-    let mut object_format: Option<ObjectFormat> = None;
-    let mut pos = 0;
-
-    while pos + 4 <= body.len() {
-        let len_str = match std::str::from_utf8(&body[pos..pos + 4]) {
-            Ok(s) => s,
-            Err(_) => break,
-        };
-        let len = match usize::from_str_radix(len_str, 16) {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-
-        // Flush packet — end of ref-update section
-        if len == 0 {
-            break;
-        }
-
-        if len < 4 || pos + len > body.len() {
-            break;
-        }
-
-        let data = &body[pos + 4..pos + len];
-        pos += len;
-
-        // Non-UTF-8 ref-update lines must be refused, not skipped. Git accepts
-        // refnames with bytes ≥ 0x80 (e.g. \xff-prefixed), so a skipped line
-        // bypasses the refs/gitlawb namespace gate below and lands a blob ref
-        // that is invisible to parse_ref_updates yet still served by
-        // visibility_pack. Reject the entire push so no such ref reaches git.
-        let line = match std::str::from_utf8(data) {
-            Ok(s) => s,
-            Err(_) => {
-                return Err(AppError::BadRequest(
-                    "ref-update line is not valid UTF-8; push refused".into(),
-                ))
-            }
-        };
-
-        // Split off capabilities (after NUL) and the trailing newline
-        let (line, capabilities) = match line.split_once('\0') {
-            Some((command, caps)) => (command, Some(caps.trim_end_matches('\n'))),
-            None => (line.trim_end_matches('\n'), None),
-        };
-        if let Some(caps) = capabilities {
-            let negotiated = negotiated_object_format(caps)?;
-            if *object_format.get_or_insert(negotiated) != negotiated {
-                return Err(AppError::BadRequest(
-                    "push declares conflicting object formats; push refused".into(),
-                ));
-            }
-        }
-
-        let parts: Vec<&str> = line.splitn(3, ' ').collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let (Some(old_format), Some(new_format)) = (
-            ObjectFormat::of_hex_oid(parts[0]),
-            ObjectFormat::of_hex_oid(parts[1]),
-        ) else {
-            continue;
-        };
-        let negotiated = *object_format.get_or_insert(ObjectFormat::Sha1);
-        if old_format != negotiated || new_format != negotiated {
-            return Err(AppError::BadRequest(format!(
-                "ref update object ids do not match the push's {} object format; push refused",
-                negotiated.name()
-            )));
-        }
-        commands += 1;
-        if commands > MAX_REF_UPDATES {
-            return Err(AppError::BadRequest(format!(
-                "too many ref updates in one push: more than {MAX_REF_UPDATES}"
-            )));
-        }
-        let candidate = RefUpdate {
-            old_sha: parts[0].to_ascii_lowercase(),
-            new_sha: parts[1].to_ascii_lowercase(),
-            ref_name: parts[2].to_string(),
-        };
-        if seen.insert((
-            candidate.ref_name.clone(),
-            candidate.old_sha.clone(),
-            candidate.new_sha.clone(),
-        )) {
-            updates.push(candidate);
-        }
-    }
-
-    Ok(updates)
+    parse_push_ref_updates(body, false)
 }
 
-/// The object format a receive-pack capability list negotiates: its
-/// `object-format` value, or sha1 when the list names none.
-fn negotiated_object_format(capabilities: &str) -> Result<ObjectFormat> {
-    let Some(name) = capabilities
-        .split(' ')
-        .find_map(|cap| cap.strip_prefix("object-format="))
-    else {
-        return Ok(ObjectFormat::Sha1);
-    };
-    ObjectFormat::from_name(name).ok_or_else(|| {
-        AppError::BadRequest(format!("unsupported object format '{name}'; push refused"))
+fn parse_push_ref_updates(body: &[u8], strict: bool) -> Result<Vec<RefUpdate>> {
+    twigpine_core::receive_pack::parse_ref_updates(body, strict).map_err(|err| match err {
+        RefUpdateParseError::NonUtf8 => {
+            AppError::BadRequest("ref-update line is not valid UTF-8; push refused".into())
+        }
+        RefUpdateParseError::Invalid(message) => AppError::BadRequest(message),
     })
+}
+
+fn invalid_push_evidence() -> AppError {
+    AppError::BadRequest("invalid pusher evidence for receive-pack commands".into())
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -8593,7 +8477,9 @@ mod tests {
 
         let map = |err| git_info_refs_acquire_app_error(err, "demo", "git-receive-pack");
         let busy = anyhow::Error::new(RepoBusy).context("path /srv/repos/demo.git");
-        assert!(matches!(map(busy), AppError::Git(msg) if msg == "git service failed"));
+        assert!(
+            matches!(map(busy), AppError::GitClientMessage(msg) if msg == "git service failed")
+        );
         let unavailable = anyhow::Error::new(RepoUnavailable).context("path /srv/repos/demo.git");
         assert!(matches!(map(unavailable), AppError::RepoUnavailable));
         assert!(matches!(
@@ -14771,6 +14657,186 @@ mod tests {
         axum::body::Bytes::from(s)
     }
 
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn receive_pack_cert_retains_pusher_evidence_and_accepts_legacy_push(pool: sqlx::PgPool) {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        use twigpine_core::identity::Keypair;
+        use twigpine_core::push_evidence::TransitionEvidence;
+
+        let pusher = Keypair::generate();
+        let impostor = Keypair::generate();
+        let pusher_did = pusher.did().to_string();
+        let owner = crate::db::normalize_owner_key(&pusher_did);
+        let repo = "evidence";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let report = String::from_utf8(sideband_report(
+            "",
+            &[
+                "unpack ok",
+                "ok refs/heads/main",
+                "ng refs/heads/other refused",
+            ],
+        ))
+        .unwrap();
+        let git_bin = write_fake_git(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = receive-pack ]; then cat >/dev/null; printf '%s' '{report}'; exit 0; fi\nexec git \"$@\"\n"
+            ),
+        );
+        let state =
+            f4_state_with_repo(pool.clone(), tmp.path(), &git_bin, owner, repo, false).await;
+        let router = crate::server::build_router(state.clone());
+        let path = format!("/{owner}/{repo}.git/git-receive-pack");
+        let body = ref_update_body_cmds(&[
+            (&"a".repeat(40), "refs/heads/main"),
+            (&"b".repeat(40), "refs/heads/other"),
+        ]);
+        let updates = parse_ref_updates(&body).unwrap();
+        let push = |proof_signer: Option<&Keypair>, commands: &[RefUpdate]| {
+            let signed = twigpine_core::http_sig::sign_request(&pusher, "POST", &path, &body);
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-digest", signed.content_digest)
+                .header("signature-input", signed.signature_input)
+                .header("signature", signed.signature);
+            if let Some(signer) = proof_signer {
+                req = req.header(
+                    PUSH_EVIDENCE_HEADER,
+                    PushEvidence::sign(signer, owner, repo, &signed.nonce, commands).unwrap(),
+                );
+            }
+            let mut request = req.body(Body::from(body.clone())).unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                "203.0.113.70:5000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            router.clone().oneshot(request)
+        };
+
+        assert_eq!(
+            push(Some(&impostor), &updates).await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "HTTP-authenticated push must reject a different key's transition signature"
+        );
+        assert_eq!(
+            push(Some(&pusher), &updates[..1]).await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "a proof over only the accepted ref cannot authorize the whole push"
+        );
+        let intents: i64 = sqlx::query_scalar("SELECT count(*) FROM receive_pack_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(intents, 0, "bad proofs must not stage a push");
+        sqlx::query(
+            "ALTER TABLE ref_certificates ADD CONSTRAINT test_retry CHECK (pusher_evidence IS NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            push(Some(&pusher), &updates).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let request_id: String = sqlx::query_scalar("SELECT id FROM receive_pack_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // The handler's own attempt hit the constraint: it must have recorded a
+        // retry, not completed, and issued no certificate.
+        let failed = state
+            .db
+            .get_receive_pack_request(&request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.state, crate::db::request_state::EFFECTS_PENDING);
+        assert_eq!(failed.attempt_count, 1, "one failed attempt is recorded");
+        let certs: i64 = sqlx::query_scalar("SELECT count(*) FROM ref_certificates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(certs, 0, "the failed attempt must not leave a certificate");
+        sqlx::query("ALTER TABLE ref_certificates DROP CONSTRAINT test_retry")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE receive_pack_requests SET next_attempt_at = $2 WHERE id = $1")
+            .bind(&request_id)
+            .bind((Utc::now() - chrono::Duration::hours(1)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, processed) = crate::durable_outbox::drain_receive_pack_requests(state.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(processed, 1, "the due retry completes on the drain");
+        let done = state
+            .db
+            .get_receive_pack_request(&request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, crate::db::request_state::COMPLETE);
+
+        let certs_path = format!("/api/v1/repos/{owner}/{repo}/certs");
+        let get_json = |path: String| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let listing = get_json(certs_path.clone()).await;
+        assert_eq!(listing["count"], 1, "only the accepted ref gets a receipt");
+        assert_eq!(
+            listing["certificates"][0]["pusher_attribution"],
+            "pusher_evidence"
+        );
+        let cert_path = format!(
+            "{certs_path}/{}",
+            listing["certificates"][0]["id"].as_str().unwrap()
+        );
+
+        let cutoff = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let (purged, _) = state.db.purge_terminal_batch(&cutoff, 10).await.unwrap();
+        assert_eq!(purged.len(), 1);
+        let proof = state
+            .db
+            .get_request_proof(&purged[0].0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            proof.push_evidence.is_none(),
+            "staged evidence obeys queue retention"
+        );
+        let cert = get_json(cert_path.clone()).await;
+        assert_eq!(cert, listing["certificates"][0]);
+        assert_eq!(cert["pusher_attribution"], "pusher_evidence");
+        assert_eq!(cert["pusher_did"], pusher_did);
+        assert_eq!(cert["version"], 1, "node receipt format stays compatible");
+        let proof: TransitionEvidence =
+            serde_json::from_value(cert["pusher_evidence"].clone()).unwrap();
+        assert!(proof.verify(&pusher.did(), owner, repo, &updates[0]));
+        assert!(!proof.verify(&impostor.did(), owner, repo, &updates[0]));
+        assert!(!proof.verify(&pusher.did(), owner, repo, &updates[1]));
+
+        assert_eq!(push(None, &[]).await.unwrap().status(), StatusCode::OK);
+        let legacy_cert = get_json(cert_path).await;
+        assert_eq!(legacy_cert["pusher_attribution"], "node_only");
+        assert!(legacy_cert["pusher_evidence"].is_null());
+    }
+
     // The ref-count cap refuses inside `parse_ref_updates`, so the refusal
     // fires BEFORE the owner-push and branch-protection gates, BEFORE any
     // entry beyond the cap is materialized, and BEFORE the durable intent
@@ -17588,7 +17654,10 @@ mod tests {
         // Positive: `!matches!(.., Overloaded)` is satisfied by a Forbidden, so a
         // gate that started rejecting this pusher would leave the test green and inert.
         assert!(
-            matches!(r, Err(AppError::Git(_))),
+            matches!(
+                r,
+                Err(AppError::Git(_)) | Err(AppError::GitClientMessage(_))
+            ),
             "a different source must not be shed on any repo while the capped source \
              holds its slot, and must reach git; got {r:?}"
         );
@@ -19975,6 +20044,13 @@ exit 0
             matches!(err, AppError::BadRequest(_)),
             "undecodable ref-update line is a client error (400), got {err:?}"
         );
+        for result in [Err(err), parse_push_ref_updates(&body, true)] {
+            assert!(matches!(
+                result,
+                Err(AppError::BadRequest(message))
+                    if message == "ref-update line is not valid UTF-8; push refused"
+            ));
+        }
     }
 
     /// The spawned guard cleanup commits stashed fates instead of a blanket
@@ -20030,6 +20106,7 @@ exit 0
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -20134,6 +20211,7 @@ exit 0
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -20228,6 +20306,7 @@ exit 0
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -21602,9 +21681,64 @@ exit 0
         std::fs::write(badref.join(".git/refs/heads/main"), b"garbage\n").unwrap();
         let res = call(&state, "badref").await;
         assert!(
-            matches!(res, Err(crate::error::AppError::Git(_))),
+            matches!(
+                res,
+                Err(crate::error::AppError::Git(_))
+                    | Err(crate::error::AppError::GitClientMessage(_))
+            ),
             "a damaged ref must surface as a git error, not an empty listing"
         );
+    }
+
+    /// A create whose initial upload fails tells the caller the repo was rolled
+    /// back, and keeps the storage error out of the body.
+    #[sqlx::test]
+    async fn create_repo_upload_failure_reports_the_rollback(pool: sqlx::PgPool) {
+        use crate::git::repo_store::tests as rs_tests;
+        use axum::response::IntoResponse;
+
+        let owner = "did:key:z6MkCreateUploadFailAAAAAAAAAAAAAAAAAAAAAAA";
+        let name = "uploadfail";
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+            rs_tests::mock_tigris(&mock),
+        );
+        mock.fail_next_put_after_delivery();
+
+        let result = super::create_repo(
+            State(state.clone()),
+            Extension(crate::auth::AuthenticatedDid(owner.to_string())),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: name.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("a failed initial upload fails the create");
+        };
+
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "git_error",
+                "message": "initial archive upload failed; the repo was rolled back",
+            })
+        );
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
     }
 
     /// #300: on a cache miss a failed object-storage HEAD is a retryable 503 on
@@ -21710,7 +21844,10 @@ exit 0
         // Missing: the HEAD answers "not stored", which is not a storage failure.
         let res = commits().await;
         assert!(
-            matches!(res, Err(AppError::Git(_))),
+            matches!(
+                res,
+                Err(AppError::Git(_)) | Err(AppError::GitClientMessage(_))
+            ),
             "commits on a definitely absent archive keeps its git error, got {res:?}"
         );
         let axum::Json(v) = tree()
@@ -22124,7 +22261,7 @@ exit 0
 
         let res = res.expect("a stalled re-check must give up at the git deadline");
         assert!(
-            matches!(&res, Err(crate::error::AppError::Git(m)) if m == super::GIT_READ_FAILED_MESSAGE),
+            matches!(&res, Err(crate::error::AppError::GitClientMessage(m)) if *m == super::GIT_READ_FAILED_MESSAGE),
             "a stalled re-check is the fixed git failure; got {res:?}"
         );
         assert!(

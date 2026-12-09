@@ -4,12 +4,10 @@
 //! accepted. This receipt is a `RefCertificate` stored in the DB and
 //! accessible via the API.
 
-use anyhow::Result;
-use chrono::Utc;
-use uuid::Uuid;
-
 use crate::db::RefCertificate;
 use crate::state::AppState;
+use anyhow::Result;
+use chrono::Utc;
 
 /// Issue a signed ref-update certificate for a successful push. The
 /// live receive-pack handler calls this on every successful push.
@@ -123,7 +121,7 @@ pub async fn issue_ref_certificate(
     cert_id: &str,
 ) -> Result<RefCertificate> {
     issue_ref_certificate_with_issued_at(
-        state, repo_id, ref_name, old_sha, new_sha, pusher_did, cert_id, None,
+        state, repo_id, ref_name, old_sha, new_sha, pusher_did, cert_id, None, None,
     )
     .await
 }
@@ -164,38 +162,7 @@ pub async fn issue_ref_certificate_with_issued_at(
     pusher_did: &str,
     cert_id: &str,
     issued_at_override: Option<String>,
-) -> Result<RefCertificate> {
-    let cert = build_ref_certificate(
-        state,
-        repo_id,
-        ref_name,
-        old_sha,
-        new_sha,
-        pusher_did,
-        Some(cert_id.to_string()),
-        issued_at_override,
-    )
-    .await?;
-    state.db.insert_ref_certificate(&cert).await
-}
-
-/// Shared cert construction: build the JSON payload, sign it with the
-/// node key, and assemble the `RefCertificate` row. `cert_id_override`
-/// lets the recovery path plug in a deterministic id; the live path
-/// passes `None` and gets a fresh UUID. `issued_at_override` lets
-/// the recovery path stamp the cert with the original transition
-/// time so the upsert's `issued_at > issued_at` guard correctly
-/// orders transitions regardless of write order.
-#[allow(clippy::too_many_arguments)]
-async fn build_ref_certificate(
-    state: &AppState,
-    repo_id: &str,
-    ref_name: &str,
-    old_sha: &str,
-    new_sha: &str,
-    pusher_did: &str,
-    cert_id_override: Option<String>,
-    issued_at_override: Option<String>,
+    pusher_evidence: Option<twigpine_core::push_evidence::TransitionEvidence>,
 ) -> Result<RefCertificate> {
     let node_did = state.node_did.to_string();
     // P1 (reviewer-1 round 4): when the caller passes a transition-
@@ -217,9 +184,8 @@ async fn build_ref_certificate(
 
     let signature = state.node_keypair.sign_b64(&payload_bytes);
 
-    let id = cert_id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
     let cert = RefCertificate {
-        id,
+        id: cert_id.to_string(),
         repo_id: repo_id.to_string(),
         ref_name: ref_name.to_string(),
         old_sha: old_sha.to_string(),
@@ -240,10 +206,9 @@ async fn build_ref_certificate(
         // version INSIDE the signed bytes; land the v2 verify
         // path before stamping v2.
         version: 1,
+        pusher_evidence,
     };
 
-    // Persist and return the row as it exists in the database (on a
-    // conflict the existing row survives when it is newer).
     state.db.insert_ref_certificate(&cert).await
 }
 
@@ -330,6 +295,7 @@ mod v1_payload_tests {
             signature: sig.clone(),
             issued_at: "2026-07-22T00:00:00+00:00".into(),
             version: 1,
+            pusher_evidence: None,
         };
         assert_eq!(cert.version, 1, "new certs carry version: 1");
         // The signed payload reconstructs identically: twigpine's
