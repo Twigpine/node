@@ -16,13 +16,16 @@ permissions:
   pull-requests: write
   issues: write
 
-# One applier per PR head branch: a newer run cancels an older one that is
-# still pending or running, so stale signals do not land after fresh ones.
-# Keyed by head repo and branch because workflow_run.pull_requests is empty
-# for fork PRs.
+# Runs for one head branch are serialized, keyed by head repo and branch
+# because workflow_run.pull_requests is empty for fork PRs. A running apply is
+# never cancelled: two open PRs can share a head branch, and cancelling would
+# drop the other PR's reconcile. Stale signals are skipped by the head_sha and
+# open-state checks in the script, not by cancellation. A newer run still
+# replaces an older pending one in the group; a PR whose apply was dropped
+# that way is reconciled on its next edited or synchronize event.
 concurrency:
   group: pr-triage-apply-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   apply:
@@ -49,9 +52,13 @@ jobs:
             const run = context.payload.workflow_run;
             const { owner, repo } = context.repo;
 
-            // The artifact carries data computed from a PR a fork controls, so
-            // nothing in it is trusted here: the PR must be the one this run
-            // was for, at the same head, and every label must be one we own.
+            // The artifact comes from a detector run the PR author controls (a
+            // fork can edit pr-triage.yml in its own PR), so it is bound to the
+            // live PR before use: the PR must be the one this run was for, at
+            // the same head, and every label must be one we own. The label
+            // choice itself is the author's to influence, limited to their own
+            // PR and the managed labels. That is no new reach: the same author
+            // can fail or delete the detector so this workflow never runs.
             const signals = JSON.parse(
               fs.readFileSync(`${process.env.RUNNER_TEMP}/pr-triage-signals.json`, "utf8")
             );
