@@ -178,8 +178,7 @@ impl RefUpdateCert {
         let mut valid = Vec::new();
 
         for cert_sig in &self.signatures {
-            // Resolve the verifying key from the DID
-            let vk = cert_sig.signer.to_verifying_key()?;
+            let vk = cert_sig.signer.decode_did_key()?;
 
             let sig_bytes_vec = URL_SAFE_NO_PAD
                 .decode(&cert_sig.sig)
@@ -241,7 +240,7 @@ impl RefUpdateCert {
             if cert_sig.sig.len() != ENCODED_SIG_LEN {
                 continue;
             }
-            let Ok(vk) = cert_sig.signer.to_verifying_key() else {
+            let Ok(vk) = cert_sig.signer.decode_did_key() else {
                 continue;
             };
             let Ok(sig_bytes_vec) = URL_SAFE_NO_PAD.decode(&cert_sig.sig) else {
@@ -355,6 +354,27 @@ mod tests {
         let maintainers = vec![kp1.did(), kp2.did()];
         assert!(cert.satisfies_threshold(&maintainers, 2).unwrap());
         assert!(cert.satisfies_threshold(&maintainers, 1).unwrap());
+    }
+
+    #[test]
+    fn certificate_verification_does_not_resolve_maintainer_dids() {
+        let kp = Keypair::generate();
+        let mut cert = RefUpdateCert::new(
+            kp.did(),
+            "refs/heads/main".to_string(),
+            dummy_hash('0'),
+            dummy_hash('a'),
+            1,
+            &kp,
+        )
+        .unwrap();
+        assert_eq!(cert.verify_all().unwrap(), vec![kp.did()]);
+        assert!(cert.satisfies_threshold(&[kp.did()], 1).unwrap());
+
+        let native = Did::gitlawb(kp.did().method_id());
+        cert.signatures[0].signer = native.clone();
+        assert!(matches!(cert.verify_all(), Err(Error::InvalidDid(_))));
+        assert!(!cert.satisfies_threshold(&[native], 1).unwrap());
     }
 
     #[test]

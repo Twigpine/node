@@ -24,6 +24,7 @@ chrono = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 reqwest = { workspace = true }
+http = "1"
 uuid = { workspace = true }
 url = { workspace = true }
 percent-encoding = { workspace = true }

@@ -130,6 +130,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         ipfs_max_legacy_scan_rule_bytes: crate::api::ipfs::MAX_LEGACY_SCAN_RULE_BYTES_PER_REQUEST,
         ipfs_scan_token_key: Arc::new(scan_token_key),
         webhook_secret_key: Arc::new(webhook_secret_key),
+        webhook_dispatch: Arc::default(),
         ipfs_max_served_object_bytes: crate::api::ipfs::MAX_SERVED_OBJECT_BYTES,
         push_limiter_trust: crate::rate_limit::TrustedProxy::None,
         push_limiter_trusted_peers: crate::rate_limit::TrustedProxyPeers::default(),
@@ -8148,6 +8149,38 @@ mod tests {
             1,
             "inside the TTL the cached count is served without a database refresh"
         );
+    }
+
+    #[sqlx::test]
+    async fn stats_agent_and_push_counts_serve_warm_cache_during_db_outage(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = "did:key:zSTATSCOUNTSAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let repo = seed_repo(owner, "stats-counts");
+        state.db.create_repo(&repo).await.unwrap();
+        state.db.register_agent(owner, &[]).await.unwrap();
+        for commit in ["first", "second"] {
+            state
+                .db
+                .record_push(owner, &repo.id, commit, 1)
+                .await
+                .unwrap();
+        }
+
+        let router = crate::server::build_router(state.clone());
+        for phase in ["cold", "warm"] {
+            let resp = router
+                .clone()
+                .oneshot(anon_get("/api/v1/stats"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_body(resp).await;
+            assert_eq!(body["agents"], 1, "{phase} agent count");
+            assert_eq!(body["pushes"], 2, "{phase} push count");
+            if phase == "cold" {
+                state.db.pool().close().await;
+            }
+        }
     }
 
     /// The anonymous stats handler must take its repo count from the cached
@@ -26461,6 +26494,43 @@ mod tests {
                 "timestamp": record.timestamp,
             })
         );
+        answerer.await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn resolve_dht_hit_with_non_public_http_url_returns_a_miss(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zPrivateDhtHit";
+        let mut rx = controlled_p2p(&mut state, 1);
+        let answerer = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(crate::p2p::P2pCommand::GetDid { reply, permit, .. }) => {
+                    reply
+                        .send(crate::p2p::did_lookups::DidOutcome::Found(
+                            crate::p2p::DidRecord {
+                                did: did.to_string(),
+                                http_url: "http://127.0.0.1:7545".into(),
+                                peer_id: "12D3KooWResolvePeer".into(),
+                                p2p_port: 9443,
+                                timestamp: "2026-01-02T03:04:05Z".into(),
+                            },
+                        ))
+                        .unwrap();
+                    drop(permit);
+                }
+                other => panic!("expected GetDid, got {other:?}"),
+            }
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert!(body["http_url"].is_null());
+        assert!(body["source"].is_null());
         answerer.await.unwrap();
     }
 

@@ -9,6 +9,7 @@ Step-by-step guide to staking $GITLAWB, registering your node on-chain, and earn
 - A wallet with at least **10,000 $GITLAWB** (minimum stake) plus a small amount of ETH on Base for gas
 - Docker or Rust 1.91+ (for running the node process)
 - PostgreSQL 16+ — the node uses `pg_input_is_valid`, which exists only on PostgreSQL 16 and later. The bundled `docker-compose.yml` pins `postgres:16-alpine`; if you supply your own `DATABASE_URL`, the server must be 16+.
+- Git 2.37+ (64-bit Linux or macOS when running outside Docker). Peer sync and upstream mirroring require Git 2.37+ for `http.curloptResolve` DNS pinning (2.31+ for `GIT_CONFIG_COUNT`, 2.36+ for `git fetch --refetch`, and 2.17+ for `--filter=blob:limit=<size>` partial clones), and both check `git --version` before fetching. Promisor sync passes `--filter=blob:limit=10g`, which Git parses into an `unsigned long`; on 32-bit platforms and Windows (where `unsigned long` is 32-bit, capped below 4 GiB), Git rejects `10g` regardless of version. The shipped Docker image (`debian:bookworm-slim`) already bundles Git 2.39+.
 - A public HTTP URL (your-host.com) — can be a VPS, Fly.io app, or anything reachable. A Fly.io config is provided at `infra/fly/fly.toml` (deploy from the repo root with `fly deploy -c infra/fly/fly.toml`)
 
 ---
@@ -122,7 +123,7 @@ TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
 
 List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities. If neither setting supplies a usable authority, the node refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning when it starts.
 
-`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because current clients and nodes do not bind their signatures yet. Peer nodes are refused as well: with the flag on, announce and notify from a peer that does not cover `@authority` fail, so turning it on now cuts this node off from federation. With it on and no public URL or alias, the node refuses to start.
+`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because older clients and every node release so far sign without it. Peer nodes are refused as well: with the flag on, announce and notify from a peer that does not cover `@authority` fail, so turning it on now cuts this node off from federation. With it on and no public URL or alias, the node refuses to start.
 
 ## 5. Verify
 

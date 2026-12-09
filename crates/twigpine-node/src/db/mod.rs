@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1240,21 +1241,56 @@ pub struct ProfileRecord {
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
-    /// Last anonymously listable repo count, shared by clones. See
-    /// `anonymously_listable_repo_count_cached`.
-    anon_listable_count: Arc<tokio::sync::Mutex<AnonListableCount>>,
-    /// Arrival tickets for anonymous count callers. A refresh records the
-    /// tickets that arrived before it completed, so those waiters can share its
-    /// result even when the query outlasted the TTL.
-    anon_listable_count_arrivals: Arc<AtomicU64>,
+    anon_listable_count: CountCache,
+    agent_count: CountCache,
+    push_count: CountCache,
+}
+
+#[derive(Clone, Default)]
+struct CountCache {
+    slot: Arc<tokio::sync::Mutex<CountSlot>>,
+    arrivals: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
-struct AnonListableCount {
+struct CountSlot {
     cached: Option<(std::time::Instant, i64)>,
     served_through: u64,
     #[cfg(test)]
     recounts: u64,
+}
+
+impl CountCache {
+    /// Clones share one refresh. Callers already waiting when it completes
+    /// reuse the result even if the refresh took longer than the TTL. The task
+    /// owns the lock so dropping a caller can't interrupt the refresh.
+    async fn get_or_count(
+        &self,
+        ttl: Duration,
+        query: impl Future<Output = Result<i64>> + Send + 'static,
+    ) -> Result<i64> {
+        let ticket = self.arrivals.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut slot = self.slot.clone().lock_owned().await;
+        if let Some((at, count)) = slot.cached {
+            if at.elapsed() < ttl || ticket <= slot.served_through {
+                return Ok(count);
+            }
+        }
+        #[cfg(test)]
+        {
+            slot.recounts += 1;
+        }
+        let arrivals = self.arrivals.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let count = query.await?;
+            slot.cached = Some((started, count));
+            slot.served_through = arrivals.load(Ordering::SeqCst);
+            Ok(count)
+        })
+        .await
+        .context("stats count task")?
+    }
 }
 
 impl Db {
@@ -1273,8 +1309,9 @@ impl Db {
     pub fn for_testing(pool: PgPool) -> Self {
         Self {
             pool,
-            anon_listable_count: Arc::default(),
-            anon_listable_count_arrivals: Arc::default(),
+            anon_listable_count: CountCache::default(),
+            agent_count: CountCache::default(),
+            push_count: CountCache::default(),
         }
     }
 
@@ -1310,8 +1347,9 @@ impl Db {
             .context("connecting to postgres")?;
         let db = Self {
             pool,
-            anon_listable_count: Arc::default(),
-            anon_listable_count_arrivals: Arc::default(),
+            anon_listable_count: CountCache::default(),
+            agent_count: CountCache::default(),
+            push_count: CountCache::default(),
         };
         db.migrate().await?;
         Ok(db)
@@ -4359,41 +4397,16 @@ impl Db {
         Ok(row.get::<i64, _>("cnt"))
     }
 
-    /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
-    /// count. The lock is held across the query, so concurrent misses share one
-    /// count instead of each running it; an anonymous flood therefore costs at most
-    /// one aggregate per window. A caller that arrived before a refresh completed
-    /// receives that refresh's result even when the query outlasted `ttl`; a
-    /// caller arriving after completion still treats the expired value as expired.
-    /// The refresh runs in its own task that owns the lock, so a caller dropped
-    /// mid-count (client reset) neither releases the lock early nor discards the
-    /// result. A failed count is returned and never cached.
+    /// `count_anonymously_listable_repos`, reused for `ttl` from the start of
+    /// a successful refresh. A failed count is returned and never cached.
     pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
-        let ticket = self
-            .anon_listable_count_arrivals
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
-        let mut slot = self.anon_listable_count.clone().lock_owned().await;
-        if let Some((at, count)) = slot.cached {
-            if at.elapsed() < ttl || ticket <= slot.served_through {
-                return Ok(count);
-            }
-        }
-        #[cfg(test)]
-        {
-            slot.recounts += 1;
-        }
         let db = self.clone();
-        let arrivals = self.anon_listable_count_arrivals.clone();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let count = db.count_anonymously_listable_repos().await?;
-            slot.cached = Some((started, count));
-            slot.served_through = arrivals.load(Ordering::SeqCst);
-            Ok(count)
-        })
-        .await
-        .context("anonymous repo count task")?
+        self.anon_listable_count
+            .get_or_count(
+                ttl,
+                async move { db.count_anonymously_listable_repos().await },
+            )
+            .await
     }
 
     /// Resolve only the requested repository ids through the same canonical
@@ -5071,11 +5084,15 @@ impl Db {
         Ok(row.get::<i64, _>("cnt"))
     }
 
-    pub async fn count_agents(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COUNT(*) as cnt FROM agents")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
+    pub(crate) async fn agent_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let pool = self.pool.clone();
+        self.agent_count
+            .get_or_count(ttl, async move {
+                Ok(sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+                    .fetch_one(&pool)
+                    .await?)
+            })
+            .await
     }
 
     pub async fn list_agents(&self, capability: Option<&str>) -> Result<Vec<AgentRow>> {
@@ -5131,11 +5148,15 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn count_pushes(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COUNT(*) as cnt FROM push_events")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
+    pub(crate) async fn push_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let pool = self.pool.clone();
+        self.push_count
+            .get_or_count(ttl, async move {
+                Ok(sqlx::query_scalar("SELECT COUNT(*) FROM push_events")
+                    .fetch_one(&pool)
+                    .await?)
+            })
+            .await
     }
 }
 
@@ -6267,9 +6288,33 @@ impl Db {
 
 // ── Webhooks ──────────────────────────────────────────────────────────────────
 
+const MAX_WEBHOOKS_PER_REPO: i64 = 20;
+
+pub(crate) struct WebhookClaim(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("repository webhook limit reached ({MAX_WEBHOOKS_PER_REPO}); delete a hook before creating another")]
+pub(crate) struct WebhookQuotaExceeded;
+
 impl Db {
     pub async fn create_webhook(&self, hook: &Webhook) -> Result<()> {
         let events_json = serde_json::to_string(&hook.events)?;
+        let mut tx = self.pool.begin().await?;
+        // Separate statements: the count sees the previous lock holder's commit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('webhook-quota:' || $1, 0))")
+            .bind(&hook.repo_id)
+            .execute(&mut *tx)
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM webhooks WHERE repo_id = $1 LIMIT $2) AS hooks",
+        )
+        .bind(&hook.repo_id)
+        .bind(MAX_WEBHOOKS_PER_REPO)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count == MAX_WEBHOOKS_PER_REPO {
+            return Err(WebhookQuotaExceeded.into());
+        }
         sqlx::query(
             "INSERT INTO webhooks (id, repo_id, url, secret, events, created_by_did, created_at, active)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -6282,8 +6327,9 @@ impl Db {
         .bind(&hook.created_by_did)
         .bind(&hook.created_at)
         .bind(hook.active)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -8319,68 +8365,71 @@ impl Db {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Occurrence delivery ledger for external effects. Claims a stable
-    /// `(request, ref, hook)` delivery key as pending; returns true when
-    /// this caller won the race, false when another executor already
-    /// recorded it. A stale pending claim (crashed between claim and
-    /// HTTP send) older than `stale_secs` is reclaimable so recovery
-    /// re-fires instead of suppressing forever. Sent deliveries are
-    /// never re-claimed.
-    pub async fn claim_webhook_delivery(
+    /// Reserve a pending occurrence, or take over a stale pending claim.
+    /// The database-issued timestamp also fences the claimant at send time.
+    pub(crate) async fn claim_webhook_delivery(
         &self,
         delivery_id: &str,
         request_id: &str,
         repo_id: &str,
         event: &str,
-    ) -> Result<bool> {
-        self.claim_webhook_delivery_with_stale(delivery_id, request_id, repo_id, event, 300)
-            .await
-    }
-
-    pub async fn claim_webhook_delivery_with_stale(
-        &self,
-        delivery_id: &str,
-        request_id: &str,
-        repo_id: &str,
-        event: &str,
-        stale_secs: i64,
-    ) -> Result<bool> {
-        let now = Utc::now();
-        let now_iso = now.to_rfc3339();
-        let stale_before = (now - chrono::Duration::seconds(stale_secs.max(1))).to_rfc3339();
-        // Reclaim stale pending claims so a crash between claim and send
-        // does not permanently suppress the webhook.
-        let _ = sqlx::query(
-            r#"DELETE FROM webhook_deliveries
-               WHERE delivery_id = $1 AND sent_at IS NULL AND created_at < $2"#,
-        )
-        .bind(delivery_id)
-        .bind(&stale_before)
-        .execute(&self.pool)
-        .await?;
-        let res = sqlx::query(
+    ) -> Result<Option<WebhookClaim>> {
+        let claim = sqlx::query_scalar(
             r#"INSERT INTO webhook_deliveries
                (delivery_id, request_id, repo_id, event, created_at, sent_at)
-               VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (delivery_id) DO NOTHING"#,
+               VALUES ($1,$2,$3,$4,to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),NULL)
+               ON CONFLICT (delivery_id) DO UPDATE
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE webhook_deliveries.sent_at IS NULL
+                 AND webhook_deliveries.created_at::timestamptz
+                     < clock_timestamp() - INTERVAL '300 seconds'
+               RETURNING created_at"#,
         )
         .bind(delivery_id)
         .bind(request_id)
         .bind(repo_id)
         .bind(event)
-        .bind(&now_iso)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(res.rows_affected() == 1)
+        Ok(claim.map(WebhookClaim))
+    }
+
+    /// Recheck ownership and renew for the HTTP attempt in one update.
+    pub(crate) async fn start_webhook_delivery(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<Option<WebhookClaim>> {
+        let renewed = sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL
+               RETURNING created_at"#,
+        )
+        .bind(delivery_id)
+        .bind(claim.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(renewed.map(WebhookClaim))
     }
 
     /// Mark a claimed delivery sent after the HTTP response. Recovery
     /// treats unmarked rows as pending and re-fires them past the stale
     /// threshold instead of asserting a delivery that never happened.
-    pub async fn mark_webhook_sent(&self, delivery_id: &str) -> Result<u64> {
+    pub(crate) async fn mark_webhook_sent(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<u64> {
         let res = sqlx::query(
-            r#"UPDATE webhook_deliveries SET sent_at = $2 WHERE delivery_id = $1 AND sent_at IS NULL"#,
+            r#"UPDATE webhook_deliveries SET sent_at = $3
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL"#,
         )
         .bind(delivery_id)
+        .bind(claim.0)
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -8684,8 +8733,8 @@ impl Db {
             // FromStr only runs validate(), which accepts key/web/gitlawb and
             // never looks at the key material, so `did:key:notarealkey` passes
             // is_did_key() and creates exactly the permanently uncorrectable
-            // row this gate exists to prevent. to_verifying_key() is the same
-            // resolution auth/mod.rs performs on the keyid.
+            // row this gate exists to prevent. decode_did_key() is the same
+            // offline decode auth/mod.rs performs on the keyid.
             //
             // The refusal is split by cause, because methodNotSupported is only
             // a true statement about a foreign method: a did:key whose key
@@ -8722,7 +8771,7 @@ impl Db {
                         .into());
                     }
                     Ok(d) => {
-                        if let Err(e) = d.to_verifying_key() {
+                        if let Err(e) = d.decode_did_key() {
                             return Err(PeerWriteDenied::UnresolvableDid {
                                 did: did.to_string(),
                                 reason: e.to_string(),
@@ -23656,7 +23705,7 @@ mod anon_listable_count_tests {
             1,
             "a second request inside the window must be served without a recount"
         );
-        assert_eq!(db.anon_listable_count.lock().await.recounts, 1);
+        assert_eq!(db.anon_listable_count.slot.lock().await.recounts, 1);
     }
 
     #[sqlx::test]
@@ -23699,7 +23748,7 @@ mod anon_listable_count_tests {
             assert_eq!(call.await.unwrap().unwrap(), 1);
         }
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "concurrent cold requests must share one count query"
         );
@@ -23724,7 +23773,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         let waiter = {
@@ -23732,7 +23781,8 @@ mod anon_listable_count_tests {
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
         while db
-            .anon_listable_count_arrivals
+            .anon_listable_count
+            .arrivals
             .load(std::sync::atomic::Ordering::SeqCst)
             < 2
         {
@@ -23743,7 +23793,7 @@ mod anon_listable_count_tests {
         assert_eq!(cold.await.unwrap().unwrap(), 1);
         assert_eq!(waiter.await.unwrap().unwrap(), 1);
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "a waiter that joined the slow refresh must not start a second count"
         );
@@ -23758,7 +23808,7 @@ mod anon_listable_count_tests {
             2,
             "a request arriving after the expired refresh completes must recount"
         );
-        assert_eq!(db.anon_listable_count.lock().await.recounts, 2);
+        assert_eq!(db.anon_listable_count.slot.lock().await.recounts, 2);
     }
 
     /// A caller dropped mid-count (client reset) must not release the
@@ -23780,7 +23830,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         cold.abort();
@@ -23793,7 +23843,7 @@ mod anon_listable_count_tests {
             1
         );
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "a cancelled caller must not cause a second count"
         );
@@ -23815,7 +23865,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -23823,6 +23873,7 @@ mod anon_listable_count_tests {
         assert_eq!(cold.await.unwrap().unwrap(), 1);
         let elapsed = db
             .anon_listable_count
+            .slot
             .lock()
             .await
             .cached
@@ -23854,7 +23905,7 @@ mod anon_listable_count_tests {
             .await
             .is_err());
         assert!(
-            db.anon_listable_count.lock().await.cached.is_none(),
+            db.anon_listable_count.slot.lock().await.cached.is_none(),
             "a failed count must not be cached"
         );
     }
@@ -23930,5 +23981,80 @@ mod did_point_read_tests {
             .await
             .expect("case-varied point read succeeds")
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod webhook_claim_tests {
+    use super::{Db, WebhookClaim};
+    use sqlx::PgPool;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    async fn age_claim(db: &Db, id: &str, minutes: i32) -> String {
+        sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC'
+                                        - make_interval(mins => $2),
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 RETURNING created_at"#,
+        )
+        .bind(id)
+        .bind(minutes)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The stale window only lets another claimant take the row over. The worker
+    /// that holds the claim keeps it, and renews it for the HTTP attempt, however
+    /// long it waited in admission, as long as nobody reclaimed the row.
+    #[sqlx::test]
+    async fn an_old_unreclaimed_claim_still_starts_its_delivery(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let renewed = db
+            .start_webhook_delivery("d", WebhookClaim(aged.clone()))
+            .await
+            .unwrap()
+            .expect("an unreclaimed claim starts regardless of its age");
+        assert_ne!(renewed.0, aged);
+        assert!(db.mark_webhook_sent("d", renewed).await.unwrap() == 1);
+    }
+
+    /// A takeover after the stale window is what invalidates the old claimant.
+    #[sqlx::test]
+    async fn a_reclaimed_row_rejects_the_old_claimant_and_serves_the_new_one(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let takeover = db
+            .claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("a stale pending row can be taken over");
+        assert!(db
+            .start_webhook_delivery("d", WebhookClaim(aged))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .start_webhook_delivery("d", takeover)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

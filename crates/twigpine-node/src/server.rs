@@ -1137,8 +1137,8 @@ async fn node_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(body)
 }
 
-/// How long the anonymous stats repo count is reused before a recount.
-const STATS_REPO_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long anonymous stats counts are reused before a recount.
+const STATS_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) async fn stats(State(state): State<AppState>) -> Json<serde_json::Value> {
     // Count only the repos an anonymous caller could list, so the aggregate does
@@ -1146,18 +1146,23 @@ pub(crate) async fn stats(State(state): State<AppState>) -> Json<serde_json::Val
     // (#104 count oracle). meta_routes carries no auth layer, so the caller is
     // always anonymous, and the count is computed in one SQL aggregate rather than
     // by loading the inventory and every visibility rule per request (#485). The
-    // value is reused for STATS_REPO_COUNT_TTL and concurrent misses share one
-    // query, so an anonymous flood costs at most one count per window. A warm
-    // hit is served without touching Postgres, including during an outage; the
-    // TTL bounds that reuse. After expiry a failed refresh renders 0, since an
-    // under-count never leaks existence.
+    // three counts are cached independently: concurrent misses share a
+    // refresh, warm hits need no Postgres query, and failed refreshes render 0.
     let repos = state
         .db
-        .anonymously_listable_repo_count_cached(STATS_REPO_COUNT_TTL)
+        .anonymously_listable_repo_count_cached(STATS_COUNT_TTL)
         .await
         .unwrap_or(0);
-    let agents = state.db.count_agents().await.unwrap_or(0);
-    let pushes = state.db.count_pushes().await.unwrap_or(0);
+    let agents = state
+        .db
+        .agent_count_cached(STATS_COUNT_TTL)
+        .await
+        .unwrap_or(0);
+    let pushes = state
+        .db
+        .push_count_cached(STATS_COUNT_TTL)
+        .await
+        .unwrap_or(0);
     Json(json!({
         "repos": repos,
         "agents": agents,

@@ -2,7 +2,9 @@ use mockito::{Matcher, Request};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::process::Command;
-use twigpine_core::http_sig::{build_signing_string, compute_content_digest, HttpSignature};
+use twigpine_core::http_sig::{
+    build_signing_string, compute_content_digest, HttpSignature, AUTHORITY_COMPONENT,
+};
 use twigpine_core::identity::{verify, Keypair};
 
 fn verifies_as(request: &Request, keypair: &Keypair) -> Option<()> {
@@ -21,6 +23,7 @@ fn verifies_as(request: &Request, keypair: &Keypair) -> Option<()> {
         ("@method".to_string(), request.method().to_string()),
         ("@path".to_string(), request.path_and_query().to_string()),
         ("content-digest".to_string(), digest.to_string()),
+        (AUTHORITY_COMPONENT.to_string(), header("host")?.to_string()),
     ]
     .into();
     let components: Vec<_> = signature.components.iter().map(String::as_str).collect();
