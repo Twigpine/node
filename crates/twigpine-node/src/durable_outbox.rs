@@ -976,6 +976,10 @@ where
             }
         }
     }
+    debug_assert!(
+        processed <= examined,
+        "drain processed {processed} requests but examined only {examined}"
+    );
     Ok((processed, examined))
 }
 
