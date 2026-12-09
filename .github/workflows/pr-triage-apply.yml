@@ -1,0 +1,188 @@
+name: PR Triage Apply
+
+# Second half of PR Triage: pr-triage.yml detects the quality signals on
+# pull_request with a read-only token, and this workflow runs on workflow_run
+# with the write permissions and applies them. workflow_run always runs the
+# default branch's copy of this file, so a fork cannot change the code that
+# holds the write token. Neither workflow checks out or runs PR head code.
+on:
+  workflow_run:
+    workflows: ["PR Triage"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+  issues: write
+
+# Runs for one head branch are serialized, keyed by head repo and branch
+# because workflow_run.pull_requests is empty for fork PRs. A running apply is
+# never cancelled: two open PRs can share a head branch, and cancelling would
+# drop the other PR's reconcile. Stale signals are skipped by the head_sha and
+# open-state checks in the script, not by cancellation. A newer run still
+# replaces an older pending one in the group; a PR whose apply was dropped
+# that way is reconciled on its next edited or synchronize event.
+concurrency:
+  group: pr-triage-apply-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: Apply triage signals
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download signals
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: pr-triage-signals
+          path: ${{ runner.temp }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Label and guide
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const fs = require("fs");
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+
+            // The artifact comes from a detector run the PR author controls (a
+            // fork can edit pr-triage.yml in its own PR), so it is bound to the
+            // live PR before use: the PR must be the one this run was for, at
+            // the same head, and every label must be one we own. The label
+            // choice itself is the author's to influence, limited to their own
+            // PR and the managed labels. That is no new reach: the same author
+            // can fail or delete the detector so this workflow never runs.
+            const signals = JSON.parse(
+              fs.readFileSync(`${process.env.RUNNER_TEMP}/pr-triage-signals.json`, "utf8")
+            );
+            if (signals.head_sha !== run.head_sha) {
+              core.setFailed(
+                `Signal head ${signals.head_sha} does not match run head ${run.head_sha}.`
+              );
+              return;
+            }
+            // workflow_run.pull_requests is empty for fork PRs, so when it has
+            // entries the signal PR must be one of them, and in every case the
+            // PR must come from the run's head repo and branch. Its current
+            // head decides whether these signals are still the latest.
+            const prNumbers = (run.pull_requests || []).map(p => p.number);
+            if (prNumbers.length && !prNumbers.includes(signals.pr)) {
+              core.setFailed(
+                `Signal PR #${signals.pr} is not one of this run's PRs: ${prNumbers.join(", ")}`
+              );
+              return;
+            }
+            if (!Number.isInteger(signals.pr) || signals.pr <= 0) {
+              core.setFailed(`Signal PR ${JSON.stringify(signals.pr)} is not a PR number.`);
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: signals.pr });
+            const headRepo = pr.head.repo && pr.head.repo.full_name;
+            if (headRepo !== run.head_repository.full_name || pr.head.ref !== run.head_branch) {
+              core.setFailed(
+                `PR #${pr.number} head ${headRepo || "(deleted)"}:${pr.head.ref} does not match run head ${run.head_repository.full_name}:${run.head_branch}.`
+              );
+              return;
+            }
+            if (pr.state !== "open" || pr.head.sha !== run.head_sha) {
+              core.info(
+                `#${pr.number} is ${pr.state} at ${pr.head.sha}; signals for ${run.head_sha} are stale, skipping.`
+              );
+              return;
+            }
+            // A head branch can have open PRs into more than one base, and they
+            // would all pass the checks above. With no run.pull_requests to
+            // pin it, the signal PR must be the only open PR from this head.
+            if (!prNumbers.length) {
+              const open = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: "open", per_page: 100,
+                head: `${run.head_repository.owner.login}:${run.head_branch}`,
+              });
+              const matches = open.filter(p => p.head.repo && p.head.repo.full_name === run.head_repository.full_name);
+              if (matches.length !== 1 || matches[0].number !== pr.number) {
+                core.setFailed(
+                  `Signal PR #${pr.number} is not the only open PR from ${run.head_repository.full_name}:${run.head_branch} (open: ${matches.map(p => "#" + p.number).join(", ") || "none"}).`
+                );
+                return;
+              }
+            }
+            // Trust comes from the live PR, not the artifact. Must match the
+            // trusted list in pr-triage.yml.
+            const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+            if (TRUSTED.includes(pr.author_association)) {
+              core.info(`#${pr.number}: author association ${pr.author_association} is trusted; skipping.`);
+              return;
+            }
+            if (signals.skip) {
+              core.setFailed(
+                `Signal for #${pr.number} says skip, but author association ${pr.author_association} is not trusted.`
+              );
+              return;
+            }
+            if (!Array.isArray(signals.want)) {
+              core.setFailed(`Signal want ${JSON.stringify(signals.want)} is not a list.`);
+              return;
+            }
+
+            // Must match the MANAGED list in pr-triage.yml.
+            const MANAGED = ["needs-issue", "needs-description", "needs-tests", "workflow-change"];
+            const unknown = signals.want.filter(l => !MANAGED.includes(l));
+            if (unknown.length) {
+              core.setFailed(`Signal carried labels this workflow does not manage: ${unknown.join(", ")}`);
+              return;
+            }
+            const want = new Set(signals.want);
+            const prNumber = signals.pr;
+
+            // Reconcile labels: add wanted managed labels, remove managed labels no longer wanted.
+            const current = (await github.rest.issues.listLabelsOnIssue({
+              owner, repo, issue_number: prNumber,
+            })).data.map(l => l.name);
+
+            const toAdd = [...want].filter(l => !current.includes(l));
+            const toRemove = MANAGED.filter(l => current.includes(l) && !want.has(l));
+
+            if (toAdd.length) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: prNumber, labels: toAdd });
+            }
+            for (const name of toRemove) {
+              await github.rest.issues.removeLabel({ owner, repo, issue_number: prNumber, name })
+                .catch(() => {}); // ignore if already gone
+            }
+
+            // Guidance comment: only for advisory signals, and only once.
+            const advisory = ["needs-issue", "needs-description", "needs-tests"].filter(l => want.has(l));
+            if (!advisory.length) return;
+
+            const MARKER = "<!-- gitlawb-triage -->";
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: prNumber, per_page: 100,
+            });
+            if (comments.some(c => c.body && c.body.includes(MARKER))) {
+              core.info("Guidance comment already present; not reposting.");
+              return;
+            }
+
+            const reasons = {
+              "needs-issue": "Link the issue this addresses (`Closes #123`). For protocol changes, open an issue first.",
+              "needs-description": "Add a short summary of what changes and why: the template's Summary and Motivation sections.",
+              "needs-tests": "This changes Rust source but no tests changed. Tests are required for fixes and strongly encouraged for features.",
+            };
+            const lines = advisory.map(l => `- ${reasons[l]}`).join("\n");
+            const comment = [
+              MARKER,
+              "Thanks for the contribution. A couple of things will help us review this faster:",
+              "",
+              lines,
+              "",
+              "See [CONTRIBUTING.md](https://github.com/Twigpine/node/blob/main/CONTRIBUTING.md). Update the PR and these notes will clear automatically.",
+            ].join("\n");
+
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: comment });

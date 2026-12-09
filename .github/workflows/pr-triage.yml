@@ -1,17 +1,19 @@
 name: PR Triage
 
-# Runs on pull_request_target, not pull_request: fork PRs get a read-only
-# GITHUB_TOKEN under pull_request regardless of the permissions below, so the
-# label/comment writes 403. This job never checks out or runs PR head code (it
-# only reads context.payload and the files API), so pull_request_target is safe.
+# Split into two workflows because GitHub blocks pull_request_target in public
+# repos by default: this detector runs on pull_request with a read-only token
+# and uploads its signals, and pr-triage-apply.yml runs on workflow_run with
+# the write permissions and applies them. Neither workflow checks out or runs
+# PR head code.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
+# pull-requests: read is needed for pulls.listFiles; writes stay in
+# pr-triage-apply.yml.
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
 
 concurrency:
   group: pr-triage-${{ github.event.pull_request.number }}
@@ -35,6 +37,10 @@ jobs:
             const trusted = ["OWNER", "MEMBER", "COLLABORATOR"];
             if (trusted.includes(pr.author_association)) {
               core.info(`Author association ${pr.author_association} is trusted; skipping triage.`);
+              require("fs").writeFileSync(
+                `${process.env.RUNNER_TEMP}/pr-triage-signals.json`,
+                JSON.stringify({ pr: prNumber, want: [], skip: true, head_sha: pr.head.sha })
+              );
               return;
             }
 
@@ -295,48 +301,23 @@ jobs:
               names.some(n => n.includes("/tests/") || n.endsWith("_test.rs")) || addsInlineTest;
             if (changedRust && !touchedTests) want.add("needs-tests");
 
-            // Reconcile labels: add wanted managed labels, remove managed labels no longer wanted.
-            const current = (await github.rest.issues.listLabelsOnIssue({
-              owner, repo, issue_number: prNumber,
-            })).data.map(l => l.name);
+            // Hand the signals to pr-triage-apply.yml, which owns every write.
+            // Nothing here is trusted downstream: the applier re-checks the PR
+            // number against the workflow_run payload and allowlists the labels.
+            require("fs").writeFileSync(
+              `${process.env.RUNNER_TEMP}/pr-triage-signals.json`,
+              JSON.stringify({
+                pr: prNumber,
+                want: [...want],
+                skip: false,
+                head_sha: pr.head.sha,
+              })
+            );
+            core.info(`Signals for #${prNumber}: ${[...want].join(", ") || "none"}`);
 
-            const toAdd = [...want].filter(l => !current.includes(l));
-            const toRemove = MANAGED.filter(l => current.includes(l) && !want.has(l));
-
-            if (toAdd.length) {
-              await github.rest.issues.addLabels({ owner, repo, issue_number: prNumber, labels: toAdd });
-            }
-            for (const name of toRemove) {
-              await github.rest.issues.removeLabel({ owner, repo, issue_number: prNumber, name })
-                .catch(() => {}); // ignore if already gone
-            }
-
-            // Guidance comment: only for advisory signals, and only once.
-            const advisory = ["needs-issue", "needs-description", "needs-tests"].filter(l => want.has(l));
-            if (!advisory.length) return;
-
-            const MARKER = "<!-- gitlawb-triage -->";
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner, repo, issue_number: prNumber, per_page: 100,
-            });
-            if (comments.some(c => c.body && c.body.includes(MARKER))) {
-              core.info("Guidance comment already present; not reposting.");
-              return;
-            }
-
-            const reasons = {
-              "needs-issue": "Link the issue this addresses (`Closes #123`). For protocol changes, open an issue first.",
-              "needs-description": "Add a short summary of what changes and why: the template's Summary and Motivation sections.",
-              "needs-tests": "This changes Rust source but no tests changed. Tests are required for fixes and strongly encouraged for features.",
-            };
-            const lines = advisory.map(l => `- ${reasons[l]}`).join("\n");
-            const comment = [
-              MARKER,
-              "Thanks for the contribution. A couple of things will help us review this faster:",
-              "",
-              lines,
-              "",
-              "See [CONTRIBUTING.md](https://github.com/Twigpine/node/blob/main/CONTRIBUTING.md). Update the PR and these notes will clear automatically.",
-            ].join("\n");
-
-            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: comment });
+      - name: Upload triage signals
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pr-triage-signals
+          path: ${{ runner.temp }}/pr-triage-signals.json
+          retention-days: 1
