@@ -292,11 +292,17 @@ jobs:
           RUST_LOG: twigpine_node=warn
         run: |
           set -o pipefail
-          cargo test --locked -p twigpine-node --lib \
+          # Both libtest filters go after `--`: cargo accepts only one
+          # positional TESTNAME before it.
+          # `bash -e` would abort on the failing pipeline before the status
+          # is captured and the log trimmed, so suspend errexit around it.
+          set +e
+          cargo test --locked -p twigpine-node --lib -- \
             ipfs_pin::tests::pin_new_objects_continues_past_one_unreadable_fanout_dir \
             pinata::tests::pin_new_objects_continues_past_a_deterministic_fault \
-            -- --nocapture 2>&1 | tee pin-fault-continuation.log
+            --nocapture 2>&1 | tee pin-fault-continuation.log
           status=${PIPESTATUS[0]}
+          set -e
           # Bound what the job log and artifact carry to 200 lines.
           tail -n 200 pin-fault-continuation.log > pin-fault-continuation.tail
           mv pin-fault-continuation.tail pin-fault-continuation.log
