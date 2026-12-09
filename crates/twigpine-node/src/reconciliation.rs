@@ -707,6 +707,7 @@ type RecoveryWalkOutcome = (
 /// visibility recheck that runs right before anything is pinned. Plumbed
 /// through the signature (rather than read as a module const) so the call-site
 /// wiring is testable.
+#[tracing::instrument(skip_all, fields(repos = tracing::field::Empty))]
 #[allow(clippy::too_many_arguments)]
 async fn run_pass(
     db: &Db,
@@ -737,6 +738,7 @@ async fn run_pass(
         .await?;
     let has_more = fetched.len() > REPOS_PER_PASS;
     let batch: Vec<_> = fetched.into_iter().take(REPOS_PER_PASS).collect();
+    tracing::Span::current().record("repos", batch.len());
 
     if batch.is_empty() {
         // Covered everything: clear the persisted cursor so the next pass
