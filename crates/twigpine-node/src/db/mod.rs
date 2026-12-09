@@ -5780,29 +5780,42 @@ impl Db {
         max_origin_ts: DateTime<Utc>,
     ) -> impl futures::Stream<Item = Result<SyncLagCandidate>> + 'a {
         use futures::TryStreamExt;
+        // Parse `origin_timestamp` with the RFC 3339 rules `validate_rfc3339`
+        // (chrono) applies on write: hour 00-23 and any offset up to +/-23:59.
+        // PostgreSQL's own `timestamptz` input differs on both (it reads hour 24
+        // as the next midnight and rejects offsets past +/-15:59), so the local
+        // part is cast as `timestamp` and the offset is subtracted here.
         sqlx::query(
-            "SELECT
-                 ref_name,
-                 new_sha,
-                 MIN(
+            "SELECT ref_name, new_sha, MIN(origin_ts) AS origin_timestamp
+             FROM (
+                 SELECT
+                     ref_name,
+                     new_sha,
                      CASE
-                         WHEN origin_timestamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$'
-                              AND pg_input_is_valid(origin_timestamp, 'timestamptz')
-                         THEN origin_timestamp::timestamptz
-                     END
-                 ) AS origin_timestamp
-             FROM sync_queue
-             WHERE status = 'pending'
-               AND repo = ANY($1)
-               AND node_did = $2
-               AND attempted_at <= $3
-               AND CASE
-                       WHEN origin_timestamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$'
-                            AND pg_input_is_valid(origin_timestamp, 'timestamptz')
-                       THEN origin_timestamp::timestamptz >= $4
-                            AND origin_timestamp::timestamptz <= $5
-                       ELSE FALSE
-                   END
+                         WHEN origin_timestamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$'
+                              AND pg_input_is_valid(
+                                  left(origin_timestamp, CASE WHEN origin_timestamp ~ '[Zz]$' THEN -1 ELSE -6 END),
+                                  'timestamp'
+                              )
+                         THEN (left(origin_timestamp, CASE WHEN origin_timestamp ~ '[Zz]$' THEN -1 ELSE -6 END)::timestamp
+                                   AT TIME ZONE 'UTC')
+                              - CASE
+                                    WHEN origin_timestamp ~ '[Zz]$' THEN INTERVAL '0'
+                                    ELSE (substr(origin_timestamp, length(origin_timestamp) - 5, 1) || '1')::int
+                                         * make_interval(
+                                               hours => substr(origin_timestamp, length(origin_timestamp) - 4, 2)::int,
+                                               mins => right(origin_timestamp, 2)::int
+                                           )
+                                END
+                     END AS origin_ts
+                 FROM sync_queue
+                 WHERE status = 'pending'
+                   AND repo = ANY($1)
+                   AND node_did = $2
+                   AND attempted_at <= $3
+             ) candidates
+             WHERE origin_ts >= $4
+               AND origin_ts <= $5
              GROUP BY ref_name, new_sha
              ORDER BY ref_name COLLATE \"C\" ASC, new_sha COLLATE \"C\" ASC",
         )
@@ -16493,6 +16506,92 @@ mod migration_tests {
         assert_eq!(
             pending, None,
             "a row enqueued after the handout stays pending and unstamped"
+        );
+    }
+
+    /// Lag candidates read `origin_timestamp` with the RFC 3339 rules the
+    /// writer validates with: an offset past PostgreSQL's +/-15:59 still yields
+    /// the same instant as its UTC spelling, and an hour-24 value (which
+    /// PostgreSQL would read as the next midnight) is not a usable timestamp.
+    #[sqlx::test]
+    async fn lag_candidates_parse_origin_timestamps_like_the_writer(pool: sqlx::PgPool) {
+        use chrono::Timelike;
+        use futures::TryStreamExt;
+        let db = super::Db::for_testing(pool);
+        db.migrate().await.unwrap();
+        let origin = "did:key:z6MkOriginA";
+        let repo = "z6Mkfoo/lag";
+        let now = chrono::Utc::now();
+        let instant = (now - chrono::Duration::minutes(5))
+            .with_nanosecond(0)
+            .unwrap();
+        let utc_spelling = instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let plus16_spelling = instant
+            .with_timezone(&chrono::FixedOffset::east_opt(16 * 3600).unwrap())
+            .to_rfc3339();
+        assert!(plus16_spelling.ends_with("+16:00"));
+        // Today's midnight spelled as hour 24 of yesterday: inside the window.
+        let hour24 = format!(
+            "{}T24:00:00Z",
+            (now - chrono::Duration::days(1)).format("%Y-%m-%d")
+        );
+        let sha = |c: &str| c.repeat(40);
+        for (ref_name, new_sha, ts) in [
+            ("refs/heads/utc", sha("1"), utc_spelling.as_str()),
+            ("refs/heads/plus16", sha("2"), plus16_spelling.as_str()),
+            ("refs/heads/dup", sha("3"), utc_spelling.as_str()),
+        ] {
+            db.enqueue_sync(repo, origin, ref_name, &new_sha, None, Some(ts))
+                .await
+                .unwrap();
+        }
+        // Hour-24 values predate write validation; seed them directly.
+        for (ref_name, new_sha) in [("refs/heads/dup", sha("3")), ("refs/heads/h24", sha("4"))] {
+            sqlx::query(
+                "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, origin_timestamp, status, enqueued_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(repo)
+            .bind(origin)
+            .bind(ref_name)
+            .bind(new_sha)
+            .bind(&hour24)
+            .bind(now.to_rfc3339())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let candidates: Vec<super::SyncLagCandidate> = db
+            .stream_sync_lag_candidates(
+                &[repo],
+                origin,
+                &batch.attempt_ts,
+                now - chrono::Duration::hours(24),
+                now,
+            )
+            .try_collect()
+            .await
+            .unwrap();
+        let by_ref: std::collections::HashMap<&str, chrono::DateTime<chrono::Utc>> = candidates
+            .iter()
+            .map(|c| (c.ref_name.as_str(), c.origin_timestamp))
+            .collect();
+        assert_eq!(by_ref.get("refs/heads/utc"), Some(&instant));
+        assert_eq!(
+            by_ref.get("refs/heads/plus16"),
+            Some(&instant),
+            "an offset past +15:59 must yield the same instant as its UTC spelling"
+        );
+        assert_eq!(
+            by_ref.get("refs/heads/dup"),
+            Some(&instant),
+            "an hour-24 duplicate must not win MIN() over the valid timestamp"
+        );
+        assert!(
+            !by_ref.contains_key("refs/heads/h24"),
+            "an hour-24 timestamp is not a usable lag origin"
         );
     }
 
