@@ -5675,6 +5675,13 @@ impl Db {
     /// A deferred backlog therefore costs one row write per poll, not one per
     /// pending row.
     ///
+    /// A stamp later than `attempt_ts` (the wall clock stepped back after an
+    /// earlier handout) does not count as a handout: the scheduling key ignores
+    /// it, so the target is ordered by its oldest enqueue, and this statement
+    /// restamps the row, so settlement and lag observation cover it. Rows
+    /// enqueued while the clock ran ahead keep their later `enqueued_at` and
+    /// wait for the clock, as they did under the per-row dequeue.
+    ///
     /// Snapshot rule: after this statement every pending row of the returned
     /// targets carries `attempted_at <= attempt_ts`, while a row enqueued after
     /// it keeps `attempted_at IS NULL`, so lag observation and settlement keyed
@@ -5697,7 +5704,10 @@ impl Db {
                  FROM sync_queue
                  WHERE status = 'pending'
                  GROUP BY 1, node_did
-                 ORDER BY COALESCE(MAX(attempted_at), MIN(enqueued_at)) ASC
+                 ORDER BY COALESCE(
+                     MAX(CASE WHEN attempted_at <= $2 THEN attempted_at END),
+                     MIN(enqueued_at)
+                 ) ASC
                  LIMIT $1
              ),
              target_rows AS (
@@ -5718,7 +5728,9 @@ impl Db {
                  FROM target_rows tr
                  WHERE sq.id = tr.id
                    AND sq.status = 'pending'
-                   AND (tr.attempted_at IS NULL OR tr.id IN (SELECT id FROM heartbeat))
+                   AND (tr.attempted_at IS NULL
+                        OR tr.attempted_at > $2
+                        OR tr.id IN (SELECT id FROM heartbeat))
                  RETURNING sq.id
              )
              SELECT repo, node_did, COUNT(*)::BIGINT AS row_count
@@ -16354,6 +16366,126 @@ mod migration_tests {
         );
         let pending: Option<String> = sqlx::query_scalar(
             "SELECT attempted_at FROM sync_queue WHERE repo = 'z6Mkfoo/backlog' AND status = 'pending'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            pending, None,
+            "a row enqueued after the handout stays pending and unstamped"
+        );
+    }
+
+    /// Stamps later than the handout's `attempt_ts` (the clock stepped back
+    /// after an earlier handout) neither pin the target behind every other
+    /// target nor hide rows from settlement: the next handout selects the
+    /// target, restamps those rows once, and settlement covers the backlog.
+    #[sqlx::test]
+    async fn dequeue_repairs_future_dated_stamps_before_settling(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool);
+        db.migrate().await.unwrap();
+        let origin = "did:key:z6MkOriginA";
+        for i in 0..3 {
+            db.enqueue_sync(
+                "z6Mkfoo/skewed",
+                origin,
+                &format!("refs/heads/s{i}"),
+                &"1".repeat(40),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE sync_queue
+             SET enqueued_at = '2026-07-29T00:00:00Z', attempted_at = '2999-01-01T00:00:00+00:00'
+             WHERE repo = 'z6Mkfoo/skewed'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        for i in 0..10 {
+            let repo = format!("z6Mkfoo/filler{i}");
+            db.enqueue_sync(
+                &repo,
+                origin,
+                "refs/heads/main",
+                &"2".repeat(40),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE sync_queue SET enqueued_at = $1 WHERE repo = $2")
+                .bind(format!("2026-07-29T00:00:{:02}Z", i + 1))
+                .bind(&repo)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        let skewed_stamped_at = |attempt_ts: String| {
+            let pool = db.pool().clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM sync_queue
+                     WHERE repo = 'z6Mkfoo/skewed' AND attempted_at = $1",
+                )
+                .bind(attempt_ts)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        let first = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let skewed = first
+            .targets
+            .iter()
+            .find(|t| t.repo == "z6Mkfoo/skewed")
+            .expect("a target with only future stamps must still be selected");
+        assert_eq!(skewed.row_count, 3);
+        assert_eq!(
+            skewed_stamped_at(first.attempt_ts.clone()).await,
+            3,
+            "future-dated rows must be restamped with attempt_ts"
+        );
+
+        // The target was deferred; its next handout is an ordinary repeat.
+        let second = db.dequeue_pending_sync_targets(11).await.unwrap();
+        assert!(second.targets.iter().any(|t| t.repo == "z6Mkfoo/skewed"));
+        assert_eq!(
+            skewed_stamped_at(second.attempt_ts.clone()).await,
+            1,
+            "once repaired, a repeat handout rewrites only the heartbeat row"
+        );
+
+        db.enqueue_sync(
+            "z6Mkfoo/skewed",
+            origin,
+            "refs/heads/after",
+            &"3".repeat(40),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let settled = db
+            .settle_attempted_sync_rows(
+                &["z6Mkfoo/skewed"],
+                origin,
+                &second.attempt_ts,
+                "done",
+                1000,
+            )
+            .await;
+        assert!(settled.error.is_none());
+        assert_eq!(
+            settled.settled, 3,
+            "settlement must cover every row that existed before the handout"
+        );
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT attempted_at FROM sync_queue WHERE repo = 'z6Mkfoo/skewed' AND status = 'pending'",
         )
         .fetch_one(db.pool())
         .await
