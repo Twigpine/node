@@ -5677,12 +5677,12 @@ impl Db {
     ///
     /// A stamp later than `attempt_ts` (the wall clock stepped back after an
     /// earlier handout) does not count as a handout: the scheduling key ignores
-    /// it, so the target is ordered by its oldest enqueue, and this statement
-    /// restamps the row, so settlement and lag observation cover it. A target
-    /// whose rows were all enqueued while the clock ran ahead orders by that
-    /// later `enqueued_at`, so it can wait behind other targets until the clock
-    /// catches up, as such rows could under the per-row dequeue; a target that
-    /// also has an older row is handed out with all its pending rows.
+    /// it, and this statement restamps the row, so settlement and lag
+    /// observation cover it. A target with no stamp at or before `attempt_ts`
+    /// is ordered by its oldest enqueue; when every one of its rows was enqueued
+    /// while the clock ran ahead, that key is later than `attempt_ts` and the
+    /// target can wait behind other targets until the clock catches up, as such
+    /// rows could under the per-row dequeue.
     ///
     /// Snapshot rule: after this statement every pending row of the returned
     /// targets carries `attempted_at <= attempt_ts`, while a row enqueued after
