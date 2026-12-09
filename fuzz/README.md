@@ -21,9 +21,13 @@ cargo +nightly fuzz run <target> -- -max_total_time=30
 | `http_signature` | `http_sig::HttpSignature::parse` (`Signature-Input` and `Signature` headers) |
 | `icaptcha` | `icaptcha_client::Challenge` / `pow::PowChallenge` JSON, plus `solvers::solve` for the arithmetic, algebra and sequence prompts (`pow::solve` is not called) |
 
-Each corpus in `fuzz/corpus/<target>/` is seeded from the corresponding unit
-tests. The seeds are committed and everything a run adds there is ignored, so
-a new seed needs `git add -f`.
+Each corpus in `fuzz/corpus/<target>/` is seeded from the inputs in the
+corresponding unit tests. For `icaptcha` there are two kinds of seed: the JSON
+files are challenge responses (`arithmetic`, `algebra` and `sequence` carry the
+solver test prompts, `pow` adds a PoW block), and the `*_prompt` files are
+those prompts on their own, so libFuzzer reaches the solvers without having to
+build valid JSON. The seeds are committed and
+everything a run adds there is ignored, so a new seed needs `git add -f`.
 
 `git_ref_updates`, `http_path` and `http_signature` call only parsing
 functions. `icaptcha` also runs the deterministic solvers on every UTF-8
