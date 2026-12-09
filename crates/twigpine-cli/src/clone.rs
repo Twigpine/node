@@ -510,13 +510,18 @@ async fn recover_encrypted_blobs(
         if present {
             continue;
         }
+        // The inventory's OIDs are not validated, so one bad entry is skipped
+        // like any other unreachable blob instead of ending the loop.
+        let segment = match path_segment(oid) {
+            Ok(s) => s,
+            Err(e) => {
+                warn_skip(oid, &e.to_string());
+                continue;
+            }
+        };
         let env_resp = match fetch_envelope(
             &client,
-            &format!(
-                "{}/encrypted-blob/{}",
-                repo_api_path(owner, name)?,
-                path_segment(oid)?
-            ),
+            &format!("{}/encrypted-blob/{segment}", repo_api_path(owner, name)?),
         )
         .await
         {
