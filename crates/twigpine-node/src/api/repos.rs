@@ -508,20 +508,25 @@ pub async fn create_repo(
             };
             let dir_removed = std::fs::remove_dir_all(&disk_path).is_ok();
             repo_lock.release().await;
-            let residual = match (row_deleted, dir_removed) {
-                (true, true) => None,
-                (false, true) => Some("the repo row remains"),
-                (true, false) => Some("the on-disk directory remains"),
-                (false, false) => Some("the repo row and on-disk directory both remain"),
-            };
-            return Err(match residual {
-                None => AppError::Git(format!(
-                    "initial archive upload failed; the repo was rolled back: {e}"
-                )),
-                Some(what) => AppError::Git(format!(
-                    "initial archive upload failed and rollback is incomplete: {what}; operator cleanup required: {e}"
-                )),
-            });
+            // The caller needs to know what was left behind. The storage error
+            // itself is in the log line above and stays out of the body.
+            return Err(AppError::GitClientMessage(
+                match (row_deleted, dir_removed) {
+                    (true, true) => "initial archive upload failed; the repo was rolled back",
+                    (false, true) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the repo row remains; operator cleanup required"
+                    }
+                    (true, false) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the on-disk directory remains; operator cleanup required"
+                    }
+                    (false, false) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the repo row and on-disk directory both remain; operator cleanup required"
+                    }
+                },
+            ));
         }
     }
 
@@ -21614,6 +21619,57 @@ exit 0
             ),
             "a damaged ref must surface as a git error, not an empty listing"
         );
+    }
+
+    /// A create whose initial upload fails tells the caller the repo was rolled
+    /// back, and keeps the storage error out of the body.
+    #[sqlx::test]
+    async fn create_repo_upload_failure_reports_the_rollback(pool: sqlx::PgPool) {
+        use crate::git::repo_store::tests as rs_tests;
+        use axum::response::IntoResponse;
+
+        let owner = "did:key:z6MkCreateUploadFailAAAAAAAAAAAAAAAAAAAAAAA";
+        let name = "uploadfail";
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+            rs_tests::mock_tigris(&mock),
+        );
+        mock.fail_next_put_after_delivery();
+
+        let result = super::create_repo(
+            State(state.clone()),
+            Extension(crate::auth::AuthenticatedDid(owner.to_string())),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: name.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("a failed initial upload fails the create");
+        };
+
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "git_error",
+                "message": "initial archive upload failed; the repo was rolled back",
+            })
+        );
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
     }
 
     /// #300: on a cache miss a failed object-storage HEAD is a retryable 503 on
