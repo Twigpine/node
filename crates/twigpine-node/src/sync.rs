@@ -59,14 +59,14 @@ enum PromisorProbe {
 }
 
 /// The result of reading a ref's tip from a local mirror, three-valued so a
-/// failed read is not mistaken for a confirmed-absent ref. `rev-parse` exits
-/// non-zero for both "ref missing" and "read failed", and classifying only on
-/// success/failure lets a transient error satisfy the deletion arm of the lag
-/// observation gate, and the mirror would then report a deletion it never
-/// proved.
+/// failed read is not mistaken for a confirmed-absent ref. A ref is `Absent`
+/// when [`MirrorRefCursor`]'s byte-ordered `for-each-ref` stream passes its
+/// position or ends with exit 0; a stream that fails before reaching it is
+/// `Unknown`, so a transient error cannot satisfy the deletion arm of the lag
+/// observation gate and make the mirror report a deletion it never proved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TipProbe {
-    /// `rev-parse --verify` resolved the ref to this sha.
+    /// The `for-each-ref` stream listed the ref at this sha.
     Tip(String),
     /// The read completed and the ref definitively does not resolve.
     Absent,
@@ -219,9 +219,11 @@ fn resolve_origin_url(peers: &[crate::db::PeerRecord], node_did: &str) -> Option
         .map(|p| p.http_url.trim_end_matches('/').to_string())
 }
 
-/// Convert a sender-supplied RFC-3339 ref-update timestamp into an observable
-/// lag. Missing, malformed, and future timestamps are deliberately ignored:
-/// older peers and clock-skewed peers must not create fabricated observations.
+/// Convert a sender-supplied ref-update timestamp into an observable lag.
+/// Missing and malformed timestamps never reach here:
+/// `Db::stream_sync_lag_candidates` parses and drops them in SQL. A future
+/// timestamp yields `None`, so clock-skewed peers cannot create fabricated
+/// observations.
 const MAX_SYNC_LAG_OBSERVATION: Duration = Duration::from_secs(86_400);
 
 fn sync_lag_from_datetime(origin: DateTime<Utc>, visible_at: DateTime<Utc>) -> Option<Duration> {
@@ -1658,6 +1660,16 @@ struct MirrorRefCursor {
     eof_valid_repo: Option<bool>,
 }
 
+// Test-only cost counter: how many `for-each-ref` subprocesses
+// `MirrorRefCursor::spawn` started. One cursor per observation and one per
+// candidate emit the same samples, so only the spawn count can tell them
+// apart. Thread-local because `#[sqlx::test]` drives each test on its own
+// current-thread runtime.
+#[cfg(test)]
+thread_local! {
+    static MIRROR_REF_CURSOR_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl MirrorRefCursor {
     fn spawn(local_path: &Path) -> Option<Self> {
         // allow-unbounded-git: bounded by the tokio::time::timeout wrapping
@@ -1675,6 +1687,8 @@ impl MirrorRefCursor {
                 "--format=%(objectname) %(refname)",
             ]);
         let mut child = cmd.spawn().ok()?;
+        #[cfg(test)]
+        MIRROR_REF_CURSOR_SPAWNS.with(|c| c.set(c.get() + 1));
         let stdout = child.stdout.take()?;
         Some(Self {
             child,
@@ -7968,6 +7982,7 @@ exec git "$@"
             .unwrap();
         let many_batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
         let mut many_observed = Vec::new();
+        MIRROR_REF_CURSOR_SPAWNS.with(|c| c.set(0));
         observe_sync_lag_for_target(
             &state.db,
             &repo,
@@ -7982,6 +7997,11 @@ exec git "$@"
             many_observed.len(),
             extra_refs.len() + 2,
             "all 80 distinct visible refs + 2 deleted refs must be observed without truncation"
+        );
+        assert_eq!(
+            MIRROR_REF_CURSOR_SPAWNS.with(|c| c.get()),
+            1,
+            "83 candidates must be resolved by one `for-each-ref` subprocess"
         );
 
         // Empty valid bare repo: `git for-each-ref` exits 0 with no lines ->

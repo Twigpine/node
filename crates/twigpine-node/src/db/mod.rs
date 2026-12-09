@@ -16042,6 +16042,16 @@ mod migration_tests {
         .execute(db.pool())
         .await
         .unwrap();
+        // The burst is still receiving refs: its newest row is younger than
+        // every other target, while its older rows remain. A never-handed-out
+        // target is ordered by its OLDEST enqueue, so the burst still wins.
+        sqlx::query(
+            "UPDATE sync_queue SET enqueued_at = '2026-07-29T00:00:03Z' WHERE repo = 'z6Mkfoo/burst' AND node_did = $1 AND ref_name = 'refs/heads/b13'",
+        )
+        .bind(origin_a)
+        .execute(db.pool())
+        .await
+        .unwrap();
 
         // With limit = 1, only the oldest (repo, node_did) target is dequeued,
         // returning 1 bounded target summary (representing all 15 rows) and
