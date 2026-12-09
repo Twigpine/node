@@ -1288,8 +1288,8 @@ pub async fn get_by_cid(
     //  4. A full scan under the caps found nothing readable → opaque 404, uniform with
     //     a genuine not-found and a visibility denial.
     if walk.deterministic_fault && walk.truncated_by.is_empty() {
-        return Err(AppError::Git(
-            "ipfs object probe could not complete: a candidate repository is corrupt".into(),
+        return Err(AppError::GitClientMessage(
+            "ipfs object probe could not complete: a candidate repository is corrupt",
         ));
     }
     if !walk.truncated_by.is_empty() {

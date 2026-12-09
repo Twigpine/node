@@ -105,7 +105,7 @@ pub async fn create_issue(
         .await
         .map_err(|e| {
             tracing::error!(repo = %repo, err = %e, "issue write task failed");
-            AppError::Git("issue write task failed".into())
+            AppError::GitClientMessage("issue write task failed")
         })?;
     let Some((create_result, removed, deadline)) = write else {
         let _ = guard.release(false).await;

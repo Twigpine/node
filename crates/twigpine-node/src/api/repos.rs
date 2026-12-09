@@ -802,7 +802,7 @@ fn git_read_app_error(err: &anyhow::Error, repo: &str) -> AppError {
         AppError::Timeout("git service timed out".into())
     } else {
         tracing::error!(repo = %repo, err = %format!("{err:#}"), "git read failed");
-        AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+        AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
     }
 }
 
@@ -855,7 +855,7 @@ where
         if e.is::<crate::git::repo_store::RepoUnavailable>() {
             AppError::from(e)
         } else {
-            AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
         }
     })?;
 
@@ -885,11 +885,11 @@ where
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row re-check failed");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
         Err(_elapsed) => {
             tracing::warn!(repo = %record.name, "repo row re-check timed out");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
     }
 
@@ -910,7 +910,7 @@ where
         .map_err(|_| git_read_app_error(&smart_http::GitServiceTimeout.into(), &record.name))?
         .map_err(|e| {
             tracing::error!(repo = %record.name, err = %e, "git read task failed");
-            AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
         })?;
 
     // The pre-work re-check cannot cover a replacement that lands while the
@@ -940,11 +940,11 @@ where
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row post-read re-check failed");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
         Err(_elapsed) => {
             tracing::warn!(repo = %record.name, "repo row post-read re-check timed out");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
     }
     result
@@ -1483,7 +1483,7 @@ fn git_info_refs_acquire_app_error(err: anyhow::Error, repo: &str, service: &str
         if err.is::<crate::git::repo_store::RepoUnavailable>() {
             AppError::from(err)
         } else {
-            AppError::Git(GIT_SERVICE_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_SERVICE_FAILED_MESSAGE)
         }
     } else {
         AppError::SmartHttpGit(err.context(format!("{service} acquire failed for {repo}")))
@@ -4273,7 +4273,7 @@ pub async fn git_receive_pack(
         } else {
             "git-receive-pack failed"
         };
-        return Err(AppError::Git(body_msg.to_string()));
+        return Err(AppError::GitClientMessage(body_msg));
     }
 
     // #174 F2/U5: the post-receive replication tail runs in an independently owned
@@ -8549,7 +8549,9 @@ mod tests {
 
         let map = |err| git_info_refs_acquire_app_error(err, "demo", "git-receive-pack");
         let busy = anyhow::Error::new(RepoBusy).context("path /srv/repos/demo.git");
-        assert!(matches!(map(busy), AppError::Git(msg) if msg == "git service failed"));
+        assert!(
+            matches!(map(busy), AppError::GitClientMessage(msg) if msg == "git service failed")
+        );
         let unavailable = anyhow::Error::new(RepoUnavailable).context("path /srv/repos/demo.git");
         assert!(matches!(map(unavailable), AppError::RepoUnavailable));
         assert!(matches!(
@@ -17540,7 +17542,10 @@ mod tests {
         // Positive: `!matches!(.., Overloaded)` is satisfied by a Forbidden, so a
         // gate that started rejecting this pusher would leave the test green and inert.
         assert!(
-            matches!(r, Err(AppError::Git(_))),
+            matches!(
+                r,
+                Err(AppError::Git(_)) | Err(AppError::GitClientMessage(_))
+            ),
             "a different source must not be shed on any repo while the capped source \
              holds its slot, and must reach git; got {r:?}"
         );
@@ -21436,7 +21441,11 @@ exit 0
         std::fs::write(badref.join(".git/refs/heads/main"), b"garbage\n").unwrap();
         let res = call(&state, "badref").await;
         assert!(
-            matches!(res, Err(crate::error::AppError::Git(_))),
+            matches!(
+                res,
+                Err(crate::error::AppError::Git(_))
+                    | Err(crate::error::AppError::GitClientMessage(_))
+            ),
             "a damaged ref must surface as a git error, not an empty listing"
         );
     }
@@ -21544,7 +21553,10 @@ exit 0
         // Missing: the HEAD answers "not stored", which is not a storage failure.
         let res = commits().await;
         assert!(
-            matches!(res, Err(AppError::Git(_))),
+            matches!(
+                res,
+                Err(AppError::Git(_)) | Err(AppError::GitClientMessage(_))
+            ),
             "commits on a definitely absent archive keeps its git error, got {res:?}"
         );
         let axum::Json(v) = tree()
@@ -21958,7 +21970,7 @@ exit 0
 
         let res = res.expect("a stalled re-check must give up at the git deadline");
         assert!(
-            matches!(&res, Err(crate::error::AppError::Git(m)) if m == super::GIT_READ_FAILED_MESSAGE),
+            matches!(&res, Err(crate::error::AppError::GitClientMessage(m)) if *m == super::GIT_READ_FAILED_MESSAGE),
             "a stalled re-check is the fixed git failure; got {res:?}"
         );
         assert!(
