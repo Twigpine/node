@@ -51,11 +51,17 @@ fn error_excerpt(resp: reqwest::blocking::Response) -> String {
 /// and cap the length — so a hostile response body cannot inject terminal
 /// escapes or flood the TTY.
 fn sanitize_excerpt(s: &str) -> String {
+    sanitize_line(s, MAX_ERR_CHARS)
+}
+
+/// [`sanitize_excerpt`] with the character cap as a parameter. The interactive
+/// prompt passes `usize::MAX`: cutting a riddle would hide its question.
+fn sanitize_line(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     let mut kept = 0;
     for ch in s.trim().chars() {
-        if kept >= MAX_ERR_CHARS {
+        if kept >= max_chars {
             break;
         }
         if ch.is_control() {
@@ -77,7 +83,7 @@ fn sanitize_excerpt(s: &str) -> String {
         if pending_space && !out.is_empty() {
             out.push(' ');
             kept += 1;
-            if kept >= MAX_ERR_CHARS {
+            if kept >= max_chars {
                 break;
             }
         }
@@ -328,17 +334,27 @@ pub fn obtain_proof(cfg: &IcaptchaCfg, solver: Option<&Solver>) -> Result<String
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build iCaptcha http client")?;
+    obtain_proof_with(&client, cfg, solver, interactive_prompt)
+}
 
-    let mut challenge = request_challenge(&client, cfg)?;
+/// [`obtain_proof`] with the HTTP client and the last-resort prompt supplied by
+/// the caller, so tests can run it without proxy env or a terminal.
+fn obtain_proof_with(
+    client: &reqwest::blocking::Client,
+    cfg: &IcaptchaCfg,
+    solver: Option<&Solver>,
+    prompt: impl Fn(&Challenge) -> Option<String>,
+) -> Result<String> {
+    let mut challenge = request_challenge(client, cfg)?;
     for _ in 0..MAX_ROUNDS {
         let answer = solvers::solve(&challenge.kind, &challenge.prompt)
             .or_else(|| solver.and_then(|s| s(&challenge)))
-            .or_else(|| interactive_prompt(&challenge))
+            .or_else(|| prompt(&challenge))
             .ok_or_else(|| {
                 anyhow!(
                     "cannot solve iCaptcha challenge type '{}' automatically; \
                      set TWIGPINE_ICAPTCHA_API_KEY/solver or solve interactively",
-                    challenge.kind
+                    sanitize_excerpt(&challenge.kind)
                 )
             })?;
 
@@ -350,20 +366,14 @@ pub fn obtain_proof(cfg: &IcaptchaCfg, solver: Option<&Solver>) -> Result<String
             Some(p) => Some(pow::solve(p).ok_or_else(|| {
                 anyhow!(
                     "cannot solve iCaptcha proof-of-work (algorithm '{}', difficulty {})",
-                    p.algorithm,
+                    sanitize_excerpt(&p.algorithm),
                     p.difficulty
                 )
             })?),
             None => None,
         };
 
-        match submit_answer(
-            &client,
-            cfg,
-            &challenge.token,
-            &answer,
-            pow_nonce.as_deref(),
-        )? {
+        match submit_answer(client, cfg, &challenge.token, &answer, pow_nonce.as_deref())? {
             AnswerResult::Passed { proof } => return Ok(proof),
             AnswerResult::Continue { challenge: next } => challenge = next,
             AnswerResult::Failed { reason } => {
@@ -420,26 +430,21 @@ fn submit_answer(
         .context("parse iCaptcha answer result")
 }
 
-/// Last-resort fallback: show the prompt and read an answer from the terminal.
-/// Returns `None` when stdin isn't a usable interactive source (e.g. an agent),
-/// so the caller surfaces a clear "couldn't auto-solve" error instead.
-fn interactive_prompt(challenge: &Challenge) -> Option<String> {
-    use std::io::{stderr, stdin, IsTerminal, Write};
-    // An open but silent stdin (a pipe an orchestrator holds open, an agent
-    // harness) has no one to answer: `read_line` would block forever. Only a
-    // terminal can be interactive.
-    if !stdin().is_terminal() {
-        return None;
-    }
-    let mut err = stderr();
+fn interactive_prompt_io<R: std::io::BufRead, W: std::io::Write>(
+    challenge: &Challenge,
+    reader: &mut R,
+    writer: &mut W,
+) -> Option<String> {
     let _ = writeln!(
-        err,
+        writer,
         "iCaptcha challenge ({}, level {}): {}\nAnswer: ",
-        challenge.kind, challenge.difficulty, challenge.prompt
+        sanitize_excerpt(&challenge.kind),
+        challenge.difficulty,
+        sanitize_line(&challenge.prompt, usize::MAX)
     );
-    let _ = err.flush();
+    let _ = writer.flush();
     let mut line = String::new();
-    match stdin().read_line(&mut line) {
+    match reader.read_line(&mut line) {
         Ok(0) | Err(_) => None,
         Ok(_) => {
             let a = line.trim().to_string();
@@ -450,6 +455,22 @@ fn interactive_prompt(challenge: &Challenge) -> Option<String> {
             }
         }
     }
+}
+
+/// Last-resort fallback: show the prompt and read an answer from the terminal.
+/// Returns `None` when stdin isn't a usable interactive source (e.g. an agent),
+/// so the caller surfaces a clear "couldn't auto-solve" error instead.
+fn interactive_prompt(challenge: &Challenge) -> Option<String> {
+    use std::io::{stderr, stdin, IsTerminal};
+    // An open but silent stdin (a pipe an orchestrator holds open, an agent
+    // harness) has no one to answer: `read_line` would block forever. Only a
+    // terminal can be interactive.
+    if !stdin().is_terminal() {
+        return None;
+    }
+    let mut input = stdin().lock();
+    let mut err = stderr();
+    interactive_prompt_io(challenge, &mut input, &mut err)
 }
 
 #[cfg(test)]
@@ -669,6 +690,155 @@ mod tests {
         // to spaces if the drop branch wrongly set pending_space.)
         let body = "x\u{202e}".repeat(MAX_ERR_CHARS + 100);
         assert_eq!(sanitize_excerpt(&body), "x".repeat(MAX_ERR_CHARS));
+    }
+
+    #[test]
+    fn interactive_prompt_sanitizes_kind_and_prompt() {
+        let ch = Challenge {
+            challenge_id: "c1".into(),
+            kind: "anagram\x1b[31m\u{202E}evil\x07".into(),
+            difficulty: 2,
+            prompt: "Solve \x1b]0;spoof\x07\u{9b}2K\u{202E}txet\u{2066}\r\n \u{0627}\u{200D}b"
+                .into(),
+            token: "tok".into(),
+            pow: None,
+        };
+        let mut input = std::io::Cursor::new(b"42\n".as_slice());
+        let mut out = Vec::new();
+        let ans = interactive_prompt_io(&ch, &mut input, &mut out);
+        assert_eq!(ans.as_deref(), Some("42"));
+
+        let printed = String::from_utf8(out).expect("utf-8 prompt");
+        assert!(!printed.contains('\x1b'), "ESC leaked: {printed:?}");
+        assert!(!printed.contains('\u{9b}'), "C1 CSI leaked: {printed:?}");
+        assert!(!printed.contains('\r'), "CR leaked: {printed:?}");
+        assert!(
+            !printed.chars().any(
+                |c| (c.is_control() && c != '\n') || twigpine_core::sanitize::is_bidi_format(c)
+            ),
+            "control or bidi char leaked into prompt: {printed:?}"
+        );
+        assert!(
+            printed.contains("iCaptcha challenge (anagram[31mevil, level 2): "),
+            "unexpected kind formatting: {printed:?}"
+        );
+        assert!(
+            printed.contains("\u{0627}\u{200D}b"),
+            "legitimate RTL letter and ZWJ must survive: {printed:?}"
+        );
+        assert!(
+            printed.ends_with("\nAnswer: \n"),
+            "prompt footer changed: {printed:?}"
+        );
+    }
+
+    #[test]
+    fn interactive_prompt_shows_a_long_question_in_full() {
+        let question = format!("{} What is 2 + 2?", "x".repeat(MAX_ERR_CHARS));
+        let ch = Challenge {
+            challenge_id: "c1".into(),
+            kind: "riddle".into(),
+            difficulty: 1,
+            prompt: format!("{question}\x1b[2J"),
+            token: "tok".into(),
+            pow: None,
+        };
+        let mut input = std::io::Cursor::new(b"4\n".as_slice());
+        let mut out = Vec::new();
+        assert_eq!(
+            interactive_prompt_io(&ch, &mut input, &mut out).as_deref(),
+            Some("4")
+        );
+        let printed = String::from_utf8(out).expect("utf-8 prompt");
+        assert!(
+            printed.contains(&format!("{question}[2J\nAnswer: ")),
+            "question cut or not sanitized: {printed:?}"
+        );
+    }
+
+    #[test]
+    fn obtain_proof_sanitizes_unsolvable_kind_and_pow_algorithm_in_errors() {
+        let mut server = mockito::Server::new();
+        let _unsolvable = server
+            .mock("POST", "/v1/challenge")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "challengeId": "c1",
+                    "type": "riddle\x1b[31m\u{202E}bad",
+                    "difficulty": 1,
+                    "prompt": "unsolvable",
+                    "token": "tok-1"
+                })
+                .to_string(),
+            )
+            .create();
+        let cfg = IcaptchaCfg {
+            url: server.url(),
+            did: "did:key:zTEST".into(),
+            level: 1,
+            api_key: None,
+        };
+        // A direct client and a prompt that never answers: the test must not
+        // depend on proxy env or read a terminal it inherited.
+        let direct = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("direct client");
+        let no_prompt = |_: &Challenge| None;
+        let err = obtain_proof_with(&direct, &cfg, None, no_prompt)
+            .expect_err("riddle challenge must fail")
+            .to_string();
+        assert!(!err.contains('\x1b'), "ESC leaked in kind error: {err:?}");
+        assert!(
+            !err.chars().any(twigpine_core::sanitize::is_bidi_format),
+            "bidi leaked in kind error: {err:?}"
+        );
+        assert!(err.contains("riddle[31mbad"), "unexpected error: {err:?}");
+
+        let mut pow_server = mockito::Server::new();
+        let _bad_pow = pow_server
+            .mock("POST", "/v1/challenge")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "challengeId": "c2",
+                    "type": "arithmetic",
+                    "difficulty": 1,
+                    "prompt": "What is 2 + 2?",
+                    "token": "tok-2",
+                    "pow": {
+                        "algorithm": "bogus\x1b[2J\u{202E}alg",
+                        "challenge": "c2",
+                        "difficulty": 4
+                    }
+                })
+                .to_string(),
+            )
+            .create();
+        let pow_cfg = IcaptchaCfg {
+            url: pow_server.url(),
+            did: "did:key:zTEST".into(),
+            level: 1,
+            api_key: None,
+        };
+        let pow_err = obtain_proof_with(&direct, &pow_cfg, None, no_prompt)
+            .expect_err("unknown pow algorithm must fail")
+            .to_string();
+        assert!(
+            !pow_err.contains('\x1b'),
+            "ESC leaked in pow error: {pow_err:?}"
+        );
+        assert!(
+            !pow_err.chars().any(twigpine_core::sanitize::is_bidi_format),
+            "bidi leaked in pow error: {pow_err:?}"
+        );
+        assert!(
+            pow_err.contains("bogus[2Jalg"),
+            "unexpected pow error: {pow_err:?}"
+        );
     }
 
     // ── P2: never talk to (or hand a key to) an untrusted node-chosen URL ──
