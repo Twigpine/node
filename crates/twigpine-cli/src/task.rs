@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{json_or_denial, path_segment, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::ucan_cmd::{decode_saved_ucan, MAX_TOKEN_FILE_BYTES};
 
@@ -620,7 +620,7 @@ async fn cmd_view(id: String, node: String, dir: Option<PathBuf>) -> Result<()> 
     let keypair = crate::identity::load_optional_keypair(dir.as_deref())?;
     let client = NodeClient::new(&node, keypair);
     let resp = client
-        .get_maybe_signed(&format!("/api/v1/tasks/{}", id))
+        .get_maybe_signed(&format!("/api/v1/tasks/{}", path_segment(&id)?))
         .await
         .context("failed to get task")?;
     // A non-2xx answer must surface the node's status and message (the
@@ -642,7 +642,10 @@ async fn cmd_claim(id: String, node: String, dir: Option<PathBuf>) -> Result<()>
 
     let body = serde_json::to_vec(&json!({ "assignee_did": assignee_did }))?;
     let resp = client
-        .post(&format!("/api/v1/tasks/{}/claim", id), &body)
+        .post(
+            &format!("/api/v1/tasks/{}/claim", path_segment(&id)?),
+            &body,
+        )
         .await
         .context("failed to claim task")?;
     let resp: Value = json_or_denial("claim task", resp).await?;
@@ -662,7 +665,10 @@ async fn cmd_complete(
 
     let body = serde_json::to_vec(&json!({ "result": result, "by_did": by_did }))?;
     let resp = client
-        .post(&format!("/api/v1/tasks/{}/complete", id), &body)
+        .post(
+            &format!("/api/v1/tasks/{}/complete", path_segment(&id)?),
+            &body,
+        )
         .await
         .context("failed to complete task")?;
     let resp: Value = json_or_denial("complete task", resp).await?;
@@ -682,7 +688,7 @@ async fn cmd_fail(
 
     let body = serde_json::to_vec(&json!({ "reason": reason, "by_did": by_did }))?;
     let resp = client
-        .post(&format!("/api/v1/tasks/{}/fail", id), &body)
+        .post(&format!("/api/v1/tasks/{}/fail", path_segment(&id)?), &body)
         .await
         .context("failed to fail task")?;
     let resp: Value = json_or_denial("fail task", resp).await?;

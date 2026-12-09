@@ -38,11 +38,12 @@ async fn recover_from_arweave_warns_on_first_page_http_failure() {
     fs::write(&key, reader.to_pem().unwrap()).unwrap();
     let signer = Keypair::generate().did().to_string();
     let repo = format!("{signer}/repo");
+    let api_repo = format!("{}/repo", urlencoding::encode(&signer));
     let mut server = mockito::Server::new_async().await;
     let _withheld = server
         .mock(
             "GET",
-            format!("/api/v1/repos/{repo}/withheld-paths").as_str(),
+            format!("/api/v1/repos/{api_repo}/withheld-paths").as_str(),
         )
         .with_body(r#"{"withheld":["/secret/**"],"reinclude":[]}"#)
         .create_async()
@@ -50,7 +51,7 @@ async fn recover_from_arweave_warns_on_first_page_http_failure() {
     let _inventory = server
         .mock(
             "GET",
-            format!("/api/v1/repos/{repo}/encrypted-blobs").as_str(),
+            format!("/api/v1/repos/{api_repo}/encrypted-blobs").as_str(),
         )
         .with_body(r#"{"blobs":[]}"#)
         .create_async()

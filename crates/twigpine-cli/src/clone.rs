@@ -13,7 +13,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use crate::http::{decode_success_json, read_body_capped_bytes, sanitize_node_msg, NodeClient};
+use crate::http::{
+    decode_success_json, path_segment, read_body_capped_bytes, repo_api_path, sanitize_node_msg,
+    NodeClient,
+};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::encrypted_manifest::validate_did_key_anchor;
 
@@ -321,7 +324,7 @@ async fn fetch_withheld(node: &str, owner: &str, name: &str) -> Result<(Vec<Stri
     let kp = load_keypair_from_dir(None).ok();
     let signed = kp.is_some();
     let client = NodeClient::new(node, kp);
-    let path = format!("/api/v1/repos/{owner}/{name}/withheld-paths");
+    let path = format!("{}/withheld-paths", repo_api_path(owner, name)?);
     let resp = if signed {
         client.get_signed(&path).await
     } else {
@@ -464,7 +467,7 @@ async fn recover_encrypted_blobs(
     let node_env = Some(node);
 
     let resp = match client
-        .get_signed(&format!("/api/v1/repos/{owner}/{name}/encrypted-blobs"))
+        .get_signed(&format!("{}/encrypted-blobs", repo_api_path(owner, name)?))
         .await
     {
         Ok(r) if r.status().is_success() => r,
@@ -507,9 +510,18 @@ async fn recover_encrypted_blobs(
         if present {
             continue;
         }
+        // The inventory's OIDs are not validated, so one bad entry is skipped
+        // like any other unreachable blob instead of ending the loop.
+        let segment = match path_segment(oid) {
+            Ok(s) => s,
+            Err(e) => {
+                warn_skip(oid, &e.to_string());
+                continue;
+            }
+        };
         let env_resp = match fetch_envelope(
             &client,
-            &format!("/api/v1/repos/{owner}/{name}/encrypted-blob/{oid}"),
+            &format!("{}/encrypted-blob/{segment}", repo_api_path(owner, name)?),
         )
         .await
         {

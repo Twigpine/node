@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{path_segment, sanitize_node_msg, NodeClient};
 
 #[derive(Args)]
 pub struct AgentArgs {
@@ -56,7 +56,7 @@ async fn cmd_list(node: String, capability: Option<String>) -> Result<()> {
     let client = NodeClient::new(&node, None);
 
     let path = match &capability {
-        Some(cap) => format!("/api/v1/agents?capability={cap}"),
+        Some(cap) => format!("/api/v1/agents?capability={}", urlencoding::encode(cap)),
         None => "/api/v1/agents".to_string(),
     };
 
@@ -114,7 +114,7 @@ async fn cmd_show(did: String, node: String) -> Result<()> {
     let client = NodeClient::new(&node, None);
 
     let resp = client
-        .get(&format!("/api/v1/agents/{did}"))
+        .get(&format!("/api/v1/agents/{}", path_segment(&did)?))
         .await
         .context("failed to connect to node")?;
     // Keep the bespoke 404 hint ahead of read_json; other statuses route through it.
@@ -189,7 +189,7 @@ mod tests {
     async fn test_cmd_list_capability_filter_sends_query_param() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/agents?capability=git:push")
+            .mock("GET", "/api/v1/agents?capability=git%3Apush")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"agents":[]}"#)
@@ -242,7 +242,7 @@ mod tests {
     async fn test_cmd_show_success() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/agents/did:key:z6MkTest")
+            .mock("GET", "/api/v1/agents/did%3Akey%3Az6MkTest")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"did":"did:key:z6MkTest","trust_score":0.50,"capabilities":["git:push"],"registered_at":"2026-03-18T00:00:00Z"}"#)
@@ -258,7 +258,7 @@ mod tests {
     async fn test_cmd_show_not_found() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/agents/did:key:z6MkMissing")
+            .mock("GET", "/api/v1/agents/did%3Akey%3Az6MkMissing")
             .with_status(404)
             .with_header("content-type", "application/json")
             .with_body(r#"{"message":"agent not found"}"#)
@@ -278,7 +278,7 @@ mod tests {
     async fn test_cmd_show_trust_score_displayed() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/agents/did:key:z6MkHigh")
+            .mock("GET", "/api/v1/agents/did%3Akey%3Az6MkHigh")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"did":"did:key:z6MkHigh","trust_score":0.75,"capabilities":["git:push","git:merge"],"registered_at":"2026-01-01T00:00:00Z"}"#)

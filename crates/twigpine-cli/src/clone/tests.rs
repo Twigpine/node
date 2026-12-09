@@ -779,6 +779,48 @@ async fn recover_encrypted_blobs_does_not_retry_a_404() {
     missing.assert_async().await;
 }
 
+/// An inventory entry that is a dot segment is skipped with a warning and never
+/// sent, and the valid blob after it is still recovered.
+#[tokio::test]
+async fn recover_encrypted_blobs_skips_a_dot_segment_oid_and_keeps_going() {
+    use twigpine_core::encrypt::seal_blob;
+    use twigpine_core::identity::Keypair;
+
+    let (_td, dest, oid) = clone_missing_secret_blob();
+    let reader = Keypair::generate();
+    let envelope = seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let _inv = server
+        .mock("GET", "/api/v1/repos/alice/myrepo/encrypted-blobs")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "blobs": [{ "oid": "." }, { "oid": oid }] }).to_string())
+        .create_async()
+        .await;
+    let served = server
+        .mock(
+            "GET",
+            format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
+        )
+        .with_status(200)
+        .with_body(envelope)
+        .expect(1)
+        .create_async()
+        .await;
+
+    reset_warnings();
+    let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+        .await
+        .unwrap();
+    served.assert_async().await;
+    assert_eq!(paths, vec!["secret/b.txt".to_string()]);
+    assert!(
+        warnings().contains("could not fetch encrypted blob .: invalid URL dot segment"),
+        "{}",
+        warnings()
+    );
+}
+
 /// The presence probe must not lazy-fetch from the promisor: a probe that
 /// does would report the withheld blob present and skip the envelope route.
 #[tokio::test]

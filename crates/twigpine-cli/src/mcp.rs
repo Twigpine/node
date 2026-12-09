@@ -42,7 +42,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-use crate::http::NodeClient;
+use crate::http::{path_segment, repo_api_path, NodeClient};
 
 #[derive(Args)]
 pub struct McpArgs {
@@ -715,12 +715,10 @@ async fn call_tool(
             let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             // Signed over the target as sent, so each caller-supplied component is
             // percent-encoded: a raw `/` or `?` would retarget the owner-signed read.
-            let owner = urlencoding::encode(&owner);
-            let name = urlencoding::encode(name);
             let repo = json_ok(
                 "repo_get",
                 client
-                    .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}"))
+                    .get_maybe_signed(&repo_api_path(&owner, name)?)
                     .await?,
             )
             .await?;
@@ -732,12 +730,10 @@ async fn call_tool(
             let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             // Signed over the target as sent, so each caller-supplied component is
             // percent-encoded: a raw `/` or `?` would retarget the owner-signed read.
-            let owner = urlencoding::encode(&owner);
-            let name = urlencoding::encode(name);
             let commits = json_ok(
                 "repo_commits",
                 client
-                    .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/commits"))
+                    .get_maybe_signed(&format!("{}/commits", repo_api_path(&owner, name)?))
                     .await?,
             )
             .await?;
@@ -748,10 +744,15 @@ async fn call_tool(
             let name = args["name"].as_str().context("missing 'name'")?;
             let path = args["path"].as_str().unwrap_or("");
             let owner = resolve_owner(&args, &client).await?;
+            let path = path
+                .split('/')
+                .map(path_segment)
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
             let tree = json_ok(
                 "repo_tree",
                 client
-                    .get(&format!("/api/v1/repos/{owner}/{name}/tree/{path}"))
+                    .get(&format!("{}/tree/{path}", repo_api_path(&owner, name)?))
                     .await?,
             )
             .await?;
@@ -864,7 +865,9 @@ async fn call_tool(
             let owner = resolve_owner(&args, &client).await?;
             let resp = client
                 .get(&format!(
-                    "/{owner}/{name}/info/refs?service=git-upload-pack"
+                    "/{}/{}/info/refs?service=git-upload-pack",
+                    path_segment(&owner)?,
+                    path_segment(name)?
                 ))
                 .await?;
             let status = resp.status();
@@ -921,7 +924,7 @@ async fn call_tool(
             let resp = json_ok(
                 "pr_create",
                 client
-                    .post(&format!("/api/v1/repos/{owner}/{repo}/pulls"), &body)
+                    .post(&format!("{}/pulls", repo_api_path(&owner, repo)?), &body)
                     .await?,
             )
             .await?;
@@ -933,12 +936,10 @@ async fn call_tool(
             let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             // Signed over the target as sent, so each caller-supplied component is
             // percent-encoded: a raw `/` or `?` would retarget the owner-signed read.
-            let owner = urlencoding::encode(&owner);
-            let repo = urlencoding::encode(repo);
             let resp = json_ok(
                 "pr_list",
                 client
-                    .get_maybe_signed(&format!("/api/v1/repos/{owner}/{repo}/pulls"))
+                    .get_maybe_signed(&format!("{}/pulls", repo_api_path(&owner, repo)?))
                     .await?,
             )
             .await?;
@@ -951,12 +952,10 @@ async fn call_tool(
             let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             // Signed over the target as sent, so each caller-supplied component is
             // percent-encoded: a raw `/` or `?` would retarget the owner-signed read.
-            let owner = urlencoding::encode(&owner);
-            let repo = urlencoding::encode(repo);
             let pr = json_ok(
                 "pr_view",
                 client
-                    .get_maybe_signed(&format!("/api/v1/repos/{owner}/{repo}/pulls/{number}"))
+                    .get_maybe_signed(&format!("{}/pulls/{number}", repo_api_path(&owner, repo)?))
                     .await?,
             )
             .await?;
@@ -964,7 +963,8 @@ async fn call_tool(
                 "pr_view",
                 client
                     .get_maybe_signed(&format!(
-                        "/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews"
+                        "{}/pulls/{number}/reviews",
+                        repo_api_path(&owner, repo)?
                     ))
                     .await?,
             )
@@ -980,12 +980,13 @@ async fn call_tool(
             let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             // Signed over the target as sent, so each caller-supplied component is
             // percent-encoded: a raw `/` or `?` would retarget the owner-signed read.
-            let owner = urlencoding::encode(&owner);
-            let repo = urlencoding::encode(repo);
             let resp = json_ok(
                 "pr_diff",
                 client
-                    .get_maybe_signed(&format!("/api/v1/repos/{owner}/{repo}/pulls/{number}/diff"))
+                    .get_maybe_signed(&format!(
+                        "{}/pulls/{number}/diff",
+                        repo_api_path(&owner, repo)?
+                    ))
                     .await?,
             )
             .await?;
@@ -1009,7 +1010,7 @@ async fn call_tool(
                 "pr_review",
                 client
                     .post(
-                        &format!("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews"),
+                        &format!("{}/pulls/{number}/reviews", repo_api_path(&owner, repo)?),
                         &body,
                     )
                     .await?,
@@ -1027,7 +1028,7 @@ async fn call_tool(
                 "pr_merge",
                 client
                     .post(
-                        &format!("/api/v1/repos/{owner}/{repo}/pulls/{number}/merge"),
+                        &format!("{}/pulls/{number}/merge", repo_api_path(&owner, repo)?),
                         &body,
                     )
                     .await?,
@@ -1055,7 +1056,7 @@ async fn call_tool(
             let resp = json_ok(
                 "webhook_create",
                 client
-                    .post(&format!("/api/v1/repos/{owner}/{name}/hooks"), &body)
+                    .post(&format!("{}/hooks", repo_api_path(&owner, &name)?), &body)
                     .await?,
             )
             .await?;
@@ -1080,7 +1081,7 @@ async fn call_tool(
             // failing client-side before the node is contacted.
             let resp = crate::http::read_json(
                 client
-                    .get_maybe_signed(&format!("/api/v1/repos/{owner}/{name}/hooks"))
+                    .get_maybe_signed(&format!("{}/hooks", repo_api_path(&owner, &name)?))
                     .await?,
                 "webhook_list",
             )
@@ -1096,7 +1097,14 @@ async fn call_tool(
             let resp = json_ok(
                 "webhook_delete",
                 client
-                    .delete(&format!("/api/v1/repos/{owner}/{name}/hooks/{id}"), &body)
+                    .delete(
+                        &format!(
+                            "{}/hooks/{}",
+                            repo_api_path(&owner, &name)?,
+                            path_segment(id)?
+                        ),
+                        &body,
+                    )
                     .await?,
             )
             .await?;
@@ -1105,20 +1113,11 @@ async fn call_tool(
 
         // ── Bounty tools ────────────────────────────────────────────────────
         "bounty_list" => {
-            let url = if let Some(repo) = args.get("repo").and_then(|v| v.as_str()) {
-                let (owner, name) = repo.split_once('/').context("repo must be owner/name")?;
-                let mut u = format!("/api/v1/repos/{owner}/{name}/bounties");
-                if let Some(s) = args.get("status").and_then(|v| v.as_str()) {
-                    u.push_str(&format!("?status={s}"));
-                }
-                u
-            } else {
-                let mut u = "/api/v1/bounties".to_string();
-                if let Some(s) = args.get("status").and_then(|v| v.as_str()) {
-                    u.push_str(&format!("?status={s}"));
-                }
-                u
-            };
+            let repo = args["repo"]
+                .as_str()
+                .map(|repo| repo.split_once('/').context("repo must be owner/name"))
+                .transpose()?;
+            let url = crate::bounty::list_path(repo, args["status"].as_str())?;
             let resp = json_ok("bounty_list", client.get_authed(&url).await?).await?;
             Ok(serde_json::to_string_pretty(&resp)?)
         }
@@ -1127,7 +1126,9 @@ async fn call_tool(
             let id = args["id"].as_str().context("missing 'id'")?;
             let resp = json_ok(
                 "bounty_show",
-                client.get_authed(&format!("/api/v1/bounties/{id}")).await?,
+                client
+                    .get_authed(&format!("/api/v1/bounties/{}", path_segment(id)?))
+                    .await?,
             )
             .await?;
             Ok(serde_json::to_string_pretty(&resp)?)
@@ -1146,7 +1147,7 @@ async fn call_tool(
                 "bounty_create",
                 client
                     .post(
-                        &format!("/api/v1/repos/{owner}/{name}/bounties"),
+                        &format!("{}/bounties", repo_api_path(owner, name)?),
                         &serde_json::to_vec(&body)?,
                     )
                     .await?,
@@ -1162,7 +1163,7 @@ async fn call_tool(
                 "bounty_claim",
                 client
                     .post(
-                        &format!("/api/v1/bounties/{id}/claim"),
+                        &format!("/api/v1/bounties/{}/claim", path_segment(id)?),
                         &serde_json::to_vec(&body)?,
                     )
                     .await?,
@@ -1179,7 +1180,7 @@ async fn call_tool(
                 "bounty_submit",
                 client
                     .post(
-                        &format!("/api/v1/bounties/{id}/submit"),
+                        &format!("/api/v1/bounties/{}/submit", path_segment(id)?),
                         &serde_json::to_vec(&body)?,
                     )
                     .await?,
@@ -1247,7 +1248,7 @@ async fn call_tool(
             let resp = json_ok(
                 "task_claim",
                 client
-                    .post(&format!("/api/v1/tasks/{id}/claim"), &body)
+                    .post(&format!("/api/v1/tasks/{}/claim", path_segment(id)?), &body)
                     .await?,
             )
             .await?;
@@ -1265,7 +1266,10 @@ async fn call_tool(
             let resp = json_ok(
                 "task_complete",
                 client
-                    .post(&format!("/api/v1/tasks/{id}/complete"), &body)
+                    .post(
+                        &format!("/api/v1/tasks/{}/complete", path_segment(id)?),
+                        &body,
+                    )
                     .await?,
             )
             .await?;
@@ -1378,7 +1382,7 @@ async fn call_tool(
             let resp = json_ok(
                 "issue_list",
                 client
-                    .get_authed(&format!("/api/v1/repos/{owner}/{name}/issues"))
+                    .get_authed(&format!("{}/issues", repo_api_path(&owner, &name)?))
                     .await?,
             )
             .await?;
@@ -1404,7 +1408,7 @@ async fn call_tool(
             let resp = json_ok(
                 "issue_create",
                 client
-                    .post(&format!("/api/v1/repos/{owner}/{name}/issues"), &body)
+                    .post(&format!("{}/issues", repo_api_path(&owner, &name)?), &body)
                     .await?,
             )
             .await?;
@@ -1429,7 +1433,11 @@ async fn call_tool(
                 "issue_comment",
                 client
                     .post(
-                        &format!("/api/v1/repos/{owner}/{name}/issues/{issue_id}/comments"),
+                        &format!(
+                            "{}/issues/{}/comments",
+                            repo_api_path(&owner, &name)?,
+                            path_segment(issue_id)?,
+                        ),
                         &body,
                     )
                     .await?,
@@ -4181,6 +4189,89 @@ mod ucan_show_tests {
         assert!(result.unwrap_err().to_string().contains("not found"));
         // Prove the gated route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy is_err() vacuously.
         _m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn remaining_url_encoding_mcp_pr_create() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = twigpine_core::identity::Keypair::generate();
+        std::fs::write(dir.path().join("identity.pem"), kp.to_pem().unwrap()).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/api/v1/repos/team%2Fa/demo%3F/pulls")
+            .match_request(crate::http::signature_binds_wire_target)
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
+        call_tool(
+            "pr_create",
+            json!({"owner": "team/a", "repo": "demo?", "head": "feature/demo", "title": "Demo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn remaining_url_encoding_mcp_tree() {
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock(
+                "GET",
+                "/api/v1/repos/team%2Fa/demo%3F/tree/src/caf%C3%A9%23%25",
+            )
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
+        call_tool(
+            "repo_tree",
+            json!({"owner": "team/a", "name": "demo?", "path": "src/café#%"}),
+            &server.url(),
+            None,
+        )
+        .await
+        .unwrap();
+        m.assert_async().await;
+        assert!(call_tool(
+            "repo_tree",
+            json!({"owner": "team/a", "name": "demo?", "path": "src/../notes"}),
+            &server.url(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("dot segment"));
+    }
+
+    #[tokio::test]
+    async fn remaining_url_encoding_mcp_bounty_status() {
+        let mut server = mockito::Server::new_async().await;
+        for (args, path) in [
+            (json!({"status": "open&state=two+"}), "/api/v1/bounties"),
+            (
+                json!({"repo": "alice/demo?", "status": "open&state=two+"}),
+                "/api/v1/repos/alice/demo%3F/bounties",
+            ),
+        ] {
+            let m = server
+                .mock("GET", path)
+                .match_query(mockito::Matcher::Exact(
+                    "status=open%26state%3Dtwo%2B".into(),
+                ))
+                .with_status(200)
+                .with_body(r#"{"bounties":[]}"#)
+                .create_async()
+                .await;
+            call_tool("bounty_list", args, &server.url(), None)
+                .await
+                .unwrap();
+            m.assert_async().await;
+        }
     }
 
     #[tokio::test]
