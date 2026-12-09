@@ -492,6 +492,31 @@ fn scan_failure_injected(repo_id: &str) -> bool {
     SCAN_FAILURE_REPOS.lock().unwrap().contains(repo_id)
 }
 
+// Budget override for the encrypted seal batch: lets a test force the batch to
+// truncate (a tiny budget) or prove a pass completes without truncating (a
+// generous one), without waiting out the real 120s `PIN_BATCH_BUDGET`.
+// Thread-local like the other seams above: `#[sqlx::test]` drives each test on
+// its own current-thread runtime, and the seal call runs on that same task.
+#[cfg(test)]
+thread_local! {
+    static SEAL_BATCH_BUDGET_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override (or clear, with `None`) the encrypted seal batch budget. Test-only.
+#[cfg(test)]
+fn set_seal_batch_budget(budget: Option<Duration>) {
+    SEAL_BATCH_BUDGET_OVERRIDE.with(|c| c.set(budget));
+}
+
+fn seal_batch_budget() -> Duration {
+    #[cfg(test)]
+    if let Some(budget) = SEAL_BATCH_BUDGET_OVERRIDE.with(|c| c.get()) {
+        return budget;
+    }
+    crate::ipfs_pin::PIN_BATCH_BUDGET
+}
+
 /// [`refilter_public_objects`] at the pin boundary — the last authorization
 /// stage before an irreversible public pin, and the one stage whose failure the
 /// continuation write has to distinguish from "nothing to do". Identical to the
@@ -1771,33 +1796,13 @@ async fn run_pass(
                 }
             };
 
-            // Recovery-lane progress: the window was evaluated (walk
-            // ok — including a budget-hit walk, which yields an empty
-            // recipient set for a window deliberately left
-            // unclassified), so advance the recovery cursor — or clear
-            // it at the history end. Seal outcomes do NOT gate this: a failed
-            // seal leaves no row, so the next cycle re-derives and
-            // retries it; holding discovery for seal results would
-            // stall the lane behind one bad object. Walk/panic/timeout
-            // failures above `continue` past this site, preserving the
-            // cursor for a retry.
-            if recovery_exhausted {
-                if let Err(e) = db
-                    .set_node_state(&recovery_cursor_key(&repo.id), None)
-                    .await
-                {
-                    tracing::warn!(repo = %repo_slug, err = %e, "failed to clear finished recovery cursor");
-                }
-            } else {
-                let next_skip = rskip + recovery_walked;
-                let next_value = next_skip.to_string();
-                if let Err(e) = db
-                    .set_node_state(&recovery_cursor_key(&repo.id), Some(next_value.as_str()))
-                    .await
-                {
-                    tracing::warn!(repo = %repo_slug, err = %e, "failed to persist recovery cursor");
-                }
-            }
+            // Recovery-lane progress is recorded AFTER this window's seal
+            // batch (below): a batch cut short by its budget leaves objects
+            // unattempted, so advancing here would skip them for a whole
+            // cycle. Seal *failures* still do not gate progress (a failed
+            // seal leaves no row, so the next cycle re-derives and retries
+            // it); only an incomplete batch holds the cursor.
+            let mut seal_truncated = false;
 
             if !rec.is_empty() {
                 // The encrypted seal writes to IPFS too, so it runs under
@@ -1815,14 +1820,14 @@ async fn run_pass(
                     // not hold the sweep past the pin-phase budget.
                     tokio::time::timeout(
                         PIN_PHASE_DEADLINE,
-                        crate::encrypted_pin::encrypt_and_pin(
+                        crate::encrypted_pin::encrypt_and_pin_batch(
                             &config.ipfs_api,
                             &disk,
                             db,
                             &repo.id,
                             node_seed,
                             "git",
-                            crate::ipfs_pin::PIN_BATCH_BUDGET,
+                            seal_batch_budget(),
                             &rec,
                             Some(&enc_fence),
                         ),
@@ -1831,13 +1836,19 @@ async fn run_pass(
                 };
 
                 let sealed: Vec<(String, String)> = match sealed {
-                    Ok(v) => v,
+                    Ok(batch) => {
+                        seal_truncated = batch.truncated;
+                        batch.sealed
+                    }
                     Err(_) => {
                         tracing::warn!(
                             repo = %repo_slug,
                             "encrypted pin phase timed out after {:?}",
                             PIN_PHASE_DEADLINE
                         );
+                        // The timeout abandoned the batch mid-window: the
+                        // remaining objects have unknown seal results.
+                        seal_truncated = true;
                         Vec::new()
                     }
                 };
@@ -1892,6 +1903,37 @@ async fn run_pass(
                     }
                 }
             }
+
+            // Recovery-lane progress, recorded only after the seal batch: a
+            // truncated batch leaves objects unattempted in this window, so
+            // advancing (or clearing at the history end) would skip them for a
+            // whole cycle. Holding the cursor re-walks the same window next
+            // pass; already-sealed objects are cheap skips (stored tag match),
+            // so progress is monotonic. Walk/panic/timeout failures above
+            // `continue` past this site, preserving the cursor for a retry.
+            if seal_truncated {
+                tracing::warn!(
+                    repo = %repo_slug,
+                    skip = rskip,
+                    "encrypted seal batch truncated; holding the recovery cursor so this window is retried"
+                );
+            } else if recovery_exhausted {
+                if let Err(e) = db
+                    .set_node_state(&recovery_cursor_key(&repo.id), None)
+                    .await
+                {
+                    tracing::warn!(repo = %repo_slug, err = %e, "failed to clear finished recovery cursor");
+                }
+            } else {
+                let next_skip = rskip + recovery_walked;
+                let next_value = next_skip.to_string();
+                if let Err(e) = db
+                    .set_node_state(&recovery_cursor_key(&repo.id), Some(next_value.as_str()))
+                    .await
+                {
+                    tracing::warn!(repo = %repo_slug, err = %e, "failed to persist recovery cursor");
+                }
+            }
         }
     }
 
@@ -1921,6 +1963,24 @@ async fn run_pass(
 mod tests {
     use super::{next_offset_write, ProgressState};
     use tokio::sync::watch;
+
+    /// Sets the encrypted seal batch budget for its lifetime and clears it on
+    /// drop (including on assertion panic), so a forced truncation cannot leak
+    /// into another test sharing the thread.
+    struct SealBudgetGuard;
+
+    impl SealBudgetGuard {
+        fn set(budget: std::time::Duration) -> Self {
+            super::set_seal_batch_budget(Some(budget));
+            Self
+        }
+    }
+
+    impl Drop for SealBudgetGuard {
+        fn drop(&mut self) {
+            super::set_seal_batch_budget(None);
+        }
+    }
 
     /// Build a minimal Config with both IPFS and Pinata fields empty so the
     /// spawn() gate fires and the function returns without touching the DB.
@@ -3410,6 +3470,13 @@ mod tests {
     async fn sweep_recovery_cursor_pages_unlistable_history_across_restart(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
         db.run_migrations().await.unwrap();
+        // This test pins pagination, not seal throughput. A loaded box can
+        // truncate the 120s seal batch and (correctly) hold the cursor, which
+        // would fail the cursor assertions below for an unrelated reason; a
+        // generous budget keeps the seal from truncating. The truncation path
+        // itself is covered by
+        // `sweep_recovery_holds_cursor_when_seal_batch_truncates`.
+        let _budget = SealBudgetGuard::set(std::time::Duration::from_secs(600));
 
         // 1050 single-file commits via one fast-import stream. Private
         // repo, no rules: anonymous is denied everywhere, so the public
@@ -3647,6 +3714,228 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "second-window object seals once its window is evaluated"
+        );
+        assert_eq!(
+            db.get_node_state(&rkey).await.unwrap(),
+            None,
+            "covering the history end deletes the recovery cursor"
+        );
+        m.assert_async().await;
+    }
+
+    /// A seal batch truncated by its budget must not advance (or clear) the
+    /// recovery cursor: the window is retried on the next pass and an object
+    /// the truncation left unattempted is sealed then. Forces truncation with a
+    /// zero batch budget instead of waiting out the real 120s one.
+    #[sqlx::test]
+    async fn sweep_recovery_holds_cursor_when_seal_batch_truncates(pool: sqlx::PgPool) {
+        let db = crate::db::Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+
+        // One full window plus a tail, so a held cursor is distinguishable
+        // from an exhausted one (which the sweep clears).
+        const COMMITS: usize = super::SCAN_COMMIT_WINDOW + 1;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path().join("truncated");
+        std::fs::create_dir_all(&work).unwrap();
+        {
+            let out = std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git init");
+        }
+        let mut stream = String::new();
+        for c in 0..COMMITS {
+            let body = format!("truncated {c:04}\n");
+            stream.push_str("commit refs/heads/main\n");
+            stream.push_str(&format!("mark :{}\n", c + 1));
+            stream.push_str("committer T <t@t> 1700000000 +0000\ndata 0\n");
+            if c > 0 {
+                stream.push_str(&format!("from :{c}\n"));
+            }
+            stream.push_str("M 100644 inline f.txt\n");
+            stream.push_str(&format!("data {}\n", body.len()));
+            stream.push_str(&body);
+        }
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("git")
+                .args(["fast-import", "--quiet"])
+                .current_dir(&work)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stream.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "fast-import fixture commits");
+        }
+        let ordered: Vec<String> = {
+            let out = std::process::Command::new("git")
+                .args(["rev-list", "--all", "--topo-order", "--reverse"])
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "rev-list orders the fixture");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        assert_eq!(ordered.len(), COMMITS);
+        let blob_at = |commit: &str| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", &format!("{commit}:f.txt")])
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "rev-parse blob");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let early_blob = blob_at(&ordered[5]);
+        let late_blob = blob_at(&ordered[COMMITS - 1]);
+
+        let owner_did = twigpine_core::identity::Keypair::generate()
+            .did()
+            .to_string();
+        let mut rec = seed_repo(&owner_did, "truncated-seal", &work.display().to_string());
+        rec.is_public = false;
+        db.create_repo(&rec).await.unwrap();
+        let rkey = super::recovery_cursor_key(&rec.id);
+
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/api/v0/add?cid-version=1&raw-leaves=true&pin=true")
+            .expect_at_least(1)
+            .with_status(200)
+            .with_body(r#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#)
+            .create_async()
+            .await;
+
+        let config = <crate::config::Config as clap::Parser>::parse_from([
+            "twigpine-node-test",
+            "--ipfs-api",
+            &server.url(),
+        ]);
+        let kp = twigpine_core::identity::Keypair::generate();
+        let node_did = kp.did();
+        let node_seed = *kp.to_seed();
+        let http = reqwest::Client::new();
+        let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+
+        // Pass 1: a zero budget truncates the seal before any object is tried.
+        {
+            let _budget = SealBudgetGuard::set(std::time::Duration::ZERO);
+            let (_tx, mut rx) = watch::channel(false);
+            let mut cursor = None;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                super::run_pass(
+                    &db,
+                    &config,
+                    &http,
+                    &node_seed,
+                    &node_did,
+                    &pin_sem,
+                    super::REPO_SCAN_DEADLINE,
+                    &mut cursor,
+                    &mut rx,
+                    None,
+                ),
+            )
+            .await
+            .expect("truncated pass must return")
+            .expect("run_pass succeeds");
+        }
+        assert!(
+            db.encrypted_blob_cid(&rec.id, &early_blob)
+                .await
+                .unwrap()
+                .is_none(),
+            "a truncated batch leaves the first-window object unsealed"
+        );
+        assert_eq!(
+            db.get_node_state(&rkey).await.unwrap(),
+            None,
+            "a truncated seal batch holds the recovery cursor instead of advancing it"
+        );
+
+        // Pass 2: the same window is retried; the object is sealed and the
+        // cursor finally advances. The tail object still waits.
+        let (_tx2, mut rx2) = watch::channel(false);
+        let mut cursor2 = None;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            super::run_pass(
+                &db,
+                &config,
+                &http,
+                &node_seed,
+                &node_did,
+                &pin_sem,
+                super::REPO_SCAN_DEADLINE,
+                &mut cursor2,
+                &mut rx2,
+                None,
+            ),
+        )
+        .await
+        .expect("retry pass must return")
+        .expect("run_pass succeeds");
+        assert!(
+            db.encrypted_blob_cid(&rec.id, &early_blob)
+                .await
+                .unwrap()
+                .is_some(),
+            "the object skipped by truncation is sealed on the retry pass"
+        );
+        assert_eq!(
+            db.get_node_state(&rkey).await.unwrap(),
+            Some(super::SCAN_COMMIT_WINDOW.to_string()),
+            "a completed seal batch advances the recovery cursor"
+        );
+        assert!(
+            db.encrypted_blob_cid(&rec.id, &late_blob)
+                .await
+                .unwrap()
+                .is_none(),
+            "the tail object still waits for its window"
+        );
+
+        // Pass 3: the tail window seals and clears the cursor.
+        let (_tx3, mut rx3) = watch::channel(false);
+        let mut cursor3 = None;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            super::run_pass(
+                &db,
+                &config,
+                &http,
+                &node_seed,
+                &node_did,
+                &pin_sem,
+                super::REPO_SCAN_DEADLINE,
+                &mut cursor3,
+                &mut rx3,
+                None,
+            ),
+        )
+        .await
+        .expect("tail pass must return")
+        .expect("run_pass succeeds");
+        assert!(
+            db.encrypted_blob_cid(&rec.id, &late_blob)
+                .await
+                .unwrap()
+                .is_some(),
+            "the tail object seals once its window is evaluated"
         );
         assert_eq!(
             db.get_node_state(&rkey).await.unwrap(),
