@@ -242,6 +242,33 @@ impl TigrisClient {
         format!("repos/v1/{owner_slug}/{repo_name}.tar.zst")
     }
 
+    /// Like `exists`, returning `Ok(None)` on 404 and `Ok(Some(etag))` on 200
+    /// without failing when a minimal mock omits the `ETag` header.
+    pub(crate) async fn head_exists_and_etag(
+        &self,
+        owner_slug: &str,
+        repo_name: &str,
+    ) -> Result<Option<Option<String>>> {
+        let key = Self::repo_key(owner_slug, repo_name);
+        match self
+            .s3
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+        {
+            Ok(out) => Ok(Some(out.e_tag().map(str::to_string))),
+            Err(e) => {
+                if e.as_service_error().is_some_and(|e| e.is_not_found()) {
+                    Ok(None)
+                } else {
+                    Err(anyhow::anyhow!("tigris HEAD {key}: {e}"))
+                }
+            }
+        }
+    }
+
     /// Check if a repo archive exists in Tigris.
     pub async fn exists(&self, owner_slug: &str, repo_name: &str) -> Result<bool> {
         let key = Self::repo_key(owner_slug, repo_name);
@@ -664,27 +691,16 @@ impl TigrisClient {
         .map(|_| ())
     }
 
-    /// Download a repo archive from Tigris and extract it, returning the
-    /// directory that was populated.
-    ///
-    /// `publish` controls whether the extract is swapped into `target` in place
-    /// (the live-path mutation used by writes; returns `target`) or unpacked
-    /// into a fresh temp directory under `target`'s parent (a non-mutating
-    /// snapshot read; returns the temp dir, which the caller owns and cleans
-    /// up). The snapshot form never touches the live repo path.
-    ///
-    /// `hold` is dropped only after the blocking extraction returns, even when
-    /// this future is dropped first. A caller passes a lock guard here to keep
-    /// it for exactly as long as the extraction it started.
-    pub async fn download_to(
+    /// Stream a repo archive from Tigris into a sibling spool file beside
+    /// `target`, returning the spool guard and the response ETag (if any).
+    /// Cancellable while the GET is in flight: dropping the returned future
+    /// removes the spool file without touching `target`.
+    pub(crate) async fn download_to_spool(
         &self,
         owner_slug: &str,
         repo_name: &str,
         target: &super::repo_store::ValidatedRepoDiskPath,
-        publish: bool,
-        swap_authority: Option<Arc<AtomicBool>>,
-        hold: Option<Box<dyn Send>>,
-    ) -> Result<DownloadExtract> {
+    ) -> Result<DownloadedSpool> {
         use tokio::io::AsyncWriteExt;
 
         let key = Self::repo_key(owner_slug, repo_name);
@@ -698,6 +714,8 @@ impl TigrisClient {
         .await
         .map_err(|_| anyhow::anyhow!("tigris GET {key}: no response within {stall:?}"))?
         .context(format!("tigris GET {key}"))?;
+
+        let etag = resp.e_tag().map(str::to_string);
 
         // A declared length over the ceiling fails before the spool exists. It
         // is only an early-out, never proof of size: a chunked or misdeclared
@@ -783,6 +801,90 @@ impl TigrisClient {
         // blocking reader below never sees a truncated archive.
         file.flush().await.context("flushing download spool file")?;
         drop(file);
+
+        Ok(DownloadedSpool { spool, etag, key })
+    }
+
+    /// Unpack a downloaded spool into a fresh sibling temp directory without
+    /// touching `target`. The spool is removed when unpacking finishes.
+    pub(crate) async fn unpack_spool_to_snapshot(
+        &self,
+        downloaded: DownloadedSpool,
+        target: &super::repo_store::ValidatedRepoDiskPath,
+    ) -> Result<TempSnapshotDir> {
+        let parent = target.parent().context("repo path has no parent")?;
+        let file_name = target
+            .file_name()
+            .context("repo path has no file name")?
+            .to_string_lossy();
+        let tmp_dir = parent.join(format!(
+            ".{file_name}.tmp-snapshot.{}",
+            uuid::Uuid::new_v4()
+        ));
+        let spool = downloaded.spool;
+
+        #[cfg(test)]
+        let extract_gate = self.extract_gate.clone();
+        tokio::task::spawn_blocking(move || -> Result<TempSnapshotDir> {
+            #[cfg(test)]
+            if let Some(gate) = extract_gate {
+                gate.wait();
+            }
+            let result = (|| -> Result<TempSnapshotDir> {
+                let data = std::io::BufReader::new(
+                    std::fs::File::open(&spool.path).context("opening download spool file")?,
+                );
+                std::fs::create_dir_all(&tmp_dir).context("creating temp extract dir")?;
+                let unpack = (|| -> Result<()> {
+                    let decoder = zstd::stream::Decoder::new(data)?;
+                    let mut archive = tar::Archive::new(decoder);
+                    archive.unpack(&tmp_dir).context("unpacking tar.zst")?;
+                    Ok(())
+                })();
+                if let Err(e) = unpack {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+                Ok(TempSnapshotDir { path: tmp_dir })
+            })();
+            drop(spool);
+            result
+        })
+        .await
+        .context("extract task panicked")?
+        .context("extracting repo")
+    }
+
+    /// Download a repo archive from Tigris and extract it, returning the
+    /// directory that was populated.
+    ///
+    /// `publish` controls whether the extract is swapped into `target` in place
+    /// (the live-path mutation used by writes; returns `target`) or unpacked
+    /// into a fresh temp directory under `target`'s parent (a non-mutating
+    /// snapshot read; returns the temp dir, which the caller owns and cleans
+    /// up). The snapshot form never touches the live repo path.
+    ///
+    /// `hold` is dropped only after the blocking extraction returns, even when
+    /// this future is dropped first. A caller passes a lock guard here to keep
+    /// it for exactly as long as the extraction it started.
+    pub async fn download_to(
+        &self,
+        owner_slug: &str,
+        repo_name: &str,
+        target: &super::repo_store::ValidatedRepoDiskPath,
+        publish: bool,
+        swap_authority: Option<Arc<AtomicBool>>,
+        hold: Option<Box<dyn Send>>,
+    ) -> Result<DownloadExtract> {
+        let DownloadedSpool { spool, key, .. } = self
+            .download_to_spool(owner_slug, repo_name, target)
+            .await?;
+
+        let parent = target.parent().context("repo path has no parent")?;
+        let file_name = target
+            .file_name()
+            .context("repo path has no file name")?
+            .to_string_lossy();
 
         // The snapshot temp dir is decided HERE, in the async layer, before the
         // extraction runs. Cleanup ownership moves into the blocking task so a
@@ -890,6 +992,14 @@ pub struct TempSnapshotDir {
 }
 
 impl TempSnapshotDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+
     pub(crate) fn into_repo_snapshot(self) -> super::repo_store::RepoSnapshot {
         let path = self.path.clone();
         std::mem::forget(self);
@@ -901,6 +1011,13 @@ impl Drop for TempSnapshotDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// A downloaded archive spool file paired with the ETag returned by GET.
+pub(crate) struct DownloadedSpool {
+    spool: SpoolFile,
+    pub(crate) etag: Option<String>,
+    key: String,
 }
 
 /// A download's on-disk copy of the archive body, removed when dropped.

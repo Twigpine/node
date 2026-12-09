@@ -423,8 +423,8 @@ impl RepoStore {
         // archive", which would hand out a path that does not exist and render a
         // populated repo as missing or empty.
         if let Some(ref tigris) = self.tigris {
-            let stored = match tigris.exists(&owner_slug, repo_name).await {
-                Ok(stored) => stored,
+            let initial_etag = match tigris.head_exists_and_etag(&owner_slug, repo_name).await {
+                Ok(etag) => etag,
                 Err(e) => {
                     warn!(repo = %repo_name, err = %e,
                         "acquire: tigris HEAD failed on a cache miss, refusing rather than guessing the archive is absent");
@@ -433,7 +433,7 @@ impl RepoStore {
                     )));
                 }
             };
-            if stored {
+            if let Some(initial_etag) = initial_etag {
                 // One download per repo at a time: a burst of cold readers would
                 // otherwise each fetch and unpack the whole archive. The lock is
                 // taken only once the archive is known to exist, so a name with
@@ -457,18 +457,12 @@ impl RepoStore {
                     }
                 }
                 debug!(repo = %repo_name, "cache miss — downloading from tigris");
-                // The lock rides into the extraction and is released when that
-                // returns, even if this caller's future is dropped first, so no
-                // second extraction of this repo can start beside it.
-                tigris
-                    .download_to(
-                        &owner_slug,
-                        repo_name,
-                        &local_path,
-                        true,
-                        None,
-                        Some(Box::new(cold)),
-                    )
+                // Step 1 (cancellable while GET is in flight): stream the archive
+                // to a sibling spool file. Dropping this future aborts the GET,
+                // deletes the spool, and releases `cold` immediately so the next
+                // caller can download for itself.
+                let downloaded = tigris
+                    .download_to_spool(&owner_slug, repo_name, &local_path)
                     .await
                     .map_err(|e| {
                         let context = format!(
@@ -481,18 +475,149 @@ impl RepoStore {
                             "acquire: tigris download failed on a cache miss");
                         anyhow::Error::new(RepoUnavailable).context(format!("{context}: {e:#}"))
                     })?;
-                // Mark as migrated since we just downloaded it
-                self.migrated
-                    .lock()
+                let expected_etag = downloaded.etag.clone().or(initial_etag);
+
+                // Step 2 (owned task holding `cold`): unpack into a throwaway
+                // temp dir, then take the cross-process Postgres advisory lock
+                // ONLY for the publish fence. Under the lock, confirm the archive
+                // is still live at the same generation before swapping into
+                // `local_path`; if a concurrent purge deleted the archive (or a
+                // newer generation replaced it), discard the temp dir instead of
+                // resurrecting a purged tree. Running this in a spawned task keeps
+                // `cold` held until extraction/publish finishes even if the
+                // caller's future is aborted mid-extract.
+                enum ColdPublishOutcome {
+                    Published,
+                    AlreadyPresent,
+                    Purged,
+                }
+                let store = self.clone();
+                let tigris = tigris.clone();
+                let owner_owned = owner_did.to_string();
+                let owner_slug_owned = owner_slug.clone();
+                let repo_owned = repo_name.to_string();
+                let local_owned = local_path.clone();
+                let outcome = tokio::spawn(async move {
+                    let _cold = cold;
+                    let temp_dir = tigris
+                        .unpack_spool_to_snapshot(downloaded, &local_owned)
+                        .await
+                        .map_err(|e| {
+                            let context = format!(
+                                "tigris extract failed on a cache miss during acquire for {owner_slug_owned}/{repo_owned}"
+                            );
+                            warn!(repo = %repo_owned, err = %format!("{e:#}"),
+                                "acquire: tigris extract failed on a cache miss");
+                            anyhow::Error::new(RepoUnavailable).context(format!("{context}: {e:#}"))
+                        })?;
+
+                    let Some(lock_guard) = store
+                        .lock_repo_blocking(&owner_owned, &repo_owned)
+                        .await
+                        .map_err(|e| {
+                            anyhow::Error::new(RepoUnavailable).context(format!(
+                                "repo lock failed while publishing cold download for {owner_slug_owned}/{repo_owned}: {e:#}"
+                            ))
+                        })?
+                    else {
+                        return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                            "repo lock busy while publishing cold download for {owner_slug_owned}/{repo_owned}"
+                        )));
+                    };
+
+                    if local_owned.exists() {
+                        lock_guard.release().await;
+                        return Ok(ColdPublishOutcome::AlreadyPresent);
+                    }
+
+                    let current_etag = match tokio::time::timeout(
+                        store.transfer_bound(),
+                        tigris.head_exists_and_etag(&owner_slug_owned, &repo_owned),
+                    )
                     .await
-                    .insert(format!("{owner_slug}/{repo_name}"));
-                // Through the gate like every other hand-out of the live path.
-                // Cheap here: the swap that installed the archive cleared any
-                // marker, so this is one failed stat.
-                return Ok(self
-                    .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
-                    .await?
-                    .into_path_buf());
+                    {
+                        Ok(Ok(etag)) => etag,
+                        Ok(Err(e)) => {
+                            lock_guard.release().await;
+                            warn!(repo = %repo_owned, err = %e,
+                                "acquire: post-download tigris HEAD fence failed, refusing to publish");
+                            return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                                "tigris HEAD fence failed before publishing {owner_slug_owned}/{repo_owned}"
+                            )));
+                        }
+                        Err(_) => {
+                            lock_guard.release().await;
+                            warn!(repo = %repo_owned,
+                                "acquire: post-download tigris HEAD fence timed out, refusing to publish");
+                            return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                                "tigris HEAD fence timed out before publishing {owner_slug_owned}/{repo_owned}"
+                            )));
+                        }
+                    };
+
+                    let Some(current_etag) = current_etag else {
+                        // Archive was removed (e.g. by purge-spam) while our
+                        // download was in flight. Discard `temp_dir` without
+                        // publishing so we never resurrect a purged repo.
+                        lock_guard.release().await;
+                        debug!(repo = %repo_owned,
+                            "acquire: archive vanished before publish — discarding in-flight download");
+                        return Ok(ColdPublishOutcome::Purged);
+                    };
+
+                    if expected_etag.is_some() && current_etag != expected_etag {
+                        lock_guard.release().await;
+                        warn!(repo = %repo_owned,
+                            "acquire: archive generation moved before publish — discarding stale download");
+                        return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                            "archive generation moved before publishing cold download for {owner_slug_owned}/{repo_owned}"
+                        )));
+                    }
+
+                    let publish_res = tokio::task::spawn_blocking({
+                        let local_owned = local_owned.clone();
+                        let tmp_path = temp_dir.path().to_path_buf();
+                        move || swap_extracted_into_validated_repo(&local_owned, &tmp_path, None)
+                    })
+                    .await
+                    .context("cold publish swap task panicked")?;
+                    match publish_res {
+                        Ok(()) => {
+                            temp_dir.disarm();
+                            lock_guard.release().await;
+                            Ok(ColdPublishOutcome::Published)
+                        }
+                        Err(e) => {
+                            lock_guard.release().await;
+                            Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                                "failed to publish cold download for {owner_slug_owned}/{repo_owned}: {e:#}"
+                            )))
+                        }
+                    }
+                })
+                .await
+                .context("cold publish task panicked")??;
+
+                match outcome {
+                    ColdPublishOutcome::Published | ColdPublishOutcome::AlreadyPresent => {
+                        // Mark as migrated since we just downloaded it
+                        self.migrated
+                            .lock()
+                            .await
+                            .insert(format!("{owner_slug}/{repo_name}"));
+                        // Through the gate like every other hand-out of the live path.
+                        // Cheap here: the swap that installed the archive cleared any
+                        // marker, so this is one failed stat.
+                        return Ok(self
+                            .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
+                            .await?
+                            .into_path_buf());
+                    }
+                    ColdPublishOutcome::Purged => {
+                        // Archive disappeared before publish; fall through without
+                        // publishing or marking migrated so the caller sees absent.
+                    }
+                }
             }
         }
 
@@ -803,7 +928,8 @@ impl RepoStore {
         retry_lock: bool,
     ) -> Result<RepoWriteGuard> {
         let (owner_slug, local_path) = self.local_path(owner_did, repo_name)?;
-        let lock_key = advisory_lock_key(&owner_slug, repo_name);
+        let lock_owner_slug = canonical_lock_owner_slug(owner_did);
+        let lock_key = advisory_lock_key(&lock_owner_slug, repo_name);
 
         // Take the lock on a connection this guard will own for its whole
         // lifetime, so the release runs on the same session. `pg_try_advisory_lock`
@@ -1280,8 +1406,10 @@ impl RepoStore {
         namespace_owner: &str,
         repo_name: &str,
     ) -> Result<Option<RepoLockGuard>> {
-        let (owner_slug, _) = self.local_path(owner_did, repo_name)?;
-        let (namespace_slug, _) = self.local_path(namespace_owner, repo_name)?;
+        let _ = self.local_path(owner_did, repo_name)?;
+        let _ = self.local_path(namespace_owner, repo_name)?;
+        let owner_slug = canonical_lock_owner_slug(owner_did);
+        let namespace_slug = canonical_lock_owner_slug(namespace_owner);
         let Some(mut guard) = self.try_lock_repo(owner_did, repo_name).await? else {
             return Ok(None);
         };
@@ -1303,8 +1431,9 @@ impl RepoStore {
         owner_did: &str,
         repo_name: &str,
     ) -> Result<Option<RepoLockGuard>> {
-        let (owner_slug, _local) = self.local_path(owner_did, repo_name)?;
-        let lock_key = advisory_lock_key(&owner_slug, repo_name);
+        let _ = self.local_path(owner_did, repo_name)?;
+        let lock_owner_slug = canonical_lock_owner_slug(owner_did);
+        let lock_key = advisory_lock_key(&lock_owner_slug, repo_name);
         let conn = pool.acquire().await.context("acquiring lock connection")?;
         // Route through LockProbe so a cancellation racing the query cannot
         // return a connection holding an acquired session lock to the pool:
@@ -3632,14 +3761,32 @@ impl Drop for RepoLockGuard {
 /// so the mapping is injective only while `owner_slug` contains no `:` (the
 /// `did:key:`→`did_key_` slug form `local_path` produces). A raw DID would
 /// collide: `("did:key:abc", "x")` and `("did", "key:abc:x")` hash the same.
+/// Normalize an owner DID or pre-slugified `did_key_...` / bare key so
+/// `did:key:<k>`, `did_key_<k>`, and bare `<k>` all hash to the identical
+/// Postgres advisory lock key (`did_key_<k>`), matching the existing golden
+/// key for full `did:key:` callers while keeping other DID methods distinct.
+fn canonical_lock_owner_slug(owner: &str) -> String {
+    if let Some(rest) = owner.strip_prefix("did_key_") {
+        if !rest.contains('_') && !rest.contains(':') && !rest.contains('/') {
+            return format!("did_key_{rest}");
+        }
+        return owner.replace([':', '/'], "_");
+    }
+    if owner.starts_with("did_") && owner.contains('_') {
+        return owner.replace([':', '/'], "_");
+    }
+    crate::db::canonical_did(owner).replace([':', '/'], "_")
+}
+
 pub(crate) fn advisory_lock_key(owner_slug: &str, repo_name: &str) -> i64 {
     debug_assert!(
         !owner_slug.contains(':'),
         "advisory_lock_key owner_slug must not contain ':' (domain-separation guarantee)"
     );
+    let canonical_owner = canonical_lock_owner_slug(owner_slug);
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(owner_slug.as_bytes());
+    hasher.update(canonical_owner.as_bytes());
     hasher.update(b":");
     hasher.update(repo_name.as_bytes());
     let digest = hasher.finalize();
@@ -6418,6 +6565,178 @@ pub(crate) mod tests {
             1,
             "the installed tree must be reused, not downloaded again"
         );
+    }
+
+    /// Issue #583: `try_lock_repo` must normalize full `did:key:<key>` and bare
+    /// `<key>` owners to the same Postgres advisory lock key so mirror ingest
+    /// and canonical create/purge mutually exclude on the same logical repo.
+    #[sqlx::test]
+    async fn advisory_lock_normalizes_full_and_bare_did_key_owners(pool: PgPool) {
+        let dir = TempDir::new().unwrap();
+        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
+        let full_owner = "did:key:z6MkNormLockFixtureAAAAAAAAAAAAAAAAAAAAA";
+        let bare_owner = "z6MkNormLockFixtureAAAAAAAAAAAAAAAAAAAAA";
+        let repo = "norm-lock";
+
+        let g1 = store
+            .try_lock_repo(full_owner, repo)
+            .await
+            .unwrap()
+            .expect("first lock on full did:key succeeds");
+        assert!(
+            store
+                .try_lock_repo(bare_owner, repo)
+                .await
+                .unwrap()
+                .is_none(),
+            "bare owner must contend with full did:key lock on the same repo"
+        );
+        g1.release().await;
+
+        let g2 = store
+            .try_lock_repo(bare_owner, repo)
+            .await
+            .unwrap()
+            .expect("bare owner acquires lock once full did:key releases");
+        assert!(
+            store
+                .try_lock_repo(full_owner, repo)
+                .await
+                .unwrap()
+                .is_none(),
+            "full did:key must contend with bare owner lock on the same repo"
+        );
+        assert!(
+            store
+                .try_lock_repo("did:web:example.com", repo)
+                .await
+                .unwrap()
+                .is_some(),
+            "distinct DID methods must remain independent"
+        );
+        g2.release().await;
+    }
+
+    /// Issue #583: an in-flight cache-miss download in `RepoStore::acquire`
+    /// must not publish a live tree on disk if a concurrent purge deletes the
+    /// archive (or replaces its generation) before publish.
+    #[sqlx::test]
+    async fn cold_acquire_fences_publish_against_concurrent_archive_purge(pool: PgPool) {
+        use axum::response::IntoResponse;
+
+        let archive = {
+            let dir = TempDir::new().unwrap();
+            seed_bare_repo(dir.path());
+            Arc::new(crate::git::tigris::compress_repo(dir.path()).unwrap())
+        };
+        let state = Arc::new(std::sync::Mutex::new(Some("\"gen-1\"".to_string())));
+
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any({
+                let archive = archive.clone();
+                let state = state.clone();
+                let gets = gets.clone();
+                move |method: axum::http::Method| {
+                    let archive = archive.clone();
+                    let state = state.clone();
+                    let gets = gets.clone();
+                    async move {
+                        let current = state.lock().unwrap().clone();
+                        match method {
+                            axum::http::Method::HEAD => match current {
+                                Some(etag) => [("etag", etag)].into_response(),
+                                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                            },
+                            axum::http::Method::GET => {
+                                gets.fetch_add(1, Ordering::SeqCst);
+                                match current {
+                                    Some(etag) => (
+                                        [("etag", etag)],
+                                        axum::body::Body::from(archive.as_ref().clone()),
+                                    )
+                                        .into_response(),
+                                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                                }
+                            }
+                            _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+            .with_extract_gate(gate.clone());
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), client).await;
+        let repo = "purged-mid-cold-acquire";
+
+        // 1. Archive is deleted while the reader's download is paused at extract.
+        let reader = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        assert!(
+            wait_for(|| gets.load(Ordering::SeqCst) == 1).await,
+            "cold reader never sent GET"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *state.lock().unwrap() = None;
+        gate.open();
+
+        let path = reader
+            .await
+            .unwrap()
+            .expect("purged cold acquire returns absent path without error");
+        assert!(
+            !path.exists(),
+            "in-flight cold acquire must NOT publish a live tree after archive purge"
+        );
+
+        // 2. Archive generation moves ("gen-1" -> "gen-2") while paused: stale
+        // download must fail retryably without publishing the old tree.
+        let gate2 = Arc::new(crate::git::tigris::BlockingGate::shut());
+        *state.lock().unwrap() = Some("\"gen-1\"".to_string());
+        let client2 = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+            .with_extract_gate(gate2.clone());
+        let store2 = cold_store(&pool, repos.path(), client2).await;
+        let repo2 = "generation-moved-mid-cold-acquire";
+
+        let reader2 = tokio::spawn({
+            let store = store2.clone();
+            async move { store.acquire(COLD_OWNER, repo2).await }
+        });
+        assert!(
+            wait_for(|| gets.load(Ordering::SeqCst) == 2).await,
+            "second cold reader never sent GET"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *state.lock().unwrap() = Some("\"gen-2\"".to_string());
+        gate2.open();
+
+        let err = reader2
+            .await
+            .unwrap()
+            .expect_err("generation-moved cold acquire must fail retryably");
+        assert!(
+            err.is::<RepoUnavailable>(),
+            "expected RepoUnavailable, got: {err:#}"
+        );
+        let (_, expected_path) = store2.local_path(COLD_OWNER, repo2).unwrap();
+        assert!(
+            !expected_path.exists(),
+            "stale generation download must NOT be published on disk"
+        );
+
+        server.abort();
     }
 
     /// A failed download is the failing caller's alone: a caller waiting behind
