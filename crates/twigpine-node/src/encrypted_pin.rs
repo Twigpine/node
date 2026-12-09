@@ -37,7 +37,7 @@ pub fn recipients_tag(node_seed: &[u8; 32], dids: &BTreeSet<String>) -> String {
 /// Resolve a DID string to its Ed25519 verifying key, or None if it carries no
 /// inline key (e.g. did:web / did:gitlawb).
 fn did_to_key(did: &str) -> Option<VerifyingKey> {
-    Did::from_str(did).ok()?.to_verifying_key().ok()
+    Did::from_str(did).ok()?.decode_did_key().ok()
 }
 
 /// Resolve every recipient DID to its verifying key, all-or-nothing.
@@ -46,9 +46,8 @@ fn did_to_key(did: &str) -> Option<VerifyingKey> {
 /// `Err(unresolved)` listing the unresolvable DID strings so the caller can fail
 /// closed rather than seal to a partial recipient set (#47): sealing to a subset
 /// while recording the full set as covered permanently locks out the dropped
-/// readers. Resolution is local-only, so `did:web`/`did:gitlawb` recipients (and
-/// any malformed `did:key`) land in the unresolved set until off-`did:key`
-/// resolution exists.
+/// readers. Only inline Ed25519 keys are accepted, so non-`did:key` recipients
+/// and malformed `did:key` recipients land in the unresolved set.
 fn resolve_all_recipients(dids: &BTreeSet<String>) -> Result<Vec<VerifyingKey>, Vec<String>> {
     let mut keys = Vec::with_capacity(dids.len());
     let mut unresolved = Vec::new();

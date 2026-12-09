@@ -105,7 +105,7 @@ pub fn sanitize_tag_value(s: &str) -> String {
 /// it must resolve to a non-weak Ed25519 key and spell canonically.
 pub fn validate_did_key_anchor(did: &str) -> Result<ed25519_dalek::VerifyingKey> {
     let parsed = Did::from_str(did)?;
-    let key = parsed.to_verifying_key()?;
+    let key = parsed.decode_did_key()?;
     let canonical = Did::from_verifying_key(&key);
     if canonical.as_str() != did {
         return Err(Error::InvalidDid(

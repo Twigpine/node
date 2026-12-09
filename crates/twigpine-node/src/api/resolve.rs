@@ -9,6 +9,7 @@
 use axum::extract::{Path, State};
 use axum::Json;
 
+use crate::api::peers::is_public_http_url;
 use crate::error::{AppError, Result};
 use crate::p2p::did_lookups::DidLookup;
 use crate::state::AppState;
@@ -35,7 +36,7 @@ pub async fn resolve_did(
     // 2. Fall back to Kademlia DHT lookup
     if let Some(p2p) = &state.p2p {
         match p2p.get_did(did.clone()).await {
-            DidLookup::Found(record) => {
+            DidLookup::Found(record) if is_public_http_url(&record.http_url) => {
                 return Ok(Json(serde_json::json!({
                     "did": record.did,
                     "http_url": record.http_url,
@@ -48,7 +49,7 @@ pub async fn resolve_did(
             DidLookup::AtCapacity => {
                 return Err(AppError::Overloaded("did resolution is busy".into()));
             }
-            DidLookup::NotFound => {}
+            DidLookup::Found(_) | DidLookup::NotFound => {}
         }
     }
 

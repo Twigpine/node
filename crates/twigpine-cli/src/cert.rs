@@ -377,7 +377,7 @@ fn verify_signature(
     let did =
         twigpine_core::did::Did::from_str(node_did).map_err(|e| format!("bad node DID: {e}"))?;
     let verifying_key = did
-        .to_verifying_key()
+        .decode_did_key()
         .map_err(|e| format!("cannot derive a public key from {node_did}: {e}"))?;
 
     let sig_vec = URL_SAFE_NO_PAD

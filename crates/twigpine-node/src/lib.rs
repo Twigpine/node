@@ -598,6 +598,7 @@ pub async fn run() -> Result<()> {
         ipfs_max_legacy_scan_rule_bytes: crate::api::ipfs::MAX_LEGACY_SCAN_RULE_BYTES_PER_REQUEST,
         ipfs_scan_token_key: Arc::new(scan_token_key),
         webhook_secret_key: Arc::new(webhook_secret_key),
+        webhook_dispatch: Arc::default(),
         ipfs_max_served_object_bytes: crate::api::ipfs::MAX_SERVED_OBJECT_BYTES,
         push_limiter_trust,
         push_limiter_trusted_peers,
@@ -623,10 +624,8 @@ pub async fn run() -> Result<()> {
         git_encrypt_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent_git_pushes,
         )),
-        // Bounds how many post-push pin loops run concurrently across all repos (#174 F6),
-        // independent of the per-repo encrypt-task coalescing below. Not a bound on the
-        // MB-scale object-id lists themselves: parked tasks still hold theirs (see the
-        // field doc on AppState::pin_semaphore).
+        // Bounds concurrent post-push pin batches, including the object lists
+        // they resolve and hold (#174 F6, #296).
         pin_semaphore: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_pin_tasks)),
         // Coalesces the DETACHED post-push encryption tasks per repo so a rapid pusher
         // cannot grow the outstanding parked-waiter set past one task per repo (#174
@@ -828,13 +827,10 @@ pub async fn run() -> Result<()> {
 
     // Publish our DID record to the Kademlia DHT shortly after startup
     if let Some(p2p) = &state.p2p {
-        let did_record = p2p::DidRecord {
-            did: node_did.to_string(),
-            http_url: config.public_url.clone().unwrap_or_default(),
-            peer_id: p2p.local_peer_id.to_string(),
-            p2p_port: config.p2p_port,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        };
+        let record_did = node_did.to_string();
+        let record_url = config.public_url.clone().unwrap_or_default();
+        let record_peer = p2p.local_peer_id.to_string();
+        let record_port = config.p2p_port;
         let p2p_clone = Arc::clone(p2p);
         let mut shutdown_rx = state.subscribe_shutdown();
         tokio::spawn(async move {
@@ -843,6 +839,15 @@ pub async fn run() -> Result<()> {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
                 _ = shutdown_rx.changed() => return,
             }
+            // Stamp the record when it is sent, not when it was queued, so the
+            // delay does not make it look older than what peers already hold.
+            let did_record = p2p::DidRecord {
+                did: record_did,
+                http_url: record_url,
+                peer_id: record_peer,
+                p2p_port: record_port,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            };
             p2p_clone.put_did(did_record).await;
             info!("DID record published to Kademlia DHT");
         });
