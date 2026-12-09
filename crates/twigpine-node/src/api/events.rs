@@ -712,6 +712,7 @@ mod ref_updates_feed_tests {
             signature: "sig".into(),
             issued_at: Utc::now().to_rfc3339(),
             version: 1,
+            pusher_evidence: None,
         }
     }
 

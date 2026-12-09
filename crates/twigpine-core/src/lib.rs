@@ -16,6 +16,8 @@ pub mod legacy_env;
 pub mod legacy_headers;
 pub mod model;
 pub mod node_denial;
+pub mod push_evidence;
+pub mod receive_pack;
 // `url` is the one dependency here that drags a tail (idna, then the icu
 // crates), and twigpine-core is allowlisted to stay embeddable. Every client that
 // needs this predicate already parses URLs, so they opt in and nothing else

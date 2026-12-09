@@ -155,6 +155,39 @@ they are documented with the node's HTTP API, not here.
   serves it over REST (the repo `refs` endpoint maps branch heads to CIDs).
   *Planned:* IPNS-backed branch pointers; IPNS is not part of the shipped
   wire contract.
+
+### Detached pusher evidence
+
+A receive-pack POST with a standard command list can also carry
+`Twigpine-Push-Evidence: v1.<signature>`, an unpadded base64url Ed25519
+signature. This header is optional and does not replace the HTTP signature.
+The node rejects a supplied proof that does not match the HTTP-authenticated
+key, its nonce, the destination, and the exact set of Git commands. The
+logical destination is the canonical owner key and repository name (§5);
+it does not identify a particular hosting node or repository incarnation.
+
+Version 1 signs the compact UTF-8 JSON array
+`["twigpine/git-receive-pack",{"version":1,"owner":…,"repo":…,"nonce":…,"count":…,"root":…}]`
+in that field order. `nonce` is the 32 hex characters from the HTTP
+signature, `count` is the number of distinct commands, and `root` is an
+array of 32 byte values. Each command leaf is SHA-256 of byte `0` followed
+by compact JSON `[ref_name,old_oid,new_oid]` (lowercase hex OIDs). Sort
+distinct leaf hashes lexicographically and pad to the next power of two with
+SHA-256 of byte `2`. Each parent is SHA-256 of byte `1` followed by its
+left and right hashes. For a one-command push the leaf is the root.
+
+The cert list and detail responses retain the v1 node receipt and add
+`pusher_attribution` (`node_only` or `pusher_evidence`). For an accepted
+ref with evidence, `pusher_evidence` contains the signed claim, signature,
+zero-based leaf index, and sibling hashes in leaf-to-root order. Verify the
+signature against an independently known pusher DID, check the destination,
+and recompute the root from the receipt's ref and OIDs. Sibling hashes avoid
+publishing the other commands. The evidence proves authorization, not
+landing; the node receipt is still the record of acceptance. Old clients
+and native Git push-cert bodies without this header remain node-only.
+`twigpine cert show --verify --expect-node <did> --expect-pusher <did>`
+requires both proofs.
+
 ## 6. Signed encrypted-blob recovery manifests
 
 Encrypted-blob recovery uses a permanent index that maps git object ids to the

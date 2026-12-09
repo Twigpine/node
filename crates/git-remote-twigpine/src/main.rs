@@ -30,6 +30,8 @@ use twigpine_core::http_sig::{
     refuses_authority_binding, sign_request, sign_request_for, SignedHeaders,
 };
 use twigpine_core::identity::Keypair;
+use twigpine_core::push_evidence::{PushEvidence, HEADER as PUSH_EVIDENCE_HEADER};
+use twigpine_core::receive_pack::parse_ref_updates;
 use twigpine_core::transport_policy::{allow_insecure_http_value, is_http, is_insecure_remote};
 use twigpine_core::{resolve_transport_node, DEFAULT_LOCAL_NODE};
 
@@ -816,6 +818,17 @@ fn build_pack_post_request(
         .header("User-Agent", USER_AGENT);
     if let Some(kp) = keypair {
         let signed = sign_for(kp, "POST", post_url, body, bind_authority);
+        if service == "git-receive-pack" {
+            if let (Some((_, owner, repo)), Ok(updates)) =
+                (split_pack_post_url(post_url), parse_ref_updates(body, true))
+            {
+                if let Some(evidence) =
+                    PushEvidence::sign(kp, &owner, &repo, &signed.nonce, &updates)
+                {
+                    req = req.header(PUSH_EVIDENCE_HEADER, evidence);
+                }
+            }
+        }
         req = req
             .header("Content-Digest", signed.content_digest)
             .header("Signature-Input", signed.signature_input)
@@ -991,14 +1004,15 @@ fn read_receive_pack_request<R: Read>(stdin: &mut R) -> Result<Vec<u8>> {
         Ok(Some(data))
     }
 
-    /// "<40-hex old> <40-hex new> <refname>" — the command shape, whether it
-    /// appears in a command list or inside a push-cert.
-    fn is_command(data: &[u8]) -> bool {
-        data.len() >= 82
-            && data[..40].iter().all(|b| b.is_ascii_hexdigit())
-            && data[40] == b' '
-            && data[41..81].iter().all(|b| b.is_ascii_hexdigit())
-            && data[81] == b' '
+    fn new_oid(data: &[u8]) -> Option<&[u8]> {
+        [40, 64].into_iter().find_map(|width| {
+            let new = data.get(width + 1..2 * width + 1)?;
+            (data[width] == b' '
+                && data.get(2 * width + 1) == Some(&b' ')
+                && data[..width].iter().all(u8::is_ascii_hexdigit)
+                && new.iter().all(u8::is_ascii_hexdigit))
+            .then_some(new)
+        })
     }
 
     let mut body = Vec::new();
@@ -1022,13 +1036,13 @@ fn read_receive_pack_request<R: Read>(stdin: &mut R) -> Result<Vec<u8>> {
         if in_cert && data == b"push-cert-end\n" {
             break;
         }
-        if is_command(&data) {
+        if let Some(new_oid) = new_oid(&data) {
             if caps.is_empty() {
                 if let Some(nul) = data.iter().position(|&b| b == 0) {
                     caps = String::from_utf8_lossy(&data[nul + 1..]).into_owned();
                 }
             }
-            if data[41..81].iter().any(|&b| b != b'0') {
+            if new_oid.iter().any(|&b| b != b'0') {
                 pack_expected = true;
             }
         }
@@ -2621,6 +2635,31 @@ mod tests {
         assert!(
             requests[1].to_lowercase().contains("signature-input"),
             "push POST must be signed"
+        );
+    }
+
+    #[test]
+    fn push_post_carries_detached_transition_signature() {
+        let key = Keypair::generate();
+        let command = format!("{} {} refs/heads/topic", "1".repeat(40), "0".repeat(40));
+        let body = format!("{:04x}{command}0000", command.len() + 4);
+        // The key's own DID as owner skips the delegation store, so the test
+        // never reads local credentials or calls out for a stored token.
+        let owner = key.did().to_string();
+        let owner = owner.strip_prefix("did:key:").unwrap();
+        let request = build_pack_post_request(
+            &reqwest::blocking::Client::new(),
+            &format!("https://node.example/proxy/{owner}/myrepo.git/git-receive-pack"),
+            "git-receive-pack",
+            body.as_bytes(),
+            Some(&key),
+            true,
+        )
+        .build()
+        .unwrap();
+        assert!(
+            request.headers().contains_key("twigpine-push-evidence"),
+            "receive-pack POST must carry a detached transition signature"
         );
     }
 
