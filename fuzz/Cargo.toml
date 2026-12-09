@@ -1,0 +1,49 @@
+[package]
+name = "twigpine-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+icaptcha-client = { path = "../crates/icaptcha-client" }
+twigpine-core = { path = "../crates/twigpine-core" }
+
+# Keep this crate out of the parent workspace: cargo-fuzz builds it with its own
+# nightly toolchain and sanitizer flags, which the workspace profile cannot carry.
+[workspace]
+
+[[bin]]
+name = "git_ref_updates"
+path = "fuzz_targets/git_ref_updates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_path"
+path = "fuzz_targets/http_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_signature"
+path = "fuzz_targets/http_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icaptcha"
+path = "fuzz_targets/icaptcha.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
