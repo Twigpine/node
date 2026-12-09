@@ -5,7 +5,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{json_or_denial, repo_api_path, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::identity::Keypair;
 use twigpine_core::sanitize::{
@@ -258,22 +258,13 @@ fn pr_client(
             (fallback.as_str(), repo)
         }
     };
-    // URL parsers normalize standalone dot segments even when percent-encoded.
-    anyhow::ensure!(
-        !matches!(owner, "." | "..") && !matches!(name, "." | ".."),
-        "PR owner and repository must not be '.' or '..'"
-    );
+    let repo_path = repo_api_path(owner, name)?;
     let node = url::Url::parse(node).context("invalid PR node URL")?;
     anyhow::ensure!(
         node.query().is_none() && node.fragment().is_none(),
         "PR node URL must not contain a query or fragment"
     );
-    let pulls = format!(
-        "{}/api/v1/repos/{}/{}/pulls",
-        node.path().trim_end_matches('/'),
-        urlencoding::encode(owner),
-        urlencoding::encode(name),
-    );
+    let pulls = format!("{}{repo_path}/pulls", node.path().trim_end_matches('/'),);
     // Include the node's mount path in the target NodeClient signs.
     let client = NodeClient::new(&node[..url::Position::BeforePath], Some(keypair));
     Ok((client, pulls))

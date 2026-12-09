@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
 
-use crate::http::{sanitize_node_msg, NodeClient};
+use crate::http::{repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -54,7 +54,8 @@ pub async fn run(args: ChangelogArgs) -> Result<()> {
 
     let client = NodeClient::new(&args.node, None);
     let url = format!(
-        "/api/v1/repos/{owner}/{name}/changelog?limit={}",
+        "{}/changelog?limit={}",
+        repo_api_path(&owner, &name)?,
         args.limit
     );
     let resp = client

@@ -5,7 +5,7 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, sanitize_node_msg, NodeClient};
+use crate::http::{json_or_denial, path_segment, repo_api_path, sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
 use crate::repo::resolve_owner_repo_pair;
 
@@ -112,7 +112,10 @@ async fn cmd_create(
     }))?;
 
     let resp = client
-        .post(&format!("/api/v1/repos/{owner}/{name}/hooks"), &payload)
+        .post(
+            &format!("{}/hooks", repo_api_path(&owner, &name)?),
+            &payload,
+        )
         .await
         .context("failed to connect to node")?;
     let hook: Value = json_or_denial("create webhook", resp).await?;
@@ -153,7 +156,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     // get_signed (not get) attaches the RFC 9421 signature — plain get() never
     // signs, and the node owner-gates this route, so an unsigned GET 401s.
     let resp = client
-        .get_signed(&format!("/api/v1/repos/{owner}/{name}/hooks"))
+        .get_signed(&format!("{}/hooks", repo_api_path(&owner, &name)?))
         .await?;
     let body: Value = json_or_denial("list webhooks", resp).await?;
 
@@ -198,7 +201,11 @@ async fn cmd_delete(repo: String, id: String, node: String, dir: Option<PathBuf>
     let payload = serde_json::to_vec(&serde_json::json!({}))?;
     let resp = client
         .delete(
-            &format!("/api/v1/repos/{owner}/{name}/hooks/{id}"),
+            &format!(
+                "{}/hooks/{}",
+                repo_api_path(&owner, &name)?,
+                path_segment(&id)?
+            ),
             &payload,
         )
         .await
