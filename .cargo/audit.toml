@@ -7,7 +7,7 @@
 #
 # The audit job stays hard-fail: only the advisories explicitly listed below are
 # suppressed, so any NEW advisory still breaks CI. Each entry below has no
-# available upstream fix; everything fixable is fixed in Cargo.lock instead.
+# compatible upstream fix; everything fixable is fixed in Cargo.lock instead.
 
 [advisories]
 ignore = [
@@ -16,10 +16,18 @@ ignore = [
     # audit scans the lockfile, so it flags rsa even though it is NOT linked into
     # our binary: sqlx is built postgres-only (crates/twigpine-node/Cargo.toml),
     # so the MySQL RSA auth path is never compiled and there is no RSA oracle to
-    # attack. No upstream fix exists regardless. REMOVE this ignore if sqlx is
-    # ever built with the `mysql` feature, or any other consumer of rsa enters
-    # the build, at which point it becomes a real reachable advisory.
-    "RUSTSEC-2023-0071", # rsa Marvin attack (no fix; not linked in our build)
+    # attack (`cargo tree -i rsa --target all` prints nothing). The upstream fix
+    # is rsa >= 0.10.0, which the current sqlx 0.8 graph cannot take
+    # (sqlx-mysql 0.8.6 requires rsa ^0.9). The planned postgres-only move to
+    # sqlx 0.9 does not adopt rsa 0.10: there rsa is optional in sqlx-mysql
+    # behind sqlx's `mysql-rsa` feature, so with our features it leaves
+    # Cargo.lock entirely. That upgrade needs Rust 1.94.0, above our 1.91 MSRV
+    # (verified 2026-12-09). REMOVE once Cargo.lock has no rsa below 0.10.0:
+    # `grep -A1 'name = "rsa"' Cargo.lock`. Revisit at once if sqlx 0.9+ is
+    # built with `mysql-rsa`, or any other path brings rsa into the build or
+    # lockfile at a vulnerable version, at which point it can become a real
+    # reachable advisory.
+    "RUSTSEC-2023-0071", # rsa Marvin attack (no compatible fix; not linked)
 
     # lru 0.16.3 (use-after-free in pop()). Reachable via alloy. The
     # lockfile holds only 0.16.3 — the aws-sdk-s3 path that once pulled
