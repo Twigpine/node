@@ -16,12 +16,17 @@ ignore = [
     # audit scans the lockfile, so it flags rsa even though it is NOT linked into
     # our binary: sqlx is built postgres-only (crates/twigpine-node/Cargo.toml),
     # so the MySQL RSA auth path is never compiled and there is no RSA oracle to
-    # attack (`cargo tree -i rsa --target all` prints nothing). The fix is
-    # rsa >= 0.10.0, which sqlx-mysql 0.8.6 cannot take (it requires ^0.9).
-    # sqlx 0.9 moves to rsa 0.10 but needs Rust 1.94.0, above our 1.91 MSRV
-    # (verified 2026-12-08). REMOVE once sqlx is upgraded. Revisit at once if
-    # sqlx is ever built with the `mysql` feature, or any other consumer of rsa
-    # enters the build, at which point it becomes a real reachable advisory.
+    # attack (`cargo tree -i rsa --target all` prints nothing). The upstream fix
+    # is rsa >= 0.10.0, which the current sqlx 0.8 graph cannot take
+    # (sqlx-mysql 0.8.6 requires rsa ^0.9). The planned postgres-only move to
+    # sqlx 0.9 does not adopt rsa 0.10: there rsa is optional in sqlx-mysql
+    # behind sqlx's `mysql-rsa` feature, so with our features it leaves
+    # Cargo.lock entirely. That upgrade needs Rust 1.94.0, above our 1.91 MSRV
+    # (verified 2026-12-09). REMOVE once Cargo.lock has no rsa below 0.10.0:
+    # `grep -A1 'name = "rsa"' Cargo.lock`. Revisit at once if sqlx 0.9+ is
+    # built with `mysql-rsa`, or any other path brings rsa into the build or
+    # lockfile at a vulnerable version, at which point it can become a real
+    # reachable advisory.
     "RUSTSEC-2023-0071", # rsa Marvin attack (no compatible fix; not linked)
 
     # lru 0.16.3 (use-after-free in pop()). Reachable via alloy. The
