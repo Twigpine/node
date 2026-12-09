@@ -90,6 +90,22 @@ jobs:
               );
               return;
             }
+            // A head branch can have open PRs into more than one base, and they
+            // would all pass the checks above. With no run.pull_requests to
+            // pin it, the signal PR must be the only open PR from this head.
+            if (!prNumbers.length) {
+              const open = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: "open", per_page: 100,
+                head: `${run.head_repository.owner.login}:${run.head_branch}`,
+              });
+              const matches = open.filter(p => p.head.repo && p.head.repo.full_name === run.head_repository.full_name);
+              if (matches.length !== 1 || matches[0].number !== pr.number) {
+                core.setFailed(
+                  `Signal PR #${pr.number} is not the only open PR from ${run.head_repository.full_name}:${run.head_branch} (open: ${matches.map(p => "#" + p.number).join(", ") || "none"}).`
+                );
+                return;
+              }
+            }
             if (signals.skip) {
               core.info(`#${signals.pr}: detector skipped (trusted author).`);
               return;
