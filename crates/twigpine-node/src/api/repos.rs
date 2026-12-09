@@ -508,20 +508,25 @@ pub async fn create_repo(
             };
             let dir_removed = std::fs::remove_dir_all(&disk_path).is_ok();
             repo_lock.release().await;
-            let residual = match (row_deleted, dir_removed) {
-                (true, true) => None,
-                (false, true) => Some("the repo row remains"),
-                (true, false) => Some("the on-disk directory remains"),
-                (false, false) => Some("the repo row and on-disk directory both remain"),
-            };
-            return Err(match residual {
-                None => AppError::Git(format!(
-                    "initial archive upload failed; the repo was rolled back: {e}"
-                )),
-                Some(what) => AppError::Git(format!(
-                    "initial archive upload failed and rollback is incomplete: {what}; operator cleanup required: {e}"
-                )),
-            });
+            // The caller needs to know what was left behind. The storage error
+            // itself is in the log line above and stays out of the body.
+            return Err(AppError::GitClientMessage(
+                match (row_deleted, dir_removed) {
+                    (true, true) => "initial archive upload failed; the repo was rolled back",
+                    (false, true) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the repo row remains; operator cleanup required"
+                    }
+                    (true, false) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the on-disk directory remains; operator cleanup required"
+                    }
+                    (false, false) => {
+                        "initial archive upload failed and rollback is incomplete: \
+                     the repo row and on-disk directory both remain; operator cleanup required"
+                    }
+                },
+            ));
         }
     }
 
@@ -802,7 +807,7 @@ fn git_read_app_error(err: &anyhow::Error, repo: &str) -> AppError {
         AppError::Timeout("git service timed out".into())
     } else {
         tracing::error!(repo = %repo, err = %format!("{err:#}"), "git read failed");
-        AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+        AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
     }
 }
 
@@ -855,7 +860,7 @@ where
         if e.is::<crate::git::repo_store::RepoUnavailable>() {
             AppError::from(e)
         } else {
-            AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
         }
     })?;
 
@@ -885,11 +890,11 @@ where
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row re-check failed");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
         Err(_elapsed) => {
             tracing::warn!(repo = %record.name, "repo row re-check timed out");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
     }
 
@@ -910,7 +915,7 @@ where
         .map_err(|_| git_read_app_error(&smart_http::GitServiceTimeout.into(), &record.name))?
         .map_err(|e| {
             tracing::error!(repo = %record.name, err = %e, "git read task failed");
-            AppError::Git(GIT_READ_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
         })?;
 
     // The pre-work re-check cannot cover a replacement that lands while the
@@ -940,11 +945,11 @@ where
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %record.name, err = %format!("{e:#}"), "repo row post-read re-check failed");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
         Err(_elapsed) => {
             tracing::warn!(repo = %record.name, "repo row post-read re-check timed out");
-            return Err(AppError::Git(GIT_READ_FAILED_MESSAGE.into()));
+            return Err(AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE));
         }
     }
     result
@@ -1483,7 +1488,7 @@ fn git_info_refs_acquire_app_error(err: anyhow::Error, repo: &str, service: &str
         if err.is::<crate::git::repo_store::RepoUnavailable>() {
             AppError::from(err)
         } else {
-            AppError::Git(GIT_SERVICE_FAILED_MESSAGE.into())
+            AppError::GitClientMessage(GIT_SERVICE_FAILED_MESSAGE)
         }
     } else {
         AppError::SmartHttpGit(err.context(format!("{service} acquire failed for {repo}")))
@@ -4320,7 +4325,7 @@ pub async fn git_receive_pack(
         } else {
             "git-receive-pack failed"
         };
-        return Err(AppError::Git(body_msg.to_string()));
+        return Err(AppError::GitClientMessage(body_msg));
     }
 
     // #174 F2/U5: the post-receive replication tail runs in an independently owned
@@ -8593,7 +8598,9 @@ mod tests {
 
         let map = |err| git_info_refs_acquire_app_error(err, "demo", "git-receive-pack");
         let busy = anyhow::Error::new(RepoBusy).context("path /srv/repos/demo.git");
-        assert!(matches!(map(busy), AppError::Git(msg) if msg == "git service failed"));
+        assert!(
+            matches!(map(busy), AppError::GitClientMessage(msg) if msg == "git service failed")
+        );
         let unavailable = anyhow::Error::new(RepoUnavailable).context("path /srv/repos/demo.git");
         assert!(matches!(map(unavailable), AppError::RepoUnavailable));
         assert!(matches!(
@@ -17588,7 +17595,10 @@ mod tests {
         // Positive: `!matches!(.., Overloaded)` is satisfied by a Forbidden, so a
         // gate that started rejecting this pusher would leave the test green and inert.
         assert!(
-            matches!(r, Err(AppError::Git(_))),
+            matches!(
+                r,
+                Err(AppError::Git(_)) | Err(AppError::GitClientMessage(_))
+            ),
             "a different source must not be shed on any repo while the capped source \
              holds its slot, and must reach git; got {r:?}"
         );
@@ -21602,9 +21612,64 @@ exit 0
         std::fs::write(badref.join(".git/refs/heads/main"), b"garbage\n").unwrap();
         let res = call(&state, "badref").await;
         assert!(
-            matches!(res, Err(crate::error::AppError::Git(_))),
+            matches!(
+                res,
+                Err(crate::error::AppError::Git(_))
+                    | Err(crate::error::AppError::GitClientMessage(_))
+            ),
             "a damaged ref must surface as a git error, not an empty listing"
         );
+    }
+
+    /// A create whose initial upload fails tells the caller the repo was rolled
+    /// back, and keeps the storage error out of the body.
+    #[sqlx::test]
+    async fn create_repo_upload_failure_reports_the_rollback(pool: sqlx::PgPool) {
+        use crate::git::repo_store::tests as rs_tests;
+        use axum::response::IntoResponse;
+
+        let owner = "did:key:z6MkCreateUploadFailAAAAAAAAAAAAAAAAAAAAAAA";
+        let name = "uploadfail";
+        let mock = rs_tests::S3Mock::start().await;
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+            rs_tests::mock_tigris(&mock),
+        );
+        mock.fail_next_put_after_delivery();
+
+        let result = super::create_repo(
+            State(state.clone()),
+            Extension(crate::auth::AuthenticatedDid(owner.to_string())),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: name.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("a failed initial upload fails the create");
+        };
+
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "git_error",
+                "message": "initial archive upload failed; the repo was rolled back",
+            })
+        );
+        assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
     }
 
     /// #300: on a cache miss a failed object-storage HEAD is a retryable 503 on
@@ -21710,7 +21775,10 @@ exit 0
         // Missing: the HEAD answers "not stored", which is not a storage failure.
         let res = commits().await;
         assert!(
-            matches!(res, Err(AppError::Git(_))),
+            matches!(
+                res,
+                Err(AppError::Git(_)) | Err(AppError::GitClientMessage(_))
+            ),
             "commits on a definitely absent archive keeps its git error, got {res:?}"
         );
         let axum::Json(v) = tree()
@@ -22124,7 +22192,7 @@ exit 0
 
         let res = res.expect("a stalled re-check must give up at the git deadline");
         assert!(
-            matches!(&res, Err(crate::error::AppError::Git(m)) if m == super::GIT_READ_FAILED_MESSAGE),
+            matches!(&res, Err(crate::error::AppError::GitClientMessage(m)) if *m == super::GIT_READ_FAILED_MESSAGE),
             "a stalled re-check is the fixed git failure; got {res:?}"
         );
         assert!(
