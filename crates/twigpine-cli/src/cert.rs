@@ -2,13 +2,14 @@
 //!
 //! Certificates are node-signed receipts proving that a push was accepted.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 
 use crate::http::{sanitize_node_msg, NodeClient};
 use crate::identity::load_keypair_from_dir;
+use crate::repo::resolve_owner_repo_pair;
 
 fn signed_client(node: &str, dir: Option<&std::path::Path>) -> NodeClient {
     NodeClient::new(node, load_keypair_from_dir(dir).ok())
@@ -68,6 +69,9 @@ pub enum CertCmd {
         /// serve a matching self-report.
         #[arg(long, requires = "verify")]
         expect_node: Option<String>,
+        /// Also require detached authorization by this independently known DID.
+        #[arg(long, requires = "expect_node")]
+        expect_pusher: Option<String>,
     },
 }
 
@@ -81,34 +85,13 @@ pub async fn run(args: CertArgs) -> Result<()> {
             dir,
             verify,
             expect_node,
-        } => cmd_show(repo, id, node, dir, verify, expect_node).await,
-    }
-}
-
-/// Resolve "repo" into (owner, name) using the caller's DID when no slash is given.
-async fn resolve_repo(
-    repo: &str,
-    node: &str,
-    dir: Option<&std::path::Path>,
-) -> Result<(String, String)> {
-    if let Some((owner, name)) = repo.split_once('/') {
-        Ok((owner.to_string(), name.to_string()))
-    } else {
-        let short = if let Ok(kp) = load_keypair_from_dir(dir) {
-            let did = kp.did().to_string();
-            did.split(':').next_back().unwrap_or(&did).to_string()
-        } else {
-            let client = signed_client(node, dir);
-            let info = crate::http::read_json(client.get_authed("/").await?, "node info").await?;
-            let did = info["did"].as_str().context("node info missing 'did'")?;
-            did.split(':').next_back().unwrap_or(did).to_string()
-        };
-        Ok((short, repo.to_string()))
+            expect_pusher,
+        } => cmd_show(repo, id, node, dir, verify, expect_node, expect_pusher).await,
     }
 }
 
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
     let path = format!("/api/v1/repos/{owner}/{name}/certs");
@@ -129,7 +112,10 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
         let new_sha = sanitize_node_msg(cert["new_sha"].as_str().unwrap_or("?"));
         let issued_at = sanitize_node_msg(cert["issued_at"].as_str().unwrap_or("?"));
         let issued_at = crate::text::truncate(&issued_at, 19);
-        println!("  {id:.8}  {issued_at}  {ref_name}  {new_sha:.12}");
+        println!(
+            "  {id:.8}  {issued_at}  {ref_name}  {new_sha:.12}  {}",
+            pusher_attribution(cert)
+        );
     }
     Ok(())
 }
@@ -141,8 +127,9 @@ async fn cmd_show(
     dir: Option<PathBuf>,
     require_valid: bool,
     expect_node: Option<String>,
+    expect_pusher: Option<String>,
 ) -> Result<()> {
-    let (owner, name) = resolve_repo(&repo, &node, dir.as_deref()).await?;
+    let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
     let id = resolve_cert_id(&client, &owner, &name, &id).await?;
@@ -184,6 +171,7 @@ async fn cmd_show(
     println!("  Old SHA:   {}", sanitize_node_msg(old_sha));
     println!("  New SHA:   {}", sanitize_node_msg(new_sha));
     println!("  Pusher:    {}", sanitize_node_msg(pusher));
+    println!("  Attribution: {}", pusher_attribution(&cert));
     println!("  Node DID:  {}", sanitize_node_msg(node_did));
     println!("  Issued at: {}", sanitize_node_msg(issued_at));
     println!("  Version:   {}", sanitize_node_msg(&version_display));
@@ -296,8 +284,56 @@ async fn cmd_show(
                 sanitize_node_msg(node_did)
             ),
         }
+        if let Some(expected) = expect_pusher.as_deref() {
+            verify_pusher_evidence(&cert, &owner, &name, expected)?;
+            println!("  Detached pusher authorization verified.");
+        }
     }
 
+    Ok(())
+}
+
+/// The `pusher_attribution` token the API serves (`node_only` or
+/// `pusher_evidence`, see PROTOCOL.md). A node that predates the field, or sends
+/// a value outside that set, gets the derivation `certificate_json` uses on the
+/// node. This only reports what the node stored; `--expect-pusher` is what
+/// verifies the evidence.
+fn pusher_attribution(cert: &Value) -> &'static str {
+    match cert.get("pusher_attribution").and_then(Value::as_str) {
+        Some("node_only") => "node_only",
+        Some("pusher_evidence") => "pusher_evidence",
+        _ if cert
+            .get("pusher_evidence")
+            .is_some_and(|proof| !proof.is_null()) =>
+        {
+            "pusher_evidence"
+        }
+        _ => "node_only",
+    }
+}
+
+fn verify_pusher_evidence(cert: &Value, owner: &str, repo: &str, expected: &str) -> Result<()> {
+    use twigpine_core::push_evidence::TransitionEvidence;
+    use twigpine_core::receive_pack::RefUpdate;
+
+    let pusher: twigpine_core::did::Did = expected.parse()?;
+    if cert["pusher_did"].as_str() != Some(expected) {
+        anyhow::bail!("certificate does not name the expected pusher");
+    }
+    let proof: TransitionEvidence = serde_json::from_value(cert["pusher_evidence"].clone())
+        .map_err(|_| anyhow::anyhow!("missing or malformed detached pusher evidence"))?;
+    let update = RefUpdate {
+        ref_name: cert["ref_name"].as_str().unwrap_or_default().to_string(),
+        old_sha: cert["old_sha"].as_str().unwrap_or_default().to_string(),
+        new_sha: cert["new_sha"].as_str().unwrap_or_default().to_string(),
+    };
+    // The remote signs the canonical name (`repo`, not `repo.git`) and the node
+    // verifies against the stored record name, so `owner/repo.git` must reach
+    // the same segment here.
+    let repo = twigpine_core::ucan::push::canonical_repo_name(repo);
+    if !proof.verify(&pusher, owner, repo, &update) {
+        anyhow::bail!("detached pusher evidence could not be verified");
+    }
     Ok(())
 }
 
@@ -394,7 +430,7 @@ fn verify_signature(
     let did =
         twigpine_core::did::Did::from_str(node_did).map_err(|e| format!("bad node DID: {e}"))?;
     let verifying_key = did
-        .to_verifying_key()
+        .decode_did_key()
         .map_err(|e| format!("cannot derive a public key from {node_did}: {e}"))?;
 
     let sig_vec = URL_SAFE_NO_PAD
@@ -596,25 +632,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_repo_surfaces_denial() {
-        // A slash-free repo with an empty identity dir forces the GET / node-info
-        // fetch. A gated 404 there must Err (surfacing the status), proving the
-        // read_json conversion is load-bearing rather than silently ignored.
+    async fn bare_repo_without_identity_requires_owner() {
         let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap(); // empty, no identity.pem, forces the GET / branch
-        let _m = server
+        let dir = tempfile::TempDir::new().unwrap();
+        let node_info = server
             .mock("GET", "/")
-            .with_status(404)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"denied"}"#)
-            .expect(1)
+            .with_body(r#"{"did":"did:key:zNode"}"#)
+            .expect(0)
             .create_async()
             .await;
-        let err = resolve_repo("noslash", &server.url(), Some(dir.path()))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("404"), "got: {err}");
-        _m.assert_async().await;
+        let result = cmd_list(
+            "noslash".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await;
+        node_info.assert_async().await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("pass `owner/name`"), "got: {err}");
     }
 
     // The `GET /` node-info lookup after the cert loads is a fail-soft diagnostic:
@@ -653,6 +689,7 @@ mod tests {
             server.url(),
             None,
             false,
+            None,
             None,
         )
         .await;
@@ -696,6 +733,7 @@ mod tests {
             server.url(),
             None,
             false,
+            None,
             None,
         )
         .await;
@@ -741,6 +779,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await;
         assert!(
@@ -785,6 +824,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -826,6 +866,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await;
         assert!(result.is_ok(), "cert show must report a matching node DID");
@@ -866,6 +907,7 @@ mod tests {
             server.url(),
             None,
             false,
+            None,
             None,
         )
         .await;
@@ -915,6 +957,92 @@ mod tests {
         })
         .to_string();
         (id, body)
+    }
+
+    #[test]
+    fn expected_pusher_rejects_node_only_and_forged_receipts() {
+        use twigpine_core::identity::Keypair;
+        use twigpine_core::push_evidence::PushEvidence;
+        use twigpine_core::receive_pack::RefUpdate;
+
+        let pusher = Keypair::generate();
+        let impostor = Keypair::generate();
+        let expected = pusher.did().to_string();
+        let update = RefUpdate {
+            ref_name: "refs/heads/main".to_string(),
+            old_sha: "0".repeat(40),
+            new_sha: "a".repeat(40),
+        };
+        let mut cert = serde_json::json!({
+            "pusher_did": expected,
+            "ref_name": update.ref_name,
+            "old_sha": update.old_sha,
+            "new_sha": update.new_sha,
+        });
+        assert_eq!(pusher_attribution(&cert), "node_only");
+        assert!(verify_pusher_evidence(&cert, "alice", "r", &expected).is_err());
+
+        for (signer, matches) in [(&pusher, true), (&impostor, false)] {
+            let updates = std::slice::from_ref(&update);
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let signature = PushEvidence::sign(signer, "alice", "r", &nonce, updates).unwrap();
+            let batch = PushEvidence::verify_request(
+                &signature,
+                &signer.did(),
+                "alice",
+                "r",
+                &nonce,
+                updates,
+            )
+            .unwrap();
+            cert["pusher_evidence"] =
+                serde_json::to_value(batch.disclosures()(&update).unwrap()).unwrap();
+            assert_eq!(pusher_attribution(&cert), "pusher_evidence");
+            assert_eq!(
+                verify_pusher_evidence(&cert, "alice", "r", &expected).is_ok(),
+                matches
+            );
+            // A Git remote names the repo `r.git`; the evidence is signed over `r`.
+            assert_eq!(
+                verify_pusher_evidence(&cert, "alice", "r.git", &expected).is_ok(),
+                matches
+            );
+            assert!(verify_pusher_evidence(&cert, "alice", "another-repo", &expected).is_err());
+        }
+    }
+
+    #[test]
+    fn attribution_prints_the_api_token() {
+        use serde_json::json;
+
+        // The node's field wins over local derivation in both directions.
+        let cases = [
+            (json!({"pusher_attribution": "node_only"}), "node_only"),
+            (
+                json!({"pusher_attribution": "pusher_evidence", "pusher_evidence": null}),
+                "pusher_evidence",
+            ),
+            (
+                json!({"pusher_attribution": "node_only", "pusher_evidence": {}}),
+                "node_only",
+            ),
+            // Older node with no field, or a value outside the enum: derive it
+            // the way certificate_json does.
+            (json!({}), "node_only"),
+            (json!({"pusher_evidence": null}), "node_only"),
+            (json!({"pusher_evidence": {}}), "pusher_evidence"),
+            (
+                json!({"pusher_attribution": "verified", "pusher_evidence": null}),
+                "node_only",
+            ),
+            (
+                json!({"pusher_attribution": 1, "pusher_evidence": {}}),
+                "pusher_evidence",
+            ),
+        ];
+        for (case, expected) in cases {
+            assert_eq!(pusher_attribution(&case), expected, "{case}");
+        }
     }
 
     /// Mount the cert fetch, plus a `GET /` answering with `node_info` (a JSON
@@ -971,6 +1099,7 @@ mod tests {
             None,
             true,
             Some(kp.did().as_str().to_string()),
+            None,
         )
         .await;
         assert!(got.is_ok(), "valid sig + matching issuer must pass");
@@ -995,6 +1124,7 @@ mod tests {
             None,
             true,
             Some(other.did().as_str().to_string()),
+            None,
         )
         .await
         .unwrap_err()
@@ -1012,10 +1142,18 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let (cert, _root) = cert_server(&mut server, &id, &body, None).await;
 
-        let err = cmd_show("alice/r".to_string(), id, server.url(), None, true, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = cmd_show(
+            "alice/r".to_string(),
+            id,
+            server.url(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("--expect-node"), "got: {err}");
         cert.assert_async().await;
     }
@@ -1036,6 +1174,7 @@ mod tests {
             None,
             true,
             Some(kp.did().as_str().to_string()),
+            None,
         )
         .await;
         assert!(got.is_ok(), "explicit anchor must pass");
@@ -1053,10 +1192,18 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let (cert, _root) = cert_server(&mut server, &id, &forged, Some(&info)).await;
 
-        let err = cmd_show("alice/r".to_string(), id, server.url(), None, true, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = cmd_show(
+            "alice/r".to_string(),
+            id,
+            server.url(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("does not match"), "got: {err}");
         cert.assert_async().await;
     }
@@ -1396,6 +1543,7 @@ mod tests {
             None,
             true,
             Some(node_did.clone()),
+            None,
         )
         .await
         .expect_err("a version-2 cert must fail --verify even with a valid v1 signature");
@@ -1480,6 +1628,7 @@ mod tests {
             None,
             true,
             None,
+            None,
         )
         .await
         .expect_err("--verify without --expect-node must not mint a trust anchor from the node's self-report");
@@ -1498,6 +1647,7 @@ mod tests {
             None,
             true,
             Some(node_did),
+            None,
         )
         .await
         .expect("explicitly anchored --verify of a valid v1 cert must pass");

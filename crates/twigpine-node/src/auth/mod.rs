@@ -8,6 +8,7 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use twigpine_core::did::Did;
@@ -48,7 +49,7 @@ pub struct SignatureIdentity {
     /// accounting keys on this instead.
     pub key_fingerprint: String,
     /// The `nonce` parameter, absent on signatures from a pre-nonce signer.
-    /// Present but short is not the same as unique: see [`unique_nonce`].
+    /// A present nonce may still be shorter than `MIN_NONCE_CHARS`.
     pub nonce: Option<String>,
     /// Hex SHA-256 of the reconstructed signing string: exactly 64 characters.
     pub signing_string_hash: String,
@@ -172,8 +173,8 @@ pub fn ucan_grants_push(record: &crate::db::RepoRecord, verified: &VerifiedUcan)
 }
 
 use twigpine_core::http_sig::{
-    build_signing_string, compute_content_digest, HttpSignature, COVERED_COMPONENTS,
-    MAX_FUTURE_SKEW_SECS, MAX_SIGNATURE_AGE_SECS,
+    build_signing_string, compute_content_digest, HttpSignature, AUTHORITY_COMPONENT,
+    COVERED_COMPONENTS, MAX_FUTURE_SKEW_SECS, MAX_SIGNATURE_AGE_SECS,
 };
 use twigpine_core::identity::verify;
 
@@ -207,6 +208,28 @@ impl SignatureBodyLimit {
         Self {
             max_bytes: crate::server::SIGNED_BODY_LIMIT,
             read_timeout: crate::server::SIGNED_BODY_READ_TIMEOUT,
+        }
+    }
+}
+
+/// The `@authority` values this node checks a bound signature against, and
+/// whether an unbound one is refused. Installed once, outermost, by
+/// `build_router`, so every signed route sees the same set.
+///
+/// The set comes from the node's own configuration, never from the request:
+/// a replaying operator chooses the `Host` header, so trusting it would let a
+/// signature made for one node verify on another.
+#[derive(Clone, Debug)]
+pub struct SignatureAuthorities {
+    accepted: Arc<[String]>,
+    require: bool,
+}
+
+impl SignatureAuthorities {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            accepted: config.accepted_signature_authorities().into(),
+            require: config.require_signature_authority,
         }
     }
 }
@@ -381,6 +404,29 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             .into_response();
     }
 
+    let authorities = parts.extensions.get::<SignatureAuthorities>().cloned();
+    let covers_authority = sig.components.iter().any(|c| c == AUTHORITY_COMPONENT);
+    if !covers_authority && authorities.as_ref().is_some_and(|a| a.require) {
+        return ledger_rejection(
+            NodeDenial::AuthorityRequired,
+            "this node requires the signature to cover @authority",
+        );
+    }
+    let candidates: Vec<Option<String>> = if covers_authority {
+        match authorities.as_ref().map(|a| &a.accepted) {
+            Some(accepted) if !accepted.is_empty() => accepted.iter().cloned().map(Some).collect(),
+            _ => {
+                return ledger_rejection(
+                    NodeDenial::AuthorityUnconfigured,
+                    "the signature covers @authority but this node has no configured \
+                     authority to check it against",
+                )
+            }
+        }
+    } else {
+        vec![None]
+    };
+
     if sig.alg != "ed25519" {
         return (
             StatusCode::BAD_REQUEST,
@@ -392,8 +438,7 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             .into_response();
     }
 
-    // Resolve did:key → VerifyingKey
-    let verifying_key = match sig.key_id.to_verifying_key() {
+    let verifying_key = match sig.key_id.decode_did_key() {
         Ok(vk) => vk,
         Err(e) => {
             return (
@@ -454,9 +499,13 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
 
     let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
 
-    let signing_string =
+    let mut signing_strings = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if let Some(authority) = candidate {
+            request_values.insert(AUTHORITY_COMPONENT.to_string(), authority);
+        }
         match build_signing_string(&components_ref, sig_params_value, &request_values) {
-            Ok(s) => s,
+            Ok(s) => signing_strings.push(s),
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -464,7 +513,8 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
                 )
                     .into_response()
             }
-        };
+        }
+    }
 
     // Verify Ed25519 signature
     let sig_array: [u8; 64] = match sig.signature_bytes.as_slice().try_into() {
@@ -481,16 +531,25 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
         }
     };
 
-    if let Err(e) = verify(&verifying_key, signing_string.as_bytes(), &sig_array) {
+    let Some(signing_string) = signing_strings
+        .into_iter()
+        .find(|s| verify(&verifying_key, s.as_bytes(), &sig_array).is_ok())
+    else {
+        // Generic on purpose: the accepted authorities are not echoed, so an
+        // unauthenticated caller cannot enumerate this node's aliases.
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "error": "invalid_signature",
-                "message": format!("Ed25519 verification failed: {e}"),
+                "message": if covers_authority {
+                    "Ed25519 verification failed, or the signature was made for a different node"
+                } else {
+                    "Ed25519 verification failed"
+                },
             })),
         )
             .into_response();
-    }
+    };
 
     // Verify Content-Digest matches the actual request body. Unconditional: the
     // header's presence was established above, so there is no branch here that
@@ -707,30 +766,28 @@ const SIGNATURE_LEDGER_TTL_SECS: i64 =
 /// Clock disagreement between two instances that the ledger TTL must absorb.
 const CROSS_INSTANCE_SKEW_MARGIN_SECS: i64 = 60;
 
-/// The shortest nonce this node will treat as a unique ledger key.
+/// Minimum nonce length, in characters. The floor has two separate jobs:
+///   * whatever `TWIGPINE_REQUIRE_SIGNATURE_NONCE` is set to, it picks the
+///     ledger arm: a nonce this long or longer keys on
+///     `(key_fingerprint, nonce)`, and anything shorter falls back to the
+///     signing-string hash (see [`ledger_key`]);
+///   * with the nonce requirement enabled, it also rejects empty and short
+///     nonces before the ledger is charged.
 ///
-/// `HttpSignature::parse` maps the raw parameter, so `nonce=""` arrives as
-/// `Some("")` rather than `None`. Length is the only property a verifier can
-/// check (entropy is not observable), so it is the floor: 16 characters is 64
-/// bits even on the weakest plausible alphabet, hex at 4 bits per character. At
-/// the enforced ceiling of `MAX_LIVE_SIGNATURES_PER_KEYID` (512) live rows per
-/// identity, the birthday probability of an accidental collision within one
-/// identity is about `512^2 / 2^65`, roughly 1e-14.
+/// Length alone proves neither entropy nor uniqueness. Clients should
+/// generate a fresh nonce with a CSPRNG for each request.
 ///
 /// Set below the 32 hex characters (128 bits) our own `sign_request` emits so
 /// the floor costs no upgrade churn, yet still admits a third-party client
 /// signing a 22-character base64 UUID or a 16-character hex draw.
 const MIN_NONCE_CHARS: usize = 16;
 
-/// The nonce, but only when it is long enough to stand in as a unique key.
+/// The nonce if it meets the length floor.
 ///
-/// Without this filter an empty nonce is `Some("")`, which both satisfies the
-/// staged `require a nonce` flag (whose stated purpose is that every client
-/// signs one) and puts [`ledger_key`] on its `(key, nonce)` arm with a value
-/// that is CONSTANT per identity: every mutation from that keypair would
-/// collapse onto one ledger key, so the first one in a retention window would
-/// succeed and every later one would be refused as a replay.
-fn unique_nonce(identity: &SignatureIdentity) -> Option<&str> {
+/// An empty nonce parses as `Some("")`, not `None`. Without the floor it would
+/// pass a presence check and produce the same ledger key every time that
+/// signing key used it.
+fn nonce_with_min_length(identity: &SignatureIdentity) -> Option<&str> {
     identity
         .nonce
         .as_deref()
@@ -748,15 +805,14 @@ fn unique_nonce(identity: &SignatureIdentity) -> Option<&str> {
 ///   * otherwise the signing-string hash, which is canonical by construction
 ///     and collapses whitespace variants of the `Signature` header onto one key.
 ///
-/// A too-short nonce takes the second arm rather than the first. That is the
-/// safe direction: the hash arm is unique by construction, so a client with a
-/// weak nonce loses only the ability to repeat byte-identical requests inside
-/// one second, whereas trusting the nonce would collapse its whole traffic onto
-/// one key. The fingerprint rather than `keyid` keeps the nonce arm on the
-/// resolved key, so two spellings of one DID cannot reuse a nonce.
+/// When the nonce requirement is off, absent and short nonces fall back to the
+/// signing-string hash. With either flag setting, the ledger rejects a repeated
+/// nonce that meets the floor while its entry for the resolved signing key is
+/// retained. Using the fingerprint rather than `keyid` keeps that check on the
+/// same key even if the DID is spelled differently.
 fn ledger_key(identity: &SignatureIdentity) -> String {
     let mut hasher = Sha256::new();
-    match unique_nonce(identity) {
+    match nonce_with_min_length(identity) {
         Some(nonce) => {
             // Kept from before the rename on purpose: see docs/LEGACY-NAMES.md.
             hasher.update(b"gitlawb/sig-nonce\x00");
@@ -944,7 +1000,7 @@ pub(crate) async fn spend_signature(
     // Staged rollout of R6: once every client signs a nonce, an operator closes
     // the signing-string fallback here. This runs before the ledger is charged,
     // so a refused request spends nothing.
-    if state.config.require_signature_nonce && unique_nonce(identity).is_none() {
+    if state.config.require_signature_nonce && nonce_with_min_length(identity).is_none() {
         // A present-but-short nonce gets its own code. It is a different
         // client bug from a pre-nonce signer (the client already emits the
         // parameter, it just does not fill it), and the two need different
@@ -963,7 +1019,7 @@ pub(crate) async fn spend_signature(
                 tracing::warn!(
                     did = %identity.keyid,
                     len = nonce.chars().count(),
-                    "rejected a signature whose nonce is too short to be unique",
+                    "rejected a signature whose nonce is below the length floor",
                 );
                 LedgerRejection::new(
                     NodeDenial::NonceTooShort,
@@ -1325,6 +1381,7 @@ mod tests {
                 crate::api::ipfs::MAX_LEGACY_SCAN_RULE_BYTES_PER_REQUEST,
             ipfs_scan_token_key: Arc::new(scan_token_key),
             webhook_secret_key: Arc::new(webhook_secret_key),
+            webhook_dispatch: Arc::default(),
             ipfs_max_served_object_bytes: crate::api::ipfs::MAX_SERVED_OBJECT_BYTES,
             push_limiter_trust: crate::rate_limit::TrustedProxy::None,
             push_limiter_trusted_peers: crate::rate_limit::TrustedProxyPeers::default(),
@@ -1348,6 +1405,10 @@ mod tests {
             git_ipfs_walk_per_caller:
                 crate::rate_limit::PerCallerConcurrency::with_default_max_keys(16),
             task_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+            graphql_ws_rate_limiter: RateLimiter::new(60, Duration::from_secs(60)),
+            graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(
+                8,
+            ),
             encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 crate::api::encrypted::MAX_CONCURRENT_ENCRYPTED_SERVES,
             )),
@@ -1731,6 +1792,49 @@ mod tests {
             .header("signature", signed.signature)
             .body(axum::body::Body::from(body.to_vec()))
             .unwrap()
+    }
+
+    /// A router that never installed the authority set cannot check a bound
+    /// signature, so it refuses it rather than trusting the `Host` header. An
+    /// unbound signature on the same router is unaffected.
+    #[tokio::test]
+    async fn a_bound_signature_is_refused_where_no_authority_set_is_installed() {
+        let router = Router::new()
+            .route("/", axum::routing::post(|| async { "ran" }))
+            .layer(middleware::from_fn_with_state(
+                crate::auth::SignatureBodyLimit::new(
+                    65536,
+                    crate::server::SIGNED_BODY_READ_TIMEOUT,
+                ),
+                require_signature,
+            ));
+        let kp = Keypair::generate();
+        let signed = twigpine_core::http_sig::sign_request_for(
+            &kp,
+            "POST",
+            "/",
+            b"{}",
+            "https://node.example",
+        )
+        .unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("host", "node.example")
+            .header("content-digest", signed.content_digest)
+            .header("signature-input", signed.signature_input)
+            .header("signature", signed.signature)
+            .body(axum::body::Body::from(&b"{}"[..]))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers().get("X-Twigpine-Error").unwrap(),
+            "signature_authority_unconfigured"
+        );
+
+        let resp = router.oneshot(signed_post("/", b"{}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// The body handle travels only on a route that asked for it.

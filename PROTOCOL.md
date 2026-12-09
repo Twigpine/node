@@ -14,6 +14,23 @@ with **today**. Anything the node does not ship yet is explicitly marked
 - *Planned:* `did:web` and `did:gitlawb` resolution. Clients MUST NOT assume
   either is accepted anywhere yet.
 
+### Kademlia DID advertisements
+
+- The record key remains `/gitlawb/did/<did>`. A v1 value is a JSON object
+  with `version: 1`, `sig`, and the five DID record fields.
+- Sign the ASCII bytes `twigpine/dht-did-record/v1` followed by one NUL byte
+  and the compact UTF-8 JSON object with fields in this order:
+  `did`, `http_url`, `peer_id`, `p2p_port` (integer), `timestamp` (RFC 3339).
+  Encode the Ed25519 signature as unpadded base64url in `sig`.
+- Replicas and resolvers derive the verifying key from the `did:key` named
+  by the Kademlia key. Replicas don't replace a verified value with an older
+  one, and a node's own publish follows the same rule: if its store already
+  holds a newer verified value for the key, that value is published instead.
+  A lookup returns the newest verified value it received. The HTTP
+  resolve route only serves DHT URLs that pass its public HTTP URL check.
+- Legacy unsigned values aren't accepted. Legacy publishers must upgrade and
+  republish for DHT resolution; local peers-table resolution is unchanged.
+
 ## 2. Authentication (RFC 9421)
 
 - **Transport:** production deployments should run the node behind TLS
@@ -25,6 +42,25 @@ with **today**. Anything the node does not ship yet is explicitly marked
   `sig1=("@method" "@path" "content-digest");keyid="did:key:…";alg="ed25519";created=<unix>`
   All three components are mandatory: a `Signature-Input` missing one is
   rejected as `incomplete_signature`.
+- **`@authority` (optional):** a signer may also cover `@authority`, the
+  host of the node URL it is calling, lowercased, with the port only when it
+  is not the scheme's default (`https://Node.Example:443` gives
+  `node.example`; `https://node.example:8443` gives `node.example:8443`).
+  The node takes its accepted values from `TWIGPINE_PUBLIC_URL`,
+  `TWIGPINE_SIGNATURE_AUTHORITIES`, or both, never from the request's `Host`
+  header. A node with an accepted set that does not include the signed value
+  answers `401 invalid_signature`. Nodes sharing an accepted authority are
+  not isolated by this check, even under different path prefixes. Configure
+  only authorities that reach this node. If neither setting supplies a usable
+  authority, a bound signature gets `500 signature_authority_unconfigured`.
+  A node started with
+  `TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses a signature without it
+  as `400 signature_authority_required`, peer-to-peer requests included. A
+  node that predates `@authority` rejects a signature covering it with
+  `400 signing_string_error`. `twigpine` and `git-remote-twigpine` cover it,
+  and when a node refuses the binding before running the request (that 400,
+  `401 invalid_signature`, or `500 signature_authority_unconfigured`) they
+  send the request once more without it and stop covering it for that node.
 - **`@path` value:** the node binds `@path` to the path *and* query string of
   the request, not to the path-only value RFC 9421 defines for `@path`. A
   second implementation must sign the request exactly as it goes on the
@@ -119,6 +155,39 @@ they are documented with the node's HTTP API, not here.
   serves it over REST (the repo `refs` endpoint maps branch heads to CIDs).
   *Planned:* IPNS-backed branch pointers; IPNS is not part of the shipped
   wire contract.
+
+### Detached pusher evidence
+
+A receive-pack POST with a standard command list can also carry
+`Twigpine-Push-Evidence: v1.<signature>`, an unpadded base64url Ed25519
+signature. This header is optional and does not replace the HTTP signature.
+The node rejects a supplied proof that does not match the HTTP-authenticated
+key, its nonce, the destination, and the exact set of Git commands. The
+logical destination is the canonical owner key and repository name (§5);
+it does not identify a particular hosting node or repository incarnation.
+
+Version 1 signs the compact UTF-8 JSON array
+`["twigpine/git-receive-pack",{"version":1,"owner":…,"repo":…,"nonce":…,"count":…,"root":…}]`
+in that field order. `nonce` is the 32 hex characters from the HTTP
+signature, `count` is the number of distinct commands, and `root` is an
+array of 32 byte values. Each command leaf is SHA-256 of byte `0` followed
+by compact JSON `[ref_name,old_oid,new_oid]` (lowercase hex OIDs). Sort
+distinct leaf hashes lexicographically and pad to the next power of two with
+SHA-256 of byte `2`. Each parent is SHA-256 of byte `1` followed by its
+left and right hashes. For a one-command push the leaf is the root.
+
+The cert list and detail responses retain the v1 node receipt and add
+`pusher_attribution` (`node_only` or `pusher_evidence`). For an accepted
+ref with evidence, `pusher_evidence` contains the signed claim, signature,
+zero-based leaf index, and sibling hashes in leaf-to-root order. Verify the
+signature against an independently known pusher DID, check the destination,
+and recompute the root from the receipt's ref and OIDs. Sibling hashes avoid
+publishing the other commands. The evidence proves authorization, not
+landing; the node receipt is still the record of acceptance. Old clients
+and native Git push-cert bodies without this header remain node-only.
+`twigpine cert show --verify --expect-node <did> --expect-pusher <did>`
+requires both proofs.
+
 ## 6. Signed encrypted-blob recovery manifests
 
 Encrypted-blob recovery uses a permanent index that maps git object ids to the

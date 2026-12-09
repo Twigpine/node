@@ -848,7 +848,7 @@ async fn call_tool(
                 .parse()
                 .map_err(|e: twigpine_core::Error| anyhow::anyhow!("{e}"))?;
             let is_did_key = did.is_did_key();
-            match did.to_verifying_key() {
+            match did.decode_did_key() {
                 Ok(vk) => {
                     let doc = twigpine_core::did::DidDocument::new(did, &vk);
                     Ok(serde_json::to_string_pretty(&doc)?)
@@ -1319,7 +1319,8 @@ async fn call_tool(
                 hours <= crate::ucan_cmd::MAX_EXPIRY_HOURS as i64,
                 "expiry_hours is out of range ({hours}): a DateTime cannot represent it"
             );
-            let exp = Some(chrono::Utc::now() + chrono::Duration::hours(hours));
+            let exp =
+                Some(crate::ucan_cmd::delegation_expiry(hours).context("invalid expiry_hours")?);
 
             let ucan = twigpine_core::ucan::Ucan::issue(
                 &kp,
@@ -2481,6 +2482,49 @@ mod tests {
         assert_eq!(parsed["root_issuer"], kp.did().to_string());
     }
 
+    #[tokio::test]
+    async fn test_ucan_verify_via_mcp_rejects_future_nbf() {
+        let issuer = twigpine_core::identity::Keypair::generate();
+        let audience = twigpine_core::identity::Keypair::generate();
+        let mut payload = twigpine_core::ucan::Ucan::issue(
+            &issuer,
+            audience.did(),
+            vec![twigpine_core::ucan::Capability::new(
+                "gitlawb://test",
+                "git/push",
+            )],
+            None,
+        )
+        .unwrap()
+        .payload;
+        payload.nbf = Some((chrono::Utc::now() + chrono::Duration::hours(1)).timestamp());
+        let signature = issuer.sign_b64(&serde_json::to_vec(&payload).unwrap());
+        let token = twigpine_core::ucan::Ucan {
+            payload,
+            s: signature,
+        }
+        .encode()
+        .unwrap();
+
+        let result = call_tool(
+            "ucan_verify",
+            json!({"token": token}),
+            "http://localhost",
+            None,
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["signature_valid"], true);
+        assert_eq!(parsed["expired"], false);
+        assert_eq!(parsed["valid"], false);
+        assert_eq!(parsed["chain_valid"], false);
+        assert!(parsed["chain_error"]
+            .as_str()
+            .unwrap()
+            .contains("not yet valid"));
+    }
+
     /// The round-ten P2: `ucan_verify` answered from the leaf alone. A leaf with a
     /// good signature sitting on a proof that never named its issuer reported
     /// `valid: true` here, and was then refused by import and by the node.
@@ -2676,6 +2720,44 @@ mod tests {
             .expect_err("a non-positive expiry must be refused");
             assert!(err.to_string().contains("expiry_hours"), "{bad}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_ucan_delegate_via_mcp_rejects_expiry_overflow() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = twigpine_core::identity::Keypair::generate();
+        std::fs::write(
+            dir.path().join("identity.pem"),
+            kp.to_pem().unwrap().as_bytes(),
+        )
+        .unwrap();
+        let audience = twigpine_core::identity::Keypair::generate();
+
+        let response = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ucan_delegate",
+                    "arguments": {
+                        "to": audience.did().to_string(),
+                        "resource": "gitlawb://repos/test/repo",
+                        "action": "git/push",
+                        "expiry_hours": i64::MAX,
+                    },
+                },
+            }),
+            "http://localhost",
+            Some(dir.path()),
+        )
+        .await;
+
+        assert_eq!(response["error"]["code"], -32000);
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expiry_hours"));
     }
 
     #[tokio::test]

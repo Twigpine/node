@@ -41,8 +41,6 @@ use super::tigris::{
 struct ConfirmedLiveTree(ValidatedRepoDiskPath);
 
 impl ConfirmedLiveTree {
-    /// Is the tree still there? A marker naming no attempt resolves by deleting
-    /// the tree, so a confirmed path can legitimately be absent.
     fn exists(&self) -> bool {
         self.0.exists()
     }
@@ -295,6 +293,39 @@ impl RepoStore {
         let local_path = validated_repo_disk_path(&self.repos_dir, owner_did, repo_name)?;
         let owner_slug = owner_did.replace([':', '/'], "_");
 
+        let quarantine = read_quarantine(&local_path);
+        if matches!(
+            quarantine,
+            Some(Quarantine::Marker(QuarantineMarker { attempt: None, .. }))
+        ) || (quarantine.is_some() && !local_path.exists())
+        {
+            let _cold = self
+                .cold_downloads
+                .lock(&format!("{owner_slug}/{repo_name}"))
+                .await;
+            if local_path.exists() && !live_tree_publish_unresolved(&local_path) {
+                return Ok(self
+                    .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
+                    .await?
+                    .into_path_buf());
+            }
+            // Unlike read_snapshot, acquire returns a bare path. Recover it
+            // only under the writer's lock, or shed the read if it is held.
+            let guard = self
+                .acquire_write_inner(owner_did, repo_name, Some(self.lock_hold_timeout), false)
+                .await
+                .map_err(|e| {
+                    anyhow::Error::new(RepoUnavailable).context(format!(
+                        "could not refresh quarantined repo {owner_slug}/{repo_name}: {e:#}"
+                    ))
+                })?;
+            guard.release(false).await.into_result()?;
+            return Ok(self
+                .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
+                .await?
+                .into_path_buf());
+        }
+
         // Fast path: repo exists locally.
         if local_path.exists() {
             // ...but existence is not the cache contract. A tree left by a write
@@ -304,11 +335,8 @@ impl RepoStore {
             // survives. Reconcile the quarantine before the migration
             // bookkeeping and before the path is handed out.
             let confirmed = self
-                .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
+                .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path.clone())
                 .await?;
-            // A marker naming no attempt is resolved by deleting the tree, so the
-            // path can be gone by the time it is confirmed. Fall through to the
-            // download branch and serve the stored generation instead.
             if confirmed.exists() {
                 // Lazy migration: if Tigris is enabled and we haven't confirmed this
                 // repo is in Tigris yet, check and upload in the background.
@@ -395,8 +423,8 @@ impl RepoStore {
         // archive", which would hand out a path that does not exist and render a
         // populated repo as missing or empty.
         if let Some(ref tigris) = self.tigris {
-            let stored = match tigris.exists(&owner_slug, repo_name).await {
-                Ok(stored) => stored,
+            let initial_etag = match tigris.head_exists_and_etag(&owner_slug, repo_name).await {
+                Ok(etag) => etag,
                 Err(e) => {
                     warn!(repo = %repo_name, err = %e,
                         "acquire: tigris HEAD failed on a cache miss, refusing rather than guessing the archive is absent");
@@ -405,7 +433,7 @@ impl RepoStore {
                     )));
                 }
             };
-            if stored {
+            if let Some(initial_etag) = initial_etag {
                 // One download per repo at a time: a burst of cold readers would
                 // otherwise each fetch and unpack the whole archive. The lock is
                 // taken only once the archive is known to exist, so a name with
@@ -422,25 +450,19 @@ impl RepoStore {
                 // is still confirmed here, store call included, as on main.
                 if local_path.exists() {
                     let confirmed = self
-                        .confirm_live_tree(&owner_slug, repo_name, local_path.clone())
+                        .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path.clone())
                         .await?;
                     if confirmed.exists() {
                         return Ok(confirmed.into_path_buf());
                     }
                 }
                 debug!(repo = %repo_name, "cache miss — downloading from tigris");
-                // The lock rides into the extraction and is released when that
-                // returns, even if this caller's future is dropped first, so no
-                // second extraction of this repo can start beside it.
-                tigris
-                    .download_to(
-                        &owner_slug,
-                        repo_name,
-                        &local_path,
-                        true,
-                        None,
-                        Some(Box::new(cold)),
-                    )
+                // Step 1 (cancellable while GET is in flight): stream the archive
+                // to a sibling spool file. Dropping this future aborts the GET,
+                // deletes the spool, and releases `cold` immediately so the next
+                // caller can download for itself.
+                let downloaded = tigris
+                    .download_to_spool(&owner_slug, repo_name, &local_path)
                     .await
                     .map_err(|e| {
                         let context = format!(
@@ -453,18 +475,149 @@ impl RepoStore {
                             "acquire: tigris download failed on a cache miss");
                         anyhow::Error::new(RepoUnavailable).context(format!("{context}: {e:#}"))
                     })?;
-                // Mark as migrated since we just downloaded it
-                self.migrated
-                    .lock()
+                let expected_etag = downloaded.etag.clone().or(initial_etag);
+
+                // Step 2 (owned task holding `cold`): unpack into a throwaway
+                // temp dir, then take the cross-process Postgres advisory lock
+                // ONLY for the publish fence. Under the lock, confirm the archive
+                // is still live at the same generation before swapping into
+                // `local_path`; if a concurrent purge deleted the archive (or a
+                // newer generation replaced it), discard the temp dir instead of
+                // resurrecting a purged tree. Running this in a spawned task keeps
+                // `cold` held until extraction/publish finishes even if the
+                // caller's future is aborted mid-extract.
+                enum ColdPublishOutcome {
+                    Published,
+                    AlreadyPresent,
+                    Purged,
+                }
+                let store = self.clone();
+                let tigris = tigris.clone();
+                let owner_owned = owner_did.to_string();
+                let owner_slug_owned = owner_slug.clone();
+                let repo_owned = repo_name.to_string();
+                let local_owned = local_path.clone();
+                let outcome = tokio::spawn(async move {
+                    let _cold = cold;
+                    let temp_dir = tigris
+                        .unpack_spool_to_snapshot(downloaded, &local_owned)
+                        .await
+                        .map_err(|e| {
+                            let context = format!(
+                                "tigris extract failed on a cache miss during acquire for {owner_slug_owned}/{repo_owned}"
+                            );
+                            warn!(repo = %repo_owned, err = %format!("{e:#}"),
+                                "acquire: tigris extract failed on a cache miss");
+                            anyhow::Error::new(RepoUnavailable).context(format!("{context}: {e:#}"))
+                        })?;
+
+                    let Some(lock_guard) = store
+                        .lock_repo_blocking(&owner_owned, &repo_owned)
+                        .await
+                        .map_err(|e| {
+                            anyhow::Error::new(RepoUnavailable).context(format!(
+                                "repo lock failed while publishing cold download for {owner_slug_owned}/{repo_owned}: {e:#}"
+                            ))
+                        })?
+                    else {
+                        return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                            "repo lock busy while publishing cold download for {owner_slug_owned}/{repo_owned}"
+                        )));
+                    };
+
+                    if local_owned.exists() {
+                        lock_guard.release().await;
+                        return Ok(ColdPublishOutcome::AlreadyPresent);
+                    }
+
+                    let current_etag = match tokio::time::timeout(
+                        store.transfer_bound(),
+                        tigris.head_exists_and_etag(&owner_slug_owned, &repo_owned),
+                    )
                     .await
-                    .insert(format!("{owner_slug}/{repo_name}"));
-                // Through the gate like every other hand-out of the live path.
-                // Cheap here: the swap that installed the archive cleared any
-                // marker, so this is one failed stat.
-                return Ok(self
-                    .confirm_live_tree(&owner_slug, repo_name, local_path)
-                    .await?
-                    .into_path_buf());
+                    {
+                        Ok(Ok(etag)) => etag,
+                        Ok(Err(e)) => {
+                            lock_guard.release().await;
+                            warn!(repo = %repo_owned, err = %e,
+                                "acquire: post-download tigris HEAD fence failed, refusing to publish");
+                            return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                                "tigris HEAD fence failed before publishing {owner_slug_owned}/{repo_owned}"
+                            )));
+                        }
+                        Err(_) => {
+                            lock_guard.release().await;
+                            warn!(repo = %repo_owned,
+                                "acquire: post-download tigris HEAD fence timed out, refusing to publish");
+                            return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                                "tigris HEAD fence timed out before publishing {owner_slug_owned}/{repo_owned}"
+                            )));
+                        }
+                    };
+
+                    let Some(current_etag) = current_etag else {
+                        // Archive was removed (e.g. by purge-spam) while our
+                        // download was in flight. Discard `temp_dir` without
+                        // publishing so we never resurrect a purged repo.
+                        lock_guard.release().await;
+                        debug!(repo = %repo_owned,
+                            "acquire: archive vanished before publish — discarding in-flight download");
+                        return Ok(ColdPublishOutcome::Purged);
+                    };
+
+                    if expected_etag.is_some() && current_etag != expected_etag {
+                        lock_guard.release().await;
+                        warn!(repo = %repo_owned,
+                            "acquire: archive generation moved before publish — discarding stale download");
+                        return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                            "archive generation moved before publishing cold download for {owner_slug_owned}/{repo_owned}"
+                        )));
+                    }
+
+                    let publish_res = tokio::task::spawn_blocking({
+                        let local_owned = local_owned.clone();
+                        let tmp_path = temp_dir.path().to_path_buf();
+                        move || swap_extracted_into_validated_repo(&local_owned, &tmp_path, None)
+                    })
+                    .await
+                    .context("cold publish swap task panicked")?;
+                    match publish_res {
+                        Ok(()) => {
+                            temp_dir.disarm();
+                            lock_guard.release().await;
+                            Ok(ColdPublishOutcome::Published)
+                        }
+                        Err(e) => {
+                            lock_guard.release().await;
+                            Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                                "failed to publish cold download for {owner_slug_owned}/{repo_owned}: {e:#}"
+                            )))
+                        }
+                    }
+                })
+                .await
+                .context("cold publish task panicked")??;
+
+                match outcome {
+                    ColdPublishOutcome::Published | ColdPublishOutcome::AlreadyPresent => {
+                        // Mark as migrated since we just downloaded it
+                        self.migrated
+                            .lock()
+                            .await
+                            .insert(format!("{owner_slug}/{repo_name}"));
+                        // Through the gate like every other hand-out of the live path.
+                        // Cheap here: the swap that installed the archive cleared any
+                        // marker, so this is one failed stat.
+                        return Ok(self
+                            .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
+                            .await?
+                            .into_path_buf());
+                    }
+                    ColdPublishOutcome::Purged => {
+                        // Archive disappeared before publish; fall through without
+                        // publishing or marking migrated so the caller sees absent.
+                    }
+                }
             }
         }
 
@@ -474,7 +627,7 @@ impl RepoStore {
         // it means a PUT that may have landed is unresolved, and answering that
         // with a path is what the gate exists to prevent.
         Ok(self
-            .confirm_live_tree(&owner_slug, repo_name, local_path)
+            .confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
             .await?
             .into_path_buf())
     }
@@ -509,22 +662,19 @@ impl RepoStore {
 
     /// The one confirming hand-out of a live tree inside this store.
     ///
-    /// Three answers, because the sidecar carries three different facts:
+    /// The sidecar distinguishes these cases:
     ///
     /// - no marker: the tree is a confirmed generation, hand it out;
     /// - a marker naming an ATTEMPT: unresolved, reconcile it against the store
     ///   and refuse unless the store holds that attempt;
-    /// - a marker naming NO attempt: a DEFINITE non-publication left by a write
-    ///   that was abandoned before anything reached the wire. Resolvable, and it
-    ///   must be resolved: it is handled exactly the way `release` handles the
-    ///   same state, by invalidating the local write cache, after which the next
-    ///   read serves the stored generation. A definite non-publication that
-    ///   refused forever would wedge a repo at 503 with nothing able to lift it;
+    /// - a marker naming NO attempt: the write never reached object storage.
+    ///   Refuse the live tree until it is replaced under the write lock;
     /// - an UNREADABLE sidecar: fail shut. That is the corrupt-marker case the
     ///   shape exists for, and it must not be the routine outcome of a
     ///   disconnect, which is why it is a distinct value from "no attempt".
     async fn confirm_live_tree(
         &self,
+        owner_did: &str,
         owner_slug: &str,
         repo_name: &str,
         local_path: ValidatedRepoDiskPath,
@@ -534,20 +684,13 @@ impl RepoStore {
             Some(Quarantine::Marker(marker)) => match marker.attempt.as_deref() {
                 Some(attempt) => {
                     let attempt = PublishAttemptId::from_owned(attempt);
-                    self.reconcile_quarantine(owner_slug, repo_name, &local_path, &attempt)
+                    self.reconcile_quarantine(owner_did, owner_slug, repo_name, &local_path, &attempt)
                         .await?;
                     Ok(ConfirmedLiveTree(local_path))
                 }
-                None => {
-                    invalidate_local_write_cache(
-                        &local_path,
-                        repo_name,
-                        "definite non-publication left by an abandoned write",
-                    );
-                    // An absent tree is trivially confirmed: nothing at that path
-                    // can carry unconfirmed refs.
-                    Ok(ConfirmedLiveTree(local_path))
-                }
+                None => Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                    "local tree for {owner_slug}/{repo_name} is quarantined pending a confirmed replacement"
+                ))),
             },
             Some(Quarantine::Unreadable) => {
                 warn!(
@@ -578,6 +721,7 @@ impl RepoStore {
     /// costs the data.
     async fn reconcile_quarantine(
         &self,
+        owner_did: &str,
         owner_slug: &str,
         repo_name: &str,
         local_path: &ValidatedRepoDiskPath,
@@ -600,13 +744,37 @@ impl RepoStore {
         };
         match tigris.attempt_landed(owner_slug, repo_name, attempt).await {
             Ok(true) => {
-                info!(
-                    repo = %repo_name,
-                    attempt = %attempt,
-                    "quarantine lifted: object storage holds this attempt's archive"
-                );
-                clear_quarantine(local_path, repo_name);
-                Ok(())
+                // The HEAD may have raced a refresh or another writer's quarantine.
+                // Only clear this attempt, and only while holding the repo lock.
+                let guard = self
+                    .try_lock_repo(owner_did, repo_name)
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(guard) = guard else {
+                    return refuse();
+                };
+                let confirmed = match read_quarantine(local_path) {
+                    None => true,
+                    Some(Quarantine::Marker(marker))
+                        if marker.attempt.as_deref() == Some(attempt.as_str()) =>
+                    {
+                        info!(
+                            repo = %repo_name,
+                            attempt = %attempt,
+                            "quarantine lifted: object storage holds this attempt's archive"
+                        );
+                        clear_quarantine(local_path, repo_name);
+                        true
+                    }
+                    _ => false,
+                };
+                guard.release().await;
+                if confirmed {
+                    Ok(())
+                } else {
+                    refuse()
+                }
             }
             Ok(false) => {
                 // The store does not hold this attempt. That is NOT proof it
@@ -702,7 +870,7 @@ impl RepoStore {
         // the SAME gate `acquire` uses. This reader had none, so the tree one
         // reader refused as unconfirmed the other handed out as a snapshot.
         Ok(RepoSnapshot::live(
-            self.confirm_live_tree(&owner_slug, repo_name, local_path)
+            self.confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
                 .await?,
         ))
     }
@@ -737,7 +905,7 @@ impl RepoStore {
     /// and drop the legacy one a release later; that's optional given the
     /// accepted-window path.
     pub async fn acquire_write(&self, owner_did: &str, repo_name: &str) -> Result<RepoWriteGuard> {
-        self.acquire_write_inner(owner_did, repo_name, Some(self.lock_hold_timeout))
+        self.acquire_write_inner(owner_did, repo_name, Some(self.lock_hold_timeout), true)
             .await
     }
 
@@ -748,7 +916,8 @@ impl RepoStore {
         owner_did: &str,
         repo_name: &str,
     ) -> Result<RepoWriteGuard> {
-        self.acquire_write_inner(owner_did, repo_name, None).await
+        self.acquire_write_inner(owner_did, repo_name, None, true)
+            .await
     }
 
     async fn acquire_write_inner(
@@ -756,9 +925,11 @@ impl RepoStore {
         owner_did: &str,
         repo_name: &str,
         hold_timeout: Option<Duration>,
+        retry_lock: bool,
     ) -> Result<RepoWriteGuard> {
         let (owner_slug, local_path) = self.local_path(owner_did, repo_name)?;
-        let lock_key = advisory_lock_key(&owner_slug, repo_name);
+        let lock_owner_slug = canonical_lock_owner_slug(owner_did);
+        let lock_key = advisory_lock_key(&lock_owner_slug, repo_name);
 
         // Take the lock on a connection this guard will own for its whole
         // lifetime, so the release runs on the same session. `pg_try_advisory_lock`
@@ -783,7 +954,8 @@ impl RepoStore {
         let deadline_budget = self.lock_acquire_deadline;
         let deadline = std::time::Instant::now() + deadline_budget;
         let mut lock_conn = None;
-        for attempt in 0..60 {
+        let attempts = if retry_lock { 60 } else { 1 };
+        for attempt in 0..attempts {
             // The advertised cap is WALL CLOCK, so the remaining budget must bound
             // every await in the loop, not just the sleep between attempts. A pool
             // checkout or a slow advisory query that starts just before the deadline
@@ -879,7 +1051,7 @@ impl RepoStore {
             // Clamp the backoff to what is left of the budget: sleeping a full
             // second past the deadline would turn a short deadline into a longer
             // wait than the caller was promised.
-            if attempt < 59 {
+            if attempt + 1 < attempts {
                 let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
                     Some(remaining) if !remaining.is_zero() => remaining,
                     _ => break,
@@ -1002,17 +1174,6 @@ impl RepoStore {
 
             match refreshed {
                 Some(Ok(fence)) => {
-                    // The refresh does NOT answer a quarantine. Only a swap that
-                    // replaced the live tree with a stored generation does, and
-                    // that swap now clears the marker itself. A HEAD that answered
-                    // "nothing stored" downloads nothing and swaps nothing, so the
-                    // tree it leaves behind is still the unresolved one.
-                    //
-                    // Consequence, stated rather than hidden: a writer on that arm
-                    // proceeds on a tree that may still be quarantined and, if it
-                    // publishes, publishes those refs. That is today's behavior;
-                    // what changes is that the marker survives until the publish is
-                    // acknowledged instead of being dropped before the write.
                     guard.publish_fence = fence;
                 }
                 Some(Err(RefreshFailure::Download { err, .. })) => {
@@ -1094,6 +1255,11 @@ impl RepoStore {
             }
         }
 
+        if live_tree_publish_unresolved(&local_path) {
+            return Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                "local tree for {owner_slug}/{repo_name} is quarantined and the refresh installed no confirmed replacement"
+            )));
+        }
         Ok(guard)
     }
 
@@ -1240,8 +1406,10 @@ impl RepoStore {
         namespace_owner: &str,
         repo_name: &str,
     ) -> Result<Option<RepoLockGuard>> {
-        let (owner_slug, _) = self.local_path(owner_did, repo_name)?;
-        let (namespace_slug, _) = self.local_path(namespace_owner, repo_name)?;
+        let _ = self.local_path(owner_did, repo_name)?;
+        let _ = self.local_path(namespace_owner, repo_name)?;
+        let owner_slug = canonical_lock_owner_slug(owner_did);
+        let namespace_slug = canonical_lock_owner_slug(namespace_owner);
         let Some(mut guard) = self.try_lock_repo(owner_did, repo_name).await? else {
             return Ok(None);
         };
@@ -1263,8 +1431,9 @@ impl RepoStore {
         owner_did: &str,
         repo_name: &str,
     ) -> Result<Option<RepoLockGuard>> {
-        let (owner_slug, _local) = self.local_path(owner_did, repo_name)?;
-        let lock_key = advisory_lock_key(&owner_slug, repo_name);
+        let _ = self.local_path(owner_did, repo_name)?;
+        let lock_owner_slug = canonical_lock_owner_slug(owner_did);
+        let lock_key = advisory_lock_key(&lock_owner_slug, repo_name);
         let conn = pool.acquire().await.context("acquiring lock connection")?;
         // Route through LockProbe so a cancellation racing the query cannot
         // return a connection holding an acquired session lock to the pool:
@@ -1813,9 +1982,9 @@ struct QuarantineMarker {
 /// What the sidecar says about a live tree, when it says anything.
 ///
 /// `Unreadable` is a value of its own rather than a marker with no attempt,
-/// because the two license opposite actions: a corrupt sidecar must fail shut,
-/// and a marker that genuinely names no attempt is a definite non-publication
-/// that has to be resolvable or a disconnected first push wedges the repo.
+/// because they carry different facts: a corrupt sidecar cannot identify a
+/// publish attempt, while a marker that genuinely names none records a definite
+/// non-publication.
 enum Quarantine {
     Marker(QuarantineMarker),
     Unreadable,
@@ -1986,6 +2155,90 @@ fn invalidate_local_write_cache(local_path: &Path, repo_name: &str, reason: &str
 }
 
 impl RepoStore {
+    pub(crate) async fn recover_quarantined_repo(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+    ) -> Result<()> {
+        let (owner_slug, live) = self.local_path(owner_did, repo_name)?;
+        let tigris = self.tigris.as_ref().context("no object store configured")?;
+        let guard = self
+            .try_lock_repo(owner_did, repo_name)
+            .await?
+            .context("repository is locked; retry after the active writer exits")?;
+        anyhow::ensure!(
+            matches!(
+                read_quarantine(&live),
+                Some(Quarantine::Marker(QuarantineMarker { attempt: None, .. }))
+            ),
+            "repository does not have a no-attempt quarantine marker"
+        );
+        let exists = tokio::time::timeout(
+            self.lock_held_transfer_timeout,
+            tigris.exists(&owner_slug, repo_name),
+        )
+        .await
+        .context("timed out checking for a stored archive")??;
+        anyhow::ensure!(!exists, "a stored archive exists; use the normal refresh");
+
+        let repo_name = repo_name.to_owned();
+        let (guard, result) = tokio::task::spawn_blocking(move || {
+            // Keep the advisory lock even if the caller drops the future.
+            let result = Self::install_recovery_tree(&live, &repo_name);
+            (guard, result)
+        })
+        .await
+        .context("repository recovery worker failed")?;
+        guard.release().await;
+        result
+    }
+
+    fn install_recovery_tree(live: &ValidatedRepoDiskPath, repo_name: &str) -> Result<()> {
+        let parent = live
+            .parent()
+            .context("repository has no parent directory")?;
+        let staged = parent.join(format!(".{repo_name}.git.recovery"));
+        anyhow::ensure!(
+            staged
+                .symlink_metadata()
+                .with_context(|| format!("opening staged recovery backup {}", staged.display()))?
+                .is_dir(),
+            "stage an operator-verified bare backup in {}",
+            staged.display()
+        );
+        let (status, stdout, _) = super::visibility_pack::run_bounded_git_raw(
+            "git",
+            &["--git-dir=.", "rev-parse", "--is-bare-repository"],
+            &staged,
+            b"",
+            std::time::Instant::now() + Duration::from_secs(5),
+        )?;
+        anyhow::ensure!(
+            status.success() && stdout == b"true\n",
+            "recovery backup is not a bare repository: {}",
+            staged.display()
+        );
+        let lock = super::tigris::publish_lock(live);
+        let _publish = lock.lock().expect("publish lock poisoned");
+        if live.try_exists()? {
+            let saved = parent.join(format!(
+                ".{repo_name}.git.quarantined-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir(&saved).context("creating quarantine backup directory")?;
+            let saved_path = saved.join("repo.git");
+            std::fs::rename(live, &saved_path).context("preserving quarantined repository")?;
+            info!(path = %saved_path.display(), "preserved quarantined repository");
+        }
+        std::fs::rename(&staged, live).context("installing verified recovery backup")?;
+        clear_quarantine(live, repo_name);
+        anyhow::ensure!(
+            !live_tree_publish_unresolved(live),
+            "backup installed but quarantine marker could not be cleared"
+        );
+        Ok(())
+    }
+
     /// Refresh the local copy from the authoritative object-store archive so an
     /// emptiness recheck reflects remote state (used by purge-spam on a Tigris
     /// deployment, where the admin node's local disk can be stale). Downloads
@@ -2797,9 +3050,9 @@ impl RepoWriteGuard {
                 // explicit because `timeout(0)` would still poll the publish
                 // once. The write has already landed on the live tree, so the
                 // skip is classified `UploadUnknowable` rather than as a
-                // definite refusal: that routes it to a no-attempt quarantine
-                // marker the read path resolves outside the lock, instead of
-                // the recursive `remove_dir_all` a definite refusal runs here,
+                // definite refusal: that leaves a no-attempt quarantine for a
+                // later guarded refresh, instead of the recursive
+                // `remove_dir_all` a definite refusal runs here,
                 // which would hold this lock-pool session past the deadline
                 // that caused the skip.
                 let hold_spent = self.hold_bounded(self.lock_held_transfer_timeout).is_none();
@@ -3119,10 +3372,8 @@ impl TreeSettlement {
                 }
             }
             // A definite non-publication after a successful write. The marker
-            // names no attempt, and the next read resolves it by invalidating
-            // the cache and serving the stored generation. Deliberately NOT a
-            // `remove_dir_all` here: that would run a blocking delete inside
-            // `Drop` on a runtime worker, when the read path already runs one.
+            // names no attempt. Keep the tree fenced until a confirmed archive
+            // replaces it under the write lock.
             PublishStage::PreparingArchive | PublishStage::Refused => {
                 quarantine_local_tree(&self.local_path, &self.repo_name, None)
             }
@@ -3219,7 +3470,8 @@ impl Drop for RepoWriteGuard {
 /// 300s), so the two compose rather than nest and a caller can legitimately spend
 /// this deadline waiting and then that bound refreshing. Do not read 90s as a
 /// promise that `acquire_write` returns inside the 120s proxy idle timeout in
-/// `infra/fly/fly.toml`; it is not, and reconciling the two is tracked separately.
+/// `infra/fly/fly.toml`; it is not. A push keeps its connection alive past that
+/// timeout with side-band keepalives instead (`git_write_keepalive_secs`, #299).
 const LOCK_ACQUIRE_DEADLINE: Duration = Duration::from_secs(90);
 
 /// Production `RepoStore::new` sites override this from
@@ -3509,14 +3761,32 @@ impl Drop for RepoLockGuard {
 /// so the mapping is injective only while `owner_slug` contains no `:` (the
 /// `did:key:`→`did_key_` slug form `local_path` produces). A raw DID would
 /// collide: `("did:key:abc", "x")` and `("did", "key:abc:x")` hash the same.
+/// Normalize an owner DID or pre-slugified `did_key_...` / bare key so
+/// `did:key:<k>`, `did_key_<k>`, and bare `<k>` all hash to the identical
+/// Postgres advisory lock key (`did_key_<k>`), matching the existing golden
+/// key for full `did:key:` callers while keeping other DID methods distinct.
+fn canonical_lock_owner_slug(owner: &str) -> String {
+    if let Some(rest) = owner.strip_prefix("did_key_") {
+        if !rest.contains('_') && !rest.contains(':') && !rest.contains('/') {
+            return format!("did_key_{rest}");
+        }
+        return owner.replace([':', '/'], "_");
+    }
+    if owner.starts_with("did_") && owner.contains('_') {
+        return owner.replace([':', '/'], "_");
+    }
+    crate::db::canonical_did(owner).replace([':', '/'], "_")
+}
+
 pub(crate) fn advisory_lock_key(owner_slug: &str, repo_name: &str) -> i64 {
     debug_assert!(
         !owner_slug.contains(':'),
         "advisory_lock_key owner_slug must not contain ':' (domain-separation guarantee)"
     );
+    let canonical_owner = canonical_lock_owner_slug(owner_slug);
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(owner_slug.as_bytes());
+    hasher.update(canonical_owner.as_bytes());
     hasher.update(b":");
     hasher.update(repo_name.as_bytes());
     let digest = hasher.finalize();
@@ -6110,7 +6380,7 @@ pub(crate) mod tests {
                                         let _permit = release.acquire().await;
                                         axum::http::StatusCode::NOT_FOUND.into_response()
                                     }
-                                    None => axum::http::StatusCode::OK.into_response(),
+                                    None => [("etag", "\"gen-1\"")].into_response(),
                                 };
                             }
                             let n = get_count.fetch_add(1, Ordering::SeqCst);
@@ -6297,6 +6567,178 @@ pub(crate) mod tests {
         );
     }
 
+    /// Issue #583: `try_lock_repo` must normalize full `did:key:<key>` and bare
+    /// `<key>` owners to the same Postgres advisory lock key so mirror ingest
+    /// and canonical create/purge mutually exclude on the same logical repo.
+    #[sqlx::test]
+    async fn advisory_lock_normalizes_full_and_bare_did_key_owners(pool: PgPool) {
+        let dir = TempDir::new().unwrap();
+        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
+        let full_owner = "did:key:z6MkNormLockFixtureAAAAAAAAAAAAAAAAAAAAA";
+        let bare_owner = "z6MkNormLockFixtureAAAAAAAAAAAAAAAAAAAAA";
+        let repo = "norm-lock";
+
+        let g1 = store
+            .try_lock_repo(full_owner, repo)
+            .await
+            .unwrap()
+            .expect("first lock on full did:key succeeds");
+        assert!(
+            store
+                .try_lock_repo(bare_owner, repo)
+                .await
+                .unwrap()
+                .is_none(),
+            "bare owner must contend with full did:key lock on the same repo"
+        );
+        g1.release().await;
+
+        let g2 = store
+            .try_lock_repo(bare_owner, repo)
+            .await
+            .unwrap()
+            .expect("bare owner acquires lock once full did:key releases");
+        assert!(
+            store
+                .try_lock_repo(full_owner, repo)
+                .await
+                .unwrap()
+                .is_none(),
+            "full did:key must contend with bare owner lock on the same repo"
+        );
+        assert!(
+            store
+                .try_lock_repo("did:web:example.com", repo)
+                .await
+                .unwrap()
+                .is_some(),
+            "distinct DID methods must remain independent"
+        );
+        g2.release().await;
+    }
+
+    /// Issue #583: an in-flight cache-miss download in `RepoStore::acquire`
+    /// must not publish a live tree on disk if a concurrent purge deletes the
+    /// archive (or replaces its generation) before publish.
+    #[sqlx::test]
+    async fn cold_acquire_fences_publish_against_concurrent_archive_purge(pool: PgPool) {
+        use axum::response::IntoResponse;
+
+        let archive = {
+            let dir = TempDir::new().unwrap();
+            seed_bare_repo(dir.path());
+            Arc::new(crate::git::tigris::compress_repo(dir.path()).unwrap())
+        };
+        let state = Arc::new(std::sync::Mutex::new(Some("\"gen-1\"".to_string())));
+
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::any({
+                let archive = archive.clone();
+                let state = state.clone();
+                let gets = gets.clone();
+                move |method: axum::http::Method| {
+                    let archive = archive.clone();
+                    let state = state.clone();
+                    let gets = gets.clone();
+                    async move {
+                        let current = state.lock().unwrap().clone();
+                        match method {
+                            axum::http::Method::HEAD => match current {
+                                Some(etag) => [("etag", etag)].into_response(),
+                                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                            },
+                            axum::http::Method::GET => {
+                                gets.fetch_add(1, Ordering::SeqCst);
+                                match current {
+                                    Some(etag) => (
+                                        [("etag", etag)],
+                                        axum::body::Body::from(archive.as_ref().clone()),
+                                    )
+                                        .into_response(),
+                                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                                }
+                            }
+                            _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+            .with_extract_gate(gate.clone());
+        let repos = TempDir::new().unwrap();
+        let store = cold_store(&pool, repos.path(), client).await;
+        let repo = "purged-mid-cold-acquire";
+
+        // 1. Archive is deleted while the reader's download is paused at extract.
+        let reader = tokio::spawn({
+            let store = store.clone();
+            async move { store.acquire(COLD_OWNER, repo).await }
+        });
+        assert!(
+            wait_for(|| gets.load(Ordering::SeqCst) == 1).await,
+            "cold reader never sent GET"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *state.lock().unwrap() = None;
+        gate.open();
+
+        let path = reader
+            .await
+            .unwrap()
+            .expect("purged cold acquire returns absent path without error");
+        assert!(
+            !path.exists(),
+            "in-flight cold acquire must NOT publish a live tree after archive purge"
+        );
+
+        // 2. Archive generation moves ("gen-1" -> "gen-2") while paused: stale
+        // download must fail retryably without publishing the old tree.
+        let gate2 = Arc::new(crate::git::tigris::BlockingGate::shut());
+        *state.lock().unwrap() = Some("\"gen-1\"".to_string());
+        let client2 = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+            .with_extract_gate(gate2.clone());
+        let store2 = cold_store(&pool, repos.path(), client2).await;
+        let repo2 = "generation-moved-mid-cold-acquire";
+
+        let reader2 = tokio::spawn({
+            let store = store2.clone();
+            async move { store.acquire(COLD_OWNER, repo2).await }
+        });
+        assert!(
+            wait_for(|| gets.load(Ordering::SeqCst) == 2).await,
+            "second cold reader never sent GET"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *state.lock().unwrap() = Some("\"gen-2\"".to_string());
+        gate2.open();
+
+        let err = reader2
+            .await
+            .unwrap()
+            .expect_err("generation-moved cold acquire must fail retryably");
+        assert!(
+            err.is::<RepoUnavailable>(),
+            "expected RepoUnavailable, got: {err:#}"
+        );
+        let (_, expected_path) = store2.local_path(COLD_OWNER, repo2).unwrap();
+        assert!(
+            !expected_path.exists(),
+            "stale generation download must NOT be published on disk"
+        );
+
+        server.abort();
+    }
+
     /// A failed download is the failing caller's alone: a caller waiting behind
     /// it downloads for itself and succeeds.
     #[sqlx::test]
@@ -6441,6 +6883,7 @@ pub(crate) mod tests {
         let repo = "abandoned-write";
         let path = validated_repo_disk_path(repos.path(), COLD_OWNER, repo).unwrap();
         seed_bare_repo(&path);
+        std::fs::write(path.join("MARKER"), "abandoned").unwrap();
         quarantine_local_tree(&path, repo, None);
 
         let mut calls = Vec::new();
@@ -6453,6 +6896,8 @@ pub(crate) mod tests {
         for call in calls {
             call.await.unwrap().expect("every caller is served");
         }
+        assert!(!path.join("MARKER").exists());
+        assert!(!live_tree_publish_unresolved(&path));
         assert_eq!(
             mock.gets(),
             1,
@@ -6467,10 +6912,10 @@ pub(crate) mod tests {
     async fn timed_out_upload_store(
         mock: &S3Mock,
         opts: &sqlx::postgres::PgConnectOptions,
-        repos_dir: &str,
+        repos_dir: &Path,
     ) -> RepoStore {
         RepoStore::new(
-            PathBuf::from(repos_dir),
+            repos_dir.to_path_buf(),
             Some(TigrisClient::for_testing_with_endpoint(
                 "test-bucket",
                 mock.endpoint(),
@@ -6501,7 +6946,8 @@ pub(crate) mod tests {
     async fn timed_out_release_upload_unlocks_on_its_own_session(pool: PgPool) {
         let mock = S3Mock::start().await;
         let opts = (*pool.connect_options()).clone();
-        let store = timed_out_upload_store(&mock, &opts, "/tmp/gitlawb-u4-timeout-session").await;
+        let repos = TempDir::new().unwrap();
+        let store = timed_out_upload_store(&mock, &opts, repos.path()).await;
 
         let mut guard = store
             .acquire_write("did:key:z6MkU4TimeoutSess", "timedrepo")
@@ -6547,7 +6993,8 @@ pub(crate) mod tests {
     async fn successor_is_admitted_promptly_after_a_timed_out_release(pool: PgPool) {
         let mock = S3Mock::start().await;
         let opts = (*pool.connect_options()).clone();
-        let store = timed_out_upload_store(&mock, &opts, "/tmp/gitlawb-u4-timeout-admit")
+        let repos = TempDir::new().unwrap();
+        let store = timed_out_upload_store(&mock, &opts, repos.path())
             .await
             .with_lock_acquire_deadline(std::time::Duration::from_secs(10));
 
@@ -6560,6 +7007,7 @@ pub(crate) mod tests {
         mock.park_next_put();
         let _ = guard.release(true).await;
 
+        assert_eq!(mock.replay_captured(), 200);
         let started = std::time::Instant::now();
         let successor = store
             .acquire_write("did:key:z6MkU4TimeoutAdmit", "timedrepo")
@@ -8437,12 +8885,15 @@ pub(crate) mod tests {
             "A's PUT must have arrived and been captured before the bound elapsed"
         );
 
-        // B wins the empty key.
-        let guard_b = store
+        // A's local tree is fenced. B runs on another node with an independent
+        // cache but the same advisory lock and object-store key.
+        let other_repos = TempDir::new().unwrap();
+        let other_store = fenced_store_with_bound(&mock, &opts, other_repos.path(), bound).await;
+        let guard_b = other_store
             .acquire_write(owner, repo)
             .await
             .expect("B must acquire once A's release frees the lock");
-        std::fs::write(guard_b.local_path.join("MARKER"), "writer-b").unwrap();
+        marked_repo(&guard_b.local_path, "writer-b");
         guard_b
             .release(true)
             .await
@@ -9201,6 +9652,17 @@ pub(crate) mod tests {
         // The abandoned PUT reaches the store's commit point and lands.
         assert_eq!(mock.replay_captured(), 200);
 
+        // A matching HEAD must not clear a marker while a writer owns the key.
+        let lock = store
+            .try_lock_repo(owner, repo)
+            .await
+            .unwrap()
+            .expect("lock must be free after the timed-out PUT");
+        let err = store.acquire(owner, repo).await.unwrap_err();
+        assert!(err.is::<RepoUnavailable>(), "{err:#}");
+        assert!(live_tree_publish_unresolved(&local_path));
+        lock.release().await;
+
         let served = store
             .acquire(owner, repo)
             .await
@@ -9612,8 +10074,10 @@ pub(crate) mod tests {
 
         // A successor whose refresh downloads NOTHING: the parked PUT never
         // committed, so the HEAD answers absent and no swap replaces the tree.
-        let successor = store.acquire_write(owner, repo).await.expect("successor");
-        let _ = successor.release(false).await;
+        let Err(err) = store.acquire_write(owner, repo).await else {
+            panic!("a writer must not reuse a quarantined tree when the archive is absent");
+        };
+        assert!(err.is::<RepoUnavailable>(), "{err:#}");
 
         let err = store.acquire(owner, repo).await.expect_err(
             "a refresh that downloaded nothing must not lift a quarantine: the live tree \
@@ -10052,10 +10516,10 @@ pub(crate) mod tests {
     }
 
     /// U3 / gap A, the same cancellation on a repo with nothing stored. There
-    /// is no confirmed generation to fall back to, so the only safe answer is
-    /// that the abandoned refs are not left on disk.
+    /// is no confirmed generation to fall back to, so fence rather than
+    /// deleting or publishing the only copy.
     #[sqlx::test]
-    async fn a_write_guard_dropped_during_compression_with_nothing_stored_leaves_no_servable_refs(
+    async fn a_write_guard_dropped_during_compression_with_nothing_stored_preserves_the_only_copy(
         pool: PgPool,
     ) {
         let _sink = log_sink();
@@ -10064,6 +10528,13 @@ pub(crate) mod tests {
         let repos = TempDir::new().unwrap();
         let owner = "did:key:z6MkDropCompressBareAAAAAAAAAAAAAAAAAAA";
         let repo = "drop-compress-bare-repo";
+        let local_path = validated_repo_disk_path(repos.path(), owner, repo).unwrap();
+        store::init_bare(&local_path).expect("seed pre-Tigris repo");
+        std::fs::write(local_path.join("MARKER"), "last durable copy").unwrap();
+        let parent = local_path.parent().unwrap();
+        let staged = parent.join(format!(".{repo}.git.recovery"));
+        store::init_bare(&staged).expect("stage known-good backup");
+        std::fs::copy(local_path.join("MARKER"), staged.join("MARKER")).unwrap();
 
         let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
         let store = compression_gated_store(
@@ -10076,8 +10547,7 @@ pub(crate) mod tests {
         .await;
 
         let guard = store.acquire_write(owner, repo).await.expect("acquire");
-        marked_repo(&guard.local_path, "abandoned");
-        let local_path = guard.local_path.clone();
+        std::fs::write(guard.path().join("MARKER"), "abandoned").unwrap();
         let stage = guard.publish_stage();
 
         let mut fut = Box::pin(guard.release(true));
@@ -10098,13 +10568,120 @@ pub(crate) mod tests {
         drop(fut);
         gate.open();
 
-        let _ = store.acquire(owner, repo).await;
-        assert!(
-            !local_path.exists(),
-            "a definite non-publication on a repo with nothing stored must not leave its \
-             refs on disk"
+        let err = store.acquire(owner, repo).await.unwrap_err();
+        assert!(err.is::<RepoUnavailable>(), "{err:#}");
+        let Err(err) = store.read_snapshot(owner, repo).await else {
+            panic!("a snapshot must not serve the abandoned tree");
+        };
+        assert!(err.is::<RepoUnavailable>(), "{err:#}");
+        let Err(err) = store.acquire_write(owner, repo).await else {
+            panic!("a writer must not publish the abandoned tree");
+        };
+        assert!(err.is::<RepoUnavailable>(), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(local_path.join("MARKER")).unwrap(),
+            "abandoned"
         );
+        assert!(live_tree_publish_unresolved(&local_path));
+        assert!(mock.put_attempts().is_empty());
 
+        let lock = store.try_lock_repo(owner, repo).await.unwrap().unwrap();
+        let err = store
+            .recover_quarantined_repo(owner, repo)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("repository is locked"));
+        assert!(staged.exists());
+        assert!(live_tree_publish_unresolved(&local_path));
+        lock.release().await;
+
+        store.recover_quarantined_repo(owner, repo).await.unwrap();
+        assert!(!staged.exists());
+        assert!(!live_tree_publish_unresolved(&local_path));
+        let saved = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!(".{repo}.git.quarantined-"))
+            })
+            .expect("preserved quarantined tree");
+        assert_eq!(
+            std::fs::read_to_string(saved.join("repo.git/MARKER")).unwrap(),
+            "abandoned"
+        );
+        let snapshot = store.read_snapshot(owner, repo).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(snapshot.path().join("MARKER")).unwrap(),
+            "last durable copy"
+        );
+        let successor = store.acquire_write(owner, repo).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(successor.path().join("MARKER")).unwrap(),
+            "last durable copy"
+        );
+        successor.release(false).await.into_result().unwrap();
+        assert!(mock.put_attempts().is_empty());
+
+        mock.shutdown();
+    }
+
+    #[sqlx::test]
+    async fn quarantined_readers_leave_a_guarded_live_tree_untouched(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let opts = (*pool.connect_options()).clone();
+        let repos = TempDir::new().unwrap();
+        let store = fenced_store(&mock, &opts, repos.path()).await;
+        let owner = "did:key:z6MkQuarantineReaders";
+        let repo = "guarded-tree";
+        let seed = TempDir::new().unwrap();
+        marked_repo(seed.path(), "stored");
+        mock_tigris(&mock)
+            .upload(
+                &owner_slug_of(owner),
+                repo,
+                seed.path(),
+                UploadPrecondition::Unconditional,
+            )
+            .await
+            .expect("seed confirmed archive");
+
+        let writer = store
+            .acquire_write(owner, repo)
+            .await
+            .expect("take write lock");
+        let live = writer.path().to_path_buf();
+        marked_repo(&live, "in-flight write");
+        quarantine_local_tree(&live, repo, None);
+        let (live_read, snapshot) =
+            tokio::join!(store.acquire(owner, repo), store.read_snapshot(owner, repo));
+        let err = live_read.unwrap_err();
+        assert!(err.is::<RepoUnavailable>(), "{err:#}");
+        let snapshot = snapshot.expect("stored generation remains available");
+        assert_ne!(snapshot.path(), live);
+        assert_eq!(
+            std::fs::read_to_string(snapshot.path().join("MARKER")).unwrap(),
+            "stored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(live.join("MARKER")).unwrap(),
+            "in-flight write"
+        );
+        assert!(live_tree_publish_unresolved(&live));
+        writer.release(false).await.into_result().unwrap();
+
+        let writer = store
+            .acquire_write(owner, repo)
+            .await
+            .expect("install confirmed replacement");
+        assert_eq!(
+            std::fs::read_to_string(writer.path().join("MARKER")).unwrap(),
+            "stored"
+        );
+        assert!(!live_tree_publish_unresolved(&live));
+        writer.release(false).await.into_result().unwrap();
         mock.shutdown();
     }
 
@@ -10432,15 +11009,10 @@ pub(crate) mod tests {
             ReleaseOutcome::UploadUnknowable
         ));
 
-        // The path becomes writable, and a second unresolved write reaches disk.
+        // The path becomes writable and a marker can now reach disk. Exercise
+        // the sidecar write directly: another repo write must stay fenced.
         std::fs::remove_dir(&marker_path).unwrap();
-        let second = store.acquire_write(owner, repo).await.expect("acquire");
-        std::fs::write(second.local_path.join("MARKER"), "second").unwrap();
-        mock.park_next_put();
-        assert!(matches!(
-            second.release(true).await,
-            ReleaseOutcome::UploadUnknowable
-        ));
+        quarantine_local_tree(&local_path, repo, Some(&PublishAttemptId::new()));
         assert!(
             marker_path.exists(),
             "the second quarantine must reach disk once the path is writable"
@@ -10458,9 +11030,7 @@ pub(crate) mod tests {
              write behind it, so the disk marker is no longer the authority for this path"
         );
 
-        // Lift the second attempt and clear the file the way a confirmation
-        // does. Nothing may still be refusing after that.
-        assert_eq!(mock.replay_captured(), 200);
+        // Nothing may still be refusing after the disk marker is cleared.
         clear_quarantine(&local_path, repo);
         assert!(
             read_quarantine(&local_path).is_none(),

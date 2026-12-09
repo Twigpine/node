@@ -493,7 +493,9 @@ impl NetworkGit {
             let addrs = resolver.resolve_host(&host).await.map_err(|denial| {
                 let message = format!("peer host {host} refused: {denial}");
                 match denial {
-                    Denial::Deadline | Denial::LookupError => SyncDeferred(message).into(),
+                    Denial::Deadline | Denial::LookupError | Denial::Busy => {
+                        SyncDeferred(message).into()
+                    }
                     Denial::NonPublic | Denial::Empty | Denial::TooMany => {
                         anyhow::Error::msg(message)
                     }
@@ -7105,7 +7107,17 @@ exec git "$@"
     #[sqlx::test]
     async fn process_batch_resolver_lookup_error_retries(pool: PgPool) {
         let resolver = crate::resolver_policy::ResolverPolicy::new(
-            |_| Box::pin(async { Err(std::io::Error::other("lookup unavailable")) }),
+            |_| Box::pin(async { Err(Denial::LookupError) }),
+            Duration::from_secs(5),
+            32,
+        );
+        process_resolver_failure(pool, resolver, "pending").await;
+    }
+
+    #[sqlx::test]
+    async fn process_batch_resolver_busy_retries(pool: PgPool) {
+        let resolver = crate::resolver_policy::ResolverPolicy::new(
+            |_| Box::pin(async { Err(Denial::Busy) }),
             Duration::from_secs(5),
             32,
         );

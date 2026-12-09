@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -541,6 +542,8 @@ pub struct RefCertificate {
     /// invalidate the signature. Clients refuse to verify versions
     /// they cannot represent rather than guessing.
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pusher_evidence: Option<twigpine_core::push_evidence::TransitionEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,6 +578,8 @@ pub struct RequestProof {
     pub content_digest: String,
     pub created_at: String,
     pub acked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_evidence: Option<twigpine_core::push_evidence::PushEvidence>,
 }
 
 /// One landed ref occurrence, retained beyond child cleanup so later
@@ -1240,21 +1245,56 @@ pub struct ProfileRecord {
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
-    /// Last anonymously listable repo count, shared by clones. See
-    /// `anonymously_listable_repo_count_cached`.
-    anon_listable_count: Arc<tokio::sync::Mutex<AnonListableCount>>,
-    /// Arrival tickets for anonymous count callers. A refresh records the
-    /// tickets that arrived before it completed, so those waiters can share its
-    /// result even when the query outlasted the TTL.
-    anon_listable_count_arrivals: Arc<AtomicU64>,
+    anon_listable_count: CountCache,
+    agent_count: CountCache,
+    push_count: CountCache,
+}
+
+#[derive(Clone, Default)]
+struct CountCache {
+    slot: Arc<tokio::sync::Mutex<CountSlot>>,
+    arrivals: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
-struct AnonListableCount {
+struct CountSlot {
     cached: Option<(std::time::Instant, i64)>,
     served_through: u64,
     #[cfg(test)]
     recounts: u64,
+}
+
+impl CountCache {
+    /// Clones share one refresh. Callers already waiting when it completes
+    /// reuse the result even if the refresh took longer than the TTL. The task
+    /// owns the lock so dropping a caller can't interrupt the refresh.
+    async fn get_or_count(
+        &self,
+        ttl: Duration,
+        query: impl Future<Output = Result<i64>> + Send + 'static,
+    ) -> Result<i64> {
+        let ticket = self.arrivals.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut slot = self.slot.clone().lock_owned().await;
+        if let Some((at, count)) = slot.cached {
+            if at.elapsed() < ttl || ticket <= slot.served_through {
+                return Ok(count);
+            }
+        }
+        #[cfg(test)]
+        {
+            slot.recounts += 1;
+        }
+        let arrivals = self.arrivals.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let count = query.await?;
+            slot.cached = Some((started, count));
+            slot.served_through = arrivals.load(Ordering::SeqCst);
+            Ok(count)
+        })
+        .await
+        .context("stats count task")?
+    }
 }
 
 impl Db {
@@ -1273,8 +1313,9 @@ impl Db {
     pub fn for_testing(pool: PgPool) -> Self {
         Self {
             pool,
-            anon_listable_count: Arc::default(),
-            anon_listable_count_arrivals: Arc::default(),
+            anon_listable_count: CountCache::default(),
+            agent_count: CountCache::default(),
+            push_count: CountCache::default(),
         }
     }
 
@@ -1310,8 +1351,9 @@ impl Db {
             .context("connecting to postgres")?;
         let db = Self {
             pool,
-            anon_listable_count: Arc::default(),
-            anon_listable_count_arrivals: Arc::default(),
+            anon_listable_count: CountCache::default(),
+            agent_count: CountCache::default(),
+            push_count: CountCache::default(),
         };
         db.migrate().await?;
         Ok(db)
@@ -3269,6 +3311,14 @@ const MIGRATIONS: &[Migration] = &[
         name: "repos_homepage",
         stmts: &["ALTER TABLE repos ADD COLUMN IF NOT EXISTS homepage TEXT"],
     },
+    Migration {
+        version: 57,
+        name: "ref_certificate_pusher_evidence",
+        stmts: &[
+            "ALTER TABLE request_proofs ADD COLUMN IF NOT EXISTS push_evidence JSONB",
+            "ALTER TABLE ref_certificates ADD COLUMN IF NOT EXISTS pusher_evidence JSONB",
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -3482,6 +3532,21 @@ fn normalize_repo_slug(repo: &str) -> String {
         None => repo.to_string(),
     }
 }
+
+/// SQL CASE expression byte-identical to `normalize_repo_slug`: when `col` has a
+/// `/` and its owner prefix is a bare `did:key:<key>` (no further `:` in the
+/// owner half), strip `did:key:` and keep the rest verbatim. Used by purge
+/// cascades and slug-filtered reads so both canonical short slugs and
+/// pre-existing full-DID rows match identically.
+fn repo_slug_case_sql(col: &str) -> String {
+    format!(
+        "CASE WHEN strpos({col}, '/') > 0 \
+              AND split_part({col}, '/', 1) LIKE 'did:key:%' \
+              AND position(':' in substr(split_part({col}, '/', 1), 9)) = 0 \
+         THEN substr(split_part({col}, '/', 1), 9) || substr({col}, strpos({col}, '/')) \
+         ELSE {col} END"
+    )
+}
 /// SQL CASE expression byte-identical to `normalize_owner_key`, but for columns
 /// named `did` (like in agent_profiles) instead of `owner_did`.
 const PROFILE_DID_CASE_SQL: &str = "CASE WHEN did LIKE 'did:key:%' AND position(':' in substr(did, 9)) = 0 THEN substr(did, 9) ELSE did END";
@@ -3650,6 +3715,9 @@ mod normalize_owner_key_tests {
 
 impl Db {
     pub async fn create_repo(&self, repo: &RepoRecord) -> Result<()> {
+        let slug = format!("{}/{}", normalize_owner_key(&repo.owner_did), repo.name);
+        let mut tx = self.pool.begin().await?;
+        lock_repo_slug(&mut tx, &slug).await?;
         sqlx::query(
             "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
                                 created_at, updated_at, disk_path, forked_from, machine_id)
@@ -3666,8 +3734,9 @@ impl Db {
         .bind(&repo.disk_path)
         .bind(&repo.forked_from)
         .bind(&repo.machine_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3924,6 +3993,19 @@ impl Db {
         owner_did: &str,
         name: &str,
     ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>> {
+        self.get_repo_read_policy_on(&self.pool, owner_did, name)
+            .await
+    }
+
+    async fn get_repo_read_policy_on<'e, E>(
+        &self,
+        executor: E,
+        owner_did: &str,
+        name: &str,
+    ) -> Result<Option<(RepoRecord, Vec<VisibilityRule>)>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let canonical =
             canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"), "$1", "$2");
         // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
@@ -3938,7 +4020,7 @@ impl Db {
         let row = sqlx::query(&sql)
             .bind(normalize_owner_key(owner_did))
             .bind(name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -4359,41 +4441,16 @@ impl Db {
         Ok(row.get::<i64, _>("cnt"))
     }
 
-    /// `count_anonymously_listable_repos`, reused for `ttl` after a successful
-    /// count. The lock is held across the query, so concurrent misses share one
-    /// count instead of each running it; an anonymous flood therefore costs at most
-    /// one aggregate per window. A caller that arrived before a refresh completed
-    /// receives that refresh's result even when the query outlasted `ttl`; a
-    /// caller arriving after completion still treats the expired value as expired.
-    /// The refresh runs in its own task that owns the lock, so a caller dropped
-    /// mid-count (client reset) neither releases the lock early nor discards the
-    /// result. A failed count is returned and never cached.
+    /// `count_anonymously_listable_repos`, reused for `ttl` from the start of
+    /// a successful refresh. A failed count is returned and never cached.
     pub async fn anonymously_listable_repo_count_cached(&self, ttl: Duration) -> Result<i64> {
-        let ticket = self
-            .anon_listable_count_arrivals
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
-        let mut slot = self.anon_listable_count.clone().lock_owned().await;
-        if let Some((at, count)) = slot.cached {
-            if at.elapsed() < ttl || ticket <= slot.served_through {
-                return Ok(count);
-            }
-        }
-        #[cfg(test)]
-        {
-            slot.recounts += 1;
-        }
         let db = self.clone();
-        let arrivals = self.anon_listable_count_arrivals.clone();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let count = db.count_anonymously_listable_repos().await?;
-            slot.cached = Some((started, count));
-            slot.served_through = arrivals.load(Ordering::SeqCst);
-            Ok(count)
-        })
-        .await
-        .context("anonymous repo count task")?
+        self.anon_listable_count
+            .get_or_count(
+                ttl,
+                async move { db.count_anonymously_listable_repos().await },
+            )
+            .await
     }
 
     /// Resolve only the requested repository ids through the same canonical
@@ -4584,25 +4641,145 @@ impl Db {
         let mut tx = self.pool.begin().await?;
 
         // Resolve the row's identity so the `repo`-slug-keyed children (keyed on
-        // `normalize_owner_key(owner)/name`, not `repos.id`) can be matched. Absent
-        // row → nothing to delete; commit the empty tx and report 0.
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT owner_did, name FROM repos WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((owner_did, name)) = row else {
+        // `normalize_owner_key(owner)/name`, not `repos.id`) can be matched and any
+        // canonical read policy can be preserved on surviving mirror siblings.
+        // Absent row -> nothing to delete; commit the empty tx and report 0.
+        let row: Option<(String, String, bool, bool)> = sqlx::query_as(
+            "SELECT owner_did, name, is_public, quarantined FROM repos WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((owner_did, name, is_public, quarantined)) = row else {
             tx.commit().await?;
             return Ok(0);
         };
-        let slug = format!("{}/{}", normalize_owner_key(&owner_did), name);
+        let owner_key = normalize_owner_key(&owner_did);
+        let slug = format!("{owner_key}/{name}");
 
-        // Serialize this purge against a concurrent `upsert_mirror_repo` ingest that
-        // resolves to the same slug: both take this xact-scoped advisory lock on the
-        // identical slug string BEFORE the sibling check below, so a peer-sync insert
-        // cannot land between that point-in-time check and the slug-scoped cascade
-        // deletes (which would half-wipe the live mirror). Auto-released on commit.
+        // Serialize this purge against concurrent same-slug writers (`create_repo`,
+        // `upsert_mirror_repo`, `create_bounty`, `upsert_branch_cid`, `enqueue_sync`,
+        // `insert_ref_update`, `record_arweave_anchor`): all take this xact-scoped
+        // advisory lock on the identical normalized slug BEFORE sibling/policy checks
+        // and cascade deletes. Auto-released on commit.
         lock_repo_slug(&mut tx, &slug).await?;
+
+        // Preserve canonical read policy when deleting a canonical row whose
+        // normalized slug has surviving mirror sibling(s) and no other canonical
+        // row. Otherwise removing a private, quarantined, or rule-restricted
+        // canonical repo would expose a same-slug public mirror through `get_repo`
+        // under a weaker read policy.
+        if !id.contains('/') {
+            let other_canonical_exists: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS(
+                     SELECT 1 FROM repos
+                     WHERE id <> $1
+                       AND position('/' in id) = 0
+                       AND ({OWNER_KEY_CASE_SQL}) = $2
+                       AND name = $3
+                 )"
+            ))
+            .bind(id)
+            .bind(owner_key)
+            .bind(&name)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if !other_canonical_exists {
+                let mirror_siblings: Vec<String> = sqlx::query_scalar(&format!(
+                    "SELECT id FROM repos
+                     WHERE id <> $1
+                       AND position('/' in id) > 0
+                       AND ({OWNER_KEY_CASE_SQL}) = $2
+                       AND name = $3"
+                ))
+                .bind(id)
+                .bind(owner_key)
+                .bind(&name)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                if !mirror_siblings.is_empty() {
+                    let canonical_rules: Vec<(String, String, String, String, String)> =
+                        sqlx::query_as(
+                            "SELECT path_glob, mode, reader_dids, created_by, created_at
+                             FROM visibility_rules
+                             WHERE repo_id = $1",
+                        )
+                        .bind(id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+
+                    for mirror_id in &mirror_siblings {
+                        // Every other narrow (`set_visibility_rule`,
+                        // `set_repo_quarantine`) bumps `policy_epoch` with the
+                        // write, so a pin batch that captured a `PolicyFence`
+                        // on this mirror before the purge sees it as stale.
+                        // Bump once per mirror that actually changed, and not
+                        // at all when the mirror already carried the policy.
+                        let mut narrowed = false;
+                        if !is_public {
+                            narrowed |= sqlx::query(
+                                "UPDATE repos SET is_public = FALSE WHERE id = $1 AND is_public",
+                            )
+                            .bind(mirror_id)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                > 0;
+                        }
+                        if quarantined {
+                            narrowed |= sqlx::query(
+                                "UPDATE repos SET quarantined = TRUE WHERE id = $1 AND NOT quarantined",
+                            )
+                            .bind(mirror_id)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                > 0;
+                        }
+                        for (path_glob, mode, reader_dids, created_by, created_at) in
+                            &canonical_rules
+                        {
+                            narrowed |= sqlx::query(
+                                "INSERT INTO visibility_rules
+                                     (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+                                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                 ON CONFLICT (repo_id, path_glob) DO UPDATE SET
+                                     mode = EXCLUDED.mode,
+                                     reader_dids = EXCLUDED.reader_dids,
+                                     created_by = EXCLUDED.created_by,
+                                     created_at = EXCLUDED.created_at
+                                 WHERE (visibility_rules.mode, visibility_rules.reader_dids,
+                                        visibility_rules.created_by, visibility_rules.created_at)
+                                       IS DISTINCT FROM
+                                       (EXCLUDED.mode, EXCLUDED.reader_dids,
+                                        EXCLUDED.created_by, EXCLUDED.created_at)",
+                            )
+                            .bind(Uuid::new_v4().to_string())
+                            .bind(mirror_id)
+                            .bind(path_glob)
+                            .bind(mode)
+                            .bind(reader_dids)
+                            .bind(created_by)
+                            .bind(created_at)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                > 0;
+                        }
+                        if narrowed {
+                            sqlx::query(
+                                "UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = $1",
+                            )
+                            .bind(mirror_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
 
         // Grandchildren first: PR reviews/comments key on pr_id, so delete them
         // before the parent PRs vanish.
@@ -4660,13 +4837,14 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
         if !sibling_exists {
+            let repo_key = repo_slug_case_sql("repo");
             for table in [
                 "branch_cids",
                 "sync_queue",
                 "received_ref_updates",
                 "arweave_anchors",
             ] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE repo = $1"))
+                sqlx::query(&format!("DELETE FROM {table} WHERE ({repo_key}) = $1"))
                     .bind(&slug)
                     .execute(&mut *tx)
                     .await?;
@@ -5071,11 +5249,15 @@ impl Db {
         Ok(row.get::<i64, _>("cnt"))
     }
 
-    pub async fn count_agents(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COUNT(*) as cnt FROM agents")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
+    pub(crate) async fn agent_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let pool = self.pool.clone();
+        self.agent_count
+            .get_or_count(ttl, async move {
+                Ok(sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+                    .fetch_one(&pool)
+                    .await?)
+            })
+            .await
     }
 
     pub async fn list_agents(&self, capability: Option<&str>) -> Result<Vec<AgentRow>> {
@@ -5131,11 +5313,15 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn count_pushes(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COUNT(*) as cnt FROM push_events")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
+    pub(crate) async fn push_count_cached(&self, ttl: Duration) -> Result<i64> {
+        let pool = self.pool.clone();
+        self.push_count
+            .get_or_count(ttl, async move {
+                Ok(sqlx::query_scalar("SELECT COUNT(*) FROM push_events")
+                    .fetch_one(&pool)
+                    .await?)
+            })
+            .await
     }
 }
 
@@ -5176,7 +5362,7 @@ impl Db {
                SET sha = EXCLUDED.sha, cid = EXCLUDED.cid,
                    node_did = EXCLUDED.node_did, updated_at = EXCLUDED.updated_at",
         )
-        .bind(repo)
+        .bind(&slug)
         .bind(ref_name)
         .bind(sha)
         .bind(cid)
@@ -5189,13 +5375,15 @@ impl Db {
     }
 
     pub async fn list_branch_cids(&self, repo: &str) -> Result<Vec<BranchCid>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT repo, ref_name, sha, cid, node_did, updated_at
-             FROM branch_cids WHERE repo = $1 ORDER BY ref_name",
-        )
-        .bind(repo)
-        .fetch_all(&self.pool)
-        .await?;
+             FROM branch_cids WHERE ({key}) = $1 ORDER BY ref_name",
+            key = repo_slug_case_sql("repo")
+        );
+        let rows = sqlx::query(&sql)
+            .bind(normalize_repo_slug(repo))
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows
             .into_iter()
             .map(|r| BranchCid {
@@ -6570,9 +6758,33 @@ impl Db {
 
 // ── Webhooks ──────────────────────────────────────────────────────────────────
 
+const MAX_WEBHOOKS_PER_REPO: i64 = 20;
+
+pub(crate) struct WebhookClaim(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("repository webhook limit reached ({MAX_WEBHOOKS_PER_REPO}); delete a hook before creating another")]
+pub(crate) struct WebhookQuotaExceeded;
+
 impl Db {
     pub async fn create_webhook(&self, hook: &Webhook) -> Result<()> {
         let events_json = serde_json::to_string(&hook.events)?;
+        let mut tx = self.pool.begin().await?;
+        // Separate statements: the count sees the previous lock holder's commit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('webhook-quota:' || $1, 0))")
+            .bind(&hook.repo_id)
+            .execute(&mut *tx)
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM webhooks WHERE repo_id = $1 LIMIT $2) AS hooks",
+        )
+        .bind(&hook.repo_id)
+        .bind(MAX_WEBHOOKS_PER_REPO)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count == MAX_WEBHOOKS_PER_REPO {
+            return Err(WebhookQuotaExceeded.into());
+        }
         sqlx::query(
             "INSERT INTO webhooks (id, repo_id, url, secret, events, created_by_did, created_at, active)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -6585,8 +6797,9 @@ impl Db {
         .bind(&hook.created_by_did)
         .bind(&hook.created_at)
         .bind(hook.active)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -6707,8 +6920,8 @@ impl Db {
     pub async fn insert_ref_certificate(&self, cert: &RefCertificate) -> Result<RefCertificate> {
         let row = sqlx::query(
             "INSERT INTO ref_certificates
-             (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (repo_id, ref_name) DO UPDATE SET
                 old_sha   = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
                                  THEN EXCLUDED.old_sha   ELSE ref_certificates.old_sha   END,
@@ -6723,8 +6936,10 @@ impl Db {
                 issued_at = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
                                  THEN EXCLUDED.issued_at ELSE ref_certificates.issued_at END,
                 version   = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
-                                 THEN EXCLUDED.version   ELSE ref_certificates.version   END
-             RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version",
+                                 THEN EXCLUDED.version   ELSE ref_certificates.version   END,
+                pusher_evidence = CASE WHEN EXCLUDED.issued_at > ref_certificates.issued_at
+                                      THEN EXCLUDED.pusher_evidence ELSE ref_certificates.pusher_evidence END
+             RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence",
         )
         .bind(&cert.id)
         .bind(&cert.repo_id)
@@ -6736,6 +6951,7 @@ impl Db {
         .bind(&cert.signature)
         .bind(&cert.issued_at)
         .bind(cert.version as i32)
+        .bind(cert.pusher_evidence.as_ref().map(sqlx::types::Json))
         .fetch_one(&self.pool)
         .await?;
         Ok(row_to_cert(row))
@@ -6882,6 +7098,7 @@ impl Db {
         signature_header: &str,
         signature_input: &str,
         content_digest: &str,
+        push_evidence: Option<&twigpine_core::push_evidence::PushEvidence>,
     ) -> Result<Vec<PendingRefTransition>> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -6917,8 +7134,8 @@ impl Db {
         sqlx::query(
             r#"INSERT INTO request_proofs
                (request_id, repo_id, pusher_did, body_digest, signature_header,
-                signature_input, content_digest, created_at, acked_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)
+                signature_input, content_digest, created_at, acked_at, push_evidence)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9)
                ON CONFLICT (request_id) DO NOTHING"#,
         )
         .bind(&req.id)
@@ -6929,6 +7146,7 @@ impl Db {
         .bind(req.signature_input.as_deref().unwrap_or(""))
         .bind(req.content_digest.as_deref().unwrap_or(""))
         .bind(&req.created_at)
+        .bind(push_evidence.map(sqlx::types::Json))
         .execute(&mut *tx)
         .await?;
         let now = req.created_at.clone();
@@ -8271,10 +8489,10 @@ impl Db {
     ) -> Result<Option<RefCertificate>> {
         let res = sqlx::query(
             r#"INSERT INTO ref_certificates
-               (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+               (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, pusher_evidence)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                ON CONFLICT (repo_id, ref_name) DO NOTHING
-               RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version"#,
+               RETURNING id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence"#,
         )
         .bind(&cert.id)
         .bind(&cert.repo_id)
@@ -8285,6 +8503,7 @@ impl Db {
         .bind(&cert.node_did)
         .bind(&cert.signature)
         .bind(&cert.issued_at)
+        .bind(cert.pusher_evidence.as_ref().map(sqlx::types::Json))
         .fetch_optional(&self.pool)
         .await?;
         Ok(res.map(row_to_cert))
@@ -8327,8 +8546,8 @@ impl Db {
         let res = sqlx::query(
             r#"INSERT INTO request_proofs
                (request_id, repo_id, pusher_did, body_digest, signature_header,
-                signature_input, content_digest, created_at, acked_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                signature_input, content_digest, created_at, acked_at, push_evidence)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
                ON CONFLICT (request_id) DO NOTHING"#,
         )
         .bind(&proof.request_id)
@@ -8340,6 +8559,7 @@ impl Db {
         .bind(&proof.content_digest)
         .bind(&proof.created_at)
         .bind(proof.acked_at.as_deref())
+        .bind(proof.push_evidence.as_ref().map(sqlx::types::Json))
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -8348,7 +8568,7 @@ impl Db {
     pub async fn get_request_proof(&self, request_id: &str) -> Result<Option<RequestProof>> {
         let row = sqlx::query(
             r#"SELECT request_id, repo_id, pusher_did, body_digest, signature_header,
-                      signature_input, content_digest, created_at, acked_at
+                      signature_input, content_digest, created_at, acked_at, push_evidence
                FROM request_proofs WHERE request_id = $1"#,
         )
         .bind(request_id)
@@ -8364,6 +8584,9 @@ impl Db {
             content_digest: r.get("content_digest"),
             created_at: r.get("created_at"),
             acked_at: r.get("acked_at"),
+            push_evidence: r
+                .get::<Option<sqlx::types::Json<_>>, _>("push_evidence")
+                .map(|v| v.0),
         }))
     }
 
@@ -8622,68 +8845,71 @@ impl Db {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Occurrence delivery ledger for external effects. Claims a stable
-    /// `(request, ref, hook)` delivery key as pending; returns true when
-    /// this caller won the race, false when another executor already
-    /// recorded it. A stale pending claim (crashed between claim and
-    /// HTTP send) older than `stale_secs` is reclaimable so recovery
-    /// re-fires instead of suppressing forever. Sent deliveries are
-    /// never re-claimed.
-    pub async fn claim_webhook_delivery(
+    /// Reserve a pending occurrence, or take over a stale pending claim.
+    /// The database-issued timestamp also fences the claimant at send time.
+    pub(crate) async fn claim_webhook_delivery(
         &self,
         delivery_id: &str,
         request_id: &str,
         repo_id: &str,
         event: &str,
-    ) -> Result<bool> {
-        self.claim_webhook_delivery_with_stale(delivery_id, request_id, repo_id, event, 300)
-            .await
-    }
-
-    pub async fn claim_webhook_delivery_with_stale(
-        &self,
-        delivery_id: &str,
-        request_id: &str,
-        repo_id: &str,
-        event: &str,
-        stale_secs: i64,
-    ) -> Result<bool> {
-        let now = Utc::now();
-        let now_iso = now.to_rfc3339();
-        let stale_before = (now - chrono::Duration::seconds(stale_secs.max(1))).to_rfc3339();
-        // Reclaim stale pending claims so a crash between claim and send
-        // does not permanently suppress the webhook.
-        let _ = sqlx::query(
-            r#"DELETE FROM webhook_deliveries
-               WHERE delivery_id = $1 AND sent_at IS NULL AND created_at < $2"#,
-        )
-        .bind(delivery_id)
-        .bind(&stale_before)
-        .execute(&self.pool)
-        .await?;
-        let res = sqlx::query(
+    ) -> Result<Option<WebhookClaim>> {
+        let claim = sqlx::query_scalar(
             r#"INSERT INTO webhook_deliveries
                (delivery_id, request_id, repo_id, event, created_at, sent_at)
-               VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (delivery_id) DO NOTHING"#,
+               VALUES ($1,$2,$3,$4,to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),NULL)
+               ON CONFLICT (delivery_id) DO UPDATE
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE webhook_deliveries.sent_at IS NULL
+                 AND webhook_deliveries.created_at::timestamptz
+                     < clock_timestamp() - INTERVAL '300 seconds'
+               RETURNING created_at"#,
         )
         .bind(delivery_id)
         .bind(request_id)
         .bind(repo_id)
         .bind(event)
-        .bind(&now_iso)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(res.rows_affected() == 1)
+        Ok(claim.map(WebhookClaim))
+    }
+
+    /// Recheck ownership and renew for the HTTP attempt in one update.
+    pub(crate) async fn start_webhook_delivery(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<Option<WebhookClaim>> {
+        let renewed = sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL
+               RETURNING created_at"#,
+        )
+        .bind(delivery_id)
+        .bind(claim.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(renewed.map(WebhookClaim))
     }
 
     /// Mark a claimed delivery sent after the HTTP response. Recovery
     /// treats unmarked rows as pending and re-fires them past the stale
     /// threshold instead of asserting a delivery that never happened.
-    pub async fn mark_webhook_sent(&self, delivery_id: &str) -> Result<u64> {
+    pub(crate) async fn mark_webhook_sent(
+        &self,
+        delivery_id: &str,
+        claim: WebhookClaim,
+    ) -> Result<u64> {
         let res = sqlx::query(
-            r#"UPDATE webhook_deliveries SET sent_at = $2 WHERE delivery_id = $1 AND sent_at IS NULL"#,
+            r#"UPDATE webhook_deliveries SET sent_at = $3
+               WHERE delivery_id = $1 AND created_at = $2 AND sent_at IS NULL"#,
         )
         .bind(delivery_id)
+        .bind(claim.0)
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -8738,6 +8964,10 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         let children_deleted = cres.rows_affected();
+        sqlx::query("UPDATE request_proofs SET push_evidence = NULL WHERE request_id = ANY($1) AND push_evidence IS NOT NULL")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(r#"DELETE FROM receive_pack_requests WHERE id = ANY($1)"#)
             .bind(&ids)
             .execute(&mut *tx)
@@ -8811,7 +9041,7 @@ impl Db {
         // bounded even if a raw/negative value slips through the handler layer.
         let limit = limit.max(1);
         let rows = sqlx::query(
-            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
              FROM ref_certificates WHERE repo_id = $1 ORDER BY issued_at DESC LIMIT $2",
         )
         .bind(repo_id)
@@ -8850,7 +9080,7 @@ impl Db {
         let pattern = format!("{}%", escaped_prefix);
 
         let rows = sqlx::query(
-            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
              FROM ref_certificates WHERE repo_id = $1 AND id LIKE $2 ESCAPE '!' ORDER BY issued_at DESC LIMIT $3",
         )
         .bind(repo_id)
@@ -8863,7 +9093,7 @@ impl Db {
 
     pub async fn get_ref_certificate(&self, id: &str) -> Result<Option<RefCertificate>> {
         let row = sqlx::query(
-            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
              FROM ref_certificates WHERE id = $1",
         )
         .bind(id)
@@ -8987,8 +9217,8 @@ impl Db {
             // FromStr only runs validate(), which accepts key/web/gitlawb and
             // never looks at the key material, so `did:key:notarealkey` passes
             // is_did_key() and creates exactly the permanently uncorrectable
-            // row this gate exists to prevent. to_verifying_key() is the same
-            // resolution auth/mod.rs performs on the keyid.
+            // row this gate exists to prevent. decode_did_key() is the same
+            // offline decode auth/mod.rs performs on the keyid.
             //
             // The refusal is split by cause, because methodNotSupported is only
             // a true statement about a foreign method: a did:key whose key
@@ -9025,7 +9255,7 @@ impl Db {
                         .into());
                     }
                     Ok(d) => {
-                        if let Err(e) = d.to_verifying_key() {
+                        if let Err(e) = d.decode_did_key() {
                             return Err(PeerWriteDenied::UnresolvableDid {
                                 did: did.to_string(),
                                 reason: e.to_string(),
@@ -11001,7 +11231,7 @@ impl Db {
         let mut n = 0;
         if repo.is_some() {
             n += 1;
-            conds.push(format!("repo = ${n}"));
+            conds.push(format!("({}) = ${n}", repo_slug_case_sql("repo")));
         }
         if after.is_some() {
             let (a, b) = (n + 1, n + 2);
@@ -11021,7 +11251,7 @@ impl Db {
 
         let mut q = sqlx::query(&sql);
         if let Some(r) = repo {
-            q = q.bind(r.to_string());
+            q = q.bind(normalize_repo_slug(r));
         }
         if let Some((ts, id)) = after {
             q = q.bind(ts.to_string()).bind(id.to_string());
@@ -11269,7 +11499,7 @@ impl Db {
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         )
         .bind(&id)
-        .bind(input.repo)
+        .bind(&slug)
         .bind(input.owner_did)
         .bind(input.ref_name)
         .bind(input.old_sha)
@@ -11304,15 +11534,16 @@ impl Db {
              FROM arweave_anchors a
              JOIN LATERAL ({canonical}) d ON NOT d.quarantined
              {root_join}
-             WHERE ($1::text IS NULL OR a.repo = $1)
+             WHERE ($1::text IS NULL OR ({repo_key}) = $1)
                AND strpos(a.repo, '/') > 0 AND ({slug_owner}) = ({anchor_owner})
                AND {root_read}
              ORDER BY a.anchored_at DESC, a.id DESC LIMIT $4",
+            repo_key = repo_slug_case_sql("a.repo"),
             root_join = root_rule_join_sql(),
             root_read = root_read_predicate_sql("$2", "$3"),
         );
         let rows = sqlx::query(&sql)
-            .bind(repo)
+            .bind(repo.map(normalize_repo_slug))
             .bind(normalize_owner_key(caller))
             .bind(caller)
             .bind(limit)
@@ -12112,6 +12343,9 @@ fn row_to_cert(r: sqlx::postgres::PgRow) -> RefCertificate {
         signature: r.get("signature"),
         issued_at: r.get("issued_at"),
         version: r.get::<i32, _>("version") as u32,
+        pusher_evidence: r
+            .get::<Option<sqlx::types::Json<_>>, _>("pusher_evidence")
+            .map(|v| v.0),
     }
 }
 
@@ -12653,6 +12887,9 @@ impl Db {
 
 impl Db {
     pub async fn create_bounty(&self, b: &BountyRecord) -> Result<()> {
+        let slug = format!("{}/{}", normalize_owner_key(&b.repo_owner), b.repo_name);
+        let mut tx = self.pool.begin().await?;
+        lock_repo_slug(&mut tx, &slug).await?;
         sqlx::query(
             r#"INSERT INTO bounties
                 (id, repo_owner, repo_name, issue_id, title, amount, creator_did, status, created_at, deadline_secs)
@@ -12668,9 +12905,63 @@ impl Db {
         .bind(&b.status)
         .bind(&b.created_at)
         .bind(b.deadline_secs)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Serialize bounty authorization and insertion against concurrent repo
+    /// purges on the same normalized slug. Returns `Ok(true)` when the repo is
+    /// still live and readable by `caller` under the slug lock and the bounty
+    /// was inserted; `Ok(false)` when the repo was purged or is unreadable.
+    pub(crate) async fn create_bounty_if_repo_readable(
+        &self,
+        b: &BountyRecord,
+        caller: Option<&str>,
+    ) -> Result<bool> {
+        let slug = format!("{}/{}", normalize_owner_key(&b.repo_owner), b.repo_name);
+        let mut tx = self.pool.begin().await?;
+        lock_repo_slug(&mut tx, &slug).await?;
+
+        let Some((record, rules)) = self
+            .get_repo_read_policy_on(&mut *tx, &b.repo_owner, &b.repo_name)
+            .await?
+        else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        if crate::visibility::visibility_check(
+            &rules,
+            record.is_public,
+            &record.owner_did,
+            caller,
+            "/",
+        ) == crate::visibility::Decision::Deny
+        {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            r#"INSERT INTO bounties
+                (id, repo_owner, repo_name, issue_id, title, amount, creator_did, status, created_at, deadline_secs)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"#,
+        )
+        .bind(&b.id)
+        .bind(&b.repo_owner)
+        .bind(&b.repo_name)
+        .bind(&b.issue_id)
+        .bind(&b.title)
+        .bind(b.amount)
+        .bind(&b.creator_did)
+        .bind(&b.status)
+        .bind(&b.created_at)
+        .bind(b.deadline_secs)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn get_bounty(&self, id: &str) -> Result<Option<BountyRecord>> {
@@ -13292,6 +13583,10 @@ mod migration_tests {
         (
             56,
             "9d8cd60ec26a939c028e5794255e269ec9244f649316469972ead28aceaab4ce",
+        ),
+        (
+            57,
+            "edf2637a9a535e1075488b748172d72078e7e02f7664d4f40b040393515a5cf7",
         ),
     ];
 
@@ -17036,7 +17331,7 @@ mod migration_tests {
             .execute(&db.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= $1")
             .bind(V56)
             .execute(&db.pool)
             .await
@@ -17925,7 +18220,7 @@ mod dedup_db_tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let landed_early: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM arweave_anchors WHERE repo=$1")
-                .bind(&repo_arg)
+                .bind(&slug)
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
@@ -17943,7 +18238,7 @@ mod dedup_db_tests {
         anchor.await.unwrap().unwrap();
 
         let landed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arweave_anchors WHERE repo=$1")
-            .bind(&repo_arg)
+            .bind(&slug)
             .fetch_one(db.pool())
             .await
             .unwrap();
@@ -18186,6 +18481,417 @@ mod dedup_db_tests {
              (symmetric normalization); RED before: only the target side was \
              normalized, so the full-form bounty stayed open"
         );
+    }
+
+    /// Issue #583: pre-existing full-DID (`did:key:<key>/<name>`) rows in
+    /// slug-scoped child tables (`branch_cids`, `sync_queue`,
+    /// `received_ref_updates`, `arweave_anchors`) must be removed by
+    /// `delete_repo_by_id`, leaving no pending `sync_queue` item eligible for
+    /// dequeue.
+    #[sqlx::test]
+    async fn delete_repo_by_id_purges_full_did_child_rows_and_pending_sync(pool: PgPool) {
+        let db = db(pool).await;
+        let owner = "did:key:z6MkFullDidCascadeFixture";
+        let repo_name = "widget";
+        let full_slug = format!("{owner}/{repo_name}");
+        let target = rec(
+            "rid-full-did-cascade",
+            owner,
+            repo_name,
+            "full-did child fixture",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        db.create_repo(&target).await.unwrap();
+
+        // Seed pre-existing full-DID rows directly via SQL to simulate rows
+        // written before write-side slug normalization.
+        sqlx::query(
+            "INSERT INTO branch_cids (repo, ref_name, sha, cid, node_did, updated_at)
+             VALUES ($1, 'refs/heads/main', 'abc', 'cid-full', 'did:key:z6MkNode', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&full_slug)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, cid, origin_timestamp, status, enqueued_at)
+             VALUES ('sq-full-did', $1, 'did:key:z6MkNode', 'refs/heads/main', 'abc', 'cid-full', 1, 'pending', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&full_slug)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO received_ref_updates
+             (id, node_did, pusher_did, repo, ref_name, old_sha, new_sha, timestamp, cert_id, received_at, from_peer, owner_did)
+             VALUES ('ru-full-did', 'did:key:z6MkNode', $2, $1, 'refs/heads/main', '0', 'abc', 1, 'cert-1', '2026-01-01T00:00:00Z', '', $2)",
+        )
+        .bind(&full_slug)
+        .bind(owner)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO arweave_anchors
+             (id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at)
+             VALUES ('ar-full-did', $1, $2, 'refs/heads/main', '0', 'abc', 'cid-full', 'tx-full', 'https://ar/full', 'did:key:z6MkNode', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&full_slug)
+        .bind(owner)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let removed = db.delete_repo_by_id("rid-full-did-cascade").await.unwrap();
+        assert_eq!(removed, 1);
+
+        for table in [
+            "branch_cids",
+            "sync_queue",
+            "received_ref_updates",
+            "arweave_anchors",
+        ] {
+            let remaining: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                remaining, 0,
+                "full-DID row in {table} must be deleted by purge"
+            );
+        }
+        assert!(
+            db.dequeue_pending_syncs(10).await.unwrap().is_empty(),
+            "no pending sync_queue item may remain eligible for dequeue after purge"
+        );
+    }
+
+    /// Issue #583: deleting a canonical repo when a same-slug mirror survives
+    /// must not expose that mirror under a weaker read policy (public vs
+    /// private, unquarantined vs quarantined, or missing visibility rules).
+    #[sqlx::test]
+    async fn delete_canonical_repo_preserves_policy_on_surviving_mirror(pool: PgPool) {
+        let db = db(pool).await;
+        let owner = "did:key:z6MkPolicyPreservationFixture";
+        let bare_owner = crate::db::normalize_owner_key(owner);
+
+        // Case 1: private canonical repo with a visibility rule + public mirror sibling.
+        let mut canonical_priv = rec(
+            "rid-canonical-private",
+            owner,
+            "secret",
+            "private canonical",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        canonical_priv.is_public = false;
+        db.create_repo(&canonical_priv).await.unwrap();
+        db.set_visibility_rule(
+            "rid-canonical-private",
+            "/",
+            crate::db::VisibilityMode::A,
+            &["did:key:z6MkAllowedReader".into()],
+            owner,
+        )
+        .await
+        .unwrap();
+        let mirror_pub = rec(
+            &format!("{bare_owner}/secret"),
+            bare_owner,
+            "secret",
+            "public mirror",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        );
+        db.create_repo(&mirror_pub).await.unwrap();
+
+        assert_eq!(
+            db.delete_repo_by_id("rid-canonical-private").await.unwrap(),
+            1
+        );
+        let (surviving, rules) = db
+            .get_repo_read_policy(owner, "secret")
+            .await
+            .unwrap()
+            .expect("surviving mirror remains present");
+        assert!(
+            !surviving.is_public,
+            "surviving mirror must inherit private visibility when canonical row is deleted"
+        );
+        assert_eq!(
+            rules.len(),
+            1,
+            "surviving mirror must inherit canonical visibility rules"
+        );
+        assert_eq!(
+            crate::visibility::visibility_check(
+                &rules,
+                surviving.is_public,
+                &surviving.owner_did,
+                None,
+                "/"
+            ),
+            crate::visibility::Decision::Deny,
+            "anonymous read must remain denied after canonical row deletion"
+        );
+
+        // Case 2: quarantined canonical repo + unquarantined mirror sibling.
+        let canonical_quar = rec(
+            "rid-canonical-quarantined",
+            owner,
+            "quarantined-app",
+            "quarantined canonical",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        db.create_repo(&canonical_quar).await.unwrap();
+        sqlx::query("UPDATE repos SET quarantined = TRUE WHERE id = $1")
+            .bind("rid-canonical-quarantined")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let mirror_unquar = rec(
+            &format!("{bare_owner}/quarantined-app"),
+            bare_owner,
+            "quarantined-app",
+            "unquarantined mirror",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        );
+        db.create_repo(&mirror_unquar).await.unwrap();
+
+        assert_eq!(
+            db.delete_repo_by_id("rid-canonical-quarantined")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            db.get_repo_read_policy(owner, "quarantined-app")
+                .await
+                .unwrap()
+                .is_none(),
+            "surviving mirror must inherit quarantine so get_repo_read_policy stays fail-closed"
+        );
+    }
+
+    /// A canonical delete that copies policy onto a surviving mirror is a
+    /// narrow, so it must bump that mirror's `policy_epoch` exactly once (and
+    /// abort a `PolicyFence` captured before it). A mirror that already
+    /// carried the policy is unchanged and keeps its epoch.
+    #[sqlx::test]
+    async fn canonical_delete_bumps_mirror_policy_epoch_once(pool: PgPool) {
+        let db = db(pool).await;
+        let owner = "did:key:z6MkMirrorEpochFixture";
+        let bare = crate::db::normalize_owner_key(owner);
+
+        // Private + quarantined canonical with two rules; public mirror.
+        let mut canonical = rec(
+            "rid-epoch-canonical",
+            owner,
+            "fenced",
+            "canonical",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        canonical.is_public = false;
+        db.create_repo(&canonical).await.unwrap();
+        db.set_repo_quarantine("rid-epoch-canonical", true)
+            .await
+            .unwrap();
+        for glob in ["/a", "/b"] {
+            db.set_visibility_rule(
+                "rid-epoch-canonical",
+                glob,
+                crate::db::VisibilityMode::A,
+                &["did:key:z6MkAllowedReader".into()],
+                owner,
+            )
+            .await
+            .unwrap();
+        }
+        let mirror_id = format!("{bare}/fenced");
+        db.create_repo(&rec(
+            &mirror_id,
+            bare,
+            "fenced",
+            "mirror",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+
+        let fence = crate::ipfs_pin::PolicyFence::capture(&db, &mirror_id)
+            .await
+            .expect("fence captured");
+        let before = db.repo_policy_epoch(&mirror_id).await.unwrap();
+        assert!(fence.is_current().await);
+
+        assert_eq!(
+            db.delete_repo_by_id("rid-epoch-canonical").await.unwrap(),
+            1
+        );
+
+        assert_eq!(
+            db.repo_policy_epoch(&mirror_id).await.unwrap(),
+            before + 1,
+            "one bump per mirror, however many flags and rules it inherited"
+        );
+        assert!(
+            !fence.is_current().await,
+            "a fence captured before the purge must abort"
+        );
+
+        // A mirror that already carries the canonical policy is not narrowed.
+        let same = rec(
+            "rid-epoch-same",
+            owner,
+            "same",
+            "canonical",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        db.create_repo(&same).await.unwrap();
+        let same_mirror = format!("{bare}/same");
+        db.create_repo(&rec(
+            &same_mirror,
+            bare,
+            "same",
+            "mirror",
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        ))
+        .await
+        .unwrap();
+        let same_before = db.repo_policy_epoch(&same_mirror).await.unwrap();
+        assert_eq!(db.delete_repo_by_id("rid-epoch-same").await.unwrap(), 1);
+        assert_eq!(
+            db.repo_policy_epoch(&same_mirror).await.unwrap(),
+            same_before,
+            "an unchanged mirror must not abort in-flight fenced batches"
+        );
+    }
+
+    /// Issue #583: `create_repo` and `create_bounty_if_repo_readable` must
+    /// serialize on the same normalized slug advisory lock as
+    /// `delete_repo_by_id`, and a bounty waiting behind a purge must see the
+    /// repo gone and refuse to insert an orphaned open bounty.
+    #[sqlx::test]
+    async fn create_repo_and_bounty_serialize_with_purge_slug_lock(pool: PgPool) {
+        let db = db(pool).await;
+        let owner = "did:key:z6MkCreateBountyLockFixture";
+        let repo_name = "raced";
+        let slug = format!("{}/{}", crate::db::normalize_owner_key(owner), repo_name);
+
+        // 1. Hold the normalized slug lock; verify create_repo parks behind it.
+        let mut lock_conn = db.pool().acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(&slug)
+            .execute(&mut *lock_conn)
+            .await
+            .unwrap();
+
+        let target = rec(
+            "rid-raced-create",
+            owner,
+            repo_name,
+            "raced create",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        );
+        let pool_for_create = db.pool().clone();
+        let create_task =
+            tokio::spawn(
+                async move { Db::for_testing(pool_for_create).create_repo(&target).await },
+            );
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let early_repos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos WHERE id = $1")
+            .bind("rid-raced-create")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            early_repos, 0,
+            "create_repo must block on the normalized slug advisory lock"
+        );
+
+        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(&slug)
+            .execute(&mut *lock_conn)
+            .await
+            .unwrap();
+        create_task.await.unwrap().unwrap();
+
+        // 2. Now hold the slug lock, delete the repo inside a concurrent purge
+        // simulation (using the lock connection's transaction), and verify a
+        // racing `create_bounty_if_repo_readable` parks until purge commits and
+        // then returns Ok(false) without inserting an orphaned open bounty.
+        let mut purge_tx = db.pool().begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&slug)
+            .execute(&mut *purge_tx)
+            .await
+            .unwrap();
+
+        let bounty_rec = BountyRecord {
+            id: "bnt-raced-against-purge".into(),
+            repo_owner: owner.into(),
+            repo_name: repo_name.into(),
+            issue_id: Some("issue-1".into()),
+            title: "raced bounty".into(),
+            amount: 1_000,
+            creator_did: "did:key:z6MkBountyCreator".into(),
+            claimant_did: None,
+            claimant_wallet: None,
+            pr_id: None,
+            status: "open".into(),
+            created_at: "2026-01-02T00:00:00Z".into(),
+            claimed_at: None,
+            submitted_at: None,
+            completed_at: None,
+            deadline_secs: 86_400,
+            tx_hash: None,
+        };
+        let pool_for_bounty = db.pool().clone();
+        let bounty_task = tokio::spawn(async move {
+            Db::for_testing(pool_for_bounty)
+                .create_bounty_if_repo_readable(&bounty_rec, Some("did:key:z6MkBountyCreator"))
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let early_bounties: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bounties WHERE id = $1")
+            .bind("bnt-raced-against-purge")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            early_bounties, 0,
+            "create_bounty_if_repo_readable must block on the slug lock"
+        );
+
+        // Complete the purge while the bounty writer is parked.
+        sqlx::query("DELETE FROM repos WHERE id = $1")
+            .bind("rid-raced-create")
+            .execute(&mut *purge_tx)
+            .await
+            .unwrap();
+        purge_tx.commit().await.unwrap();
+
+        let created = bounty_task.await.unwrap().unwrap();
+        assert!(
+            !created,
+            "bounty creation must return false when the repo was purged while parked"
+        );
+        let final_bounties: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bounties WHERE id = $1")
+            .bind("bnt-raced-against-purge")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(final_bounties, 0, "no orphaned open bounty may be inserted");
     }
 
     /// The canonical `did:key:` row and the short-owner mirror row of one logical
@@ -21103,6 +21809,7 @@ mod ref_certificate_tests {
             signature: "sig".to_string(),
             issued_at: issued_at.to_string(),
             version: 1,
+            pusher_evidence: None,
         }
     }
 
@@ -21301,7 +22008,7 @@ mod ref_certificate_tests {
         .unwrap();
 
         // Sleep 1ms so the second push's `issued_at` is strictly
-        // greater than the first. `build_ref_certificate` stamps
+        // greater than the first. The issuer stamps
         // `issued_at = Utc::now()`, and the upsert's per-column
         // guard `EXCLUDED.issued_at > ref_certificates.issued_at`
         // only updates on strictly-newer timestamps.
@@ -24453,7 +25160,7 @@ mod anon_listable_count_tests {
             1,
             "a second request inside the window must be served without a recount"
         );
-        assert_eq!(db.anon_listable_count.lock().await.recounts, 1);
+        assert_eq!(db.anon_listable_count.slot.lock().await.recounts, 1);
     }
 
     #[sqlx::test]
@@ -24496,7 +25203,7 @@ mod anon_listable_count_tests {
             assert_eq!(call.await.unwrap().unwrap(), 1);
         }
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "concurrent cold requests must share one count query"
         );
@@ -24521,7 +25228,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         let waiter = {
@@ -24529,7 +25236,8 @@ mod anon_listable_count_tests {
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
         while db
-            .anon_listable_count_arrivals
+            .anon_listable_count
+            .arrivals
             .load(std::sync::atomic::Ordering::SeqCst)
             < 2
         {
@@ -24540,7 +25248,7 @@ mod anon_listable_count_tests {
         assert_eq!(cold.await.unwrap().unwrap(), 1);
         assert_eq!(waiter.await.unwrap().unwrap(), 1);
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "a waiter that joined the slow refresh must not start a second count"
         );
@@ -24555,7 +25263,7 @@ mod anon_listable_count_tests {
             2,
             "a request arriving after the expired refresh completes must recount"
         );
-        assert_eq!(db.anon_listable_count.lock().await.recounts, 2);
+        assert_eq!(db.anon_listable_count.slot.lock().await.recounts, 2);
     }
 
     /// A caller dropped mid-count (client reset) must not release the
@@ -24577,7 +25285,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(LONG).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         cold.abort();
@@ -24590,7 +25298,7 @@ mod anon_listable_count_tests {
             1
         );
         assert_eq!(
-            db.anon_listable_count.lock().await.recounts,
+            db.anon_listable_count.slot.lock().await.recounts,
             1,
             "a cancelled caller must not cause a second count"
         );
@@ -24612,7 +25320,7 @@ mod anon_listable_count_tests {
             let db = db.clone();
             tokio::spawn(async move { db.anonymously_listable_repo_count_cached(ttl).await })
         };
-        while db.anon_listable_count.try_lock().is_ok() {
+        while db.anon_listable_count.slot.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -24620,6 +25328,7 @@ mod anon_listable_count_tests {
         assert_eq!(cold.await.unwrap().unwrap(), 1);
         let elapsed = db
             .anon_listable_count
+            .slot
             .lock()
             .await
             .cached
@@ -24651,7 +25360,7 @@ mod anon_listable_count_tests {
             .await
             .is_err());
         assert!(
-            db.anon_listable_count.lock().await.cached.is_none(),
+            db.anon_listable_count.slot.lock().await.cached.is_none(),
             "a failed count must not be cached"
         );
     }
@@ -24727,5 +25436,80 @@ mod did_point_read_tests {
             .await
             .expect("case-varied point read succeeds")
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod webhook_claim_tests {
+    use super::{Db, WebhookClaim};
+    use sqlx::PgPool;
+
+    async fn db(pool: PgPool) -> Db {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db
+    }
+
+    async fn age_claim(db: &Db, id: &str, minutes: i32) -> String {
+        sqlx::query_scalar(
+            r#"UPDATE webhook_deliveries
+               SET created_at = to_char(clock_timestamp() AT TIME ZONE 'UTC'
+                                        - make_interval(mins => $2),
+                                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+               WHERE delivery_id = $1 RETURNING created_at"#,
+        )
+        .bind(id)
+        .bind(minutes)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The stale window only lets another claimant take the row over. The worker
+    /// that holds the claim keeps it, and renews it for the HTTP attempt, however
+    /// long it waited in admission, as long as nobody reclaimed the row.
+    #[sqlx::test]
+    async fn an_old_unreclaimed_claim_still_starts_its_delivery(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let renewed = db
+            .start_webhook_delivery("d", WebhookClaim(aged.clone()))
+            .await
+            .unwrap()
+            .expect("an unreclaimed claim starts regardless of its age");
+        assert_ne!(renewed.0, aged);
+        assert!(db.mark_webhook_sent("d", renewed).await.unwrap() == 1);
+    }
+
+    /// A takeover after the stale window is what invalidates the old claimant.
+    #[sqlx::test]
+    async fn a_reclaimed_row_rejects_the_old_claimant_and_serves_the_new_one(pool: PgPool) {
+        let db = db(pool).await;
+        db.claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("first claim");
+        let aged = age_claim(&db, "d", 10).await;
+
+        let takeover = db
+            .claim_webhook_delivery("d", "req", "repo", "push")
+            .await
+            .unwrap()
+            .expect("a stale pending row can be taken over");
+        assert!(db
+            .start_webhook_delivery("d", WebhookClaim(aged))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .start_webhook_delivery("d", takeover)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

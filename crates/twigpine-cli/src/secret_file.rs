@@ -1,7 +1,38 @@
-//! Writes and directories that hold key material or bearer tokens.
+//! Files and directories that hold key material or bearer tokens.
 
-use std::io::Write;
-use std::path::Path;
+use anyhow::{bail, Context, Result};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Args)]
+pub struct SigningKeyArgs {
+    /// Read the 0x-prefixed Ethereum private key from a private file
+    #[arg(long, value_name = "PATH")]
+    private_key_file: Option<PathBuf>,
+}
+
+impl SigningKeyArgs {
+    pub(crate) fn load(self, env: &str) -> Result<String> {
+        if let Some(path) = self.private_key_file {
+            return read(&path, 1024).context("cannot read --private-key-file");
+        }
+        std::env::var(env).with_context(|| format!("set {env} or pass --private-key-file <PATH>"))
+    }
+}
+
+pub(crate) fn read(path: &Path, max_bytes: u64) -> Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
+        bail!("expected a regular file");
+    }
+    let mut contents = String::new();
+    std::fs::File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > max_bytes {
+        bail!("file exceeds {max_bytes} bytes");
+    }
+    Ok(contents)
+}
 
 /// Write `contents` to `path` with owner-only permissions.
 ///

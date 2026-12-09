@@ -712,6 +712,7 @@ mod ref_updates_feed_tests {
             signature: "sig".into(),
             issued_at: Utc::now().to_rfc3339(),
             version: 1,
+            pusher_evidence: None,
         }
     }
 
@@ -2695,12 +2696,10 @@ mod push_events_tests {
             .await
             .unwrap();
         crate::webhooks::fire_event(
-            state.db.clone(),
-            state.http_client.clone(),
-            state.webhook_secret_key.clone(),
+            &state,
             "r-ae6",
             "push",
-            serde_json::json!({ "ref": "refs/heads/main", "after": SHA_A }),
+            || serde_json::json!({ "ref": "refs/heads/main", "after": SHA_A }),
         );
 
         // The target really is unreachable: same client, same URL, transport error.

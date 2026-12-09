@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{
+    decode_success_json, json_or_denial, NodeClient, API_JSON_BODY_CAP, DENIAL_BODY_CAP,
+};
 use crate::identity::load_keypair_from_dir;
 use twigpine_core::sanitize::{
     strip_terminal_controls as one_line, strip_terminal_controls_multiline as multi_line,
@@ -314,7 +316,12 @@ async fn cmd_get(did: String, node: String) -> Result<()> {
         return Ok(());
     }
 
-    let body: serde_json::Value = resp.json().await.context("invalid JSON response")?;
+    let cap = if status.is_success() {
+        API_JSON_BODY_CAP
+    } else {
+        DENIAL_BODY_CAP
+    };
+    let body: serde_json::Value = decode_success_json(resp, "profile", cap).await?;
 
     if !status.is_success() {
         let msg = body
@@ -439,7 +446,12 @@ async fn cmd_export(node: String, dir: Option<PathBuf>) -> Result<()> {
         anyhow::bail!("no profile found — set one first with `twigpine profile set`");
     }
 
-    let body: serde_json::Value = resp.json().await.context("invalid JSON response")?;
+    let cap = if status.is_success() {
+        API_JSON_BODY_CAP
+    } else {
+        DENIAL_BODY_CAP
+    };
+    let body: serde_json::Value = decode_success_json(resp, "profile", cap).await?;
 
     if !status.is_success() {
         let msg = body

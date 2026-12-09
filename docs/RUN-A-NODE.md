@@ -9,6 +9,7 @@ Step-by-step guide to staking $GITLAWB, registering your node on-chain, and earn
 - A wallet with at least **10,000 $GITLAWB** (minimum stake) plus a small amount of ETH on Base for gas
 - Docker or Rust 1.91+ (for running the node process)
 - PostgreSQL 16+ — the node uses `pg_input_is_valid`, which exists only on PostgreSQL 16 and later. The bundled `docker-compose.yml` pins `postgres:16-alpine`; if you supply your own `DATABASE_URL`, the server must be 16+.
+- Git 2.37+ (64-bit Linux or macOS when running outside Docker). Peer sync and upstream mirroring require Git 2.37+ for `http.curloptResolve` DNS pinning (2.31+ for `GIT_CONFIG_COUNT`, 2.36+ for `git fetch --refetch`, and 2.17+ for `--filter=blob:limit=<size>` partial clones), and both check `git --version` before fetching. Promisor sync passes `--filter=blob:limit=10g`, which Git parses into an `unsigned long`; on 32-bit platforms and Windows (where `unsigned long` is 32-bit, capped below 4 GiB), Git rejects `10g` regardless of version. The shipped Docker image (`debian:bookworm-slim`) already bundles Git 2.39+.
 - A public HTTP URL (your-host.com) — can be a VPS, Fly.io app, or anything reachable. A Fly.io config is provided at `infra/fly/fly.toml` (deploy from the repo root with `fly deploy -c infra/fly/fly.toml`)
 
 ---
@@ -109,6 +110,20 @@ Use the narrowest range you control, preferably the proxy's exact address. Do no
 Outbound requests to URLs other people choose (peer announce and ping, bootstrap, webhook delivery, and the sync worker's git fetch of a peer) resolve each hostname and connect only when every resolved address passes the node's outbound address policy. The policy refuses loopback, private and unique-local, link-local (which covers the `169.254.169.254` cloud metadata address), carrier-grade NAT, multicast, and the documentation, benchmarking and other non-global special-purpose ranges the node lists. It is narrower than every IANA special-purpose range: an address in the well-known NAT64 prefix `64:ff9b::/96` is allowed when the IPv4 address it embeds is public. Every refused lookup is logged at `warn`. An IP-literal URL never reaches a resolver. The URL check at registration and at webhook delivery refuses loopback, private, link-local and carrier-grade NAT literals, and the sync worker and the periodic gossip ping also apply the full policy to a literal before sending anything. The manual `GET /api/v1/peers/{did}/ping` diagnostic makes no outbound request and returns the readiness the periodic gossip ping last recorded. The node ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` for that traffic. Endpoints you configure yourself (`TWIGPINE_IPFS_API`, Pinata and Irys) are unaffected and keep working on a private or loopback hostname, on the push path and in the reconciliation sweep alike.
 
 The sync worker writes the same hardening into each peer mirror's own git config, so a later lazy fetch of a promisor mirror (for example a read of an object the peer withheld) stays pinned to the last checked addresses with proxy, redirect, credential and bundle channels off. If the peer legitimately moves to new addresses, that lazy fetch fails until the next sync refresh writes a fresh pin.
+
+### Public URL and signature binding
+
+A client can bind a request signature to the authority it is calling by covering `@authority`, the lowercase host and non-default port of the URL it dialed (HTTP defaults to port 80, HTTPS to 443). The node checks that value against its configured authorities, never against the request's `Host` header. A node refuses a signature whose signed authority is not in its accepted set. Nodes sharing an accepted authority can still replay signatures across nodes, even if they sit under different path prefixes.
+
+Set `TWIGPINE_PUBLIC_URL`, `TWIGPINE_SIGNATURE_AUTHORITIES`, or both to the `http://` or `https://` URLs clients actually use. If clients reach the node under more than one name (a custom domain and a `fly.dev` name, say), list additional URLs as comma-separated aliases. An alias list also works without a usable public URL:
+
+```bash
+TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
+```
+
+List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities. If neither setting supplies a usable authority, the node refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning when it starts.
+
+`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It ships off because older clients and every node release so far sign without it. Peer nodes are refused as well: with the flag on, announce and notify from a peer that does not cover `@authority` fail, so turning it on now cuts this node off from federation. With it on and no public URL or alias, the node refuses to start.
 
 ## 5. Verify
 
@@ -299,6 +314,36 @@ short lifetimes reissued often are safer than one long-lived grant.
 
 ---
 
+## Recover a local repository with no stored archive
+
+A disconnected first write after enabling Tigris can leave a local repository
+quarantined before any archive was uploaded. If there is no stored archive,
+the node refuses to serve or publish the quarantined tree.
+
+1. Stop the node and any other daemon using the same repository directory.
+   Locate a trusted, self-contained bare backup of the last good generation.
+   Verify its refs and objects before using it. Do not use the quarantined tree
+   as the backup.
+2. In the live repository's parent directory, stage a **copy** of the backup
+   as `.<repo>.git.recovery`. For example, for
+   `<repos-dir>/did_key_<key>/project.git`, stage `.project.git.recovery`
+   in that same `did_key_<key>` directory.
+3. With the node's normal database and Tigris settings, run:
+
+   ```sh
+   twigpine-node recover-quarantined-repo '<owner DID>' '<repo>' --repos-dir '<repos-dir>'
+   ```
+
+   The command takes the repository advisory lock and requires a no-attempt
+   quarantine and no stored archive. It moves the quarantined tree to
+   `.<repo>.git.quarantined-*/repo.git`, installs the staged copy, and clears
+   the marker. It does not upload anything. Restart the node after it succeeds.
+
+If there is no trusted backup, leave the tree quarantined. If installing the
+staged copy fails after the old tree has been moved, the preserved copy stays
+in the quarantine directory and the marker stays in place. Fix the staging
+problem and retry the command before restarting the node.
+
 ## Model hosting
 
 A node can host open-weight models: a model is a fully public repo whose
@@ -344,6 +389,7 @@ bill forever.
 | Monitoring | Watch `lastHeartbeat` on-chain; alert if > 22h since last beat |
 | Public URL | Must resolve and serve `/health` for liveness and DB-aware `/ready` for peer readiness |
 | Rolling upgrade (advisory-lock algorithm) | The SHA-256 advisory-lock key swap (replacing `DefaultHasher`) re-keys every repo in the first release that carries it. During a shared-Postgres rolling upgrade, old nodes compute a different `i64` key than new nodes for the same repo, so PostgreSQL treats them as independent locks and cross-machine write-exclusion is lost. **Drain in-flight writes** or cut over through a **single node** before bringing new-binary nodes online. |
+| Rolling upgrade (pusher evidence) | Pushes from the new `git-remote-twigpine` carry a detached `Twigpine-Push-Evidence` signature that the node stores and attaches to the ref certificate. Not every new-client push carries it: the helper omits the header when the URL fails its segment allow-list (a percent-encoded segment, for example) or the commands fail strict parsing, and that push still goes through and reads as `node_only`. A node on the older binary ignores the header, so a single node that has not been upgraded records `node_only` for direct pushes too, the same as a push with no evidence; run the new binary on every node to keep evidence. If an older node that shares the database also finishes a request another node deferred (a certificate write that failed and is waiting to retry), that certificate is issued without evidence. The same cutover as the advisory-lock row avoids it: drain in-flight and retrying pushes, or run a single node, until every node shares the new binary. |
 
 ---
 

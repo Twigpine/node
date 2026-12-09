@@ -7,10 +7,17 @@ pub mod error;
 pub mod http_sig;
 pub mod identity;
 pub mod identity_path;
+// Same pattern as `redirect` below: `test` is in the cfg, with keygraft as a
+// dev-dependency, so a bare `cargo test -p twigpine-core` compiles and runs the
+// adapter's tests while consumers still opt in through the feature.
+#[cfg(any(feature = "keygraft", test))]
+pub mod keygraft_adapter;
 pub mod legacy_env;
 pub mod legacy_headers;
 pub mod model;
 pub mod node_denial;
+pub mod push_evidence;
+pub mod receive_pack;
 // `url` is the one dependency here that drags a tail (idna, then the icu
 // crates), and twigpine-core is allowlisted to stay embeddable. Every client that
 // needs this predicate already parses URLs, so they opt in and nothing else

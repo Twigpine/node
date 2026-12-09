@@ -6,6 +6,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::Json;
 
 use crate::auth::AuthenticatedDid;
+use crate::db::RefCertificate;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
@@ -39,23 +40,7 @@ pub async fn list_certs(
     } else {
         state.db.list_ref_certificates(&record.id, limit).await?
     };
-    let certs_json: Vec<serde_json::Value> = certs
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "id":         c.id,
-                "repo_id":    c.repo_id,
-                "ref_name":   c.ref_name,
-                "old_sha":    c.old_sha,
-                "new_sha":    c.new_sha,
-                "pusher_did": c.pusher_did,
-                "node_did":   c.node_did,
-                "signature":  c.signature,
-                "issued_at":  c.issued_at,
-                "version":    c.version,
-            })
-        })
-        .collect();
+    let certs_json: Vec<serde_json::Value> = certs.iter().map(certificate_json).collect();
 
     let count = certs_json.len();
     Ok(Json(
@@ -83,7 +68,16 @@ pub async fn get_cert(
         return Err(AppError::NotFound(format!("certificate {id}")));
     }
 
-    Ok(Json(serde_json::json!({
+    Ok(Json(certificate_json(&cert)))
+}
+
+fn certificate_json(cert: &RefCertificate) -> serde_json::Value {
+    let attribution = if cert.pusher_evidence.is_some() {
+        "pusher_evidence"
+    } else {
+        "node_only"
+    };
+    serde_json::json!({
         "id":         cert.id,
         "repo_id":    cert.repo_id,
         "ref_name":   cert.ref_name,
@@ -94,5 +88,7 @@ pub async fn get_cert(
         "signature":  cert.signature,
         "issued_at":  cert.issued_at,
         "version":    cert.version,
-    })))
+        "pusher_attribution": attribution,
+        "pusher_evidence": cert.pusher_evidence,
+    })
 }

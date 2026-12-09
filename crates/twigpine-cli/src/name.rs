@@ -17,6 +17,7 @@ use clap::Subcommand;
 use std::path::PathBuf;
 
 use crate::http::sanitize_node_msg;
+use crate::secret_file::SigningKeyArgs;
 
 // ── Contract addresses (Base Sepolia testnet) ─────────────────────────────────
 
@@ -62,12 +63,12 @@ pub struct NameArgs {
 #[derive(Subcommand)]
 pub enum NameCmd {
     /// Register a name → your DID on Base L2
+    #[command(after_help = "Set ETH_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     Register {
         /// Name to register (lowercase a-z, 0-9, hyphens, 1-64 chars)
         name: String,
-        /// Ethereum private key (hex, 0x-prefixed). Reads ETH_PRIVATE_KEY env var.
-        #[arg(long, env = "ETH_PRIVATE_KEY")]
-        private_key: String,
+        #[command(flatten)]
+        signing_key: SigningKeyArgs,
         /// RPC URL (default: Base Sepolia)
         #[arg(long, env = "TWIGPINE_CHAIN_RPC_URL", default_value = DEFAULT_RPC_URL)]
         rpc_url: String,
@@ -107,9 +108,10 @@ pub enum NameCmd {
     },
 
     /// Anchor your DID document in the on-chain DID registry
+    #[command(after_help = "Set ETH_PRIVATE_KEY or pass --private-key-file <PATH>.")]
     RegisterDid {
-        #[arg(long, env = "ETH_PRIVATE_KEY")]
-        private_key: String,
+        #[command(flatten)]
+        signing_key: SigningKeyArgs,
         #[arg(long, env = "TWIGPINE_CHAIN_RPC_URL", default_value = DEFAULT_RPC_URL)]
         rpc_url: String,
         #[arg(long, env = "TWIGPINE_CONTRACT_DID_REGISTRY", default_value = DEFAULT_DID_REGISTRY)]
@@ -134,11 +136,20 @@ pub async fn run(args: NameArgs) -> Result<()> {
     match args.cmd {
         NameCmd::Register {
             name,
-            private_key,
+            signing_key,
             rpc_url,
             contract,
             dir,
-        } => cmd_register(name, private_key, rpc_url, contract, dir).await,
+        } => {
+            cmd_register(
+                name,
+                signing_key.load("ETH_PRIVATE_KEY")?,
+                rpc_url,
+                contract,
+                dir,
+            )
+            .await
+        }
         NameCmd::Resolve {
             name,
             rpc_url,
@@ -155,11 +166,11 @@ pub async fn run(args: NameArgs) -> Result<()> {
             contract,
         } => cmd_available(name, rpc_url, contract).await,
         NameCmd::RegisterDid {
-            private_key,
+            signing_key,
             rpc_url,
             contract,
             dir,
-        } => cmd_register_did(private_key, rpc_url, contract, dir).await,
+        } => cmd_register_did(signing_key.load("ETH_PRIVATE_KEY")?, rpc_url, contract, dir).await,
         NameCmd::ResolveDid {
             did,
             rpc_url,

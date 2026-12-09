@@ -9,7 +9,7 @@ use clap::Args;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-use crate::http::{json_or_denial, NodeClient};
+use crate::http::{decode_success_json, json_or_denial, NodeClient, API_JSON_BODY_CAP};
 use crate::identity::load_keypair_from_dir;
 
 #[derive(Args)]
@@ -167,7 +167,8 @@ async fn run_in(cwd: &std::path::Path, args: InitArgs) -> Result<()> {
         }
         println!("  Repository already exists — continuing.");
     } else {
-        let _repo_result: Value = resp.json().await.context("invalid JSON from create repo")?;
+        let _repo_result: Value =
+            decode_success_json(resp, "create repo", API_JSON_BODY_CAP).await?;
         println!("  Repository created.");
     }
 

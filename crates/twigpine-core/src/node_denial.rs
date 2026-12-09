@@ -58,8 +58,7 @@ pub enum NodeDenial {
     /// 400 — the node requires a `nonce` in `Signature-Input` and the request
     /// carried none. A pre-nonce client; the caller must upgrade.
     NonceRequired,
-    /// 400 — the request carried a `nonce`, but too short to be unique. The
-    /// client already emits the parameter, it just does not fill it properly.
+    /// 400 — the request carried a `nonce` shorter than the required minimum.
     NonceTooShort,
     /// 409 — the node already admitted a request bearing this signature.
     Replayed,
@@ -67,8 +66,7 @@ pub enum NodeDenial {
     /// not a permanent refusal.
     LedgerFull,
     /// 500 — the ledger was reached without a verified identity, meaning the
-    /// node's own auth layer order is wrong. The one code that is not the
-    /// caller's fault.
+    /// node's own auth layer order is wrong. Not the caller's fault.
     IdentityMissing,
     /// 503 — the ledger backend is down and the node is failing closed.
     LedgerUnavailable,
@@ -80,13 +78,21 @@ pub enum NodeDenial {
     /// helps. Shares its status with [`LedgerFull`](Self::LedgerFull), which is
     /// precisely why it needs a code of its own.
     RateLimited,
+    /// 400 — the node requires the signature to cover `@authority` and it did
+    /// not. A client that predates node binding; the caller must upgrade.
+    AuthorityRequired,
+    /// 500 — the signature covers `@authority` but the node has no configured
+    /// authority to check it against (no public URL and no aliases), so it
+    /// cannot tell whether the request was meant for it. The node operator's
+    /// configuration, not the caller's fault.
+    AuthorityUnconfigured,
 }
 
 impl NodeDenial {
     /// Every variant. Kept in the same order as the declaration so a reader can
     /// check it by eye; the `all_is_exhaustive` test below asserts it
     /// is complete.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::NonceRequired,
         Self::NonceTooShort,
         Self::Replayed,
@@ -94,6 +100,8 @@ impl NodeDenial {
         Self::IdentityMissing,
         Self::LedgerUnavailable,
         Self::RateLimited,
+        Self::AuthorityRequired,
+        Self::AuthorityUnconfigured,
     ];
 
     /// The wire code, as it appears in `X-Twigpine-Error` and in the body.
@@ -106,6 +114,8 @@ impl NodeDenial {
             Self::IdentityMissing => "signature_identity_missing",
             Self::LedgerUnavailable => "signature_ledger_unavailable",
             Self::RateLimited => "rate_limited",
+            Self::AuthorityRequired => "signature_authority_required",
+            Self::AuthorityUnconfigured => "signature_authority_unconfigured",
         }
     }
 
@@ -116,10 +126,10 @@ impl NodeDenial {
     /// value here is a valid status.
     pub const fn status(self) -> u16 {
         match self {
-            Self::NonceRequired | Self::NonceTooShort => 400,
+            Self::NonceRequired | Self::NonceTooShort | Self::AuthorityRequired => 400,
             Self::Replayed => 409,
             Self::LedgerFull | Self::RateLimited => 429,
-            Self::IdentityMissing => 500,
+            Self::IdentityMissing | Self::AuthorityUnconfigured => 500,
             Self::LedgerUnavailable => 503,
         }
     }
@@ -160,6 +170,8 @@ mod tests {
                 NodeDenial::IdentityMissing => 4,
                 NodeDenial::LedgerUnavailable => 5,
                 NodeDenial::RateLimited => 6,
+                NodeDenial::AuthorityRequired => 7,
+                NodeDenial::AuthorityUnconfigured => 8,
             }
         }
         let mut tags: Vec<u8> = NodeDenial::ALL.iter().copied().map(tag).collect();
@@ -176,7 +188,7 @@ mod tests {
     /// change here is a protocol break, not a rename.
     #[test]
     fn wire_codes_and_statuses_are_pinned() {
-        let pinned: [(NodeDenial, &str, u16); 7] = [
+        let pinned: [(NodeDenial, &str, u16); 9] = [
             (NodeDenial::NonceRequired, "signature_nonce_required", 400),
             (NodeDenial::NonceTooShort, "signature_nonce_too_short", 400),
             (NodeDenial::Replayed, "signature_replayed", 409),
@@ -192,6 +204,16 @@ mod tests {
                 503,
             ),
             (NodeDenial::RateLimited, "rate_limited", 429),
+            (
+                NodeDenial::AuthorityRequired,
+                "signature_authority_required",
+                400,
+            ),
+            (
+                NodeDenial::AuthorityUnconfigured,
+                "signature_authority_unconfigured",
+                500,
+            ),
         ];
         assert_eq!(pinned.len(), NodeDenial::ALL.len());
         for (denial, code, status) in pinned {

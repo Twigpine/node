@@ -32,11 +32,16 @@ chacha20poly1305 = "0.10"
 # model-block format. Streaming over a reader, so memory stays proportional
 # to the block size rather than the file size.
 fastcdc = "5"
+keygraft = { version = "0.1.0", optional = true }
 
 [dev-dependencies]
 # Not optional here: the redirect matrix must run under a bare
 # `cargo test -p twigpine-core`, with no feature selected.
 url = { workspace = true }
+# Same reason for the keygraft adapter tests; keep the version in step with
+# the optional dependency above.
+keygraft = "0.1.0"
 
 [features]
 redirect = ["dep:url"]
+keygraft = ["dep:keygraft"]

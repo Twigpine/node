@@ -1325,7 +1325,20 @@ async fn run_effect_bundle(
     //    landing history is recorded for A/B disambiguation and survives
     //    child cleanup.
     let mut first_error: Option<String> = None;
-    for child in accepted_children {
+    let request_proof = state.db.get_request_proof(&req.id).await?;
+    let disclose = request_proof
+        .as_ref()
+        .and_then(|proof| proof.push_evidence.as_ref())
+        .map(twigpine_core::push_evidence::PushEvidence::disclosures);
+    for (child, update) in accepted_children.iter().zip(&landed) {
+        let pusher_evidence = disclose
+            .as_ref()
+            .map(|disclose| {
+                disclose(update).ok_or_else(|| {
+                    anyhow::anyhow!("accepted ref is missing from the verified push evidence")
+                })
+            })
+            .transpose()?;
         let cert_id = crate::db::ref_cert_id_for(&req.id, child.ordinal);
         // Freshness is landing order, not intent order: `applied_at` is
         // stamped once, when the row is accepted (outcome commit or
@@ -1348,6 +1361,7 @@ async fn run_effect_bundle(
             &req.pusher_did,
             &cert_id,
             Some(issued_at),
+            pusher_evidence,
         )
         .await
         {
@@ -1424,9 +1438,8 @@ async fn run_effect_bundle(
     if let Some(err) = first_error {
         return Ok(EffectsOutcome::Retry { last_error: err });
     }
-    // 9. Webhooks — best-effort, per landed ref. Same shape as the
-    //     inline handler's webhook block.
-    //     Claim delivery before spawning HTTP POST to prevent permanent loss on crash.
+    // 9. Best-effort webhooks, per landed ref. Admit before claiming so a
+    //    shed event does not leave ledger rows for work that was never queued.
     if !ok_ref_names.is_empty() {
         let base_url = state
             .config
@@ -1437,53 +1450,20 @@ async fn run_effect_bundle(
         let owner_short = crate::db::normalize_owner_key(&repo.owner_did);
         let clone_url = format!("{}/{}/{}.git", base_url, owner_short, repo.name);
         for child in accepted_children {
+            let Some(admission) = state.webhook_dispatch.admit(&repo.id) else {
+                continue;
+            };
+            let occurrence = (req.id.as_str(), child.ref_name.as_str());
             // Claim webhook delivery synchronously before spawning HTTP POST.
             // `None` means the hook list itself was unreadable (transient
-            // DB error): fall back to legacy best-effort send rather than
-            // dropping the delivery while children are still deleted.
+            // DB error): retry listing and claiming in the worker rather
+            // than dropping the delivery while children are still deleted.
             let claimed_opt = crate::webhooks::claim_webhook_delivery_before_spawn(
-                state.db.clone(),
-                &repo.id,
-                "push",
-                Some(&req.id),
-                Some(&child.ref_name),
+                &state.db, &admission, "push", occurrence,
             )
             .await;
 
-            let claimed_hooks = match claimed_opt {
-                Some(ids) => ids,
-                None => {
-                    let payload = serde_json::json!({
-                        "ref": child.ref_name,
-                        "before": child.old_sha,
-                        "after": child.new_sha,
-                        "created": crate::git::is_zero_oid(&child.old_sha),
-                        "forced": false,
-                        "pusher": {
-                            "did": req.pusher_did,
-                        },
-                        "repository": {
-                            "id": repo.id,
-                            "name": repo.name,
-                            "owner_did": repo.owner_did,
-                            "clone_url": clone_url,
-                        },
-                    });
-                    crate::webhooks::fire_event_occurrence(
-                        state.db.clone(),
-                        state.http_client.clone(),
-                        state.webhook_secret_key.clone(),
-                        &repo.id,
-                        "push",
-                        payload,
-                        Some(&req.id),
-                        Some(&child.ref_name),
-                    );
-                    continue;
-                }
-            };
-
-            if !claimed_hooks.is_empty() {
+            if !claimed_opt.as_ref().is_some_and(Vec::is_empty) {
                 let payload = serde_json::json!({
                     "ref": child.ref_name,
                     "before": child.old_sha,
@@ -1500,18 +1480,24 @@ async fn run_effect_bundle(
                         "clone_url": clone_url,
                     },
                 });
-                // Spawn HTTP POST only; claim already handled synchronously above
-                crate::webhooks::fire_event_occurrence_with_claimed_hooks(
-                    state.db.clone(),
-                    state.http_client.clone(),
-                    state.webhook_secret_key.clone(),
-                    &repo.id,
-                    "push",
-                    payload,
-                    Some(&req.id),
-                    Some(&child.ref_name),
-                    claimed_hooks,
-                );
+                if let Some(claimed_hooks) = claimed_opt {
+                    crate::webhooks::fire_event_occurrence_with_claimed_hooks(
+                        state,
+                        admission,
+                        "push",
+                        payload,
+                        occurrence,
+                        claimed_hooks,
+                    );
+                } else {
+                    crate::webhooks::fire_event_occurrence(
+                        state,
+                        admission,
+                        "push",
+                        payload,
+                        Some(occurrence),
+                    );
+                }
             }
         }
     }
@@ -1521,7 +1507,7 @@ async fn run_effect_bundle(
     // block — the request-level columns still carry the envelope. A
     // failed ACK leaves the request retryable rather than completing
     // with an unacknowledged proof that purge would then retain forever.
-    if state.db.get_request_proof(&req.id).await?.is_some() {
+    if request_proof.is_some() {
         if let Err(e) = state.db.ack_request_proof(&req.id).await {
             tracing::warn!(
                 err = %e,
@@ -2982,6 +2968,7 @@ mod drain_tests {
                 content_digest: "d".to_string(),
                 created_at: Utc::now().to_rfc3339(),
                 acked_at: None,
+                push_evidence: None,
             })
             .await
             .unwrap();
@@ -4895,6 +4882,7 @@ mod drain_tests {
                 signature: "stale-signature".to_string(),
                 issued_at: stale_issued.clone(),
                 version: 1,
+                pusher_evidence: None,
             })
             .await
             .unwrap();
@@ -5062,6 +5050,7 @@ mod drain_tests {
                 signature: "b-live-signature".to_string(),
                 issued_at: chrono::Utc::now().to_rfc3339(),
                 version: 1,
+                pusher_evidence: None,
             })
             .await
             .unwrap();
@@ -5999,6 +5988,7 @@ mod drain_tests {
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -6100,6 +6090,7 @@ mod drain_tests {
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();
@@ -6221,6 +6212,7 @@ mod drain_tests {
                 "sig",
                 "sig-input",
                 "digest",
+                None,
             )
             .await
             .unwrap();

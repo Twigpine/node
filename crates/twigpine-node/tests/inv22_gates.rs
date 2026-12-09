@@ -1106,13 +1106,13 @@ fn inv26_claimed_hook_delivery_never_relists() {
         .next()
         .expect("split always yields a first chunk");
 
-    // The claimed entry point exists and passes hook ROWS (not ids) so the
+    // The claimed entry point passes hook rows with their claim tokens so the
     // sender never needs the hook table again.
     let entry = production
         .find("fire_event_occurrence_with_claimed_hooks(")
         .expect("claimed-hooks sender missing");
     let claimed_rows = production
-        .find("claimed_hooks: Vec<crate::db::Webhook>")
+        .find("claimed_hooks: Vec<QueuedHook>")
         .expect("claimed path must carry Webhook rows, not ids");
     let list_call = production
         .find("db.list_webhooks_for_event(repo_id, event)")
@@ -1129,7 +1129,7 @@ fn inv26_claimed_hook_delivery_never_relists() {
         .find("async fn fire_event_async_occurrence(")
         .expect("occurrence worker missing");
     let already_claimed = production[worker..]
-        .find("let already_claimed = claimed_hooks.is_some();")
+        .find("let hooks = match claimed_hooks")
         .map(|i| worker + i)
         .expect("claimed path must short-circuit before re-listing");
     let worker_list = production[worker..]
@@ -1163,5 +1163,60 @@ fn pinata_worker_runs_on_the_production_pin_budget() {
     assert!(
         ctx[..end].contains("batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,"),
         "the push tail must bound the Pinata worker's pin permit hold by PIN_BATCH_BUDGET"
+    );
+}
+
+/// #225: the replication object-set visibility filter (`withheld -> candidates ->
+/// full_scan-vs-delta`) must live in one shared helper (`resolve_replication_object_list`)
+/// in the production half of `api/repos.rs`. Re-inlining the candidate/full-scan/delta
+/// pipeline in `resolve_local_pin_batch`, `pinata_object_list_for_refs`, or the
+/// receive-pack tail reopens fail-closed visibility drift between replication paths.
+#[test]
+fn issue_225_replication_object_filter_is_unified() {
+    let repos = src("api/repos.rs");
+    let production = repos
+        .split("\nmod tests {")
+        .next()
+        .expect("split always yields a first chunk");
+
+    assert_eq!(
+        production
+            .matches("crate::git::visibility_pack::replicable_objects(")
+            .count(),
+        1,
+        "#225 regression: replicable_objects must be called in one shared helper \
+         (resolve_replication_object_list) in production api/repos.rs"
+    );
+    assert_eq!(
+        production
+            .matches("crate::git::push_delta::resolve_candidates_for_push")
+            .count(),
+        1,
+        "#225 regression: resolve_candidates_for_push* must be called in one shared helper \
+         (resolve_replication_object_list) in production api/repos.rs"
+    );
+    // One `async fn fail_closed_full_scan_objects_capped(` definition + one call site
+    // inside `resolve_replication_object_list` + one test-only wrapper forwarding call.
+    let call_sites = production
+        .matches("fail_closed_full_scan_objects_capped(")
+        .count();
+    assert_eq!(
+        call_sites, 3,
+        "#225 regression: expected only the fn definition, test wrapper, and single \
+         resolve_replication_object_list call site for fail_closed_full_scan_objects_capped \
+         (found {call_sites})"
+    );
+    // One `async fn resolve_replication_object_list(` definition + two production callers:
+    // `resolve_local_pin_batch` and `pinata_object_list_for_refs`. The receive-pack tail
+    // no longer builds an object list at all: it queues tip pairs and the pin workers
+    // resolve them after admission (#296), so it has no copy of the pipeline to drift.
+    let helper_refs = production
+        .matches("resolve_replication_object_list(")
+        .count();
+    assert_eq!(
+        helper_refs, 3,
+        "#225 regression: resolve_local_pin_batch and pinata_object_list_for_refs must \
+         both delegate to resolve_replication_object_list \
+         (found {helper_refs} occurrences)"
     );
 }

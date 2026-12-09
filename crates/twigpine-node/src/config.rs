@@ -1,13 +1,11 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
-/// Upper bound on `git_service_timeout_secs`, `ipfs_request_budget_secs`, and
-/// `ipfs_resolve_budget_secs`, in seconds (100 years).
+/// Upper bound on git, IPFS, and GraphQL WebSocket timeout settings, in seconds
+/// (100 years).
 ///
-/// Three consumers now, so a future tightening moves all of them. `ipfs_request_budget_secs`
-/// and `ipfs_resolve_budget_secs` derive only the `Instant` addition in `get_by_cid`, not the
-/// lease-steal multiply below, but they share this ceiling because the defect class and the
-/// "set it very large to disable" contract are the same.
+/// The IPFS and WebSocket settings only derive an `Instant` deadline, not the
+/// lease-steal multiply below, but they share the same representability ceiling.
 ///
 /// The knob is not just stored, it is arithmetic input: the write path derives the
 /// per-repo lease steal bound from it (`* 2 + 60`), and #174 routed it into
@@ -28,10 +26,20 @@ use std::path::{Path, PathBuf};
 /// panicked are rejected.
 pub const GIT_SERVICE_TIMEOUT_SECS_MAX: u64 = 100 * 365 * 24 * 60 * 60;
 
+/// Most distinct `@authority` values a node accepts (public URL plus aliases).
+/// The verifier tries each one, so this bounds the signature checks a single
+/// request can cost.
+pub const MAX_SIGNATURE_AUTHORITIES: usize = 8;
+
 /// Optional admin subcommands. When none is given, the binary runs the node
 /// daemon as before — the default (no-subcommand) startup path is unchanged.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Restore an operator-verified bare backup for a quarantined repo with no stored archive.
+    RecoverQuarantinedRepo {
+        owner_did: String,
+        repo_name: String,
+    },
     /// Dry-run (default) or, with --execute, delete empty spam-burst repos owned
     /// by the known burst DID. Never touches the hard-excluded DIDs, and verifies
     /// each repo is empty (zero git refs) per repo before selecting it.
@@ -118,10 +126,10 @@ pub struct Config {
     )]
     pub require_signed_peer_writes: bool,
 
-    /// Require an RFC 9421 `nonce` parameter on signatures that authorize a
-    /// mutation. Keep false until every client signs one: nodes fall back to
-    /// keying the replay ledger on the signing-string hash without it, which
-    /// rejects a byte-identical mutation repeated inside the same second.
+    /// Require an RFC 9421 `nonce` of at least 16 characters on signatures
+    /// that authorize a mutation. This checks length, not entropy or uniqueness.
+    /// Keep false until every client signs a nonce that meets the floor. Until
+    /// then, absent and short nonces fall back to the signing-string hash.
     /// Enforced on write routes only, so signed reads are never affected.
     #[arg(
         long,
@@ -129,6 +137,25 @@ pub struct Config {
         default_value_t = false
     )]
     pub require_signature_nonce: bool,
+
+    /// Comma-separated `http://` or `https://` URLs clients use to reach this
+    /// node. Accepted alongside or instead of `TWIGPINE_PUBLIC_URL` for
+    /// `@authority`. Default ports (80 for HTTP, 443 for HTTPS) are omitted.
+    /// List only names that reach this node: a name another node serves lets
+    /// that node's operator replay its clients' signatures here.
+    #[arg(long, env = "TWIGPINE_SIGNATURE_AUTHORITIES", value_delimiter = ',')]
+    pub signature_authorities: Vec<String>,
+
+    /// Refuse, on every signed route, a signature that does not cover
+    /// `@authority`. Keep false until every client and every peer node signs
+    /// it: peer announce and notify from a node that does not are refused too,
+    /// and no node release signs it yet.
+    #[arg(
+        long,
+        env = "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY",
+        default_value_t = false
+    )]
+    pub require_signature_authority: bool,
 
     /// Require the authenticated pusher to be the repo owner on `git-receive-pack`.
     /// Authentication (a valid did:key signature) is not authorization on its own:
@@ -488,6 +515,23 @@ pub struct Config {
     )]
     pub git_acquire_timeout_secs: u64,
 
+    /// Seconds a push may run without sending the client a byte before the node
+    /// writes a side-band keepalive. A push answers only after its lock wait,
+    /// under-lock refresh, git run and publish finish, which can take far longer
+    /// than the idle timeout of a proxy in front of the node (Fly closes
+    /// connections idle for 120s), so a client that negotiated `side-band-64k`
+    /// gets an empty band-1 packet this often once its push has run this long.
+    /// The response is committed to 200 at that point, so a push that fails
+    /// later reports its error on band 3, which git prints as `remote: <message>`.
+    /// Keep it well under every proxy's idle timeout. Default: 15s.
+    #[arg(
+        long,
+        env = "TWIGPINE_GIT_WRITE_KEEPALIVE_SECS",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    pub git_write_keepalive_secs: u64,
+
     /// Maximum connections in the PostgreSQL pool. This is a cap, not a floor
     /// (connections open lazily). Size against the database server's
     /// max_connections, remembering admin tooling opens its own pool. Writes pin
@@ -707,17 +751,10 @@ pub struct Config {
     pub repo_lease_max_waiters: usize,
 
     /// Max concurrent post-push pin loops (`ipfs_pin` and `pinata`
-    /// `pin_new_objects`) across all repos. `EncryptInflight` bounds the outstanding
-    /// pin-task COUNT to one per repo, but each pin loop holds a full per-push
-    /// object-id list (up to `git_max_pack_bytes` worth of OIDs) while it walks it,
-    /// so N distinct repos could hold N such lists at once. This caps how many run
-    /// concurrently (#174 F6). Beyond it a pin loop DEFERS (waits) and never drops,
-    /// since a dropped pin would lose the object's replication copy.
-    ///
-    /// It does not cap the memory itself: the local IPFS path builds its list before
-    /// taking a permit, so tasks parked on this pool still hold theirs, and how many
-    /// park is capped only per repo. Lowering this knob bounds concurrent pinning, not
-    /// how much an actor pushing to many repos can retain.
+    /// `pin_new_objects`) across all repos. Workers resolve and hold the full
+    /// object-id list only under a permit (#174 F6, #296). When the pool is full,
+    /// workers defer without retaining that list. This caps live object lists,
+    /// not the count of waiting repos.
     ///
     /// Default: 8. Must be between 1 and 1_048_576.
     #[arg(
@@ -1064,6 +1101,32 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_TASK_READ_RATE_LIMIT", default_value_t = 1200)]
     pub task_read_rate_limit: usize,
 
+    /// Maximum open GraphQL WebSocket connections per resolved client IP.
+    /// Excess upgrades receive HTTP 503. Default: 8.
+    #[arg(
+        long,
+        env = "TWIGPINE_MAX_GRAPHQL_WS_CONNECTIONS_PER_CLIENT",
+        default_value_t = 8,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=1_048_576)
+    )]
+    pub max_graphql_ws_connections_per_client: usize,
+
+    /// Close a GraphQL WebSocket after this many seconds without an inbound
+    /// message, including before GraphQL initialization. Clients can send
+    /// heartbeats to keep quiet subscriptions open. Default: 120s.
+    #[arg(
+        long,
+        env = "TWIGPINE_GRAPHQL_WS_IDLE_TIMEOUT_SECS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=GIT_SERVICE_TIMEOUT_SECS_MAX)
+    )]
+    pub graphql_ws_idle_timeout_secs: u64,
+
+    /// GraphQL WebSocket upgrade requests per minute per resolved client IP.
+    /// Excess requests receive HTTP 429. `0` disables the rate limit. Default: 60.
+    #[arg(long, env = "TWIGPINE_GRAPHQL_WS_RATE_LIMIT", default_value_t = 60)]
+    pub graphql_ws_rate_limit: usize,
+
     /// Per-client-IP rate limit for the HF-compatible model read routes
     /// (`/hf/api/models/...` and `/hf/.../resolve/...`), in requests per hour.
     /// These reads run the publicity gate plus release and manifest lookups
@@ -1231,6 +1294,29 @@ impl Config {
         )
     }
 
+    /// The `@authority` values a signature may be bound to on this node: the
+    /// authority of `public_url` plus each alias, normalized and deduplicated.
+    /// A `public_url` that does not parse contributes nothing (the node still
+    /// starts; see `validate`), while a bad alias is refused at start.
+    pub fn accepted_signature_authorities(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let urls = self.public_url.iter().chain(self.signature_aliases());
+        for authority in urls.filter_map(|u| twigpine_core::http_sig::authority_from_url(u).ok()) {
+            if !out.contains(&authority) {
+                out.push(authority);
+            }
+        }
+        out
+    }
+
+    /// The configured aliases, skipping blank entries so an empty
+    /// `TWIGPINE_SIGNATURE_AUTHORITIES` means none.
+    fn signature_aliases(&self) -> impl Iterator<Item = &String> {
+        self.signature_authorities
+            .iter()
+            .filter(|a| !a.trim().is_empty())
+    }
+
     /// Cross-field boot validation. Single-field ranges are enforced by clap; this
     /// catches combinations that ship a denial-of-service under otherwise-valid
     /// values. Call once at startup and fail fast on `Err`.
@@ -1242,6 +1328,27 @@ impl Config {
     /// validated.
     pub fn validate(&mut self) -> Result<(), String> {
         self.settle_default_key_paths()?;
+        for alias in self.signature_aliases() {
+            twigpine_core::http_sig::authority_from_url(alias)
+                .map_err(|e| format!("TWIGPINE_SIGNATURE_AUTHORITIES: {e}"))?;
+        }
+        let accepted = self.accepted_signature_authorities();
+        if accepted.len() > MAX_SIGNATURE_AUTHORITIES {
+            return Err(format!(
+                "TWIGPINE_PUBLIC_URL and TWIGPINE_SIGNATURE_AUTHORITIES name {} distinct \
+                 authorities; at most {MAX_SIGNATURE_AUTHORITIES} are allowed, because a node \
+                 checks a signature against each one",
+                accepted.len()
+            ));
+        }
+        if self.require_signature_authority && accepted.is_empty() {
+            return Err(
+                "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY is on but the node has no authority to \
+                 check signatures against: set TWIGPINE_PUBLIC_URL or \
+                 TWIGPINE_SIGNATURE_AUTHORITIES to a URL clients use"
+                    .to_string(),
+            );
+        }
         // Byte caps land in an i64 quota ledger (`as i64` at claim/session
         // admission); above i64::MAX the cast wraps negative and every admit
         // fails.
@@ -1811,6 +1918,114 @@ mod tests {
             let mut over = Config::parse_from(["twigpine-node", flag, "9223372036854775808"]);
             assert!(over.validate().is_err(), "{flag} above i64::MAX");
         }
+    }
+
+    #[test]
+    fn require_signature_authority_ships_off() {
+        assert!(
+            !Config::parse_from(["twigpine-node"]).require_signature_authority,
+            "the staged flag must default to false"
+        );
+        assert!(
+            Config::parse_from(["twigpine-node", "--require-signature-authority"])
+                .require_signature_authority
+        );
+    }
+
+    fn authority_config(public_url: Option<&str>, aliases: &[&str], require: bool) -> Config {
+        let mut c = Config::parse_from(["twigpine-node"]);
+        c.public_url = public_url.map(str::to_string);
+        c.signature_authorities = aliases.iter().map(|s| s.to_string()).collect();
+        c.require_signature_authority = require;
+        c
+    }
+
+    #[test]
+    fn accepted_signature_authorities_normalize_and_dedupe() {
+        let c = authority_config(
+            Some("https://Node.Example:443"),
+            &["https://node.fly.dev", "https://NODE.example"],
+            false,
+        );
+        assert_eq!(
+            c.accepted_signature_authorities(),
+            ["node.example", "node.fly.dev"]
+        );
+    }
+
+    #[test]
+    fn an_unparseable_public_url_contributes_nothing_and_does_not_block_start() {
+        let mut c = authority_config(Some("not a url"), &[], false);
+        assert!(c.accepted_signature_authorities().is_empty());
+        assert!(
+            c.validate().is_ok(),
+            "a public_url accepted before this change must not stop the node starting"
+        );
+    }
+
+    #[test]
+    fn requiring_authority_with_no_accepted_authority_refuses_start() {
+        let mut none = authority_config(None, &[], true);
+        let err = none.validate().unwrap_err();
+        assert!(
+            err.contains("set TWIGPINE_PUBLIC_URL or TWIGPINE_SIGNATURE_AUTHORITIES"),
+            "{err}"
+        );
+        let mut garbage = authority_config(Some("not a url"), &[], true);
+        assert!(garbage.validate().is_err());
+        let mut alias_only = authority_config(None, &["https://node.example"], true);
+        assert!(alias_only.validate().is_ok());
+        let mut url_only = authority_config(Some("https://node.example"), &[], true);
+        assert!(url_only.validate().is_ok());
+    }
+
+    #[test]
+    fn the_accepted_authority_set_is_capped_at_eight() {
+        let eight: Vec<String> = (0..8).map(|i| format!("https://a{i}.example")).collect();
+        let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+        let mut over = authority_config(Some("https://node.example"), &eight, false);
+        assert!(over.validate().is_err(), "public_url plus 8 aliases is 9");
+        let mut at_cap = authority_config(Some("https://a0.example"), &eight, false);
+        assert!(
+            at_cap.validate().is_ok(),
+            "duplicates of public_url do not count twice"
+        );
+    }
+
+    #[test]
+    fn an_alias_that_is_not_an_http_url_refuses_start() {
+        for alias in [
+            "not a url",
+            "node.example",
+            "https://u@node.example",
+            "https://[not-an-ip]",
+        ] {
+            let mut c = authority_config(Some("https://node.example"), &[alias], false);
+            assert!(c.validate().is_err(), "{alias:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_authority_alias_diagnostic_does_not_echo_credentials() {
+        let mut c = authority_config(
+            None,
+            &["https://example-user:example-pass@node.example"],
+            true,
+        );
+        let err = c.validate().unwrap_err();
+        assert!(err.starts_with("TWIGPINE_SIGNATURE_AUTHORITIES:"), "{err}");
+        assert!(err.contains("userinfo is not allowed"), "{err}");
+        assert!(!err.contains("example-user"), "{err}");
+        assert!(!err.contains("example-pass"), "{err}");
+    }
+
+    /// `TWIGPINE_SIGNATURE_AUTHORITIES=` (set but empty) means no aliases, not
+    /// a malformed one that stops the node starting.
+    #[test]
+    fn an_empty_alias_entry_is_ignored() {
+        let mut c = authority_config(Some("https://node.example"), &["", " "], false);
+        assert!(c.validate().is_ok());
+        assert_eq!(c.accepted_signature_authorities(), ["node.example"]);
     }
 
     #[test]
@@ -2517,6 +2732,83 @@ mod tests {
             .max_concurrent_reads_per_caller,
             1_048_576
         );
+    }
+
+    #[test]
+    fn fly_deploy_wait_covers_db_startup() {
+        use clap::CommandFactory;
+
+        fn seconds(item: &toml_edit::Item) -> u64 {
+            item.as_str()
+                .and_then(|value| value.strip_suffix('s'))
+                .and_then(|value| value.parse().ok())
+                .expect("Fly duration must be in seconds")
+        }
+
+        let command = Config::command();
+        let default_secs = |id: &str| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .unwrap()
+                .get_default_values()[0]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let connect_default = default_secs("db_connect_timeout_secs");
+        let first_backoff = default_secs("db_retry_initial_secs");
+
+        for (name, source, retry) in [
+            (
+                "fly.toml",
+                include_str!("../../../infra/fly/fly.toml"),
+                true,
+            ),
+            (
+                "gitlawb-node-2.fly.toml",
+                include_str!("../../../infra/fly/gitlawb-node-2.fly.toml"),
+                false,
+            ),
+            (
+                "gitlawb-node-3.fly.toml",
+                include_str!("../../../infra/fly/gitlawb-node-3.fly.toml"),
+                false,
+            ),
+        ] {
+            let config = source.parse::<toml_edit::DocumentMut>().unwrap();
+            let attempt = config["env"]
+                .get("TWIGPINE_DB_CONNECT_TIMEOUT_SECS")
+                .map_or(connect_default, |item| {
+                    item.as_str().unwrap().parse().unwrap()
+                });
+            let startup = if retry {
+                let backoff = config["env"]
+                    .get("TWIGPINE_DB_RETRY_INITIAL_SECS")
+                    .map_or(first_backoff, |item| {
+                        item.as_str().unwrap().parse().unwrap()
+                    });
+                attempt * 2 + backoff
+            } else {
+                attempt
+            };
+            let check = config["http_service"]["checks"]
+                .as_array_of_tables()
+                .unwrap()
+                .iter()
+                .find(|check| check["path"].as_str() == Some("/ready"))
+                .unwrap_or_else(|| panic!("{name} must check /ready"));
+            let grace = seconds(&check["grace_period"]);
+            assert!(grace <= 60, "{name}: Fly caps grace at 60s");
+
+            let minimum_wait =
+                startup.max(grace) + seconds(&check["interval"]) + seconds(&check["timeout"]);
+            assert!(
+                seconds(&config["deploy"]["wait_timeout"]) > minimum_wait,
+                "{name}: deploy wait must cover {minimum_wait}s of startup and probe time"
+            );
+        }
     }
 
     /// #174 F1: concurrent git writes pin the dedicated lock pool, not the main

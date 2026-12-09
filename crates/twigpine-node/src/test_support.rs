@@ -130,6 +130,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         ipfs_max_legacy_scan_rule_bytes: crate::api::ipfs::MAX_LEGACY_SCAN_RULE_BYTES_PER_REQUEST,
         ipfs_scan_token_key: Arc::new(scan_token_key),
         webhook_secret_key: Arc::new(webhook_secret_key),
+        webhook_dispatch: Arc::default(),
         ipfs_max_served_object_bytes: crate::api::ipfs::MAX_SERVED_OBJECT_BYTES,
         push_limiter_trust: crate::rate_limit::TrustedProxy::None,
         push_limiter_trusted_peers: crate::rate_limit::TrustedProxyPeers::default(),
@@ -157,6 +158,8 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
             16,
         ),
         task_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+        graphql_ws_rate_limiter: RateLimiter::new(60, Duration::from_secs(60)),
+        graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(8),
         encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
             crate::api::encrypted::MAX_CONCURRENT_ENCRYPTED_SERVES,
         )),
@@ -629,6 +632,7 @@ mod helper_tests {
 mod tests {
     use super::*;
     use crate::db::{AgentTask, RepoRecord};
+    use crate::pinning::{PinBatch, PinningBackend};
     use axum::http::StatusCode;
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4501,14 +4505,23 @@ mod tests {
                 .exists(),
             "a tree whose orphan ref could not be removed must be quarantined"
         );
-        // The session went back with the drop: a second write on the same repo
-        // must get the advisory lock rather than shed as busy.
-        let second = state
+        let lock = state
             .repo_store
-            .acquire_write(owner, repo_name)
+            .try_lock_repo(owner, repo_name)
             .await
+            .expect("probe the advisory lock")
             .expect("the advisory lock must be free after the failed create");
-        let _ = second.release(false).await;
+        lock.release().await;
+
+        // The next writer must refuse the quarantined tree rather than publish
+        // its orphaned ref with no stored replacement.
+        let Err(err) = state.repo_store.acquire_write(owner, repo_name).await else {
+            panic!("the next writer must not reuse a quarantined tree");
+        };
+        assert!(
+            err.is::<crate::git::repo_store::RepoUnavailable>(),
+            "{err:#}"
+        );
         mock.shutdown();
     }
 
@@ -5740,6 +5753,7 @@ mod tests {
                 signature: "sig".to_string(),
                 issued_at: Utc::now().to_rfc3339(),
                 version: 1,
+                pusher_evidence: None,
             })
             .await
             .expect("seed private cert");
@@ -8138,6 +8152,38 @@ mod tests {
         );
     }
 
+    #[sqlx::test]
+    async fn stats_agent_and_push_counts_serve_warm_cache_during_db_outage(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = "did:key:zSTATSCOUNTSAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let repo = seed_repo(owner, "stats-counts");
+        state.db.create_repo(&repo).await.unwrap();
+        state.db.register_agent(owner, &[]).await.unwrap();
+        for commit in ["first", "second"] {
+            state
+                .db
+                .record_push(owner, &repo.id, commit, 1)
+                .await
+                .unwrap();
+        }
+
+        let router = crate::server::build_router(state.clone());
+        for phase in ["cold", "warm"] {
+            let resp = router
+                .clone()
+                .oneshot(anon_get("/api/v1/stats"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_body(resp).await;
+            assert_eq!(body["agents"], 1, "{phase} agent count");
+            assert_eq!(body["pushes"], 2, "{phase} push count");
+            if phase == "cold" {
+                state.db.pool().close().await;
+            }
+        }
+    }
+
     /// The anonymous stats handler must take its repo count from the cached
     /// aggregate. Loading the inventory and every rule per request produces the
     /// same number, so only a source check can see that regression.
@@ -8569,18 +8615,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &pub_bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            &pub_repo.id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &pub_bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: &pub_repo.id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await; // asserts /add was NOT called (already pinned)
 
         // Anonymous CID fetch: the private first source denies, the public second
@@ -8696,18 +8742,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &pub_bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            &pub_repo.id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &pub_bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: &pub_repo.id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await; // /add NOT called (already pinned)
 
         // The buried public object must STILL serve: the provenance set is at_cap and
@@ -8887,18 +8933,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![oid.to_string()],
-            &state.db,
-            repo_id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![oid.to_string()],
+                db: &state.db,
+                repo_id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
     }
 
@@ -9581,25 +9627,23 @@ mod tests {
                     .create_async()
                     .await;
                 let started = std::time::Instant::now();
-                crate::pinata::pin_new_objects(
-                    &client,
-                    &server.url(),
-                    "test-jwt",
-                    &bare,
-                    "git",
-                    // Generous: this test measures the record retry backoff, not the
-                    // read bound, so the git_timeout must never be what fires.
-                    std::time::Duration::from_secs(60),
-                    vec![oid],
-                    &state.db,
-                    &repo_id,
-                    // Far above the ~150ms the retry ladder spends, so the batch gate
-                    // never truncates the one object under test: what is being measured
-                    // is the retry backoff, not the budget.
-                    std::time::Duration::from_secs(60),
-                    None,
-                )
-                .await;
+                crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+                    .pin_batch(PinBatch {
+                        repo_path: &bare,
+                        git_bin: "git",
+                        // Generous: this test measures the record retry backoff, not the
+                        // read bound, so the git_timeout must never be what fires.
+                        git_timeout: std::time::Duration::from_secs(60),
+                        object_list: vec![oid],
+                        db: &state.db,
+                        repo_id: &repo_id,
+                        // Far above the ~150ms the retry ladder spends, so the batch gate
+                        // never truncates the one object under test: what is being measured
+                        // is the retry backoff, not the budget.
+                        batch_budget: std::time::Duration::from_secs(60),
+                        fence: None,
+                    })
+                    .await;
                 m.assert_async().await; // the upload is skipped: DB-only path
                 let _ = db_broken;
                 started.elapsed()
@@ -9756,20 +9800,19 @@ mod tests {
         let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(25),
-            crate::pinata::pin_new_objects(
-                &client,
-                &server.url(),
-                "test-jwt",
-                &bare,
-                fake.to_str().unwrap(),
-                // Generous: if the call ends on time it ended on the batch deadline.
-                std::time::Duration::from_secs(60),
-                vec![fx.public_oid.clone()],
-                &state.db,
-                "repoPinataBound",
-                // The bound under test.
-                std::time::Duration::from_secs(2),
-                None,
+            crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt").pin_batch(
+                PinBatch {
+                    repo_path: &bare,
+                    git_bin: fake.to_str().unwrap(),
+                    // Generous: if the call ends on time it ended on the batch deadline.
+                    git_timeout: std::time::Duration::from_secs(60),
+                    object_list: vec![fx.public_oid.clone()],
+                    db: &state.db,
+                    repo_id: "repoPinataBound",
+                    // The bound under test.
+                    batch_budget: std::time::Duration::from_secs(2),
+                    fence: None,
+                },
             ),
         )
         .await
@@ -9826,19 +9869,21 @@ mod tests {
         let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(25),
-            crate::ipfs_pin::pin_new_objects(
+            crate::ipfs_pin::KuboBackend::new(
                 // Empty endpoint would return before the loop, so point at a closed port:
                 // the skip branch is reached and no add is ever attempted anyway.
                 "http://127.0.0.1:9",
-                &bare,
-                fake.to_str().unwrap(),
-                std::time::Duration::from_secs(60),
-                vec![fx.public_oid.clone()],
-                &state.db,
-                "repoKuboBound",
-                std::time::Duration::from_secs(2),
-                None,
-            ),
+            )
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: fake.to_str().unwrap(),
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoKuboBound",
+                batch_budget: std::time::Duration::from_secs(2),
+                fence: None,
+            }),
         )
         .await
         .expect(
@@ -9889,20 +9934,18 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let m = pinata_upload_mock_never(&mut server).await;
         let client = reqwest::Client::new();
-        crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoPinataRepair",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataRepair",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         let (stored_cid, stashed) = stored_key_and_stash(&pool, &fx.public_oid).await;
@@ -9948,20 +9991,18 @@ mod tests {
         let m = pinata_upload_mock_never(&mut server).await;
         let client = reqwest::Client::new();
         crate::ipfs_pin::reset_legacy_repair_reads();
-        crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoPinataGate",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataGate",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         assert_eq!(
@@ -10021,20 +10062,18 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let m = pinata_upload_mock_never(&mut server).await;
         let client = reqwest::Client::new();
-        crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![absent_oid.clone(), fx.public_oid.clone()],
-            &state.db,
-            "repoPinataWarn",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![absent_oid.clone(), fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataWarn",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         let (a_cid, a_stash) = stored_key_and_stash(&pool, &absent_oid).await;
@@ -10093,20 +10132,18 @@ mod tests {
             .await;
         let client = reqwest::Client::new();
         crate::ipfs_pin::reset_legacy_repair_reads();
-        let pinned = crate::pinata::pin_new_objects(
-            &client,
-            &server.url(),
-            "test-jwt",
-            &bare,
-            "git",
-            std::time::Duration::from_secs(60),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoPinataNoSkip",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        let pinned = crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: "git",
+                git_timeout: std::time::Duration::from_secs(60),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoPinataNoSkip",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         assert_eq!(
@@ -10732,18 +10769,18 @@ mod tests {
             .join("provpin_e2e")
             .join("pinsrc.git");
 
-        let pinned = crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoZ",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        let pinned = crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoZ",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         assert!(
             !pinned.confirmed.is_empty(),
             "the object was pinned via the real pin path"
@@ -10794,21 +10831,23 @@ mod tests {
             .join("pinsrc.git");
 
         let pinned = with_pin_sources_broken(&pool, || async {
-            crate::ipfs_pin::pin_new_objects(
-                &server.url(),
-                &bare,
-                &state.git_bin,
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-                vec![fx.public_oid.clone(), fx.secret_oid.clone()],
-                &state.db,
-                "repoU4",
-                // Far above the ~150ms per object the retry ladder spends
-                // (PIN_RECORD_ATTEMPTS x PIN_RECORD_BACKOFF), so the batch budget gate
-                // is never what truncates this run.
-                std::time::Duration::from_secs(60),
-                None,
-            )
-            .await
+            crate::ipfs_pin::KuboBackend::new(server.url())
+                .pin_batch(PinBatch {
+                    repo_path: &bare,
+                    git_bin: &state.git_bin,
+                    git_timeout: std::time::Duration::from_secs(
+                        state.config.git_service_timeout_secs,
+                    ),
+                    object_list: vec![fx.public_oid.clone(), fx.secret_oid.clone()],
+                    db: &state.db,
+                    repo_id: "repoU4",
+                    // Far above the ~150ms per object the retry ladder spends
+                    // (PIN_RECORD_ATTEMPTS x PIN_RECORD_BACKOFF), so the batch budget gate
+                    // is never what truncates this run.
+                    batch_budget: std::time::Duration::from_secs(60),
+                    fence: None,
+                })
+                .await
         })
         .await;
 
@@ -10918,17 +10957,16 @@ mod tests {
         // return either way; the reap assertion below is what separates RED from GREEN.
         let pinned = tokio::time::timeout(
             Duration::from_secs(6),
-            crate::ipfs_pin::pin_new_objects(
-                &ipfs_api,
-                &repo,
-                &git,
-                Duration::from_secs(1),
-                vec![oid],
-                &db,
-                "repoWedge",
-                crate::ipfs_pin::PIN_BATCH_BUDGET,
-                None,
-            ),
+            crate::ipfs_pin::KuboBackend::new(&ipfs_api).pin_batch(PinBatch {
+                repo_path: &repo,
+                git_bin: &git,
+                git_timeout: Duration::from_secs(1),
+                object_list: vec![oid],
+                db: &db,
+                repo_id: "repoWedge",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            }),
         )
         .await
         .expect("pin_new_objects must return within the bound, not hang on the wedged read");
@@ -11049,18 +11087,18 @@ mod tests {
             .create_async()
             .await;
 
-        let pinned = crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoBF",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        let pinned = crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoBF",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
 
         assert!(
             pinned.confirmed.is_empty(),
@@ -11180,18 +11218,18 @@ mod tests {
             .expect(0)
             .create_async()
             .await;
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            &repo.id,
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: &repo.id,
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         // GREEN: the key is repaired to the raw CID and the old value is stashed.
@@ -11285,18 +11323,18 @@ mod tests {
             .await;
 
         crate::ipfs_pin::reset_legacy_repair_reads();
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![fx.public_oid.clone()],
-            &state.db,
-            "repoCG",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![fx.public_oid.clone()],
+                db: &state.db,
+                repo_id: "repoCG",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
         m.assert_async().await;
 
         assert_eq!(
@@ -11351,18 +11389,18 @@ mod tests {
 
         // Skip-branch runs (is_pinned true) but read_object returns None (bytes gone),
         // so the repair returns without touching the row.
-        crate::ipfs_pin::pin_new_objects(
-            &server.url(),
-            &bare,
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            vec![phantom_oid.clone()],
-            &state.db,
-            "repoUR",
-            crate::ipfs_pin::PIN_BATCH_BUDGET,
-            None,
-        )
-        .await;
+        crate::ipfs_pin::KuboBackend::new(server.url())
+            .pin_batch(PinBatch {
+                repo_path: &bare,
+                git_bin: &state.git_bin,
+                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+                object_list: vec![phantom_oid.clone()],
+                db: &state.db,
+                repo_id: "repoUR",
+                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
+                fence: None,
+            })
+            .await;
 
         let (stored, stashed): (String, Option<String>) = sqlx::query_as(
             "SELECT cid, legacy_provider_cid FROM pinned_cids WHERE sha256_hex = $1",
@@ -19078,6 +19116,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: "2026-01-01T00:00:00Z".into(),
             version: 1,
+            pusher_evidence: None,
         };
         state.db.insert_ref_certificate(&cert).await.unwrap();
 
@@ -19114,6 +19153,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: "2026-01-01T00:00:00Z".into(),
             version: 1,
+            pusher_evidence: None,
         };
         state.db.insert_ref_certificate(&cert).await.unwrap();
 
@@ -20435,6 +20475,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: "2026-01-01T00:00:00Z".into(),
             version: 1,
+            pusher_evidence: None,
         };
         state.db.insert_ref_certificate(&cert).await.unwrap();
 
@@ -22613,6 +22654,7 @@ mod tests {
             signature: "sig".into(),
             issued_at: issued_at.to_string(),
             version: 1,
+            pusher_evidence: None,
         }
     }
 
@@ -23965,13 +24007,13 @@ mod tests {
             );
         }
 
-        // ── A nonce only counts when it carries entropy ──────────────────────
+        // ── A nonce only counts when it meets the length floor ──────────────
         //
         // `HttpSignature::parse` maps the raw parameter, so `nonce=""` is
         // `Some("")`, not `None`. Left alone that satisfies a flag whose whole
         // point is "every client signs a nonce", and it puts `ledger_key` on
-        // the `(keyid, nonce)` arm with a CONSTANT nonce, collapsing every
-        // request from that identity onto one key.
+        // the `(key_fingerprint, nonce)` arm with a constant nonce, collapsing
+        // every request from that identity onto one key.
 
         /// A task body with a caller-chosen `kind`, so two requests can differ
         /// in their signed bytes and nothing else.
@@ -23984,7 +24026,7 @@ mod tests {
             .expect("serialize task body")
         }
 
-        /// With the flag on, a nonce that is present but too short to be unique
+        /// With the flag on, a nonce that is present but below the length floor
         /// is refused by its own code, before the ledger is charged.
         #[sqlx::test]
         async fn short_nonces_are_rejected_when_the_flag_is_on(pool: PgPool) {
@@ -24044,12 +24086,10 @@ mod tests {
             assert_eq!(ledger_rows(&pool).await, 1);
         }
 
-        /// With the flag OFF a short nonce must not be TRUSTED as a unique key:
-        /// it has to fall back to the signing-string-hash arm. Proven by
-        /// execution rather than by inspecting the key — two requests from one
-        /// identity that differ only in their body, both carrying `nonce=""`,
-        /// must BOTH be admitted. On the nonce arm they would share one key and
-        /// the second would be a false replay.
+        /// With the flag off a short nonce must fall back to the signing-string
+        /// hash. Two requests from one identity with different bodies and the
+        /// same empty nonce must both be admitted. On the nonce arm they would
+        /// share one key and the second would be a false replay.
         #[sqlx::test]
         async fn an_empty_nonce_falls_back_to_the_hash_arm_when_the_flag_is_off(pool: PgPool) {
             let kp = Keypair::generate();
@@ -26459,6 +26499,43 @@ mod tests {
                 "timestamp": record.timestamp,
             })
         );
+        answerer.await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn resolve_dht_hit_with_non_public_http_url_returns_a_miss(pool: PgPool) {
+        let mut state = test_state(pool).await;
+        enable_xff_test_proxy(&mut state);
+        let did = "did:key:zPrivateDhtHit";
+        let mut rx = controlled_p2p(&mut state, 1);
+        let answerer = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(crate::p2p::P2pCommand::GetDid { reply, permit, .. }) => {
+                    reply
+                        .send(crate::p2p::did_lookups::DidOutcome::Found(
+                            crate::p2p::DidRecord {
+                                did: did.to_string(),
+                                http_url: "http://127.0.0.1:7545".into(),
+                                peer_id: "12D3KooWResolvePeer".into(),
+                                p2p_port: 9443,
+                                timestamp: "2026-01-02T03:04:05Z".into(),
+                            },
+                        ))
+                        .unwrap();
+                    drop(permit);
+                }
+                other => panic!("expected GetDid, got {other:?}"),
+            }
+        });
+
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff(did, "1.2.3.4"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert!(body["http_url"].is_null());
+        assert!(body["source"].is_null());
         answerer.await.unwrap();
     }
 

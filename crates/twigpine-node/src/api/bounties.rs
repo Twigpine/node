@@ -104,7 +104,16 @@ pub async fn create_bounty(
         tx_hash: req.tx_hash,
     };
 
-    state.db.create_bounty(&bounty).await?;
+    if !state
+        .db
+        .create_bounty_if_repo_readable(&bounty, Some(bounty.creator_did.as_str()))
+        .await?
+    {
+        return Err(AppError::RepoNotFound(format!(
+            "{}/{}",
+            bounty.repo_owner, bounty.repo_name
+        )));
+    }
     tracing::info!(bounty_id = %bounty.id, amount = bounty.amount, "bounty created");
 
     Ok((StatusCode::CREATED, Json(bounty)))

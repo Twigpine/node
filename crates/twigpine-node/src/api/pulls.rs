@@ -107,19 +107,14 @@ pub async fn create_pr(
     let new_score = (current + 0.05).min(1.0);
     let _ = state.db.update_trust_score(&pr.author_did, new_score).await;
 
-    webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
-        &record.id,
-        "pull_request.opened",
+    webhooks::fire_event(&state, &record.id, "pull_request.opened", || {
         serde_json::json!({
             "event": "pull_request.opened",
             "repository": { "id": record.id, "name": record.name, "owner_did": record.owner_did },
             "pull_request": &pr,
             "sender_did": &pr.author_did,
-        }),
-    );
+        })
+    });
 
     Ok((StatusCode::CREATED, Json(pr)))
 }
@@ -413,9 +408,7 @@ async fn merge_locked(
         .await?;
     let _ = state.db.touch_repo(&record.id).await;
 
-    webhooks::fire_tracked_pr_merge(
-        &state,
-        &record.id,
+    webhooks::fire_tracked_pr_merge(&state, &record.id, || {
         serde_json::json!({
             "event": "pull_request.merged",
             "repository": { "id": record.id, "name": record.name, "owner_did": record.owner_did },
@@ -423,8 +416,8 @@ async fn merge_locked(
                               "source_branch": pr.source_branch, "target_branch": pr.target_branch },
             "merge_sha": merge_sha,
             "merged_by": merger_did,
-        }),
-    );
+        })
+    });
 
     Ok(Json(serde_json::json!({
         "status": "merged",
@@ -488,18 +481,13 @@ pub async fn close_pr(
     };
     state.db.close_pr(&pr.id, closed_head.as_deref()).await?;
 
-    webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
-        &record.id,
-        "pull_request.closed",
+    webhooks::fire_event(&state, &record.id, "pull_request.closed", || {
         serde_json::json!({
             "event": "pull_request.closed",
             "repository": { "id": record.id, "name": record.name, "owner_did": record.owner_did },
             "pull_request": { "id": pr.id, "number": pr.number, "title": pr.title },
-        }),
-    );
+        })
+    });
 
     Ok(Json(serde_json::json!({ "status": "closed" })))
 }
@@ -539,19 +527,14 @@ pub async fn create_review(
 
     state.db.create_pr_review(&review).await?;
 
-    webhooks::fire_event(
-        std::sync::Arc::clone(&state.db),
-        std::sync::Arc::clone(&state.http_client),
-        std::sync::Arc::clone(&state.webhook_secret_key),
-        &record.id,
-        "pull_request.reviewed",
+    webhooks::fire_event(&state, &record.id, "pull_request.reviewed", || {
         serde_json::json!({
             "event": "pull_request.reviewed",
             "repository": { "id": record.id, "name": record.name, "owner_did": record.owner_did },
             "pull_request": { "number": pr.number, "title": pr.title },
             "review": &review,
-        }),
-    );
+        })
+    });
 
     Ok((StatusCode::CREATED, Json(review)))
 }
@@ -877,7 +860,7 @@ mod tests {
         write_executable(
             &fake,
             &format!(
-                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = check-ref-format ]; then exec git \"$@\"; fi\nif [ \"$1\" = rev-parse ]; then count=0; if [ -f \"{}\" ]; then count=$(cat \"{}\"); fi; count=$((count + 1)); echo \"$count\" > \"{}\"; if [ \"$count\" -eq 1 ]; then printf '%s\\n%s\\n' '{}' '{}'; else printf '%s\\n%s\\n' '{}' '{}'; fi; exit 0; fi\nif [ \"$1\" = diff ] && [ \"$2\" = --name-status ]; then exit 0; fi\nif [ \"$1\" = diff ]; then printf 'pinned patch'; exit 0; fi\nexit 128\n",
                 log.display(),
                 count_log.display(),
                 count_log.display(),

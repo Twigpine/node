@@ -434,6 +434,17 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "a resolving ref whose objects cannot be read is a git error"
         );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "error": "git_error",
+                "message": crate::error::GIT_SERVICE_FAILED_MESSAGE,
+            })
+        );
     }
 
     /// A damaged branch ref (objects intact) must be a 500: `rev-parse

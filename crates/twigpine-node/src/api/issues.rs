@@ -105,7 +105,7 @@ pub async fn create_issue(
         .await
         .map_err(|e| {
             tracing::error!(repo = %repo, err = %e, "issue write task failed");
-            AppError::Git("issue write task failed".into())
+            AppError::GitClientMessage("issue write task failed")
         })?;
     let Some((create_result, removed, deadline)) = write else {
         let _ = guard.release(false).await;
@@ -141,6 +141,14 @@ pub async fn create_issue(
     Ok((StatusCode::CREATED, Json(issue)))
 }
 
+fn issue_git_read_error(err: anyhow::Error) -> AppError {
+    if err.is::<crate::git::smart_http::GitServiceTimeout>() {
+        AppError::Timeout("git service timed out".into())
+    } else {
+        AppError::Git(err.to_string())
+    }
+}
+
 /// GET /api/v1/repos/{owner}/{repo}/issues
 pub async fn list_issues(
     State(state): State<AppState>,
@@ -160,13 +168,8 @@ pub async fn list_issues(
         &record,
         "issues",
         |git_bin, path, deadline| {
-            let raw_issues = git_issues::list_issues(git_bin, path, deadline).map_err(|err| {
-                if err.is::<crate::git::smart_http::GitServiceTimeout>() {
-                    AppError::Timeout("git service timed out".into())
-                } else {
-                    AppError::Git(err.to_string())
-                }
-            })?;
+            let raw_issues =
+                git_issues::list_issues(git_bin, path, deadline).map_err(issue_git_read_error)?;
             Ok(raw_issues
                 .into_iter()
                 .filter_map(|raw| serde_json::from_str(&raw).ok())
@@ -183,20 +186,27 @@ pub async fn get_issue(
     State(state): State<AppState>,
     Path((owner, repo, issue_id)): Path<(String, String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(crate::api::repos::acquire_app_error)?;
-
-    let raw = git_issues::get_issue(&disk_path, &issue_id)
-        .map_err(|e| AppError::Git(e.to_string()))?
-        .ok_or_else(|| AppError::RepoNotFound(format!("issue {issue_id} not found")))?;
+    let lookup_id = issue_id.clone();
+    let (_, raw) = super::repos::run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "issue",
+        move |git_bin, path, deadline| {
+            git_issues::get_issue_with_id_bounded(git_bin, path, &lookup_id, deadline)
+                .map_err(issue_git_read_error)
+        },
+    )
+    .await?
+    .ok_or_else(|| AppError::RepoNotFound(format!("issue {issue_id} not found")))?;
 
     let issue: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| AppError::BadRequest(format!("invalid issue data: {e}")))?;
@@ -253,15 +263,8 @@ pub async fn create_issue_comment(
         &record,
         "issue comment",
         move |git_bin, path, deadline| {
-            git_issues::get_issue_with_id_bounded(git_bin, path, &lookup_id, deadline).map_err(
-                |e| {
-                    if e.is::<crate::git::smart_http::GitServiceTimeout>() {
-                        AppError::Timeout("git service timed out".into())
-                    } else {
-                        AppError::Git(e.to_string())
-                    }
-                },
-            )
+            git_issues::get_issue_with_id_bounded(git_bin, path, &lookup_id, deadline)
+                .map_err(issue_git_read_error)
         },
     )
     .await?
@@ -284,28 +287,29 @@ pub async fn list_issue_comments(
     State(state): State<AppState>,
     Path((owner, repo, issue_id)): Path<(String, String, String)>,
     auth: Option<Extension<AuthenticatedDid>>,
+    crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(crate::api::repos::acquire_app_error)?;
     // Resolve the full issue ID (accepts 8-char prefix) so the DB fetch
     // below uses the same canonical id as the git ref.
-    let full_id = match git_issues::resolve_issue_id(&disk_path, &issue_id)
-        .map_err(|e| AppError::Git(e.to_string()))?
-    {
-        Some(id) => id,
-        None => {
-            return Err(AppError::RepoNotFound(format!(
-                "issue {issue_id} not found"
-            )))
-        }
-    };
+    let lookup_id = issue_id.clone();
+    let full_id = super::repos::run_repo_git_read(
+        &state,
+        &headers,
+        peer,
+        &record,
+        "issue comments",
+        move |git_bin, path, deadline| {
+            git_issues::resolve_issue_id_bounded(git_bin, path, &lookup_id, deadline)
+                .map_err(issue_git_read_error)
+        },
+    )
+    .await?
+    .ok_or_else(|| AppError::RepoNotFound(format!("issue {issue_id} not found")))?;
 
     let comments = state.db.list_issue_comments(&full_id).await?;
     Ok(Json(serde_json::json!({ "comments": comments })))
@@ -2989,6 +2993,8 @@ mod corrupt_store_tests {
             State(state),
             Path((owner.to_string(), "corrupt-get".to_string(), issue_id)),
             None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect_err("a corrupt store must error, not 404");
@@ -3117,6 +3123,59 @@ mod corrupt_store_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn issue_detail_and_comments_git_timeout_returns_504(pool: PgPool) {
+        let owner = "did:key:zISSUESLOWDETAILAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let mut state = state_with_repos_dir(&pool, dir.path()).await;
+        std::sync::Arc::make_mut(&mut state.config).git_service_timeout_secs = 2;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "slow"))
+            .await
+            .unwrap();
+        let (path, issue_id) = bare_repo_with_issue(dir.path(), owner, "slow");
+        let shim = dir.path().join("git-shim");
+        crate::test_support::write_fake_git(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = for-each-ref ]; then echo started >> git-started; exec sleep 30; fi\nexec git \"$@\"\n",
+        );
+        state.git_bin = shim.to_str().unwrap().to_owned();
+        let route = (owner.to_string(), "slow".to_string(), issue_id);
+        let (issue, comments) = tokio::join!(
+            get_issue(
+                State(state.clone()),
+                Path(route.clone()),
+                None,
+                crate::rate_limit::PeerAddr(None),
+                axum::http::HeaderMap::new(),
+            ),
+            list_issue_comments(
+                State(state),
+                Path(route),
+                None,
+                crate::rate_limit::PeerAddr(None),
+                axum::http::HeaderMap::new(),
+            ),
+        );
+
+        let status = |result: Result<Json<serde_json::Value>>| {
+            result
+                .map(IntoResponse::into_response)
+                .unwrap_or_else(IntoResponse::into_response)
+                .status()
+        };
+        assert_eq!(
+            (status(issue), status(comments)),
+            (StatusCode::GATEWAY_TIMEOUT, StatusCode::GATEWAY_TIMEOUT),
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("git-started")).unwrap(),
+            "started\nstarted\n",
+        );
+    }
+
     /// Must-not direction: a genuinely absent issue still gets the 404.
     #[sqlx::test]
     async fn get_issue_on_absent_ref_still_returns_404(pool: PgPool) {
@@ -3138,6 +3197,8 @@ mod corrupt_store_tests {
                 "ffffffff-0000-0000-0000-000000000000".to_string(),
             )),
             None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
         )
         .await
         .expect_err("a missing issue is still not-found");
