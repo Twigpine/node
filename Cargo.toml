@@ -9,6 +9,13 @@ members = [
     "crates/icaptcha-client",
 ]
 
+[workspace.metadata.cargo-shear]
+# The unused-dependency gate (pr-checks.yml) flags files under a crate's
+# tests/ that no test target compiles. tests/fixtures/git_shim.rs is not a
+# test target: src/test_git_shim.rs writes it out at test time from
+# include_str!, so a static analysis cannot see the link. Keep it.
+ignored-paths = ["crates/twigpine-node/tests/fixtures/git_shim.rs"]
+
 [workspace.package]
 # Per-crate versions live in each crate's [package] so release-please can manage
 # them (it cannot rewrite an inherited `version.workspace = true`). They are kept
