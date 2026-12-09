@@ -106,14 +106,27 @@ jobs:
                 return;
               }
             }
+            // Trust comes from the live PR, not the artifact. Must match the
+            // trusted list in pr-triage.yml.
+            const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+            if (TRUSTED.includes(pr.author_association)) {
+              core.info(`#${pr.number}: author association ${pr.author_association} is trusted; skipping.`);
+              return;
+            }
             if (signals.skip) {
-              core.info(`#${signals.pr}: detector skipped (trusted author).`);
+              core.setFailed(
+                `Signal for #${pr.number} says skip, but author association ${pr.author_association} is not trusted.`
+              );
+              return;
+            }
+            if (!Array.isArray(signals.want)) {
+              core.setFailed(`Signal want ${JSON.stringify(signals.want)} is not a list.`);
               return;
             }
 
             // Must match the MANAGED list in pr-triage.yml.
             const MANAGED = ["needs-issue", "needs-description", "needs-tests", "workflow-change"];
-            const unknown = (signals.want || []).filter(l => !MANAGED.includes(l));
+            const unknown = signals.want.filter(l => !MANAGED.includes(l));
             if (unknown.length) {
               core.setFailed(`Signal carried labels this workflow does not manage: ${unknown.join(", ")}`);
               return;
