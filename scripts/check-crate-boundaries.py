@@ -12,7 +12,8 @@ decision about where it sits in the layering.
 
 Dependency kinds (normal, dev, build) all count. A dev-dependency still builds
 the dependency for tests and can hide a layering inversion, so it is allowed
-only where the matrix says so.
+only where the matrix says so. Edges in DEV_ONLY are accepted only as
+dev-dependencies: promoting one to a normal or build dependency is a failure.
 
 Runnable from anywhere in the repo.
 """
@@ -50,6 +51,16 @@ ALLOWED: dict[str, frozenset[str]] = {
     "twigpine-node": frozenset({"twigpine-core", "twigpine-cli"}),
 }
 
+# Edges the design permits only as dev-dependencies (test fixtures, in-process
+# e2e drivers). A normal or build dependency on the same crate is a layering
+# inversion even though the pair appears in ALLOWED.
+DEV_ONLY: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("twigpine-node", "twigpine-cli"),
+        ("twigpine-attest", "twigpine-core"),
+    }
+)
+
 
 def workspace_metadata(root: Path) -> dict:
     """Parse the workspace manifests via cargo metadata (never compiles)."""
@@ -82,16 +93,24 @@ def main() -> int:
     unknown = sorted(members - ALLOWED.keys())
     stale = sorted(ALLOWED.keys() - members)
 
-    edges: set[tuple[str, str]] = set()
+    edges: set[tuple[str, str, str]] = set()
     for package in packages:
         for dep in package["dependencies"]:
             if dep["name"] in members:
-                edges.add((package["name"], dep["name"]))
+                kind = dep.get("kind") or "normal"
+                edges.add((package["name"], dep["name"], kind))
+
+    def violation_reason(dependent: str, dependency: str, kind: str) -> str | None:
+        if dependent not in ALLOWED or dependency not in ALLOWED[dependent]:
+            return "not allowed"
+        if (dependent, dependency) in DEV_ONLY and kind != "dev":
+            return "dev-dependency only"
+        return None
 
     violations = sorted(
-        f"{dependent} -> {dependency} (not allowed)"
-        for dependent, dependency in edges
-        if dependent not in ALLOWED or dependency not in ALLOWED[dependent]
+        f"{dependent} -> {dependency} ({kind}): {reason}"
+        for dependent, dependency, kind in edges
+        if (reason := violation_reason(dependent, dependency, kind))
     )
 
     failed = False
