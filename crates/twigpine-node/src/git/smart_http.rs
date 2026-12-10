@@ -935,6 +935,13 @@ fn validate_service(service: &str) -> Result<()> {
 /// Format: 4-byte hex length (including the 4 bytes itself) + data
 fn pkt_line(data: &str) -> Vec<u8> {
     let len = data.len() + 4;
+    // The header is exactly four hex digits: a longer payload would render a
+    // five-digit length and silently desynchronise the peer's framing.
+    debug_assert!(
+        len <= 0xffff,
+        "pkt-line frame length {len} ({} payload bytes + 4) exceeds the 4-hex-digit maximum 0xffff",
+        data.len()
+    );
     format!("{len:04x}{data}").into_bytes()
 }
 
@@ -3319,6 +3326,22 @@ mod tests {
         // NAK with no following pack is a negotiation round.
         let nak_only = pkt_line("NAK\n");
         assert!(!response_served_pack(&nak_only));
+    }
+
+    // The pkt-line header must advertise the full frame length; a mismatch
+    // desynchronises every following packet on the wire.
+    #[test]
+    fn pkt_line_header_advertises_the_frame_length() {
+        for data in ["", "NAK\n", "# service=git-receive-pack\n"] {
+            let framed = pkt_line(data);
+            let advertised = usize::from_str_radix(std::str::from_utf8(&framed[..4]).unwrap(), 16)
+                .expect("a pkt-line header is four hex digits");
+            assert_eq!(
+                advertised,
+                framed.len(),
+                "header must cover the 4-byte prefix plus {data:?}"
+            );
+        }
     }
 
     fn command_pkt(line: &str) -> Vec<u8> {

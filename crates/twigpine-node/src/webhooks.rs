@@ -86,6 +86,12 @@ impl WebhookDispatch {
             return None;
         }
         queue.admitted += 1;
+        debug_assert!(
+            queue.admitted <= MAX_ADMITTED_EVENTS,
+            "admitted webhook events {} exceeded cap {}",
+            queue.admitted,
+            MAX_ADMITTED_EVENTS
+        );
         let repo = queue
             .repos
             .entry(repo_id.to_owned())
@@ -94,6 +100,12 @@ impl WebhookDispatch {
                 active: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS_PER_REPO)),
             });
         repo.admitted += 1;
+        debug_assert!(
+            repo.admitted <= MAX_ADMITTED_EVENTS_PER_REPO,
+            "repo {repo_id} admitted {} webhook events, cap {}",
+            repo.admitted,
+            MAX_ADMITTED_EVENTS_PER_REPO
+        );
         Some(WebhookAdmission {
             dispatch: self.clone(),
             repo_id: repo_id.to_owned(),

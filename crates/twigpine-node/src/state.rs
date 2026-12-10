@@ -848,6 +848,12 @@ fn merge_pending(slot: &mut PendingWork, pairs: Vec<(String, String)>) {
                 *slot = PendingWork::FullScan;
             } else {
                 acc.extend(pairs);
+                debug_assert!(
+                    acc.len() <= MAX_PENDING_TIP_PAIRS,
+                    "pending tip pairs {} exceeded cap {} after merge",
+                    acc.len(),
+                    MAX_PENDING_TIP_PAIRS
+                );
             }
         }
     }
@@ -1449,6 +1455,31 @@ mod tests {
             0,
             "write_rate_limiter must be reaped by cleanup_rate_limiters (H2)"
         );
+    }
+
+    /// The coalescing merge keeps a Tips slot within its cap and degrades to
+    /// FullScan rather than growing past it.
+    #[test]
+    fn merge_pending_stays_within_the_tip_cap() {
+        let pair = |i: usize| (format!("old{i}"), format!("new{i}"));
+        let mut slot = super::PendingWork::Tips(Vec::new());
+        super::merge_pending(&mut slot, vec![pair(0), pair(1)]);
+        match &slot {
+            super::PendingWork::Tips(tips) => assert_eq!(tips.len(), 2),
+            other => panic!("expected Tips, got {other:?}"),
+        }
+
+        let room = super::MAX_PENDING_TIP_PAIRS - 2;
+        super::merge_pending(&mut slot, (2..2 + room).map(pair).collect());
+        match &slot {
+            super::PendingWork::Tips(tips) => {
+                assert_eq!(tips.len(), super::MAX_PENDING_TIP_PAIRS)
+            }
+            other => panic!("expected Tips at the cap, got {other:?}"),
+        }
+
+        super::merge_pending(&mut slot, vec![pair(usize::MAX)]);
+        assert_eq!(slot, super::PendingWork::FullScan);
     }
 }
 
