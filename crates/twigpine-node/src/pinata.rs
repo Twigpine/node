@@ -1209,6 +1209,17 @@ mod tests {
     #[sqlx::test]
     async fn pin_new_objects_continues_past_a_deterministic_fault(pool: sqlx::PgPool) {
         use std::os::unix::fs::PermissionsExt;
+        // Diagnostics reruns (CI) read this test's warn lines from stdout. No
+        // subscriber is installed for unit tests otherwise, so RUST_LOG alone is
+        // inert. Thread-local and guard-scoped, like `capture_logs`, and
+        // env-filtered so the level follows RUST_LOG (default: ERROR).
+        let _log_guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_test_writer()
+                .with_ansi(false)
+                .finish(),
+        );
         let db = crate::db::Db::for_testing(pool);
         db.run_migrations().await.expect("migrations");
         let tmp = tempfile::TempDir::new().unwrap();

@@ -321,6 +321,35 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
         run: cargo test --locked -p twigpine-node --features test-harness --lib --test deny_harness --test models_api
 
+      # Evidence capture for the intermittent pin fault-continuation flake.
+      # Only runs when the suite above failed, and never masks that failure:
+      # the two tests are re-run with warn-level logs and captured output so
+      # the next recurrence leaves a trace of which object/fanout the loop
+      # stalled on. Output is bounded; the step log keeps the tail.
+      - name: pin fault-continuation diagnostics
+        if: failure()
+        continue-on-error: true
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
+          RUST_LOG: twigpine_node=warn
+        run: |
+          set -o pipefail
+          # Both libtest filters go after `--`: cargo accepts only one
+          # positional TESTNAME before it.
+          # `bash -e` would abort on the failing pipeline before the status
+          # is captured and the log trimmed, so suspend errexit around it.
+          set +e
+          cargo test --locked -p twigpine-node --lib -- \
+            ipfs_pin::tests::pin_new_objects_continues_past_one_unreadable_fanout_dir \
+            pinata::tests::pin_new_objects_continues_past_a_deterministic_fault \
+            --nocapture 2>&1 | tee pin-fault-continuation.log
+          status=${PIPESTATUS[0]}
+          set -e
+          # Bound what the job log and artifact carry to 200 lines.
+          tail -n 200 pin-fault-continuation.log > pin-fault-continuation.tail
+          mv pin-fault-continuation.tail pin-fault-continuation.log
+          exit $status
+
   build-release:
     name: build --release
     needs: changes
