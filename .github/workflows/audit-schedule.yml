@@ -131,3 +131,14 @@ jobs:
             exit 1
           fi
           echo "No drift: curve25519-dalek ignore is consistent with the pinned versions."
+
+      # Policy check for licenses, duplicate or banned crates, unknown sources
+      # and advisories against the resolved graph. cargo-audit scans every
+      # Cargo.lock entry, cargo-deny the resolved graph, so they see different
+      # things and both are kept. Cron-only, so it never gates a merge; a red
+      # here is a signal to re-triage deny.toml (or .cargo/audit.toml).
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny
+
+      - name: cargo-deny policy check
+        run: cargo deny check
