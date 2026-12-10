@@ -87,6 +87,7 @@ rust=false
 docker=false
 audit=false
 core_deps=false
+crate_boundaries=false
 release_versioning=false
 release_tag=false
 migration_pins=false
@@ -130,6 +131,10 @@ for path in "${changed[@]}"; do
       | ci/twigpine-core-allowed-deps.txt | scripts/check-twigpine-core-deps.sh)
       core_deps=true ;;
   esac
+  # The layering checker's own edits must re-run the gate it defines.
+  case "$path" in
+    scripts/check-crate-boundaries.py) crate_boundaries=true ;;
+  esac
   case "$path" in
     Cargo.toml | crates/*/Cargo.toml | release-please-config.json \
       | .release-please-manifest.json | scripts/check-release-versioning.sh)
@@ -161,6 +166,7 @@ if [ "$all" = true ]; then
   docker=true
   audit=true
   core_deps=true
+  crate_boundaries=true
   release_versioning=true
   release_tag=true
   migration_pins=true
@@ -227,6 +233,7 @@ windows_packages=$windows_packages
 docker=$docker
 audit=$audit
 core_deps=$core_deps
+crate_boundaries=$crate_boundaries
 release_versioning=$release_versioning
 release_tag=$release_tag
 migration_pins=$migration_pins

@@ -49,6 +49,7 @@ jobs:
       docker: ${{ steps.surfaces.outputs.docker }}
       audit: ${{ steps.surfaces.outputs.audit }}
       core_deps: ${{ steps.surfaces.outputs.core_deps }}
+      crate_boundaries: ${{ steps.surfaces.outputs.crate_boundaries }}
       release_versioning: ${{ steps.surfaces.outputs.release_versioning }}
       release_tag: ${{ steps.surfaces.outputs.release_tag }}
       migration_pins: ${{ steps.surfaces.outputs.migration_pins }}
@@ -540,7 +541,7 @@ jobs:
   crate-boundaries:
     name: crate dependency layering
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.crate_boundaries == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
