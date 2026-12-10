@@ -157,6 +157,12 @@ pub struct Config {
     )]
     pub require_signature_authority: bool,
 
+    /// Refuse classical Ed25519 HTTP signatures. Actors must publish a keygraft
+    /// log and authenticate with a quantum-resistant algorithm. Off by default
+    /// while the ecosystem transitions.
+    #[arg(long, env = "TWIGPINE_REQUIRE_PQ_AUTH", default_value_t = false)]
+    pub require_pq_auth: bool,
+
     /// Require the authenticated pusher to be the repo owner on `git-receive-pack`.
     /// Authentication (a valid did:key signature) is not authorization on its own:
     /// any party can mint a did:key and sign as it, so with this off every signed
@@ -1930,6 +1936,15 @@ mod tests {
             Config::parse_from(["twigpine-node", "--require-signature-authority"])
                 .require_signature_authority
         );
+    }
+
+    #[test]
+    fn require_pq_auth_ships_off() {
+        assert!(
+            !Config::parse_from(["twigpine-node"]).require_pq_auth,
+            "post-quantum authentication is opt-in while Ed25519 clients transition"
+        );
+        assert!(Config::parse_from(["twigpine-node", "--require-pq-auth"]).require_pq_auth);
     }
 
     fn authority_config(public_url: Option<&str>, aliases: &[&str], require: bool) -> Config {

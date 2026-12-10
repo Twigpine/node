@@ -426,9 +426,59 @@ fn sign_with(
     body: &[u8],
     authority: Option<&str>,
 ) -> SignedHeaders {
+    sign_algorithm(
+        &keypair.did(),
+        "ed25519",
+        method,
+        path_and_query,
+        body,
+        authority,
+        |message| Ok(keypair.sign(message).to_bytes().to_vec()),
+    )
+    .expect("Ed25519 signing over a locally constructed signing string cannot fail")
+}
+
+#[cfg(feature = "keygraft")]
+/// Sign an HTTP request with an ML-DSA-65 key from a keygraft identity key set.
+///
+/// `keyid` remains the identity's root `did:key`; the keygraft log is what
+/// binds that identity to the ML-DSA key. This function only produces the
+/// artifact signature. It does not prove the secret belongs in that set.
+pub fn sign_request_ml_dsa_65(
+    did: &Did,
+    secret_key: &[u8],
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+) -> Result<SignedHeaders> {
+    let backend = keygraft::crypto::aws_lc::AwsLcBackend;
+    sign_algorithm(
+        did,
+        "ml-dsa-65",
+        method,
+        path_and_query,
+        body,
+        None,
+        |message| {
+            use keygraft::crypto::CryptoBackend;
+            backend
+                .sign(keygraft::registry::Algorithm::MlDsa65, secret_key, message)
+                .map_err(|err| Error::HttpSignature(format!("ML-DSA-65 signing failed: {err}")))
+        },
+    )
+}
+
+fn sign_algorithm(
+    did: &Did,
+    alg: &str,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    authority: Option<&str>,
+    signer: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<SignedHeaders> {
     let created = Utc::now().timestamp();
     let content_digest = compute_content_digest(body);
-    let did = keypair.did();
 
     let mut components: Vec<&str> = COVERED_COMPONENTS.to_vec();
     let mut request_values = request_values_for(method, path_and_query, &content_digest);
@@ -449,9 +499,8 @@ fn sign_with(
     // text, so they keep verifying an unknown parameter unchanged.
     let nonce = generate_nonce();
     let signature_input = format!(
-        r#"sig1=({advertised});keyid="{did}";alg="ed25519";created={created};nonce="{nonce}""#
+        r#"sig1=({advertised});keyid="{did}";alg="{alg}";created={created};nonce="{nonce}""#
     );
-
     // The @signature-params component value is the part after "sig1="
     let sig_params_value = &signature_input["sig1=".len()..];
 
@@ -460,16 +509,15 @@ fn sign_with(
     // cannot supply, which is the only way this could fail.
     let signing_string = build_signing_string(&components, sig_params_value, &request_values)
         .expect("request_values_for covers COVERED_COMPONENTS (see guard test)");
+    let sig_bytes = signer(signing_string.as_bytes())?;
+    let sig_b64 = STANDARD.encode(sig_bytes);
 
-    let sig_bytes = keypair.sign(signing_string.as_bytes());
-    let sig_b64 = STANDARD.encode(sig_bytes.to_bytes());
-
-    SignedHeaders {
+    Ok(SignedHeaders {
         content_digest,
         signature_input,
         signature: format!("sig1=:{sig_b64}:"),
         nonce,
-    }
+    })
 }
 
 /// Draw a fresh 128-bit nonce from the OS CSPRNG, hex-encoded.
