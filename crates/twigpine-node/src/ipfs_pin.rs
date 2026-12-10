@@ -904,6 +904,7 @@ async fn discover_legacy_row(
 /// rows that were skipped as unrepairable. A cursor that only advanced on success
 /// would re-read the same unrepairable row on every pass and the sweep would never
 /// reach the rows behind it.
+#[tracing::instrument(skip_all, fields(batch = batch))]
 async fn sweep_pass(
     repos_dir: &std::path::Path,
     git_bin: &str,
@@ -1918,6 +1919,7 @@ impl PinningBackend for KuboBackend<'_> {
 ///
 /// Returns a list of `(sha256_hex, cid)` pairs pinned AND durably recorded this
 /// call.
+#[tracing::instrument(skip_all, fields(repo = %batch.repo_id, objects = batch.object_list.len()))]
 async fn pin_batch(ipfs_api: &str, batch: PinBatch<'_>) -> PinBatchOutcome {
     let PinBatch {
         repo_path,

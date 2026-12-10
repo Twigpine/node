@@ -95,6 +95,7 @@ impl AdmissionGuard {
 /// deadline and no teardown, so a hung git pinned its concurrency slot indefinitely
 /// and a client disconnect orphaned the child (#174). It now shares
 /// [`drive_git_child`]'s timeout + `process_group(0)` + [`KillGroupOnDrop`] teardown.
+#[tracing::instrument(skip_all, fields(service = %service))]
 pub async fn info_refs(
     git_bin: &str,
     service: &str,
@@ -144,6 +145,7 @@ pub async fn info_refs(
 /// git-upload-pack-result actually delivered a packfile (vs a negotiation-only
 /// ACK/NAK round). The handler counts a completed fetch from this outcome rather
 /// than from the request's `done` flag (#192 F1).
+#[tracing::instrument(skip_all, fields(service = "upload-pack", request_bytes = request_body.len()))]
 pub async fn upload_pack(
     git_bin: &str,
     repo_path: &Path,
@@ -273,6 +275,7 @@ pub async fn receive_pack_raw(
 }
 
 /// [`receive_pack_raw`] with explicit reflog binding.
+#[tracing::instrument(skip_all, fields(service = "receive-pack", request_bytes = request_body.len()))]
 pub async fn receive_pack_raw_with_reflog(
     git_bin: &str,
     repo_path: &Path,
