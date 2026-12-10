@@ -784,7 +784,7 @@ async fn process_batch(
             return;
         }
     };
-    tracing::Span::current().record("items", items.len());
+    tracing::Span::current().record("items", batch.targets.len());
 
     // Nothing queued — the common case on the 30s idle poll. Bail before the
     // peer lookup so an empty batch costs zero extra DB round-trips.
