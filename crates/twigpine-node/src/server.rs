@@ -16,9 +16,9 @@ use tower_http::trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
 use crate::api::{
-    agents, arweave, bounties, certs, changelog, events, hf, ipfs, issues, labels, models, peers,
-    profiles, protect, pulls, register, replicas, repos, resolve, stars, status, tasks, visibility,
-    webhooks,
+    agents, arweave, bounties, certs, changelog, events, hf, ipfs, issues, keygraft, labels,
+    models, peers, profiles, protect, pulls, register, replicas, repos, resolve, stars, status,
+    tasks, visibility, webhooks,
 };
 use crate::auth;
 use crate::rate_limit;
@@ -315,6 +315,24 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
         .layer(axum::Extension(task_read_limiter));
+
+    // keygraft identity logs: self-certifying writes, but still per-IP
+    // braked because verification is unauthenticated cryptographic work. The
+    // body limit is the endpoint's documented outer input bound plus JSON
+    // quoting slack; the handler checks the exact bound before parsing.
+    let keygraft_routes = Router::new()
+        .route(
+            "/api/v1/identity/keygraft",
+            post(keygraft::post_keygraft_log),
+        )
+        .route(
+            "/api/v1/identity/{did}/keygraft",
+            get(keygraft::get_keygraft_log),
+        )
+        .layer(DefaultBodyLimit::max(
+            keygraft::MAX_KEYGRAFT_INPUT_BYTES + 1024,
+        ))
+        .write_braked(&write_ip_limiter);
 
     // ── Rate-limited creation routes — require HTTP Signature, plus a per-DID
     // throttle AND a per-IP flood brake. The per-DID limiter (inner) caps a
@@ -1028,6 +1046,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(graphql_routes)
         .merge(task_write_routes)
         .merge(task_read_routes)
+        .merge(keygraft_routes)
         .merge(bounty_write_routes)
         .merge(bounty_read_routes)
         .merge(profile_write_routes)

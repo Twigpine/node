@@ -3319,6 +3319,24 @@ const MIGRATIONS: &[Migration] = &[
             "ALTER TABLE ref_certificates ADD COLUMN IF NOT EXISTS pusher_evidence JSONB",
         ],
     },
+    Migration {
+        version: 58,
+        name: "keygraft_identity_logs",
+        stmts: &[
+            r#"CREATE TABLE IF NOT EXISTS keygraft_logs (
+                did TEXT NOT NULL,
+                seq BIGINT NOT NULL,
+                record_id TEXT NOT NULL,
+                envelope_json TEXT NOT NULL,
+                created_at BIGINT NOT NULL,
+                PRIMARY KEY (did, seq)
+            )"#,
+            r#"CREATE TABLE IF NOT EXISTS keygraft_fork_state (
+                did TEXT PRIMARY KEY,
+                forked_at BIGINT NOT NULL
+            )"#,
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -3369,6 +3387,138 @@ pub const MAX_LIVE_SIGNATURES_PER_KEYID: i64 = 512;
 
 /// Advisory-lock class for serializing per-identity ledger cap checks.
 const LEDGER_CAP_LOCK_CLASS: i32 = 0x676c;
+
+// ── keygraft identity logs ────────────────────────────────────────────────────
+
+/// One stored keygraft envelope, exactly as accepted. Verification consumes the
+/// stored bytes rather than reserializing JSON, so duplicate-key or whitespace
+/// tricks cannot change what a later verifier sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeygraftLogRow {
+    pub seq: u64,
+    pub record_id: String,
+    pub envelope_json: String,
+}
+
+/// A per-DID keygraft write transaction. The advisory transaction lock makes
+/// verify-then-append atomic against another writer on any node sharing this
+/// database: the loser cannot validate against a stale prefix and then insert a
+/// conflicting record after the winner commits.
+pub struct KeygraftWrite<'a> {
+    tx: sqlx::Transaction<'a, sqlx::Postgres>,
+}
+
+impl Db {
+    pub async fn begin_keygraft_write(&self, did: &str) -> Result<KeygraftWrite<'_>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("keygraft:{did}"))
+            .execute(&mut *tx)
+            .await?;
+        Ok(KeygraftWrite { tx })
+    }
+
+    pub async fn keygraft_log_rows(&self, did: &str) -> Result<Vec<KeygraftLogRow>> {
+        let rows = sqlx::query(
+            "SELECT seq, record_id, envelope_json FROM keygraft_logs WHERE did = $1 ORDER BY seq ASC",
+        )
+        .bind(did)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(keygraft_row).collect()
+    }
+
+    pub async fn keygraft_is_forked(&self, did: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1)",
+        )
+        .bind(did)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+}
+
+fn keygraft_row(row: sqlx::postgres::PgRow) -> Result<KeygraftLogRow> {
+    let seq: i64 = row.try_get("seq")?;
+    Ok(KeygraftLogRow {
+        seq: u64::try_from(seq).context("negative keygraft sequence in database")?,
+        record_id: row.try_get("record_id")?,
+        envelope_json: row.try_get("envelope_json")?,
+    })
+}
+
+impl KeygraftWrite<'_> {
+    pub async fn rows(&mut self, did: &str) -> Result<Vec<KeygraftLogRow>> {
+        let rows = sqlx::query(
+            "SELECT seq, record_id, envelope_json FROM keygraft_logs WHERE did = $1 ORDER BY seq ASC",
+        )
+        .bind(did)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter().map(keygraft_row).collect()
+    }
+
+    pub async fn is_forked(&mut self, did: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1)",
+        )
+        .bind(did)
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+
+    /// Reconstruct verifier memory from the rows committed inside this database.
+    /// A committed row is first-seen evidence by definition; the separate fork
+    /// table is the persistent counterpart to `mark_forked`.
+    pub async fn verifier_state(&mut self, did: &str) -> Result<keygraft::state::InMemoryState> {
+        use keygraft::state::VerifierState;
+
+        let mut state = keygraft::state::InMemoryState::new();
+        for row in self.rows(did).await? {
+            state.remember(did, row.seq, &row.record_id);
+        }
+        if self.is_forked(did).await? {
+            state.mark_forked(did);
+        }
+        Ok(state)
+    }
+
+    pub async fn insert_rows(&mut self, did: &str, rows: &[KeygraftLogRow]) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        for row in rows {
+            sqlx::query(
+                "INSERT INTO keygraft_logs (did, seq, record_id, envelope_json, created_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (did, seq) DO NOTHING",
+            )
+            .bind(did)
+            .bind(i64::try_from(row.seq).context("keygraft sequence exceeds i64")?)
+            .bind(&row.record_id)
+            .bind(&row.envelope_json)
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn mark_forked(&mut self, did: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO keygraft_fork_state (did, forked_at) VALUES ($1, $2)
+             ON CONFLICT (did) DO NOTHING",
+        )
+        .bind(did)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn commit(self) -> Result<()> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
 
 // ── Push-path statement accounting ────────────────────────────────────────────
 
@@ -13614,6 +13764,10 @@ mod migration_tests {
         (
             57,
             "edf2637a9a535e1075488b748172d72078e7e02f7664d4f40b040393515a5cf7",
+        ),
+        (
+            58,
+            "bb69a7c292af69f32a0f6226a12a7158c9dd00b80d70b2ecd35a73a96261ae86",
         ),
     ];
 

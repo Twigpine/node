@@ -13,6 +13,7 @@ pub mod events;
 pub mod hf;
 pub mod ipfs;
 pub mod issues;
+pub mod keygraft;
 pub mod labels;
 pub mod models;
 pub mod peers;
