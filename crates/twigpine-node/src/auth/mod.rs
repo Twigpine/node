@@ -267,7 +267,7 @@ async fn keygraft_snapshot(
         .db
         .keygraft_log_rows(did.as_str())
         .await
-        .map_err(|_| KeygraftAuthFailure::Invalid)?;
+        .map_err(|_| KeygraftAuthFailure::Unavailable)?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -281,7 +281,7 @@ async fn keygraft_snapshot(
         .db
         .keygraft_is_forked(did.as_str())
         .await
-        .map_err(|_| KeygraftAuthFailure::Invalid)?
+        .map_err(|_| KeygraftAuthFailure::Unavailable)?
     {
         verifier_state.mark_forked(did.as_str());
     }
@@ -299,6 +299,8 @@ enum KeygraftAuthFailure {
     Forked,
     Revoked,
     Invalid,
+    /// A dependency (database, clock) failed before the log could be judged.
+    Unavailable,
 }
 
 /// Resolve the caller's published keygraft log, if one exists. Missing logs are
@@ -315,7 +317,7 @@ async fn resolve_keygraft_identity(
     let backend = keygraft::crypto::aws_lc::AwsLcBackend;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| KeygraftAuthFailure::Invalid)?
+        .map_err(|_| KeygraftAuthFailure::Unavailable)?
         .as_secs();
     let output = twigpine_core::keygraft_adapter::resolve_did(
         did,
@@ -344,23 +346,35 @@ async fn resolve_keygraft_identity(
 }
 
 fn keygraft_auth_rejection(failure: KeygraftAuthFailure) -> Response {
-    let (status, message) = match failure {
+    let (status, error, message) = match failure {
         KeygraftAuthFailure::Forked => (
             StatusCode::FORBIDDEN,
+            "keygraft_identity_rejected",
             "keygraft identity is forked and must not authenticate",
         ),
-        KeygraftAuthFailure::Revoked => {
-            (StatusCode::FORBIDDEN, "keygraft identity has been revoked")
-        }
+        KeygraftAuthFailure::Revoked => (
+            StatusCode::FORBIDDEN,
+            "keygraft_identity_rejected",
+            "keygraft identity has been revoked",
+        ),
         KeygraftAuthFailure::Invalid => (
             StatusCode::UNAUTHORIZED,
+            "keygraft_identity_rejected",
             "keygraft identity log did not verify",
+        ),
+        // A database or clock failure is not a verdict on the caller's log:
+        // report it as an internal error, like the other non-crypto failures
+        // in this middleware, so it is not mistaken for a bad identity.
+        KeygraftAuthFailure::Unavailable => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            crate::error::INTERNAL_ERROR_MESSAGE,
         ),
     };
     (
         status,
         Json(json!({
-            "error": "keygraft_identity_rejected",
+            "error": error,
             "message": message,
         })),
     )
@@ -746,20 +760,9 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             )
                 .into_response();
         };
-        let mut snapshot = match keygraft_snapshot(&app_state, &sig.key_id).await {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({
-                        "error": "invalid_signature",
-                        "message": "no keygraft identity log is published for this DID",
-                    })),
-                )
-                    .into_response()
-            }
-            Err(failure) => return keygraft_auth_rejection(failure),
-        };
+        // Cheap shape checks first: an unsupported tag or a wrong-length
+        // signature can never verify, so reject it before touching the
+        // database or building the caller's keygraft log.
         let algorithm = match keygraft::registry::Algorithm::from_tag(&sig.alg) {
             Ok(algorithm) => algorithm,
             Err(_) => {
@@ -783,6 +786,21 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             )
                 .into_response();
         }
+
+        let mut snapshot = match keygraft_snapshot(&app_state, &sig.key_id).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error": "invalid_signature",
+                        "message": "no keygraft identity log is published for this DID",
+                    })),
+                )
+                    .into_response()
+            }
+            Err(failure) => return keygraft_auth_rejection(failure),
+        };
 
         let backend = keygraft::crypto::aws_lc::AwsLcBackend;
         let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -1493,6 +1511,40 @@ mod tests {
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(json["error"], denial.as_str(), "{denial}");
             assert_eq!(json["message"], "why it was refused", "{denial}");
+        }
+    }
+
+    /// A dependency failure (database, clock) must not be reported as a bad
+    /// identity log: callers would treat an outage as a cryptographic verdict.
+    #[tokio::test]
+    async fn keygraft_auth_rejection_maps_dependency_failures_to_500() {
+        for (failure, status, error) in [
+            (
+                KeygraftAuthFailure::Forked,
+                StatusCode::FORBIDDEN,
+                "keygraft_identity_rejected",
+            ),
+            (
+                KeygraftAuthFailure::Revoked,
+                StatusCode::FORBIDDEN,
+                "keygraft_identity_rejected",
+            ),
+            (
+                KeygraftAuthFailure::Invalid,
+                StatusCode::UNAUTHORIZED,
+                "keygraft_identity_rejected",
+            ),
+            (
+                KeygraftAuthFailure::Unavailable,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+        ] {
+            let resp = keygraft_auth_rejection(failure);
+            assert_eq!(resp.status(), status, "{failure:?}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"], error, "{failure:?}");
         }
     }
 

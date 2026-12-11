@@ -511,6 +511,7 @@ mod auth_integration_tests {
     use axum::response::IntoResponse;
     use axum::routing::post;
     use axum::{Extension, Router};
+    use base64::Engine;
     use tower::ServiceExt;
     use twigpine_core::http_sig::{
         sign_request, sign_request_ml_dsa_65, sign_request_ml_dsa_65_for,
@@ -898,6 +899,58 @@ mod auth_integration_tests {
         let keypair = fixture_ed25519_keypair(&fixture);
         let response = app.oneshot(signed_write_ed25519(&keypair)).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[sqlx::test]
+    async fn ml_dsa_auth_rejects_wrong_signature_length(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = crate::test_support::test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let did = fixture.did.parse().unwrap();
+        let body = b"{}";
+        let mut headers =
+            sign_request_ml_dsa_65(&did, &fixture.pq_secret, "POST", "/write", body).unwrap();
+        let encoded = headers
+            .signature
+            .strip_prefix("sig1=:")
+            .and_then(|rest| rest.strip_suffix(':'))
+            .unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let truncated =
+            base64::engine::general_purpose::STANDARD.encode(&signature[..signature.len() - 1]);
+        headers.signature = format!("sig1=:{truncated}:");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/write")
+                    .header("content-type", "application/json")
+                    .header("content-digest", headers.content_digest)
+                    .header("signature-input", headers.signature_input)
+                    .header("signature", headers.signature)
+                    .body(Body::from(body.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+        assert_eq!(error["message"], "ml-dsa-65 signature length is wrong");
     }
 
     #[sqlx::test]
