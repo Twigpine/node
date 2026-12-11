@@ -561,6 +561,8 @@ pub fn list_issues_page(
     Ok((issues, next_cursor))
 }
 
+/// The characters an issue ref name may carry (see `issue_ref_name_is_safe`),
+/// so every id the listing emits is also accepted back as a cursor or lookup.
 pub(crate) fn is_valid_issue_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -569,12 +571,19 @@ pub(crate) fn is_valid_issue_id(id: &str) -> bool {
 }
 
 /// The (exact ref, enumeration glob) an issue id or prefix resolves through, or
-/// `None` when the input is not a possible issue id at all.
+/// `None` when the input is not a possible issue id at all. Shared by the
+/// unbounded and bounded resolvers so both apply the same id validation.
 fn issue_lookup_refs(id_or_prefix: &str) -> Option<(String, String)> {
+    // The id comes from the request path and is spliced into a git revision and a
+    // for-each-ref pattern, so `is_valid_issue_id` keeps anything that is revision
+    // or glob syntax (`^{blob}`, `@{0}`, `*`, `/`, `..`) out: it is never an issue
+    // id and is reported as not found.
     if !is_valid_issue_id(id_or_prefix) {
         return None;
     }
 
+    // List all refs that start with the given string; the glob also matches the exact
+    // ref. The id handed back is always git's own refname, never the request input.
     let exact_ref = format!("refs/gitlawb/issues/{id_or_prefix}");
     Some((exact_ref.clone(), format!("{exact_ref}*")))
 }

@@ -387,16 +387,13 @@ GET /api/v1/repos/{owner}/{repo}/commits?limit=&before=
 GET /api/v1/repos/{owner}/{repo}/tree
 GET /api/v1/repos/{owner}/{repo}/blob/{path}
 GET /api/v1/repos/{owner}/{repo}/issues?limit=&after=
-
-Query parameters:
-- limit: Optional page size (default 200, maximum 200).
-- after: Optional issue ID cursor (exclusive).
-- Response includes issues and next_cursor (null when complete).
 GET /api/v1/repos/{owner}/{repo}/pulls
 GET /api/v1/peers
 GET /{owner}/{repo}/info/refs
 POST /{owner}/{repo}/git-upload-pack
 ```
+
+The issue list returns one page in issue-id order. `limit` defaults to 200 and is capped at 200; `after` is the id of the last issue of the previous page. The response carries `next_cursor`, which is `null` on the last page. A page also ends early when the next issue would push the response past about 7 MiB, so follow `next_cursor` until it is `null` instead of counting results.
 
 Signed write routes include:
 

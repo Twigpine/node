@@ -3212,6 +3212,7 @@ mod corrupt_store_tests {
         );
     }
 
+    /// Must-not direction: a genuinely absent issue still gets the 404.
     #[sqlx::test]
     async fn get_issue_on_absent_ref_still_returns_404(pool: PgPool) {
         let owner = "did:key:zISSUEABSENTFFFFFFFFFFFFFFFFFFFFFFFFFFF";
