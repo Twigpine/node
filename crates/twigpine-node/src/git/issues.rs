@@ -455,6 +455,9 @@ pub fn list_issues_page(
     let size_output = String::from_utf8_lossy(&size_output);
     let mut page_refs = Vec::with_capacity(candidates.len());
     let mut total_bytes = 0usize;
+    // Candidates consumed so far, kept or skipped. The cursor resumes after the
+    // last one, so a skipped issue can never be fetched again.
+    let mut examined = 0usize;
 
     for (ref_name, line) in candidates.iter().zip(size_output.lines()) {
         let mut parts = line.split_whitespace();
@@ -483,35 +486,37 @@ pub fn list_issues_page(
             "unexpected cat-file --batch-check output"
         );
 
-        anyhow::ensure!(
-            size <= PAGE_BYTE_BUDGET,
-            "issue {ref_name} exceeds the maximum page size"
-        );
+        // A mirrored repo can hold a blob no page can carry. Failing the page
+        // would strand every issue around it, so leave it out of the listing
+        // (it stays readable by id) and let the cursor move past it.
+        if size > PAGE_BYTE_BUDGET {
+            tracing::warn!(
+                ref_name = *ref_name,
+                size,
+                "skipping an issue larger than the page byte budget"
+            );
+            examined += 1;
+            continue;
+        }
 
         if total_bytes.saturating_add(size) > PAGE_BYTE_BUDGET {
             break;
         }
 
         total_bytes += size;
+        examined += 1;
         page_refs.push(((*ref_name).to_string(), object.to_string()));
     }
-
-    anyhow::ensure!(
-        page_refs.len() == candidates.len() || !page_refs.is_empty(),
-        "unable to fit an issue into the page size limit"
-    );
 
     anyhow::ensure!(
         size_output.lines().count() == candidates.len(),
         "unexpected number of cat-file --batch-check records"
     );
 
-    let has_more = eligible_refs.len() > page_refs.len();
-
-    let next_cursor = if has_more {
-        page_refs
+    let next_cursor = if eligible_refs.len() > examined {
+        candidates[..examined]
             .last()
-            .and_then(|(ref_name, _)| ref_name.strip_prefix("refs/gitlawb/issues/"))
+            .and_then(|ref_name| ref_name.strip_prefix("refs/gitlawb/issues/"))
             .map(str::to_owned)
     } else {
         None
@@ -1342,6 +1347,69 @@ mod tests {
 
         assert!(issues.is_empty());
         assert_eq!(next_cursor, None);
+    }
+
+    fn sized_issue(id: &str, body_bytes: usize) -> String {
+        format!(r#"{{"id":"{id}","body":"{}"}}"#, "x".repeat(body_bytes))
+    }
+
+    #[test]
+    fn test_list_issues_page_splits_pages_at_the_byte_budget() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        // Three 3 MiB issues cannot share one page under the 7 MiB budget.
+        for id in ["aaa", "bbb", "ccc"] {
+            create_issue(dir.path(), id, &sized_issue(id, 3 * 1024 * 1024)).unwrap();
+        }
+
+        let (first, cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 200, None).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(cursor.as_deref(), Some("bbb"));
+
+        let (second, cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 200, Some("bbb")).unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].contains(r#""id":"ccc""#));
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_skips_an_issue_over_the_page_budget() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        // A mirror can carry a blob no page can hold. It must not fail the
+        // listing or strand the issues around it.
+        create_issue(dir.path(), "aaa", &sized_issue("aaa", 10)).unwrap();
+        create_issue(dir.path(), "bbb", &sized_issue("bbb", 8 * 1024 * 1024)).unwrap();
+        create_issue(dir.path(), "ccc", &sized_issue("ccc", 10)).unwrap();
+
+        let (all, cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 200, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].contains(r#""id":"aaa""#));
+        assert!(all[1].contains(r#""id":"ccc""#));
+        assert_eq!(cursor, None);
+
+        // One issue per page: the page that lands on the oversized issue is
+        // empty but still hands back a cursor that moves past it.
+        let (page, cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(cursor.as_deref(), Some("aaa"));
+
+        let (page, cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, Some("aaa")).unwrap();
+        assert!(page.is_empty());
+        assert_eq!(cursor.as_deref(), Some("bbb"));
+
+        let (page, cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, Some("bbb")).unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(page[0].contains(r#""id":"ccc""#));
+        assert_eq!(cursor, None);
     }
 
     #[test]
