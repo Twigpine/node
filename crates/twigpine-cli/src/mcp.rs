@@ -1394,12 +1394,16 @@ async fn call_tool(
                 "'limit' must be between 1 and 200"
             );
 
-            let cursor = if args["after"].is_null() {
-                None
-            } else {
-                let after = args["after"].as_str().context("'after' must be a string")?;
-                anyhow::ensure!(!after.is_empty(), "'after' must not be empty");
-                Some(after.to_string())
+            let cursor = match args.get("after") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => {
+                    let after = value.as_str().context("'after' must be a string")?;
+                    if after.is_empty() {
+                        None
+                    } else {
+                        Some(after.to_string())
+                    }
+                }
             };
 
             let path = match &cursor {

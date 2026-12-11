@@ -458,7 +458,7 @@ pub fn list_issues_page(
 
     for (ref_name, line) in candidates.iter().zip(size_output.lines()) {
         let mut parts = line.split_whitespace();
-        let _object = parts
+        let object = parts
             .next()
             .context("invalid cat-file --batch-check output")?;
         let object_type = parts
@@ -493,7 +493,7 @@ pub fn list_issues_page(
         }
 
         total_bytes += size;
-        page_refs.push(*ref_name);
+        page_refs.push(((*ref_name).to_string(), object.to_string()));
     }
 
     anyhow::ensure!(
@@ -511,15 +511,15 @@ pub fn list_issues_page(
     let next_cursor = if has_more {
         page_refs
             .last()
-            .and_then(|ref_name| ref_name.strip_prefix("refs/gitlawb/issues/"))
+            .and_then(|(ref_name, _)| ref_name.strip_prefix("refs/gitlawb/issues/"))
             .map(str::to_owned)
     } else {
         None
     };
 
     let mut input = Vec::new();
-    for ref_name in &page_refs {
-        input.extend_from_slice(ref_name.as_bytes());
+    for (_, object) in &page_refs {
+        input.extend_from_slice(object.as_bytes());
         input.push(b'\n');
     }
 
@@ -536,12 +536,12 @@ pub fn list_issues_page(
     let mut stdout = output.as_slice();
     let mut issues = Vec::with_capacity(page_refs.len());
 
-    for ref_name in page_refs {
-        match read_batch_record(ref_name, &mut stdout)? {
+    for (ref_name, object) in page_refs {
+        match read_batch_record(&object, &mut stdout)? {
             Some(content) => issues.push(content),
             None => {
                 check_deadline()?;
-                if ref_name_resolves_bounded(git_bin, repo_path, ref_name, deadline)? {
+                if ref_name_resolves_bounded(git_bin, repo_path, &ref_name, deadline)? {
                     anyhow::bail!("issue ref resolves but its object is unreadable: {ref_name}");
                 }
             }
