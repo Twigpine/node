@@ -1003,6 +1003,32 @@ pub(crate) fn signature_binds_wire_target(req: &mockito::Request) -> bool {
 mod tests {
     use super::*;
     use mockito::Server;
+
+    #[test]
+    fn decode_next_cursor_reads_a_string_and_treats_absent_or_null_as_done() {
+        assert_eq!(
+            decode_next_cursor(&serde_json::json!({"next_cursor": "c1"})).unwrap(),
+            Some("c1".to_string())
+        );
+        assert_eq!(
+            decode_next_cursor(&serde_json::json!({"next_cursor": null})).unwrap(),
+            None
+        );
+        assert_eq!(decode_next_cursor(&serde_json::json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn decode_next_cursor_rejects_every_other_shape() {
+        for bad in [
+            serde_json::json!({"next_cursor": 42}),
+            serde_json::json!({"next_cursor": ""}),
+            serde_json::json!({"next_cursor": true}),
+            serde_json::json!({"next_cursor": ["c1"]}),
+            serde_json::json!({"next_cursor": {"id": "c1"}}),
+        ] {
+            assert!(decode_next_cursor(&bad).is_err(), "{bad}");
+        }
+    }
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard};
     use twigpine_core::identity::Keypair;

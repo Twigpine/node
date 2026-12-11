@@ -2866,6 +2866,113 @@ mod tests {
         _m.assert_async().await;
     }
 
+    async fn mock_mcp_issue_page(
+        server: &mut mockito::ServerGuard,
+        query: &str,
+        body: &str,
+    ) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(format!(r"^/api/v1/repos/alice/myrepo/issues\?{query}$")),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_reports_a_remaining_cursor_as_incomplete() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"i1"}],"next_cursor":"i1"}"#,
+        )
+        .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            None,
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["complete"], false);
+        assert_eq!(parsed["incomplete"], true);
+        assert_eq!(parsed["next_cursor"], "i1");
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_forwards_limit_and_treats_empty_after_as_omitted() {
+        let mut server = mockito::Server::new_async().await;
+        let page = mock_mcp_issue_page(
+            &mut server,
+            "limit=5",
+            r#"{"issues":[],"next_cursor":null}"#,
+        )
+        .await;
+
+        call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo", "limit": 5, "after": ""}),
+            &server.url(),
+            None,
+        )
+        .await
+        .unwrap();
+        page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_malformed_arguments_before_any_request() {
+        let server = mockito::Server::new_async().await;
+        for args in [
+            json!({"repo": "alice/myrepo", "limit": 0}),
+            json!({"repo": "alice/myrepo", "limit": 201}),
+            json!({"repo": "alice/myrepo", "limit": "5"}),
+            json!({"repo": "alice/myrepo", "limit": -1}),
+            json!({"repo": "alice/myrepo", "after": 7}),
+        ] {
+            let err = call_tool("issue_list", args.clone(), &server.url(), None)
+                .await
+                .expect_err(&format!("{args} must be rejected"));
+            assert!(
+                err.to_string().contains("'limit'") || err.to_string().contains("'after'"),
+                "{args}: {err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_a_malformed_next_cursor() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":42}"#,
+        )
+        .await;
+
+        let err = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            None,
+        )
+        .await
+        .expect_err("a non-string cursor must not read as a complete list");
+        assert!(
+            err.to_string().contains("invalid issue pagination cursor"),
+            "{err:#}"
+        );
+    }
+
     #[tokio::test]
     async fn test_issue_create_via_mcp() {
         let mut server = mockito::Server::new_async().await;

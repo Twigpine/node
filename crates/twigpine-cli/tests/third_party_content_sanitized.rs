@@ -982,6 +982,116 @@ async fn remaining_status_sanitizes_node_version_and_open_work() {
     assert_terminal_safe("status", &result.stdout);
 }
 
+/// A scratch git repo whose `origin` points at `owner/project`, which is where
+/// `twigpine status` finds the repo to report on.
+async fn status_repo() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "gitlawb://did:key:owner/project"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .await
+            .unwrap()
+            .success());
+    }
+    dir
+}
+
+#[tokio::test]
+async fn status_counts_open_issues_across_every_page() {
+    let dir = status_repo().await;
+    let mut node = mockito::Server::new_async().await;
+    serve(&mut node, "GET", "/", json!({"version": "1"})).await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos/owner/project/pulls",
+        json!({"pulls": []}),
+    )
+    .await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos/owner/project/issues?limit=200",
+        json!({"issues": [
+            {"id": "aaaaaaaa", "status": "open", "title": "one"},
+            {"id": "bbbbbbbb", "status": "closed", "title": "two"},
+            {"id": "cccccccc", "status": "open", "title": "three"},
+        ], "next_cursor": "cccccccc"}),
+    )
+    .await;
+    serve(
+        &mut node,
+        "GET",
+        "/api/v1/repos/owner/project/issues?limit=200&after=cccccccc",
+        json!({"issues": [
+            {"id": "dddddddd", "status": "open", "title": "four"},
+            {"id": "eeeeeeee", "status": "open", "title": "five"},
+        ], "next_cursor": null}),
+    )
+    .await;
+
+    let result = twigpine(&["status", "--node", &node.url()], &dir).await;
+    assert!(result.ok, "{}", result.stderr);
+    assert_shows(
+        "status",
+        &result.stdout,
+        &["issues    4 open", "and 1 more"],
+    );
+}
+
+#[tokio::test]
+async fn status_never_summarizes_a_list_it_could_not_finish() {
+    for (first_page, expected) in [
+        (
+            json!({"issues": [{"id": "aaaaaaaa", "status": "open", "title": "one"}], "next_cursor": 42}),
+            "unavailable (invalid pagination cursor)",
+        ),
+        (
+            json!({"issues": [{"id": "aaaaaaaa", "status": "open", "title": "one"}], "next_cursor": "same"}),
+            "list truncated (repeated cursor)",
+        ),
+    ] {
+        let dir = status_repo().await;
+        let mut node = mockito::Server::new_async().await;
+        serve(&mut node, "GET", "/", json!({"version": "1"})).await;
+        serve(
+            &mut node,
+            "GET",
+            "/api/v1/repos/owner/project/pulls",
+            json!({"pulls": []}),
+        )
+        .await;
+        serve(
+            &mut node,
+            "GET",
+            "/api/v1/repos/owner/project/issues?limit=200",
+            first_page,
+        )
+        .await;
+        serve(
+            &mut node,
+            "GET",
+            "/api/v1/repos/owner/project/issues?limit=200&after=same",
+            json!({"issues": [], "next_cursor": "same"}),
+        )
+        .await;
+
+        let result = twigpine(&["status", "--node", &node.url()], &dir).await;
+        assert!(result.ok, "{}", result.stderr);
+        assert_shows("status", &result.stdout, &[expected]);
+        assert!(
+            !result.stdout.contains("open\n") && !result.stdout.contains("no open issues"),
+            "a partial list must not print a count: {}",
+            result.stdout
+        );
+    }
+}
+
 #[tokio::test]
 async fn remaining_changelog_sanitizes_each_event_shape() {
     let dir = TempDir::new().unwrap();

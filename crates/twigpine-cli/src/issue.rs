@@ -588,6 +588,143 @@ mod tests {
         .unwrap();
     }
 
+    async fn mock_issue_page(
+        server: &mut mockito::ServerGuard,
+        query: &str,
+        body: &str,
+    ) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(format!(r"^/api/v1/repos/[^/]+/myrepo/issues\?{query}$")),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_follows_next_cursor_to_the_last_page() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"a","title":"one","status":"open"}],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let second = mock_issue_page(
+            &mut server,
+            "limit=200&after=c1",
+            r#"{"issues":[{"id":"b","title":"two","status":"open"}],"next_cursor":null}"#,
+        )
+        .await;
+
+        cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_repeated_cursor_is_a_command_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let _second = mock_issue_page(
+            &mut server,
+            "limit=200&after=c1",
+            r#"{"issues":[],"next_cursor":"c1"}"#,
+        )
+        .await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a cursor that never advances must stop the walk");
+        assert!(err.to_string().contains("repeated cursor"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_malformed_cursor_is_a_command_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _page = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":42}"#,
+        )
+        .await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a non-string cursor must not read as a complete empty list");
+        assert!(
+            err.to_string().contains("invalid issue pagination cursor"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_stops_at_the_page_cap() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = served.clone();
+        let pages = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200(&after=c\d+)?$".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!(r#"{{"issues":[],"next_cursor":"c{n}"}}"#).into_bytes()
+            })
+            .expect(100)
+            .create_async()
+            .await;
+
+        cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        pages.assert_async().await;
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 100);
+    }
+
     #[tokio::test]
     async fn test_cmd_create_success() {
         let dir = TempDir::new().unwrap();
