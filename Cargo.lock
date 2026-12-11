@@ -7375,6 +7375,7 @@ dependencies = [
  "hmac 0.12.1",
  "http-body-util",
  "ipnet",
+ "keygraft",
  "libc",
  "libp2p-core",
  "libp2p-dns",
