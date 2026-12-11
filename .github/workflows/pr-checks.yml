@@ -588,6 +588,9 @@ jobs:
       - name: Check workspace crate boundaries
         run: python3 scripts/check-crate-boundaries.py
 
+      - name: Test crate boundary checker
+        run: bash scripts/test-check-crate-boundaries.sh
+
   # release-please only rewrites a crate's version when the line carries the
   # `# x-release-please-version` annotation AND the manifest is listed under
   # extra-files in release-please-config.json. Miss either half and the crate

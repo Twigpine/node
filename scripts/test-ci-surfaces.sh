@@ -89,6 +89,8 @@ check "audit config" "$(map .cargo/audit.toml)" audit=true rust_packages=--works
 check "core allowlist" "$(map ci/twigpine-core-allowed-deps.txt)" core_deps=true rust=false
 check "crate boundary checker" "$(map scripts/check-crate-boundaries.py)" \
   crate_boundaries=true rust=false
+check "crate boundary checker test" "$(map scripts/test-check-crate-boundaries.sh)" \
+  crate_boundaries=true rust=false
 check "release-please config" "$(map release-please-config.json)" \
   release_versioning=true rust=false
 check "release tag resolver" "$(map scripts/resolve-release-tag.sh)" release_tag=true rust=false

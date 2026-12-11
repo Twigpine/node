@@ -85,9 +85,24 @@ def workspace_metadata(root: Path) -> dict:
     return json.loads(out.stdout)
 
 
-def main() -> int:
+def load_metadata(root: Path, metadata_path: str | None) -> dict:
+    """Read cargo metadata from the workspace, or from a fixture file (tests)."""
+    if metadata_path is None:
+        return workspace_metadata(root)
+    return json.loads(Path(metadata_path).read_text())
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    metadata_path: str | None = None
+    if args:
+        if len(args) == 2 and args[0] == "--metadata":
+            metadata_path = args[1]
+        else:
+            sys.stderr.write("usage: check-crate-boundaries.py [--metadata FILE]\n")
+            return 2
     root = Path(__file__).resolve().parents[1]
-    packages = workspace_metadata(root)["packages"]
+    packages = load_metadata(root, metadata_path)["packages"]
     members = {package["name"] for package in packages}
 
     unknown = sorted(members - ALLOWED.keys())

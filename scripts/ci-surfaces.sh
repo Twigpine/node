@@ -133,7 +133,8 @@ for path in "${changed[@]}"; do
   esac
   # The layering checker's own edits must re-run the gate it defines.
   case "$path" in
-    scripts/check-crate-boundaries.py) crate_boundaries=true ;;
+    scripts/check-crate-boundaries.py | scripts/test-check-crate-boundaries.sh)
+      crate_boundaries=true ;;
   esac
   case "$path" in
     Cargo.toml | crates/*/Cargo.toml | release-please-config.json \
