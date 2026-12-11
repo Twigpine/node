@@ -637,6 +637,18 @@ mod auth_integration_tests {
         ))
     }
 
+    /// [`crate::test_support::test_state`] with the PQ-auth policy pinned to
+    /// its shipped default. Without this an operator's
+    /// `TWIGPINE_REQUIRE_PQ_AUTH` silently changes what these tests assert:
+    /// legacy Ed25519 success becomes a 403, and the fork/revocation cases stop
+    /// reaching log verification.
+    async fn default_auth_test_state(pool: sqlx::PgPool) -> crate::state::AppState {
+        crate::test_support::test_state_with(pool, |config| {
+            config.require_pq_auth = false;
+        })
+        .await
+    }
+
     fn fixture_ed25519_keypair(fixture: &super::tests::IdentityFixture) -> Keypair {
         let seed: &[u8; 32] = fixture.ed_secret.as_slice().try_into().unwrap();
         Keypair::from_seed(seed).unwrap()
@@ -645,7 +657,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn ml_dsa_auth_accepts_current_key_and_rejects_rotated_out_key(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -686,7 +698,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn pq_identity_fingerprint_stays_on_the_did_key_across_rotation(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -739,7 +751,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn pq_auth_fails_closed_on_signed_provenance_routes(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -776,7 +788,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn production_router_accepts_an_ml_dsa_signed_write(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = crate::server::build_router(state.clone());
         let now = chrono::Utc::now();
         let repo = crate::db::RepoRecord {
@@ -831,6 +843,7 @@ mod auth_integration_tests {
         let state = crate::test_support::test_state_with(pool, |c| {
             c.public_url = Some("https://node-a.example".to_string());
             c.require_signature_authority = true;
+            c.require_pq_auth = false;
         })
         .await;
         let app = auth_test_app_with_authority(state);
@@ -887,7 +900,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn revoked_identity_rejects_pq_and_ed25519_auth(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -912,7 +925,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn forked_identity_rejects_pq_and_ed25519_auth(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -943,7 +956,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn ml_dsa_auth_rejects_wrong_signature_length(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -995,7 +1008,7 @@ mod auth_integration_tests {
     #[sqlx::test]
     async fn ml_dsa_auth_without_a_published_log_is_unauthorized(pool: sqlx::PgPool) {
         let fixture = fixture();
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
 
         let response = app
@@ -1007,7 +1020,7 @@ mod auth_integration_tests {
 
     #[sqlx::test]
     async fn legacy_ed25519_actor_without_log_still_authenticates(pool: sqlx::PgPool) {
-        let state = crate::test_support::test_state(pool).await;
+        let state = default_auth_test_state(pool).await;
         let app = auth_test_app(state);
         let keypair = Keypair::generate();
 
@@ -1026,5 +1039,13 @@ mod auth_integration_tests {
 
         let response = app.oneshot(signed_write_ed25519(&keypair)).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            error["error"], "classical_auth_disabled",
+            "the flag must refuse the algorithm, not fail for another reason"
+        );
     }
 }
