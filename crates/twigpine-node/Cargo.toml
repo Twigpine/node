@@ -44,7 +44,8 @@ path = "tests/model_hosting_e2e.rs"
 required-features = ["test-harness"]
 
 [dependencies]
-twigpine-core = { path = "../twigpine-core" }
+twigpine-core = { path = "../twigpine-core", features = ["keygraft"] }
+keygraft = "0.1.0"
 async-trait = "0.1"
 ed25519-dalek = { workspace = true }
 base64 = { workspace = true }

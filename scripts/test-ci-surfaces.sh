@@ -42,11 +42,11 @@ has_packages() {
 }
 
 nothing=(rust=false rust_packages= windows=false windows_packages= docker=false
-  audit=false core_deps=false release_versioning=false release_tag=false
+  audit=false core_deps=false crate_boundaries=false release_versioning=false release_tag=false
   migration_pins=false codeql=false 'codeql_matrix={"include":[]}')
 everything=(rust=true rust_packages=--workspace windows=true
   'windows_packages=-p twigpine-cli -p git-remote-twigpine' docker=true audit=true
-  core_deps=true release_versioning=true release_tag=true migration_pins=true codeql=true)
+  core_deps=true crate_boundaries=true release_versioning=true release_tag=true migration_pins=true codeql=true)
 all_languages='codeql_matrix={"include":[{"language":"actions","build-mode":"none","runner":"ubuntu-latest"},{"language":"javascript-typescript","build-mode":"none","runner":"ubuntu-latest"},{"language":"rust","build-mode":"none","runner":"ubuntu-latest"},{"language":"swift","build-mode":"autobuild","runner":"macos-latest"}]}'
 rust_only='codeql_matrix={"include":[{"language":"rust","build-mode":"none","runner":"ubuntu-latest"}]}'
 
@@ -87,6 +87,10 @@ check "crate manifest" "$(map crates/twigpine-cli/Cargo.toml)" \
   docker=true release_versioning=true 'rust_packages=-p twigpine-cli -p twigpine-node'
 check "audit config" "$(map .cargo/audit.toml)" audit=true rust_packages=--workspace
 check "core allowlist" "$(map ci/twigpine-core-allowed-deps.txt)" core_deps=true rust=false
+check "crate boundary checker" "$(map scripts/check-crate-boundaries.py)" \
+  crate_boundaries=true rust=false
+check "crate boundary checker test" "$(map scripts/test-check-crate-boundaries.sh)" \
+  crate_boundaries=true rust=false
 check "release-please config" "$(map release-please-config.json)" \
   release_versioning=true rust=false
 check "release tag resolver" "$(map scripts/resolve-release-tag.sh)" release_tag=true rust=false
@@ -97,7 +101,7 @@ has_packages "migration pin checker" "$out" twigpine-node
 out="$(map scripts/test-check-migration-pins.sh)"
 check "migration pin checker test" "$out" migration_pins=true rust=true
 has_packages "migration pin checker test" "$out" twigpine-node
-check "other workflow" "$(map .github/workflows/release.yml)" "${nothing[@]:0:9}" \
+check "other workflow" "$(map .github/workflows/release.yml)" "${nothing[@]:0:10}" \
   codeql=true 'codeql_matrix={"include":[{"language":"actions","build-mode":"none","runner":"ubuntu-latest"}]}'
 check "npm" "$(map npm/package.json)" codeql=true \
   'codeql_matrix={"include":[{"language":"javascript-typescript","build-mode":"none","runner":"ubuntu-latest"}]}'
