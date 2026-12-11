@@ -99,7 +99,7 @@ has_packages "migration pin checker" "$out" twigpine-node
 out="$(map scripts/test-check-migration-pins.sh)"
 check "migration pin checker test" "$out" migration_pins=true rust=true
 has_packages "migration pin checker test" "$out" twigpine-node
-check "other workflow" "$(map .github/workflows/release.yml)" "${nothing[@]:0:9}" \
+check "other workflow" "$(map .github/workflows/release.yml)" "${nothing[@]:0:10}" \
   codeql=true 'codeql_matrix={"include":[{"language":"actions","build-mode":"none","runner":"ubuntu-latest"}]}'
 check "npm" "$(map npm/package.json)" codeql=true \
   'codeql_matrix={"include":[{"language":"javascript-typescript","build-mode":"none","runner":"ubuntu-latest"}]}'
