@@ -366,24 +366,140 @@ pub fn list_issues(
     Ok(issues)
 }
 
-/// The (exact ref, enumeration glob) an issue id or prefix resolves through, or
-/// `None` when the input is not a possible issue id at all. Shared by the
-/// unbounded and bounded resolvers so both apply the same id validation.
-fn issue_lookup_refs(id_or_prefix: &str) -> Option<(String, String)> {
-    // The id comes from the request path and is spliced into a git revision and a
-    // for-each-ref pattern. Issue ids are UUIDs, so accept only ASCII
-    // alphanumerics and '-': anything else (`^{blob}`, `@{0}`, `*`, `/`, `..`) is
-    // revision or glob syntax, never an issue id, and is reported as not found.
-    if id_or_prefix.is_empty()
-        || !id_or_prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+/// List one page of issues under the supplied deadline.
+///
+/// Refs are ordered by Git's `for-each-ref` order. `after` is an exclusive
+/// issue-id cursor. Only the selected page is passed to `cat-file --batch`.
+///
+/// Returns the issue JSON blobs and the next cursor. The cursor is `Some`
+/// only when another page exists.
+pub fn list_issues_page(
+    git_bin: &str,
+    repo_path: &Path,
+    deadline: std::time::Instant,
+    limit: usize,
+    after: Option<&str>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let check_deadline = || {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            crate::git::smart_http::GitServiceTimeout
+        );
+        Ok(())
+    };
+
+    anyhow::ensure!(limit > 0, "issue page limit must be at least 1");
+    anyhow::ensure!(
+        after.map_or(true, is_valid_issue_id),
+        "invalid issue cursor"
+    );
+
+    check_deadline()?;
+
+    // Git returns refs in its normal for-each-ref order. Keep that order
+    // and filter the exclusive cursor in memory for Git-version compatibility.
+    let list_output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitlawb/issues/",
+        ],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+
+    let refs_str = String::from_utf8_lossy(&list_output);
+    let mut eligible_refs = Vec::new();
+
+    for ref_name in refs_str
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
     {
+        if !issue_ref_name_is_safe(ref_name) {
+            anyhow::bail!("refusing issue ref outside the issues namespace: {ref_name}");
+        }
+
+        let id = ref_name
+            .strip_prefix("refs/gitlawb/issues/")
+            .context("unexpected issue ref namespace")?;
+
+        if after.map_or(true, |cursor| id > cursor) {
+            eligible_refs.push(ref_name);
+        }
+    }
+
+    let has_more = eligible_refs.len() > limit;
+    let page_refs: Vec<&str> = eligible_refs.into_iter().take(limit).collect();
+
+    if page_refs.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+
+    let next_cursor = if has_more {
+        page_refs
+            .last()
+            .and_then(|ref_name| ref_name.strip_prefix("refs/gitlawb/issues/"))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    let mut input = Vec::new();
+    for ref_name in &page_refs {
+        input.extend_from_slice(ref_name.as_bytes());
+        input.push(b'\n');
+    }
+
+    check_deadline()?;
+
+    let output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &["cat-file", "--batch"],
+        repo_path,
+        &input,
+        deadline,
+    )?;
+
+    let mut stdout = output.as_slice();
+    let mut issues = Vec::with_capacity(page_refs.len());
+
+    for ref_name in page_refs {
+        match read_batch_record(ref_name, &mut stdout)? {
+            Some(content) => issues.push(content),
+            None => {
+                check_deadline()?;
+                if ref_name_resolves_bounded(git_bin, repo_path, ref_name, deadline)? {
+                    anyhow::bail!("issue ref resolves but its object is unreadable: {ref_name}");
+                }
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        stdout.is_empty(),
+        "unexpected extra git cat-file --batch output"
+    );
+
+    Ok((issues, next_cursor))
+}
+
+pub(crate) fn is_valid_issue_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The (exact ref, enumeration glob) an issue id or prefix resolves through, or
+/// `None` when the input is not a possible issue id at all.
+fn issue_lookup_refs(id_or_prefix: &str) -> Option<(String, String)> {
+    if !is_valid_issue_id(id_or_prefix) {
         return None;
     }
 
-    // List all refs that start with the given string; the glob also matches the exact
-    // ref. The id handed back is always git's own refname, never the request input.
     let exact_ref = format!("refs/gitlawb/issues/{id_or_prefix}");
     Some((exact_ref.clone(), format!("{exact_ref}*")))
 }
@@ -1020,6 +1136,142 @@ mod tests {
             list_issues("git", dir.path(), bounded_deadline()).unwrap(),
             [first.as_str(), second]
         );
+    }
+
+    #[test]
+    fn test_list_issues_page_empty_repository() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let (issues, next_cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
+
+        assert!(issues.is_empty());
+        assert_eq!(next_cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_exact_limit_has_no_next_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let first_id = "aaa00000-0000-0000-0000-000000000000";
+        let second_id = "bbb00000-0000-0000-0000-000000000000";
+        let first = r#"{"id":"aaa00000-0000-0000-0000-000000000000"}"#;
+        let second = r#"{"id":"bbb00000-0000-0000-0000-000000000000"}"#;
+
+        create_issue(dir.path(), second_id, second).unwrap();
+        create_issue(dir.path(), first_id, first).unwrap();
+
+        let (issues, next_cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
+
+        assert_eq!(issues, vec![first.to_string(), second.to_string()]);
+        assert_eq!(next_cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_limit_plus_one_returns_next_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let first_id = "aaa00000-0000-0000-0000-000000000000";
+        let second_id = "bbb00000-0000-0000-0000-000000000000";
+        let third_id = "ccc00000-0000-0000-0000-000000000000";
+
+        let first = r#"{"id":"aaa00000-0000-0000-0000-000000000000"}"#;
+        let second = r#"{"id":"bbb00000-0000-0000-0000-000000000000"}"#;
+        let third = r#"{"id":"ccc00000-0000-0000-0000-000000000000"}"#;
+
+        create_issue(dir.path(), third_id, third).unwrap();
+        create_issue(dir.path(), first_id, first).unwrap();
+        create_issue(dir.path(), second_id, second).unwrap();
+
+        let (first_page, next_cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
+
+        assert_eq!(first_page, vec![first.to_string(), second.to_string()]);
+        assert_eq!(next_cursor.as_deref(), Some(second_id));
+
+        let (second_page, final_cursor) = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            2,
+            next_cursor.as_deref(),
+        )
+        .unwrap();
+
+        assert_eq!(second_page, vec![third.to_string()]);
+        assert_eq!(final_cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_accepts_underscore_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        create_issue(dir.path(), "a_b", r#"{"id":"a_b"}"#).unwrap();
+        create_issue(dir.path(), "z", r#"{"id":"z"}"#).unwrap();
+
+        let (first_page, next_cursor) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
+
+        assert_eq!(first_page, vec![r#"{"id":"a_b"}"#.to_string()]);
+        assert_eq!(next_cursor.as_deref(), Some("a_b"));
+
+        let (second_page, final_cursor) = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            1,
+            next_cursor.as_deref(),
+        )
+        .unwrap();
+
+        assert_eq!(second_page, vec![r#"{"id":"z"}"#.to_string()]);
+        assert_eq!(final_cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_rejects_malformed_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let result = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            2,
+            Some("invalid/cursor"),
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_list_issues_page_after_last_issue_returns_empty_page() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        create_issue(
+            dir.path(),
+            "aaa00000-0000-0000-0000-000000000000",
+            r#"{"id":"aaa00000-0000-0000-0000-000000000000"}"#,
+        )
+        .unwrap();
+
+        let (issues, next_cursor) = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            2,
+            Some("zzz00000-0000-0000-0000-000000000000"),
+        )
+        .unwrap();
+
+        assert!(issues.is_empty());
+        assert_eq!(next_cursor, None);
     }
 
     #[test]

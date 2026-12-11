@@ -1379,13 +1379,36 @@ async fn call_tool(
                 let owner = resolve_owner(&args, &client).await?;
                 (owner, repo.to_string())
             };
-            let resp = json_ok(
-                "issue_list",
-                client
-                    .get_authed(&format!("{}/issues", repo_api_path(&owner, &name)?))
-                    .await?,
-            )
-            .await?;
+            let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
+            let mut issues = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut seen_cursors = std::collections::HashSet::new();
+
+            loop {
+                let path = match &cursor {
+                    Some(after) => format!("{base_path}?limit=200&after={after}"),
+                    None => base_path.clone(),
+                };
+
+                let page = json_ok("issue_list", client.get_authed(&path).await?).await?;
+
+                issues.extend(page["issues"].as_array().cloned().unwrap_or_default());
+
+                match page["next_cursor"].as_str() {
+                    Some(next) => {
+                        if !seen_cursors.insert(next.to_string()) {
+                            anyhow::bail!("issue pagination returned a repeated cursor");
+                        }
+                        cursor = Some(next.to_string());
+                    }
+                    None => break,
+                }
+            }
+
+            let resp = serde_json::json!({
+                "issues": issues,
+                "next_cursor": null
+            });
             Ok(serde_json::to_string_pretty(&resp)?)
         }
 

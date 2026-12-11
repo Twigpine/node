@@ -110,28 +110,72 @@ pub async fn run(args: StatusArgs) -> Result<()> {
         }
 
         // ── Open issues ───────────────────────────────────────────────────
-        let issue_resp = client.get(&format!("{repo_path}/issues")).await;
-        if let Some(line) = section_unavailable_line("issues", &issue_resp) {
-            println!("{line}");
-        } else if let Ok(r) = issue_resp {
-            if let Ok(body) = crate::http::read_json(r, "issues").await {
-                let issues = body["issues"].as_array().cloned().unwrap_or_default();
-                let open: Vec<_> = issues
-                    .iter()
-                    .filter(|i| i["status"].as_str() == Some("open"))
-                    .collect();
-                if open.is_empty() {
-                    println!("  issues    no open issues");
-                } else {
-                    println!("  issues    {} open", open.len());
-                    for issue in open.iter().take(3) {
-                        let id = sanitize_node_msg(issue["id"].as_str().unwrap_or("?"));
-                        let title = sanitize_node_msg(issue["title"].as_str().unwrap_or("?"));
-                        println!("            {:.8}  {title}", id);
+        let mut issues = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut complete = true;
+
+        loop {
+            let path = match &cursor {
+                Some(after) => format!("{repo_path}/issues?limit=200&after={after}"),
+                None => format!("{repo_path}/issues"),
+            };
+
+            let response = match client.get(&path).await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    println!("  issues    unavailable ({})", r.status());
+                    complete = false;
+                    break;
+                }
+                Err(_) => {
+                    println!("  issues    unavailable");
+                    complete = false;
+                    break;
+                }
+            };
+
+            let body = match crate::http::read_json(response, "issues").await {
+                Ok(body) => body,
+                Err(_) => {
+                    println!("  issues    unavailable");
+                    complete = false;
+                    break;
+                }
+            };
+
+            issues.extend(body["issues"].as_array().cloned().unwrap_or_default());
+
+            match body["next_cursor"].as_str() {
+                Some(next) => {
+                    if !seen_cursors.insert(next.to_string()) {
+                        println!("  issues    list truncated (repeated cursor)");
+                        complete = false;
+                        break;
                     }
-                    if open.len() > 3 {
-                        println!("            … and {} more", open.len() - 3);
-                    }
+                    cursor = Some(next.to_string());
+                }
+                None => break,
+            }
+        }
+
+        if complete {
+            let open: Vec<_> = issues
+                .iter()
+                .filter(|i| i["status"].as_str() == Some("open"))
+                .collect();
+
+            if open.is_empty() {
+                println!("  issues    no open issues");
+            } else {
+                println!("  issues    {} open", open.len());
+                for issue in open.iter().take(3) {
+                    let id = sanitize_node_msg(issue["id"].as_str().unwrap_or("?"));
+                    let title = sanitize_node_msg(issue["title"].as_str().unwrap_or("?"));
+                    println!("            {:.8}  {title}", id);
+                }
+                if open.len() > 3 {
+                    println!("            ... and {} more", open.len() - 3);
                 }
             }
         }

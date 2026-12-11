@@ -214,10 +214,34 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
-    let path = format!("{}/issues", repo_api_path(&owner, &name)?);
-    let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
+    let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
 
-    let issues = resp["issues"].as_array().cloned().unwrap_or_default();
+    let mut issues = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+
+    loop {
+        let path = match &cursor {
+            Some(after) => format!("{base_path}?limit=200&after={after}"),
+            None => base_path.clone(),
+        };
+
+        let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
+
+        let page_issues = resp["issues"].as_array().cloned().unwrap_or_default();
+
+        issues.extend(page_issues);
+
+        match resp["next_cursor"].as_str() {
+            Some(next) => {
+                if !seen_cursors.insert(next.to_string()) {
+                    anyhow::bail!("issue pagination returned a repeated cursor");
+                }
+                cursor = Some(next.to_string());
+            }
+            None => break,
+        }
+    }
 
     if issues.is_empty() {
         println!("No issues for {owner}/{name}");
@@ -226,6 +250,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
     println!("Issues for {owner}/{name}");
     println!();
+
     for issue in &issues {
         let id = one_line(issue["id"].as_str().unwrap_or("?"));
         let title = one_line(issue["title"].as_str().unwrap_or("(no title)"));
@@ -235,13 +260,16 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
             .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
+
         let icon = match status {
             "open" => "○",
             "closed" => "✗",
             _ => "?",
         };
+
         println!("  {icon} {id:.8}  {created}  {title}");
     }
+
     Ok(())
 }
 
