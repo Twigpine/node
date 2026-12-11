@@ -164,6 +164,20 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
 }
 
 pub async fn get_keygraft_log(State(state): State<AppState>, Path(did): Path<String>) -> Response {
+    // A forked DID has no trustworthy log: the node refuses it for auth and
+    // for writes, so serving stored envelopes here would hand a client one
+    // side of the fork with no signal. Match the write path's 409.
+    match state.db.keygraft_is_forked(&did).await {
+        Ok(true) => {
+            return keygraft_error(
+                StatusCode::CONFLICT,
+                "KG_FORK",
+                "keygraft identity is forked",
+            )
+        }
+        Ok(false) => {}
+        Err(err) => return internal_error("checking keygraft fork state", err),
+    }
     match state.db.keygraft_log_rows(&did).await {
         Ok(rows) if rows.is_empty() => (
             StatusCode::NOT_FOUND,
@@ -417,6 +431,31 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let stored: Vec<String> = serde_json::from_slice(&body).unwrap();
         assert_eq!(stored, vec![fixture.binding, fixture.rotation]);
+    }
+
+    #[sqlx::test]
+    async fn forked_identity_get_returns_conflict(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let app = crate::test_support::app(pool).await;
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.rival_binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let response = app.oneshot(get_log(&fixture.did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error_code"], "KG_FORK");
     }
 
     #[sqlx::test]
