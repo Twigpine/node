@@ -216,31 +216,47 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let client = signed_client(&node, dir.as_deref());
     let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
 
+    const MAX_PAGES: usize = 100;
     let mut issues = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = std::collections::HashSet::new();
+    let mut incomplete = false;
 
-    loop {
-        let path = match &cursor {
-            Some(after) => format!("{base_path}?limit=200&after={after}"),
-            None => base_path.clone(),
-        };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        for page_number in 0..MAX_PAGES {
+            let path = match &cursor {
+                Some(after) => format!("{base_path}?limit=200&after={after}"),
+                None => format!("{base_path}?limit=200"),
+            };
 
-        let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
+            let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
 
-        let page_issues = resp["issues"].as_array().cloned().unwrap_or_default();
+            issues.extend(resp["issues"].as_array().cloned().unwrap_or_default());
 
-        issues.extend(page_issues);
+            match resp["next_cursor"].as_str() {
+                Some(next) => {
+                    if !seen_cursors.insert(next.to_string()) {
+                        anyhow::bail!("issue pagination returned a repeated cursor");
+                    }
 
-        match resp["next_cursor"].as_str() {
-            Some(next) => {
-                if !seen_cursors.insert(next.to_string()) {
-                    anyhow::bail!("issue pagination returned a repeated cursor");
+                    if page_number + 1 == MAX_PAGES {
+                        incomplete = true;
+                        break;
+                    }
+
+                    cursor = Some(next.to_string());
                 }
-                cursor = Some(next.to_string());
+                None => break,
             }
-            None => break,
         }
+
+        anyhow::Ok(())
+    })
+    .await
+    .context("issue pagination exceeded the 60-second deadline")??;
+
+    if incomplete {
+        eprintln!("Warning: issue list is truncated after {MAX_PAGES} pages.");
     }
 
     if issues.is_empty() {

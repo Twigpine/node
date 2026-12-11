@@ -110,53 +110,69 @@ pub async fn run(args: StatusArgs) -> Result<()> {
         }
 
         // ── Open issues ───────────────────────────────────────────────────
+        const MAX_PAGES: usize = 100;
         let mut issues = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
         let mut complete = true;
 
-        loop {
-            let path = match &cursor {
-                Some(after) => format!("{repo_path}/issues?limit=200&after={after}"),
-                None => format!("{repo_path}/issues"),
-            };
+        let pagination_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for page_number in 0..MAX_PAGES {
+                let path = match &cursor {
+                    Some(after) => format!("{repo_path}/issues?limit=200&after={after}"),
+                    None => format!("{repo_path}/issues?limit=200"),
+                };
 
-            let response = match client.get(&path).await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    println!("  issues    unavailable ({})", r.status());
-                    complete = false;
-                    break;
-                }
-                Err(_) => {
-                    println!("  issues    unavailable");
-                    complete = false;
-                    break;
-                }
-            };
-
-            let body = match crate::http::read_json(response, "issues").await {
-                Ok(body) => body,
-                Err(_) => {
-                    println!("  issues    unavailable");
-                    complete = false;
-                    break;
-                }
-            };
-
-            issues.extend(body["issues"].as_array().cloned().unwrap_or_default());
-
-            match body["next_cursor"].as_str() {
-                Some(next) => {
-                    if !seen_cursors.insert(next.to_string()) {
-                        println!("  issues    list truncated (repeated cursor)");
+                let response = match client.get(&path).await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        println!("  issues    unavailable ({})", r.status());
                         complete = false;
                         break;
                     }
-                    cursor = Some(next.to_string());
+                    Err(_) => {
+                        println!("  issues    unavailable");
+                        complete = false;
+                        break;
+                    }
+                };
+
+                let body = match crate::http::read_json(response, "issues").await {
+                    Ok(body) => body,
+                    Err(_) => {
+                        println!("  issues    unavailable");
+                        complete = false;
+                        break;
+                    }
+                };
+
+                issues.extend(body["issues"].as_array().cloned().unwrap_or_default());
+
+                match body["next_cursor"].as_str() {
+                    Some(next) => {
+                        if !seen_cursors.insert(next.to_string()) {
+                            println!("  issues    list truncated (repeated cursor)");
+                            complete = false;
+                            break;
+                        }
+
+                        if page_number + 1 == MAX_PAGES {
+                            println!("  issues    list truncated (page limit reached)");
+                            complete = false;
+                            break;
+                        }
+
+                        cursor = Some(next.to_string());
+                    }
+                    None => break,
                 }
-                None => break,
             }
+        })
+        .await;
+
+        if pagination_result.is_err() {
+            println!("  issues    list truncated (60-second deadline reached)");
+            complete = false;
         }
 
         if complete {

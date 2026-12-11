@@ -1380,34 +1380,54 @@ async fn call_tool(
                 (owner, repo.to_string())
             };
             let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
+            const MAX_PAGES: usize = 100;
             let mut issues = Vec::new();
             let mut cursor: Option<String> = None;
+            let mut next_cursor: Option<String> = None;
             let mut seen_cursors = std::collections::HashSet::new();
+            let mut incomplete = false;
 
-            loop {
-                let path = match &cursor {
-                    Some(after) => format!("{base_path}?limit=200&after={after}"),
-                    None => base_path.clone(),
-                };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                for page_number in 0..MAX_PAGES {
+                    let path = match &cursor {
+                        Some(after) => format!("{base_path}?limit=200&after={after}"),
+                        None => format!("{base_path}?limit=200"),
+                    };
 
-                let page = json_ok("issue_list", client.get_authed(&path).await?).await?;
+                    let page = json_ok("issue_list", client.get_authed(&path).await?).await?;
 
-                issues.extend(page["issues"].as_array().cloned().unwrap_or_default());
+                    issues.extend(page["issues"].as_array().cloned().unwrap_or_default());
 
-                match page["next_cursor"].as_str() {
-                    Some(next) => {
-                        if !seen_cursors.insert(next.to_string()) {
-                            anyhow::bail!("issue pagination returned a repeated cursor");
+                    match page["next_cursor"].as_str() {
+                        Some(next) => {
+                            if !seen_cursors.insert(next.to_string()) {
+                                anyhow::bail!("issue pagination returned a repeated cursor");
+                            }
+
+                            if page_number + 1 == MAX_PAGES {
+                                incomplete = true;
+                                next_cursor = Some(next.to_string());
+                                break;
+                            }
+
+                            cursor = Some(next.to_string());
                         }
-                        cursor = Some(next.to_string());
+                        None => break,
                     }
-                    None => break,
                 }
-            }
+
+                anyhow::Ok(())
+            })
+            .await
+            .context("issue pagination exceeded the 60-second deadline")?;
+
+            result?;
 
             let resp = serde_json::json!({
                 "issues": issues,
-                "next_cursor": null
+                "complete": !incomplete,
+                "incomplete": incomplete,
+                "next_cursor": next_cursor
             });
             Ok(serde_json::to_string_pretty(&resp)?)
         }

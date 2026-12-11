@@ -176,13 +176,14 @@ pub async fn list_issues(
     }
     let limit = raw_limit.min(MAX_ISSUE_PAGE_LIMIT);
 
-    if let Some(after) = query.after.as_deref() {
+    let after = query.after.filter(|value| !value.is_empty());
+
+    if let Some(after) = after.as_deref() {
         if !git_issues::is_valid_issue_id(after) {
             return Err(AppError::BadRequest("invalid issue cursor".into()));
         }
     }
 
-    let after = query.after;
     let (issues, next_cursor) = super::repos::run_repo_git_read(
         &state,
         &headers,
