@@ -4111,78 +4111,66 @@ mod tests {
         );
     }
 
-    /// Bounded discovery across passes: the first pass fills a full window and
-    /// persists its cursor. A fresh in-memory cursor resumes at the partial tail.
-    /// Use small windows so the test exercises pagination independently of how
-    /// many real uploads fit within the backend's wall-clock pin budget.
-    ///
-    /// Why this size proves the bound: the per-pass ceiling is the
-    /// window (walk-layer tests pin exact git-invocation counts and
-    /// size-independence there); here the cursor values prove each pass
-    /// walked exactly one window, and the union count proves no object
-    /// was skipped between windows. An unbounded scan would persist no
-    /// cursor and pin everything on pass 1.
+    /// Exercise bounded discovery across restarts and scan cycles. After a
+    /// partial pin batch, the next pass resumes at the tail, and completing
+    /// the tail lets a later cycle recover the missed first-window objects.
     #[sqlx::test]
     async fn sweep_scan_cursor_pages_large_history_to_completion(pool: sqlx::PgPool) {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
         let db = crate::db::Db::for_testing(pool);
         db.run_migrations().await.unwrap();
 
         const WINDOW: usize = 4;
         const COMMITS: usize = WINDOW + 2;
         // Each commit has a distinct blob and root tree.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let work = tmp.path().join("bighist");
-        std::fs::create_dir_all(&work).unwrap();
-        {
-            let out = std::process::Command::new("git")
-                .args(["init", "-q", "-b", "main"])
-                .current_dir(&work)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git init");
-        }
-        let mut stream = String::new();
+        let repo = Repo::new();
         for c in 0..COMMITS {
-            let body = format!("bighist {c:04}\n");
-            stream.push_str("commit refs/heads/main\n");
-            stream.push_str(&format!("mark :{}\n", c + 1));
-            stream.push_str("committer T <t@t> 1700000000 +0000\ndata 0\n");
-            if c > 0 {
-                stream.push_str(&format!("from :{c}\n"));
-            }
-            stream.push_str("M 100644 inline f.txt\n");
-            stream.push_str(&format!("data {}\n", body.len()));
-            stream.push_str(&body);
+            repo.commit_file("f.txt", &format!("bighist {c:04}\n"));
         }
-        {
-            use std::io::Write;
-            let mut child = std::process::Command::new("git")
-                .args(["fast-import", "--quiet"])
-                .current_dir(&work)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(stream.as_bytes())
-                .unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success(), "fast-import fixture commits");
-        }
+        let window_tip = format!("HEAD~{}", COMMITS - WINDOW);
+        let first_window: HashSet<String> = repo
+            .git(&["rev-list", "--objects", &window_tip])
+            .lines()
+            .map(|line| line.split_whitespace().next().unwrap().to_string())
+            .collect();
+        assert_eq!(first_window.len(), WINDOW * 3);
 
         let owner = "did:key:zBigHistOwner";
-        let rec = seed_repo(owner, "big-hist", &work.display().to_string());
+        let rec = seed_repo(owner, "big-hist", &repo.path.display().to_string());
         db.create_repo(&rec).await.unwrap();
         let scan_key = super::scan_cursor_key(&rec.id);
 
+        // Hold the second response until the existing policy fence is
+        // invalidated. The first upload can commit, the second cannot record,
+        // and the fence stops the suffix without waiting out the batch budget.
+        let requests = Arc::new(AtomicUsize::new(0));
+        let second_upload = Arc::new(Notify::new());
+        let (release_response, hold_response) = mpsc::channel();
+        let hold_response = Mutex::new(hold_response);
         let mut server = mockito::Server::new_async().await;
-        let m = server
+        let mock = server
             .mock("POST", "/api/v0/add?cid-version=1&raw-leaves=true&pin=true")
-            .expect(COMMITS * 3)
-            .with_status(200)
-            .with_body(r#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#)
+            .expect(COMMITS * 3 + 1)
+            .with_chunked_body({
+                let requests = requests.clone();
+                let second_upload = second_upload.clone();
+                move |writer| {
+                    if requests.fetch_add(1, Ordering::Relaxed) == 1 {
+                        second_upload.notify_one();
+                        hold_response
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(60))
+                            .map_err(std::io::Error::other)?;
+                    }
+                    writer.write_all(br#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#)
+                }
+            })
             .create_async()
             .await;
 
@@ -4194,83 +4182,84 @@ mod tests {
         let kp = twigpine_core::identity::Keypair::generate();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
-        let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let pin_sem = Arc::new(tokio::sync::Semaphore::new(2));
 
-        // Pass 1 with a fresh in-memory cursor: covers the first window.
-        let (_tx, mut rx) = watch::channel(false);
-        let mut cursor = None;
-        let (scanned, gaps, filled) = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            super::run_pass_with_window(
-                &db,
-                &config,
-                &http,
-                &node_seed,
-                &pin_sem,
-                super::REPO_SCAN_DEADLINE,
-                &mut cursor,
-                &mut rx,
-                None,
-                WINDOW,
-            ),
-        )
-        .await
-        .expect("pass 1 must return")
-        .expect("run_pass succeeds");
-        assert_eq!(scanned, 1, "one repo scanned");
-        assert_eq!(gaps, WINDOW * 3, "first-window blobs, trees and commits");
-        assert_eq!(filled, gaps, "the first window pins");
-        let pinned_after_pass1: i64 = sqlx::query_scalar("SELECT count(*) FROM pinned_cids")
-            .fetch_one(db.pool())
+        let run_once = || async {
+            let (_tx, mut rx) = watch::channel(false);
+            let mut cursor = None;
+            tokio::time::timeout(
+                Duration::from_secs(300),
+                super::run_pass_with_window(
+                    &db,
+                    &config,
+                    &http,
+                    &node_seed,
+                    &pin_sem,
+                    super::REPO_SCAN_DEADLINE,
+                    &mut cursor,
+                    &mut rx,
+                    None,
+                    WINDOW,
+                ),
+            )
             .await
-            .unwrap();
-        assert_eq!(pinned_after_pass1, (WINDOW * 3) as i64);
+            .expect("pass must return")
+            .expect("run_pass succeeds")
+        };
+        let pinned_oids = || async {
+            db.list_pinned_cids()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|record| record.local_ipfs_provenance)
+                .map(|record| record.sha256_hex)
+                .collect::<HashSet<_>>()
+        };
+
+        let (first_pass, ()) = tokio::join!(run_once(), async {
+            tokio::time::timeout(Duration::from_secs(60), second_upload.notified())
+                .await
+                .expect("the second upload must start");
+            db.bump_repo_policy_epoch(&rec.id).await.unwrap();
+            release_response.send(()).unwrap();
+        });
+        assert_eq!(first_pass, (1, WINDOW * 3, 1));
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            2,
+            "the first pass leaves the rest of the window unattempted"
+        );
+        let first_pins = pinned_oids().await;
+        assert_eq!(first_pins.len(), 1);
+        assert!(first_pins.is_subset(&first_window));
         assert_eq!(
             db.get_node_state(&scan_key).await.unwrap(),
             Some(WINDOW.to_string()),
-            "pass 1 persists the windowed skip, proving it walked one window, not the history"
+            "the scan advances after a partial batch"
         );
 
-        // Pass 2, again with a FRESH in-memory cursor: continuation comes
-        // from the persisted key alone (restart-equivalent), covers the
-        // tail, and deletes the key on completion.
-        let (_tx2, mut rx2) = watch::channel(false);
-        let mut cursor2 = None;
-        let (scanned2, _gaps2, filled2) = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            super::run_pass_with_window(
-                &db,
-                &config,
-                &http,
-                &node_seed,
-                &pin_sem,
-                super::REPO_SCAN_DEADLINE,
-                &mut cursor2,
-                &mut rx2,
-                None,
-                WINDOW,
-            ),
-        )
-        .await
-        .expect("pass 2 must return")
-        .expect("run_pass succeeds");
-        assert_eq!(scanned2, 1);
+        // Each pass starts with a fresh in-memory cursor. The saved offset
+        // sends this pass to the tail, where it clears the discovery cursor.
+        let tail_pins = (COMMITS - WINDOW) * 3;
+        assert_eq!(run_once().await, (1, tail_pins, tail_pins));
+        assert_eq!(db.get_node_state(&scan_key).await.unwrap(), None);
+        let after_tail = pinned_oids().await;
+        assert_eq!(after_tail.len(), first_pins.len() + tail_pins);
         assert_eq!(
-            filled2,
-            (COMMITS - WINDOW) * 3,
-            "only the tail pins on pass 2"
+            after_tail
+                .intersection(&first_window)
+                .collect::<HashSet<_>>(),
+            first_pins.iter().collect(),
+            "the tail pass leaves the missed first-window objects unpinned"
         );
-        assert_eq!(
-            db.get_node_state(&scan_key).await.unwrap(),
-            None,
-            "covering the history end deletes the scan cursor"
-        );
-        let pinned_total: i64 = sqlx::query_scalar("SELECT count(*) FROM pinned_cids")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(pinned_total, (COMMITS * 3) as i64);
-        m.assert_async().await;
+
+        let missed = first_window.len() - first_pins.len();
+        assert_eq!(run_once().await, (1, missed, missed));
+        let after_reset = pinned_oids().await;
+        assert!(first_window.is_subset(&after_reset));
+        assert!(after_tail.is_subset(&after_reset));
+        assert_eq!(after_reset.len(), COMMITS * 3);
+        mock.assert_async().await;
     }
 
     /// Build a repo whose 1000th commit (0-indexed 999) holds a tree
