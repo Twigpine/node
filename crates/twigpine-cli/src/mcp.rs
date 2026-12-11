@@ -608,7 +608,9 @@ fn tool_definitions() -> Value {
                 "required": ["repo"],
                 "properties": {
                     "repo": { "type": "string", "description": "Repository in owner/name format" },
-                    "owner": { "type": "string", "description": "Repo owner (optional, defaults to node owner)" }
+                    "owner": { "type": "string", "description": "Repo owner (optional, defaults to node owner)" },
+                    "after": { "type": "string", "description": "Resume listing after this issue ID (optional pagination cursor)" },
+                    "limit": { "type": "integer", "description": "Maximum issues to return per page (1-200, default 200)" }
                 }
             }
         },
@@ -1380,48 +1382,40 @@ async fn call_tool(
                 (owner, repo.to_string())
             };
             let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
-            const MAX_PAGES: usize = 100;
-            let mut issues = Vec::new();
-            let mut cursor: Option<String> = None;
-            let mut next_cursor: Option<String> = None;
-            let mut seen_cursors = std::collections::HashSet::new();
-            let mut incomplete = false;
+            let limit = match args.get("limit") {
+                None | Some(serde_json::Value::Null) => 200,
+                Some(value) => value
+                    .as_u64()
+                    .context("'limit' must be a positive integer")?
+                    as usize,
+            };
+            anyhow::ensure!(
+                (1..=200).contains(&limit),
+                "'limit' must be between 1 and 200"
+            );
 
-            let result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                for page_number in 0..MAX_PAGES {
-                    let path = match &cursor {
-                        Some(after) => format!("{base_path}?limit=200&after={after}"),
-                        None => format!("{base_path}?limit=200"),
-                    };
+            let cursor = if args["after"].is_null() {
+                None
+            } else {
+                let after = args["after"].as_str().context("'after' must be a string")?;
+                anyhow::ensure!(!after.is_empty(), "'after' must not be empty");
+                Some(after.to_string())
+            };
 
-                    let page = json_ok("issue_list", client.get_authed(&path).await?).await?;
+            let path = match &cursor {
+                Some(after) => format!("{base_path}?limit={limit}&after={after}"),
+                None => format!("{base_path}?limit={limit}"),
+            };
 
-                    issues.extend(page["issues"].as_array().cloned().unwrap_or_default());
-
-                    match page["next_cursor"].as_str() {
-                        Some(next) => {
-                            if !seen_cursors.insert(next.to_string()) {
-                                anyhow::bail!("issue pagination returned a repeated cursor");
-                            }
-
-                            if page_number + 1 == MAX_PAGES {
-                                incomplete = true;
-                                next_cursor = Some(next.to_string());
-                                break;
-                            }
-
-                            cursor = Some(next.to_string());
-                        }
-                        None => break,
-                    }
-                }
-
-                anyhow::Ok(())
+            let page = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                json_ok("issue_list", client.get_authed(&path).await?).await
             })
             .await
-            .context("issue pagination exceeded the 60-second deadline")?;
+            .context("issue listing exceeded the 60-second deadline")??;
 
-            result?;
+            let issues = page["issues"].as_array().cloned().unwrap_or_default();
+            let next_cursor = crate::http::decode_next_cursor(&page)?;
+            let incomplete = next_cursor.is_some();
 
             let resp = serde_json::json!({
                 "issues": issues,
@@ -2815,7 +2809,12 @@ mod tests {
     async fn test_issue_list_via_mcp() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/repos/alice/myrepo/issues")
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/alice/myrepo/issues\?limit=200$".to_string(),
+                ),
+            )
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"issues":[{"id":"i1","title":"Bug","status":"open"}]}"#)
@@ -2832,6 +2831,35 @@ mod tests {
         .unwrap();
         let parsed: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(parsed["issues"][0]["id"], "i1");
+    }
+    #[tokio::test]
+    async fn test_issue_list_resumes_after_cursor() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock(
+                "GET",
+                "/api/v1/repos/alice/myrepo/issues?limit=200&after=issue-100",
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"issues":[{"id":"issue-101","title":"Next issue"}],"next_cursor":null}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo", "after": "issue-100"}),
+            &server.url(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["issues"][0]["id"], "issue-101");
+        assert_eq!(parsed["complete"], true);
+        _m.assert_async().await;
     }
 
     #[tokio::test]
@@ -4392,7 +4420,12 @@ mod ucan_show_tests {
     async fn issue_list_surfaces_denial_not_empty() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/repos/alice/secret/issues")
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/alice/secret/issues\?limit=200$".to_string(),
+                ),
+            )
             .with_status(404)
             .with_header("content-type", "application/json")
             .with_body(r#"{"message":"repository 'alice/secret' not found"}"#)

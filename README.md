@@ -386,7 +386,12 @@ GET /api/v1/repos/{owner}/{repo}/tags
 GET /api/v1/repos/{owner}/{repo}/commits?limit=&before=
 GET /api/v1/repos/{owner}/{repo}/tree
 GET /api/v1/repos/{owner}/{repo}/blob/{path}
-GET /api/v1/repos/{owner}/{repo}/issues
+GET /api/v1/repos/{owner}/{repo}/issues?limit=&after=
+
+Query parameters:
+- limit: Optional page size (default 200, maximum 200).
+- after: Optional issue ID cursor (exclusive).
+- Response includes issues and next_cursor (null when complete).
 GET /api/v1/repos/{owner}/{repo}/pulls
 GET /api/v1/peers
 GET /{owner}/{repo}/info/refs

@@ -49,6 +49,13 @@ pub(crate) const GIT_REFS_BODY_CAP: usize = 256 * 1024;
 
 /// Ceiling for ordinary CLI and MCP API JSON, including lists and trees.
 pub(crate) const API_JSON_BODY_CAP: usize = 8 * 1024 * 1024;
+pub(crate) fn decode_next_cursor(body: &Value) -> Result<Option<String>> {
+    match body.get("next_cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) if !cursor.is_empty() => Ok(Some(cursor.clone())),
+        Some(_) => anyhow::bail!("invalid issue pagination cursor in response"),
+    }
+}
 
 /// Max characters of a node-supplied message we will echo to the terminal.
 const NODE_MSG_CHARS: usize = 200;

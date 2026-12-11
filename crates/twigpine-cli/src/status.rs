@@ -111,7 +111,8 @@ pub async fn run(args: StatusArgs) -> Result<()> {
 
         // ── Open issues ───────────────────────────────────────────────────
         const MAX_PAGES: usize = 100;
-        let mut issues = Vec::new();
+        let mut open_count = 0usize;
+        let mut open_issues = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
         let mut complete = true;
@@ -146,25 +147,37 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                     }
                 };
 
-                issues.extend(body["issues"].as_array().cloned().unwrap_or_default());
+                if let Some(page_issues) = body["issues"].as_array() {
+                    for issue in page_issues {
+                        if issue["status"].as_str() == Some("open") {
+                            open_count += 1;
+                            if open_issues.len() < 3 {
+                                open_issues.push(issue.clone());
+                            }
+                        }
+                    }
+                }
 
-                match body["next_cursor"].as_str() {
-                    Some(next) => {
-                        if !seen_cursors.insert(next.to_string()) {
+                match crate::http::decode_next_cursor(&body) {
+                    Ok(Some(next)) => {
+                        if !seen_cursors.insert(next.clone()) {
                             println!("  issues    list truncated (repeated cursor)");
                             complete = false;
                             break;
                         }
-
                         if page_number + 1 == MAX_PAGES {
                             println!("  issues    list truncated (page limit reached)");
                             complete = false;
                             break;
                         }
-
-                        cursor = Some(next.to_string());
+                        cursor = Some(next);
                     }
-                    None => break,
+                    Ok(None) => break,
+                    Err(_) => {
+                        println!("  issues    unavailable (invalid pagination cursor)");
+                        complete = false;
+                        break;
+                    }
                 }
             }
         })
@@ -176,27 +189,21 @@ pub async fn run(args: StatusArgs) -> Result<()> {
         }
 
         if complete {
-            let open: Vec<_> = issues
-                .iter()
-                .filter(|i| i["status"].as_str() == Some("open"))
-                .collect();
-
-            if open.is_empty() {
+            if open_count == 0 {
                 println!("  issues    no open issues");
             } else {
-                println!("  issues    {} open", open.len());
-                for issue in open.iter().take(3) {
+                println!("  issues    {open_count} open");
+                for issue in &open_issues {
                     let id = sanitize_node_msg(issue["id"].as_str().unwrap_or("?"));
                     let title = sanitize_node_msg(issue["title"].as_str().unwrap_or("?"));
                     println!("            {:.8}  {title}", id);
                 }
-                if open.len() > 3 {
-                    println!("            ... and {} more", open.len() - 3);
+                if open_count > 3 {
+                    println!("            ... and {} more", open_count - 3);
                 }
             }
         }
     }
-
     println!();
     Ok(())
 }

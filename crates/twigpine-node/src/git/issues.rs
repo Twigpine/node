@@ -389,10 +389,7 @@ pub fn list_issues_page(
     };
 
     anyhow::ensure!(limit > 0, "issue page limit must be at least 1");
-    anyhow::ensure!(
-        after.map_or(true, is_valid_issue_id),
-        "invalid issue cursor"
-    );
+    anyhow::ensure!(after.is_none_or(is_valid_issue_id), "invalid issue cursor");
 
     check_deadline()?;
 
@@ -426,17 +423,90 @@ pub fn list_issues_page(
             .strip_prefix("refs/gitlawb/issues/")
             .context("unexpected issue ref namespace")?;
 
-        if after.map_or(true, |cursor| id > cursor) {
+        if after.is_none_or(|cursor| id > cursor) {
             eligible_refs.push(ref_name);
         }
     }
 
-    let has_more = eligible_refs.len() > limit;
-    let page_refs: Vec<&str> = eligible_refs.into_iter().take(limit).collect();
+    // Inspect object sizes before reading blobs so the response stays below
+    // the API's 8 MiB JSON body limit, including its JSON envelope.
+    const PAGE_BYTE_BUDGET: usize = 7 * 1024 * 1024;
 
-    if page_refs.is_empty() {
+    let candidates: Vec<&str> = eligible_refs.iter().take(limit).copied().collect();
+    if candidates.is_empty() {
         return Ok((Vec::new(), None));
     }
+
+    let mut check_input = Vec::new();
+    for ref_name in &candidates {
+        check_input.extend_from_slice(ref_name.as_bytes());
+        check_input.push(b'\n');
+    }
+
+    check_deadline()?;
+    let size_output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &["cat-file", "--batch-check"],
+        repo_path,
+        &check_input,
+        deadline,
+    )?;
+
+    let size_output = String::from_utf8_lossy(&size_output);
+    let mut page_refs = Vec::with_capacity(candidates.len());
+    let mut total_bytes = 0usize;
+
+    for (ref_name, line) in candidates.iter().zip(size_output.lines()) {
+        let mut parts = line.split_whitespace();
+        let _object = parts
+            .next()
+            .context("invalid cat-file --batch-check output")?;
+        let object_type = parts
+            .next()
+            .context("invalid cat-file --batch-check output")?;
+
+        let size = if object_type == "missing" {
+            0
+        } else {
+            anyhow::ensure!(
+                object_type == "blob",
+                "issue ref {ref_name} resolves to a non-blob object"
+            );
+            parts
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .context("invalid cat-file --batch-check object size")?
+        };
+
+        anyhow::ensure!(
+            parts.next().is_none(),
+            "unexpected cat-file --batch-check output"
+        );
+
+        anyhow::ensure!(
+            size <= PAGE_BYTE_BUDGET,
+            "issue {ref_name} exceeds the maximum page size"
+        );
+
+        if total_bytes.saturating_add(size) > PAGE_BYTE_BUDGET {
+            break;
+        }
+
+        total_bytes += size;
+        page_refs.push(*ref_name);
+    }
+
+    anyhow::ensure!(
+        page_refs.len() == candidates.len() || !page_refs.is_empty(),
+        "unable to fit an issue into the page size limit"
+    );
+
+    anyhow::ensure!(
+        size_output.lines().count() == candidates.len(),
+        "unexpected number of cat-file --batch-check records"
+    );
+
+    let has_more = eligible_refs.len() > page_refs.len();
 
     let next_cursor = if has_more {
         page_refs

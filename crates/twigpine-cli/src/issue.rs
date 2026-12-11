@@ -233,9 +233,9 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
             issues.extend(resp["issues"].as_array().cloned().unwrap_or_default());
 
-            match resp["next_cursor"].as_str() {
+            match crate::http::decode_next_cursor(&resp)? {
                 Some(next) => {
-                    if !seen_cursors.insert(next.to_string()) {
+                    if !seen_cursors.insert(next.clone()) {
                         anyhow::bail!("issue pagination returned a repeated cursor");
                     }
 
@@ -244,7 +244,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
                         break;
                     }
 
-                    cursor = Some(next.to_string());
+                    cursor = Some(next);
                 }
                 None => break,
             }
@@ -260,7 +260,11 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     }
 
     if issues.is_empty() {
-        println!("No issues for {owner}/{name}");
+        if incomplete {
+            println!("No issues found in the first {MAX_PAGES} pages of {owner}/{name}.");
+        } else {
+            println!("No issues for {owner}/{name}");
+        }
         return Ok(());
     }
 
@@ -443,7 +447,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(500)
             .with_header("content-type", "application/json")
@@ -477,7 +483,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(502)
             .with_header("content-type", "text/html")
@@ -507,7 +515,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -533,7 +543,7 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string()),
             )
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -561,7 +571,7 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string()),
             )
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -890,7 +900,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/alice/secret/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/alice/secret/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(404)
             .with_header("content-type", "application/json")
