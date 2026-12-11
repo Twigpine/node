@@ -512,7 +512,9 @@ mod auth_integration_tests {
     use axum::routing::post;
     use axum::{Extension, Router};
     use tower::ServiceExt;
-    use twigpine_core::http_sig::{sign_request, sign_request_ml_dsa_65};
+    use twigpine_core::http_sig::{
+        sign_request, sign_request_ml_dsa_65, sign_request_ml_dsa_65_for,
+    };
     use twigpine_core::identity::Keypair;
 
     use super::tests::{fixture, post_log};
@@ -587,6 +589,12 @@ mod auth_integration_tests {
             .merge(persist)
             .layer(axum::Extension(state.clone()))
             .with_state(state)
+    }
+
+    fn auth_test_app_with_authority(state: crate::state::AppState) -> Router {
+        auth_test_app(state.clone()).layer(axum::Extension(
+            auth::SignatureAuthorities::from_config(&state.config),
+        ))
     }
 
     fn fixture_ed25519_keypair(fixture: &super::tests::IdentityFixture) -> Keypair {
@@ -775,6 +783,65 @@ mod auth_integration_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    async fn pq_signed_write_binds_to_the_node_authority(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = crate::test_support::test_state_with(pool, |c| {
+            c.public_url = Some("https://node-a.example".to_string());
+            c.require_signature_authority = true;
+        })
+        .await;
+        let app = auth_test_app_with_authority(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let did = fixture.did.parse().unwrap();
+        let signed_write_for = |target: &str| {
+            let body = b"{}";
+            let headers = sign_request_ml_dsa_65_for(
+                &did,
+                &fixture.pq_secret,
+                "POST",
+                "/write",
+                body,
+                target,
+            )
+            .unwrap();
+            Request::builder()
+                .method("POST")
+                .uri("/write")
+                .header("content-type", "application/json")
+                .header("content-digest", headers.content_digest)
+                .header("signature-input", headers.signature_input)
+                .header("signature", headers.signature)
+                .body(Body::from(body.as_slice()))
+                .unwrap()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(signed_write_for("https://node-a.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(signed_write_for("https://node-b.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
     }
 
     #[sqlx::test]
