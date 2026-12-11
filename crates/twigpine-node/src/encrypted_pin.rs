@@ -124,10 +124,25 @@ fn plan_seal(node_seed: &[u8; 32], dids: &BTreeSet<String>, stored_tag: Option<&
     }
 }
 
+/// Outcome of one seal batch: the objects sealed and recorded, plus whether
+/// the loop stopped before attempting every recipient.
+pub struct SealBatch {
+    /// `(oid, cid)` for each blob sealed and recorded this call (the per-push
+    /// delta), used by Option B3 to anchor a manifest.
+    pub sealed: Vec<(String, String)>,
+    /// The batch stopped early (batch budget exhausted or the policy fence
+    /// moved) with recipients left unattempted. Their seal result is unknown,
+    /// so a caller holding a durable cursor must not advance past them.
+    pub truncated: bool,
+}
+
 /// Encrypt and pin every withheld blob. `recipients` maps blob oid -> DID set;
 /// `node_seed` keys the opaque recipients tag. Returns `(oid, cid)` for each blob
 /// actually sealed and recorded this call (the per-push delta), used by Option B3
 /// to anchor a manifest. Recipient identities are never stored or returned.
+///
+/// This wrapper drops the truncation signal; callers that advance a cursor over
+/// the batch must use [`encrypt_and_pin_batch`] instead.
 ///
 /// Nine args (the fence joins the seal's eight) but grouping them would churn
 /// both callers and the race/hung-git tests for no behavioral gain.
@@ -143,7 +158,36 @@ pub async fn encrypt_and_pin(
     recipients: &HashMap<String, BTreeSet<String>>,
     fence: Option<&crate::ipfs_pin::PolicyFence>,
 ) -> Vec<(String, String)> {
+    encrypt_and_pin_batch(
+        ipfs_api,
+        repo_path,
+        db,
+        repo_id,
+        node_seed,
+        git_bin,
+        batch_budget,
+        recipients,
+        fence,
+    )
+    .await
+    .sealed
+}
+
+/// [`encrypt_and_pin`], reporting whether the batch was truncated.
+#[allow(clippy::too_many_arguments)]
+pub async fn encrypt_and_pin_batch(
+    ipfs_api: &str,
+    repo_path: &Path,
+    db: &Db,
+    repo_id: &str,
+    node_seed: &[u8; 32],
+    git_bin: &str,
+    batch_budget: Duration,
+    recipients: &HashMap<String, BTreeSet<String>>,
+    fence: Option<&crate::ipfs_pin::PolicyFence>,
+) -> SealBatch {
     let mut sealed = Vec::new();
+    let mut truncated = false;
     let mut skipped_unresolvable = 0usize;
     // One shared read deadline for the whole batch, like `pin_new_objects`: a
     // hung git child is watchdog-reaped at this bound, so the outer
@@ -152,7 +196,14 @@ pub async fn encrypt_and_pin(
     // spawn + pipe drain + watchdog join.
     let read_deadline = std::time::Instant::now() + batch_budget;
     let total = recipients.len();
-    for (attempted, (oid, dids)) in recipients.iter().enumerate() {
+    // Deterministic order: `recipients` is a HashMap, so iterating it directly
+    // decides per process (and per run) which objects a truncated batch
+    // attempts. Sorting by oid makes any truncation reproducible and keeps a
+    // retried window from re-sealing a different random subset each pass.
+    let mut oids: Vec<&String> = recipients.keys().collect();
+    oids.sort();
+    for (attempted, oid) in oids.into_iter().enumerate() {
+        let dids = &recipients[oid];
         // Batch budget gate (R2-P3), mirroring the public pin loops: an object
         // is never started with a remainder too small to cover a bounded read's
         // teardown. This is consistency (the seal is bounded by the outer
@@ -166,6 +217,7 @@ pub async fn encrypt_and_pin(
         )
         .is_none()
         {
+            truncated = true;
             break;
         }
         // Policy fence (R1-P1): the recipients snapshot was derived before the
@@ -179,6 +231,7 @@ pub async fn encrypt_and_pin(
                     oid = %oid,
                     "visibility policy changed after the recipients snapshot; stopping the seal loop"
                 );
+                truncated = true;
                 break;
             }
         }
@@ -283,6 +336,7 @@ pub async fn encrypt_and_pin(
                     oid = %oid,
                     "visibility policy changed during encrypted seal preparation; aborting upload"
                 );
+                truncated = true;
                 break;
             }
         }
@@ -314,7 +368,7 @@ pub async fn encrypt_and_pin(
             "encrypted-pin coverage reduced: blobs skipped for unresolvable recipients"
         );
     }
-    sealed
+    SealBatch { sealed, truncated }
 }
 
 /// Object size probe for the seal loop, under the same off-thread, reaped,

@@ -24,6 +24,7 @@ pub struct SweepStats {
 }
 
 /// One sweep pass. Exposed for tests; the worker calls it on a tick.
+#[tracing::instrument(skip_all)]
 pub async fn sweep_once(state: &AppState) -> Result<SweepStats, AppError> {
     let db = &state.db;
     let mut stats = SweepStats::default();

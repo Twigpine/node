@@ -904,6 +904,7 @@ async fn discover_legacy_row(
 /// rows that were skipped as unrepairable. A cursor that only advanced on success
 /// would re-read the same unrepairable row on every pass and the sweep would never
 /// reach the rows behind it.
+#[tracing::instrument(skip_all, fields(batch = batch))]
 async fn sweep_pass(
     repos_dir: &std::path::Path,
     git_bin: &str,
@@ -1918,6 +1919,7 @@ impl PinningBackend for KuboBackend<'_> {
 ///
 /// Returns a list of `(sha256_hex, cid)` pairs pinned AND durably recorded this
 /// call.
+#[tracing::instrument(skip_all, fields(repo = %batch.repo_id, objects = batch.object_list.len()))]
 async fn pin_batch(ipfs_api: &str, batch: PinBatch<'_>) -> PinBatchOutcome {
     let PinBatch {
         repo_path,
@@ -3505,6 +3507,17 @@ mod tests {
     #[sqlx::test]
     async fn pin_new_objects_continues_past_one_unreadable_fanout_dir(pool: sqlx::PgPool) {
         use std::os::unix::fs::PermissionsExt;
+        // Diagnostics reruns (CI) read this test's warn lines from stdout. No
+        // subscriber is installed for unit tests otherwise, so RUST_LOG alone is
+        // inert. Thread-local and guard-scoped, like `capture_logs`, and
+        // env-filtered so the level follows RUST_LOG (default: ERROR).
+        let _log_guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_test_writer()
+                .with_ansi(false)
+                .finish(),
+        );
         let db = crate::db::Db::for_testing(pool);
         db.run_migrations().await.expect("migrations");
         let tmp = tempfile::TempDir::new().unwrap();
