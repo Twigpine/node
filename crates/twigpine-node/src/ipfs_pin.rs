@@ -3507,13 +3507,13 @@ mod tests {
     #[sqlx::test]
     async fn pin_new_objects_continues_past_one_unreadable_fanout_dir(pool: sqlx::PgPool) {
         use std::os::unix::fs::PermissionsExt;
-        // Diagnostics reruns (CI) read this test's warn lines from stdout. No
-        // subscriber is installed for unit tests otherwise, so RUST_LOG alone is
-        // inert. Thread-local and guard-scoped, like `capture_logs`, and
-        // env-filtered so the level follows RUST_LOG (default: ERROR).
+        // This test fails intermittently and passes on rerun, so the failing run
+        // has to carry its own evidence: warn level is fixed here rather than
+        // read from RUST_LOG, which the main CI test step does not set.
+        // Thread-local and guard-scoped, like `capture_logs`.
         let _log_guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
-                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_max_level(tracing::Level::WARN)
                 .with_test_writer()
                 .with_ansi(false)
                 .finish(),
