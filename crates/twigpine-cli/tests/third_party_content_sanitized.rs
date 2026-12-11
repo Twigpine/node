@@ -278,7 +278,7 @@ async fn issue_list_sanitizes_every_field() {
     serve(
         &mut node,
         "GET",
-        "/api/v1/repos/own/repo/issues",
+        "/api/v1/repos/own/repo/issues?limit=200",
         json!({ "issues": [{
             "id": bad("LSTID1"),
             "title": format!("{}{FORGED_STATUS}", bad("LISTTITLE")),
@@ -731,7 +731,7 @@ async fn clean_issue_output_is_unchanged() {
     let dir = identity().await;
     let d = dir.path().to_str().unwrap();
     let mut node = mockito::Server::new_async().await;
-    serve(&mut node, "GET", "/api/v1/repos/own/repo/issues", json!({ "issues": [
+    serve(&mut node, "GET", "/api/v1/repos/own/repo/issues?limit=200", json!({ "issues": [
         { "id": "0123456789ab", "title": "Fix the thing", "status": "open", "created_at": "2026-01-02T03:04:05Z" },
         { "id": "ffff", "status": "closed" },
     ]}))
@@ -967,7 +967,7 @@ async fn remaining_status_sanitizes_node_version_and_open_work() {
     serve(
         &mut node,
         "GET",
-        "/api/v1/repos/owner/project/issues",
+        "/api/v1/repos/owner/project/issues?limit=200",
         json!({"issues": [{"id": bad_lead("issue-42"), "status": "open", "title": bad("Open issue")}]}),
     )
     .await;
