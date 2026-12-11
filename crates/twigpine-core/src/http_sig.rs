@@ -494,6 +494,12 @@ fn sign_request_ml_dsa_65_with_authority(
     body: &[u8],
     authority: Option<&str>,
 ) -> Result<SignedHeaders> {
+    // The root identity is an Ed25519 `did:key`; keygraft is what binds the
+    // ML-DSA key to it, and the node resolves the `keyid` with
+    // `decode_did_key` before it verifies anything. Refuse to sign a `keyid`
+    // the node can never resolve, rather than returning a signature that is
+    // guaranteed to be rejected.
+    did.decode_did_key()?;
     let backend = keygraft::crypto::aws_lc::AwsLcBackend;
     sign_algorithm(
         did,
@@ -1365,6 +1371,18 @@ mod tests {
             "the advertised list must be the list that was signed"
         );
         assert!(sig.missing_components().is_empty());
+    }
+
+    #[cfg(feature = "keygraft")]
+    #[test]
+    fn sign_request_ml_dsa_65_rejects_a_root_identity_that_is_not_a_did_key() {
+        let (_, secret) = pq_signing_key();
+        let web = Did::web("example.com");
+        let err = sign_request_ml_dsa_65(&web, &secret, "POST", "/api/x", b"").unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidDid(_)),
+            "a did:web root identity can never resolve on the node, got: {err}"
+        );
     }
 
     #[cfg(feature = "keygraft")]
