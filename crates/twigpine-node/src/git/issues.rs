@@ -64,13 +64,9 @@ pub fn create_issue(repo_path: &Path, issue_id: &str, json: &str) -> Result<()> 
 /// Issue ids are UUIDs; refs under `refs/gitlawb/issues/` only ever carry
 /// `[0-9a-zA-Z_-]` names. Anything else is not a value we pass to git.
 fn issue_ref_name_is_safe(ref_name: &str) -> bool {
-    let Some(id) = ref_name.strip_prefix("refs/gitlawb/issues/") else {
-        return false;
-    };
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    ref_name
+        .strip_prefix("refs/gitlawb/issues/")
+        .is_some_and(is_valid_issue_id)
 }
 
 /// True iff `ref_name` appears verbatim in a `for-each-ref` listing.
@@ -393,8 +389,6 @@ pub fn list_issues_page(
 
     check_deadline()?;
 
-    // Git returns refs in its normal for-each-ref order. Keep that order
-    // and filter the exclusive cursor in memory for Git-version compatibility.
     let list_output = crate::git::visibility_pack::run_bounded_git(
         git_bin,
         &[
@@ -455,9 +449,7 @@ pub fn list_issues_page(
     let size_output = String::from_utf8_lossy(&size_output);
     let mut page_refs = Vec::with_capacity(candidates.len());
     let mut total_bytes = 0usize;
-    // Candidates consumed so far, kept or skipped. The cursor resumes after the
-    // last one, so a skipped issue can never be fetched again.
-    let mut examined = 0usize;
+    let mut consumed_candidates = 0usize;
 
     for (ref_name, line) in candidates.iter().zip(size_output.lines()) {
         let mut parts = line.split_whitespace();
@@ -486,16 +478,13 @@ pub fn list_issues_page(
             "unexpected cat-file --batch-check output"
         );
 
-        // A mirrored repo can hold a blob no page can carry. Failing the page
-        // would strand every issue around it, so leave it out of the listing
-        // (it stays readable by id) and let the cursor move past it.
         if size > PAGE_BYTE_BUDGET {
             tracing::warn!(
                 ref_name = *ref_name,
                 size,
                 "skipping an issue larger than the page byte budget"
             );
-            examined += 1;
+            consumed_candidates += 1;
             continue;
         }
 
@@ -504,7 +493,7 @@ pub fn list_issues_page(
         }
 
         total_bytes += size;
-        examined += 1;
+        consumed_candidates += 1;
         page_refs.push(((*ref_name).to_string(), object.to_string()));
     }
 
@@ -513,8 +502,8 @@ pub fn list_issues_page(
         "unexpected number of cat-file --batch-check records"
     );
 
-    let next_cursor = if eligible_refs.len() > examined {
-        candidates[..examined]
+    let next_cursor = if eligible_refs.len() > consumed_candidates {
+        candidates[..consumed_candidates]
             .last()
             .and_then(|ref_name| ref_name.strip_prefix("refs/gitlawb/issues/"))
             .map(str::to_owned)
@@ -561,8 +550,6 @@ pub fn list_issues_page(
     Ok((issues, next_cursor))
 }
 
-/// The characters an issue ref name may carry (see `issue_ref_name_is_safe`),
-/// so every id the listing emits is also accepted back as a cursor or lookup.
 pub(crate) fn is_valid_issue_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -1367,7 +1354,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         init_repo(&dir);
 
-        // Three 3 MiB issues cannot share one page under the 7 MiB budget.
         for id in ["aaa", "bbb", "ccc"] {
             create_issue(dir.path(), id, &sized_issue(id, 3 * 1024 * 1024)).unwrap();
         }
@@ -1389,8 +1375,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         init_repo(&dir);
 
-        // A mirror can carry a blob no page can hold. It must not fail the
-        // listing or strand the issues around it.
         create_issue(dir.path(), "aaa", &sized_issue("aaa", 10)).unwrap();
         create_issue(dir.path(), "bbb", &sized_issue("bbb", 8 * 1024 * 1024)).unwrap();
         create_issue(dir.path(), "ccc", &sized_issue("ccc", 10)).unwrap();
@@ -1402,8 +1386,6 @@ mod tests {
         assert!(all[1].contains(r#""id":"ccc""#));
         assert_eq!(cursor, None);
 
-        // One issue per page: the page that lands on the oversized issue is
-        // empty but still hands back a cursor that moves past it.
         let (page, cursor) =
             list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
         assert_eq!(page.len(), 1);

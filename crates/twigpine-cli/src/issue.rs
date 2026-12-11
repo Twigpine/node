@@ -224,10 +224,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         for page_number in 0..MAX_PAGES {
-            let path = match &cursor {
-                Some(after) => format!("{base_path}?limit=200&after={after}"),
-                None => format!("{base_path}?limit=200"),
-            };
+            let path = crate::http::issue_page_path(&base_path, 200, cursor.as_deref());
 
             let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
 

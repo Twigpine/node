@@ -1406,10 +1406,7 @@ async fn call_tool(
                 }
             };
 
-            let path = match &cursor {
-                Some(after) => format!("{base_path}?limit={limit}&after={after}"),
-                None => format!("{base_path}?limit={limit}"),
-            };
+            let path = crate::http::issue_page_path(&base_path, limit, cursor.as_deref());
 
             let page = tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 json_ok("issue_list", client.get_authed(&path).await?).await

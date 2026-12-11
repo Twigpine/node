@@ -119,10 +119,11 @@ pub async fn run(args: StatusArgs) -> Result<()> {
 
         let pagination_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             for page_number in 0..MAX_PAGES {
-                let path = match &cursor {
-                    Some(after) => format!("{repo_path}/issues?limit=200&after={after}"),
-                    None => format!("{repo_path}/issues?limit=200"),
-                };
+                let path = crate::http::issue_page_path(
+                    &format!("{repo_path}/issues"),
+                    200,
+                    cursor.as_deref(),
+                );
 
                 let response = match client.get(&path).await {
                     Ok(r) if r.status().is_success() => r,
@@ -199,7 +200,7 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                     println!("            {:.8}  {title}", id);
                 }
                 if open_count > 3 {
-                    println!("            ... and {} more", open_count - 3);
+                    println!("            … and {} more", open_count - 3);
                 }
             }
         }

@@ -49,6 +49,16 @@ pub(crate) const GIT_REFS_BODY_CAP: usize = 256 * 1024;
 
 /// Ceiling for ordinary CLI and MCP API JSON, including lists and trees.
 pub(crate) const API_JSON_BODY_CAP: usize = 8 * 1024 * 1024;
+
+/// Request path for one page of an issue listing. The cursor is percent-encoded
+/// so a value from the node or an MCP caller cannot add query parameters.
+pub(crate) fn issue_page_path(base: &str, limit: usize, after: Option<&str>) -> String {
+    match after {
+        Some(after) => format!("{base}?limit={limit}&after={}", urlencoding::encode(after)),
+        None => format!("{base}?limit={limit}"),
+    }
+}
+
 pub(crate) fn decode_next_cursor(body: &Value) -> Result<Option<String>> {
     match body.get("next_cursor") {
         None | Some(Value::Null) => Ok(None),
@@ -1015,6 +1025,19 @@ mod tests {
             None
         );
         assert_eq!(decode_next_cursor(&serde_json::json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn issue_page_path_encodes_the_cursor() {
+        assert_eq!(issue_page_path("/i", 200, None), "/i?limit=200");
+        assert_eq!(
+            issue_page_path("/i", 5, Some("a-b_c")),
+            "/i?limit=5&after=a-b_c"
+        );
+        assert_eq!(
+            issue_page_path("/i", 5, Some("x&limit=1#y")),
+            "/i?limit=5&after=x%26limit%3D1%23y"
+        );
     }
 
     #[test]

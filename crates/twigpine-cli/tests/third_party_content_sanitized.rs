@@ -982,8 +982,6 @@ async fn remaining_status_sanitizes_node_version_and_open_work() {
     assert_terminal_safe("status", &result.stdout);
 }
 
-/// A scratch git repo whose `origin` points at `owner/project`, which is where
-/// `twigpine status` finds the repo to report on.
 async fn status_repo() -> TempDir {
     let dir = TempDir::new().unwrap();
     for args in [
