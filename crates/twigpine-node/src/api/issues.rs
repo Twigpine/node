@@ -3268,4 +3268,154 @@ mod corrupt_store_tests {
 
         assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
     }
+
+    async fn list_page(
+        state: &AppState,
+        owner: &str,
+        repo: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        list_issues(
+            State(state.clone()),
+            Path((owner.to_string(), repo.to_string())),
+            Query(ListIssuesQuery {
+                limit,
+                after: after.map(str::to_string),
+            }),
+            None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .map(|Json(body)| body)
+    }
+
+    fn issue_ids(body: &serde_json::Value) -> Vec<&str> {
+        body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[sqlx::test]
+    async fn list_issues_follows_next_cursor_to_the_last_page(pool: PgPool) {
+        let owner = "did:key:zISSUEPAGEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "page"))
+            .await
+            .unwrap();
+        let (path, first) = bare_repo_with_issue(dir.path(), owner, "page");
+        for id in ["bbbb", "cccc"] {
+            git_issues::create_issue(&path, id, &format!(r#"{{"id":"{id}"}}"#)).unwrap();
+        }
+
+        let page = list_page(&state, owner, "page", Some(2), None)
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page), [first.as_str(), "bbbb"]);
+        assert_eq!(page["next_cursor"], "bbbb");
+
+        let page = list_page(&state, owner, "page", Some(2), Some("bbbb"))
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page), ["cccc"]);
+        assert_eq!(page["next_cursor"], serde_json::Value::Null);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_treats_an_empty_after_as_the_first_page(pool: PgPool) {
+        let owner = "did:key:zISSUEEMPTYAFTERAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "empty-after"))
+            .await
+            .unwrap();
+        let (_, first) = bare_repo_with_issue(dir.path(), owner, "empty-after");
+
+        let page = list_page(&state, owner, "empty-after", None, Some(""))
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page), [first.as_str()]);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_rejects_a_zero_limit(pool: PgPool) {
+        let owner = "did:key:zISSUEZEROLIMITAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "zero"))
+            .await
+            .unwrap();
+        bare_repo_with_issue(dir.path(), owner, "zero");
+
+        let err = list_page(&state, owner, "zero", Some(0), None)
+            .await
+            .expect_err("a zero limit must be rejected");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_clamps_an_over_cap_limit_to_the_maximum(pool: PgPool) {
+        let owner = "did:key:zISSUEOVERCAPAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "overcap"))
+            .await
+            .unwrap();
+        let (path, _) = bare_repo_with_issue(dir.path(), owner, "overcap");
+        for n in 0..MAX_ISSUE_PAGE_LIMIT {
+            let id = format!("i{n:04}");
+            git_issues::create_issue(&path, &id, &format!(r#"{{"id":"{id}"}}"#)).unwrap();
+        }
+
+        let page = list_page(&state, owner, "overcap", Some(10_000), None)
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page).len(), MAX_ISSUE_PAGE_LIMIT);
+        assert!(
+            page["next_cursor"].is_string(),
+            "201 issues must not fit in one capped page"
+        );
+    }
+
+    /// The read gate runs before the query is looked at: an anonymous caller on
+    /// a private repo gets the same not-found whether `limit` and `after` are
+    /// valid or not, so the parameters are not an existence oracle.
+    #[sqlx::test]
+    async fn list_issues_on_a_private_repo_is_not_found_for_any_query(pool: PgPool) {
+        let owner = "did:key:zISSUEPRIVATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        let mut repo = seed_repo(owner, "private");
+        repo.is_public = false;
+        state.db.create_repo(&repo).await.unwrap();
+        bare_repo_with_issue(dir.path(), owner, "private");
+
+        for (limit, after) in [
+            (None, None),
+            (Some(10), Some("aaaabbbb-0000-0000-0000-000000000000")),
+            (Some(0), Some("not a cursor!")),
+        ] {
+            let err = list_page(&state, owner, "private", limit, after)
+                .await
+                .expect_err("an anonymous caller must not read a private repo");
+            assert_eq!(
+                err.into_response().status(),
+                StatusCode::NOT_FOUND,
+                "limit={limit:?} after={after:?}"
+            );
+        }
+    }
 }
