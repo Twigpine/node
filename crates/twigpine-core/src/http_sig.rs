@@ -426,9 +426,108 @@ fn sign_with(
     body: &[u8],
     authority: Option<&str>,
 ) -> SignedHeaders {
+    sign_algorithm(
+        &keypair.did(),
+        "ed25519",
+        method,
+        path_and_query,
+        body,
+        authority,
+        |message| Ok(keypair.sign(message).to_bytes().to_vec()),
+    )
+    .expect("Ed25519 signing over a locally constructed signing string cannot fail")
+}
+
+#[cfg(feature = "keygraft")]
+/// Sign an HTTP request with an ML-DSA-65 key from a keygraft identity key set.
+///
+/// `keyid` remains the identity's root `did:key`; the keygraft log is what
+/// binds that identity to the ML-DSA key. This function only produces the
+/// artifact signature. It does not prove the secret belongs in that set.
+///
+/// Covers `@method`, `@path` and `content-digest` only, so the signature is
+/// not bound to a node. Use [`sign_request_ml_dsa_65_for`] to bind it to the
+/// node being called.
+pub fn sign_request_ml_dsa_65(
+    did: &Did,
+    secret_key: &[u8],
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+) -> Result<SignedHeaders> {
+    sign_request_ml_dsa_65_with_authority(did, secret_key, method, path_and_query, body, None)
+}
+
+#[cfg(feature = "keygraft")]
+/// Sign an HTTP request with an ML-DSA-65 key, also covering `@authority`, so
+/// the signature can only verify on a node that accepts the authority of
+/// `target_url`.
+///
+/// The authority is derived here with [`authority_from_url`], the same
+/// function a node uses on its own configured URLs, so the signer cannot
+/// produce a value the verifier normalizes differently.
+pub fn sign_request_ml_dsa_65_for(
+    did: &Did,
+    secret_key: &[u8],
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    target_url: &str,
+) -> Result<SignedHeaders> {
+    let authority = authority_from_url(target_url)?;
+    sign_request_ml_dsa_65_with_authority(
+        did,
+        secret_key,
+        method,
+        path_and_query,
+        body,
+        Some(&authority),
+    )
+}
+
+#[cfg(feature = "keygraft")]
+fn sign_request_ml_dsa_65_with_authority(
+    did: &Did,
+    secret_key: &[u8],
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    authority: Option<&str>,
+) -> Result<SignedHeaders> {
+    // The root identity is an Ed25519 `did:key`; keygraft is what binds the
+    // ML-DSA key to it, and the node resolves the `keyid` with
+    // `decode_did_key` before it verifies anything. Refuse to sign a `keyid`
+    // the node can never resolve, rather than returning a signature that is
+    // guaranteed to be rejected.
+    did.decode_did_key()?;
+    let backend = keygraft::crypto::aws_lc::AwsLcBackend;
+    sign_algorithm(
+        did,
+        "ml-dsa-65",
+        method,
+        path_and_query,
+        body,
+        authority,
+        |message| {
+            use keygraft::crypto::CryptoBackend;
+            backend
+                .sign(keygraft::registry::Algorithm::MlDsa65, secret_key, message)
+                .map_err(|err| Error::HttpSignature(format!("ML-DSA-65 signing failed: {err}")))
+        },
+    )
+}
+
+fn sign_algorithm(
+    did: &Did,
+    alg: &str,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    authority: Option<&str>,
+    signer: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<SignedHeaders> {
     let created = Utc::now().timestamp();
     let content_digest = compute_content_digest(body);
-    let did = keypair.did();
 
     let mut components: Vec<&str> = COVERED_COMPONENTS.to_vec();
     let mut request_values = request_values_for(method, path_and_query, &content_digest);
@@ -449,9 +548,8 @@ fn sign_with(
     // text, so they keep verifying an unknown parameter unchanged.
     let nonce = generate_nonce();
     let signature_input = format!(
-        r#"sig1=({advertised});keyid="{did}";alg="ed25519";created={created};nonce="{nonce}""#
+        r#"sig1=({advertised});keyid="{did}";alg="{alg}";created={created};nonce="{nonce}""#
     );
-
     // The @signature-params component value is the part after "sig1="
     let sig_params_value = &signature_input["sig1=".len()..];
 
@@ -460,16 +558,15 @@ fn sign_with(
     // cannot supply, which is the only way this could fail.
     let signing_string = build_signing_string(&components, sig_params_value, &request_values)
         .expect("request_values_for covers COVERED_COMPONENTS (see guard test)");
+    let sig_bytes = signer(signing_string.as_bytes())?;
+    let sig_b64 = STANDARD.encode(sig_bytes);
 
-    let sig_bytes = keypair.sign(signing_string.as_bytes());
-    let sig_b64 = STANDARD.encode(sig_bytes.to_bytes());
-
-    SignedHeaders {
+    Ok(SignedHeaders {
         content_digest,
         signature_input,
         signature: format!("sig1=:{sig_b64}:"),
         nonce,
-    }
+    })
 }
 
 /// Draw a fresh 128-bit nonce from the OS CSPRNG, hex-encoded.
@@ -1241,6 +1338,70 @@ mod tests {
         let kp = Keypair::generate();
         assert!(sign_request_for(&kp, "POST", "/api/x", b"", "node.example").is_err());
         assert!(sign_request_for(&kp, "POST", "/api/x", b"", "https://u@node.example").is_err());
+    }
+
+    #[cfg(feature = "keygraft")]
+    fn pq_signing_key() -> (Did, Vec<u8>) {
+        use keygraft::crypto::aws_lc::AwsLcBackend;
+        use keygraft::crypto::CryptoBackend;
+        let did = Keypair::generate().did();
+        let generated = AwsLcBackend
+            .generate_keypair(keygraft::registry::Algorithm::MlDsa65)
+            .unwrap();
+        (did, generated.secret_key)
+    }
+
+    #[cfg(feature = "keygraft")]
+    #[test]
+    fn sign_request_ml_dsa_65_for_covers_the_normalized_authority() {
+        let (did, secret) = pq_signing_key();
+        let headers = sign_request_ml_dsa_65_for(
+            &did,
+            &secret,
+            "POST",
+            "/api/x",
+            b"{}",
+            "https://Node.Example:443",
+        )
+        .unwrap();
+        let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
+        assert_eq!(
+            sig.components,
+            ["@method", "@path", "content-digest", "@authority"],
+            "the advertised list must be the list that was signed"
+        );
+        assert!(sig.missing_components().is_empty());
+    }
+
+    #[cfg(feature = "keygraft")]
+    #[test]
+    fn sign_request_ml_dsa_65_rejects_a_root_identity_that_is_not_a_did_key() {
+        let (_, secret) = pq_signing_key();
+        let web = Did::web("example.com");
+        let err = sign_request_ml_dsa_65(&web, &secret, "POST", "/api/x", b"").unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidDid(_)),
+            "a did:web root identity can never resolve on the node, got: {err}"
+        );
+    }
+
+    #[cfg(feature = "keygraft")]
+    #[test]
+    fn sign_request_ml_dsa_65_for_rejects_a_target_that_is_not_a_url() {
+        let (did, secret) = pq_signing_key();
+        assert!(
+            sign_request_ml_dsa_65_for(&did, &secret, "POST", "/api/x", b"", "node.example")
+                .is_err()
+        );
+        assert!(sign_request_ml_dsa_65_for(
+            &did,
+            &secret,
+            "POST",
+            "/api/x",
+            b"",
+            "https://u@node.example"
+        )
+        .is_err());
     }
 
     /// The legacy signer keeps its wire shape: three components, in order,

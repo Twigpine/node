@@ -164,6 +164,20 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
 }
 
 pub async fn get_keygraft_log(State(state): State<AppState>, Path(did): Path<String>) -> Response {
+    // A forked DID has no trustworthy log: the node refuses it for auth and
+    // for writes, so serving stored envelopes here would hand a client one
+    // side of the fork with no signal. Match the write path's 409.
+    match state.db.keygraft_is_forked(&did).await {
+        Ok(true) => {
+            return keygraft_error(
+                StatusCode::CONFLICT,
+                "KG_FORK",
+                "keygraft identity is forked",
+            )
+        }
+        Ok(false) => {}
+        Err(err) => return internal_error("checking keygraft fork state", err),
+    }
     match state.db.keygraft_log_rows(&did).await {
         Ok(rows) if rows.is_empty() => (
             StatusCode::NOT_FOUND,
@@ -236,7 +250,11 @@ mod tests {
         pub(super) did: String,
         pub(super) binding: String,
         pub(super) rotation: String,
+        pub(super) revocation: String,
         pub(super) rival_binding: String,
+        pub(super) ed_secret: Vec<u8>,
+        pub(super) pq_secret: Vec<u8>,
+        pub(super) next_pq_secret: Vec<u8>,
     }
 
     fn keypair(backend: &AwsLcBackend, algorithm: Algorithm) -> KeyMaterial {
@@ -341,6 +359,15 @@ mod tests {
             &[&next_ed, &next_pq],
             Some(&[&third_ed, &third_pq]),
         );
+        let revocation = sign_record(
+            SignatureType::Revocation,
+            &did,
+            1,
+            Some(&binding_id),
+            1_700_000_200,
+            &[&ed, &pq],
+            None,
+        );
         let rival_binding = sign_record(
             SignatureType::Binding,
             &did,
@@ -355,7 +382,11 @@ mod tests {
             did,
             binding,
             rotation,
+            revocation,
             rival_binding,
+            ed_secret: ed.secret,
+            pq_secret: pq.secret,
+            next_pq_secret: next_pq.secret,
         }
     }
 
@@ -400,6 +431,31 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let stored: Vec<String> = serde_json::from_slice(&body).unwrap();
         assert_eq!(stored, vec![fixture.binding, fixture.rotation]);
+    }
+
+    #[sqlx::test]
+    async fn forked_identity_get_returns_conflict(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let app = crate::test_support::app(pool).await;
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.rival_binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let response = app.oneshot(get_log(&fixture.did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error_code"], "KG_FORK");
     }
 
     #[sqlx::test]
@@ -484,5 +540,512 @@ mod tests {
 
         let response = app.oneshot(get_log(&fixture.did)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod auth_integration_tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Extension, Router};
+    use base64::Engine;
+    use tower::ServiceExt;
+    use twigpine_core::http_sig::{
+        sign_request, sign_request_ml_dsa_65, sign_request_ml_dsa_65_for,
+    };
+    use twigpine_core::identity::Keypair;
+
+    use super::tests::{fixture, post_log};
+    use crate::auth::{self, SignatureBodyLimit};
+
+    async fn write_ok() -> impl IntoResponse {
+        StatusCode::OK
+    }
+
+    async fn report_fingerprint(Extension(identity): Extension<auth::SignatureIdentity>) -> String {
+        identity.key_fingerprint
+    }
+
+    fn signed_write(did: &str, secret: &[u8]) -> Request<Body> {
+        signed_write_path(did, secret, "/write")
+    }
+
+    fn signed_write_path(did: &str, secret: &[u8], path: &str) -> Request<Body> {
+        let did = did.parse().unwrap();
+        let body = b"{}";
+        let headers = sign_request_ml_dsa_65(&did, secret, "POST", path, body).unwrap();
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-digest", headers.content_digest)
+            .header("signature-input", headers.signature_input)
+            .header("signature", headers.signature)
+            .body(Body::from(body.as_slice()))
+            .unwrap()
+    }
+
+    fn signed_write_ed25519(keypair: &Keypair) -> Request<Body> {
+        signed_write_ed25519_path(keypair, "/write")
+    }
+
+    fn signed_write_ed25519_path(keypair: &Keypair, path: &str) -> Request<Body> {
+        let body = b"{}";
+        let headers = sign_request(keypair, "POST", path, body);
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-digest", headers.content_digest)
+            .header("signature-input", headers.signature_input)
+            .header("signature", headers.signature)
+            .body(Body::from(body.as_slice()))
+            .unwrap()
+    }
+
+    fn auth_test_app(state: crate::state::AppState) -> Router {
+        let write = Router::new()
+            .route("/write", post(write_ok))
+            .route("/fingerprint", post(report_fingerprint))
+            .layer(axum::middleware::from_fn_with_state(
+                SignatureBodyLimit::standard(),
+                auth::require_signature,
+            ));
+        let persist = Router::new()
+            .route("/persist", post(write_ok))
+            .layer(axum::middleware::from_fn_with_state(
+                SignatureBodyLimit::standard(),
+                auth::require_signature,
+            ))
+            .layer(axum::Extension(auth::PersistsSignedBody));
+        Router::new()
+            .route(
+                "/api/v1/identity/keygraft",
+                post(crate::api::keygraft::post_keygraft_log),
+            )
+            .merge(write)
+            .merge(persist)
+            .layer(axum::Extension(state.clone()))
+            .with_state(state)
+    }
+
+    fn auth_test_app_with_authority(state: crate::state::AppState) -> Router {
+        auth_test_app(state.clone()).layer(axum::Extension(
+            auth::SignatureAuthorities::from_config(&state.config),
+        ))
+    }
+
+    /// [`crate::test_support::test_state`] with the PQ-auth policy pinned to
+    /// its shipped default. Without this an operator's
+    /// `TWIGPINE_REQUIRE_PQ_AUTH` silently changes what these tests assert:
+    /// legacy Ed25519 success becomes a 403, and the fork/revocation cases stop
+    /// reaching log verification.
+    async fn default_auth_test_state(pool: sqlx::PgPool) -> crate::state::AppState {
+        crate::test_support::test_state_with(pool, |config| {
+            config.require_pq_auth = false;
+        })
+        .await
+    }
+
+    fn fixture_ed25519_keypair(fixture: &super::tests::IdentityFixture) -> Keypair {
+        let seed: &[u8; 32] = fixture.ed_secret.as_slice().try_into().unwrap();
+        Keypair::from_seed(seed).unwrap()
+    }
+
+    #[sqlx::test]
+    async fn ml_dsa_auth_accepts_current_key_and_rejects_rotated_out_key(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding, &fixture.rotation]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(signed_write(&fixture.did, &fixture.next_pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn pq_identity_fingerprint_stays_on_the_did_key_across_rotation(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write_path(
+                &fixture.did,
+                &fixture.pq_secret,
+                "/fingerprint",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let before = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding, &fixture.rotation]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(signed_write_path(
+                &fixture.did,
+                &fixture.next_pq_secret,
+                "/fingerprint",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let after = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+
+        let keypair = fixture_ed25519_keypair(&fixture);
+        let expected = hex::encode(keypair.verifying_key().to_bytes());
+        assert_eq!(before.as_ref(), expected.as_bytes());
+        assert_eq!(after, before);
+    }
+
+    #[sqlx::test]
+    async fn pq_auth_fails_closed_on_signed_provenance_routes(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write_path(
+                &fixture.did,
+                &fixture.pq_secret,
+                "/persist",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "pq_provenance_unsupported");
+
+        let keypair = fixture_ed25519_keypair(&fixture);
+        let response = app
+            .oneshot(signed_write_ed25519_path(&keypair, "/persist"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn production_router_accepts_an_ml_dsa_signed_write(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = crate::server::build_router(state.clone());
+        let now = chrono::Utc::now();
+        let repo = crate::db::RepoRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "pq-visibility-repo".to_string(),
+            owner_did: fixture.did.clone(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: "/tmp/pq-visibility-repo".to_string(),
+            forked_from: None,
+            machine_id: None,
+        };
+        state.db.create_repo(&repo).await.unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let path = format!(
+            "/api/v1/repos/{}/pq-visibility-repo/visibility",
+            fixture.did
+        );
+        let body = br#"{"path_glob":"/","reader_dids":[]}"#;
+        let did = fixture.did.parse().unwrap();
+        let headers = sign_request_ml_dsa_65(&did, &fixture.pq_secret, "PUT", &path, body).unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .header("content-digest", headers.content_digest)
+                    .header("signature-input", headers.signature_input)
+                    .header("signature", headers.signature)
+                    .body(Body::from(body.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    async fn pq_signed_write_binds_to_the_node_authority(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = crate::test_support::test_state_with(pool, |c| {
+            c.public_url = Some("https://node-a.example".to_string());
+            c.require_signature_authority = true;
+            c.require_pq_auth = false;
+        })
+        .await;
+        let app = auth_test_app_with_authority(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let did = fixture.did.parse().unwrap();
+        let signed_write_for = |target: &str| {
+            let body = b"{}";
+            let headers = sign_request_ml_dsa_65_for(
+                &did,
+                &fixture.pq_secret,
+                "POST",
+                "/write",
+                body,
+                target,
+            )
+            .unwrap();
+            Request::builder()
+                .method("POST")
+                .uri("/write")
+                .header("content-type", "application/json")
+                .header("content-digest", headers.content_digest)
+                .header("signature-input", headers.signature_input)
+                .header("signature", headers.signature)
+                .body(Body::from(body.as_slice()))
+                .unwrap()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(signed_write_for("https://node-a.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(signed_write_for("https://node-b.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+    }
+
+    #[sqlx::test]
+    async fn revoked_identity_rejects_pq_and_ed25519_auth(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding, &fixture.revocation]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let keypair = fixture_ed25519_keypair(&fixture);
+        let response = app.oneshot(signed_write_ed25519(&keypair)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[sqlx::test]
+    async fn forked_identity_rejects_pq_and_ed25519_auth(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.rival_binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let keypair = fixture_ed25519_keypair(&fixture);
+        let response = app.oneshot(signed_write_ed25519(&keypair)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[sqlx::test]
+    async fn ml_dsa_auth_rejects_wrong_signature_length(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let did = fixture.did.parse().unwrap();
+        let body = b"{}";
+        let mut headers =
+            sign_request_ml_dsa_65(&did, &fixture.pq_secret, "POST", "/write", body).unwrap();
+        let encoded = headers
+            .signature
+            .strip_prefix("sig1=:")
+            .and_then(|rest| rest.strip_suffix(':'))
+            .unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let truncated =
+            base64::engine::general_purpose::STANDARD.encode(&signature[..signature.len() - 1]);
+        headers.signature = format!("sig1=:{truncated}:");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/write")
+                    .header("content-type", "application/json")
+                    .header("content-digest", headers.content_digest)
+                    .header("signature-input", headers.signature_input)
+                    .header("signature", headers.signature)
+                    .body(Body::from(body.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+        assert_eq!(error["message"], "ml-dsa-65 signature length is wrong");
+    }
+
+    #[sqlx::test]
+    async fn ml_dsa_auth_without_a_published_log_is_unauthorized(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[sqlx::test]
+    async fn legacy_ed25519_actor_without_log_still_authenticates(pool: sqlx::PgPool) {
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+        let keypair = Keypair::generate();
+
+        let response = app.oneshot(signed_write_ed25519(&keypair)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn require_pq_auth_rejects_legacy_ed25519_actor(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state_with(pool, |config| {
+            config.require_pq_auth = true;
+        })
+        .await;
+        let app = auth_test_app(state);
+        let keypair = Keypair::generate();
+
+        let response = app.oneshot(signed_write_ed25519(&keypair)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            error["error"], "classical_auth_disabled",
+            "the flag must refuse the algorithm, not fail for another reason"
+        );
     }
 }

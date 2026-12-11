@@ -157,6 +157,19 @@ pub struct Config {
     )]
     pub require_signature_authority: bool,
 
+    /// Refuse classical Ed25519 HTTP signatures. Actors must publish a keygraft
+    /// log and authenticate with a quantum-resistant algorithm. Off by default
+    /// while the ecosystem transitions.
+    ///
+    /// There is no hybrid mode: while this is on, Ed25519 is refused
+    /// everywhere, and routes that persist a signed body (repo status writes
+    /// and model release claims) refuse post-quantum signatures too, because
+    /// the stored row could not be re-verified after a key rotation. Those two
+    /// write workflows are unavailable until the historical-provenance format
+    /// lands; publishing a keygraft log does not restore them.
+    #[arg(long, env = "TWIGPINE_REQUIRE_PQ_AUTH", default_value_t = false)]
+    pub require_pq_auth: bool,
+
     /// Require the authenticated pusher to be the repo owner on `git-receive-pack`.
     /// Authentication (a valid did:key signature) is not authorization on its own:
     /// any party can mint a did:key and sign as it, so with this off every signed
@@ -1930,6 +1943,25 @@ mod tests {
             Config::parse_from(["twigpine-node", "--require-signature-authority"])
                 .require_signature_authority
         );
+    }
+
+    #[test]
+    fn require_pq_auth_ships_off() {
+        // The DECLARED default, read off the parser: `parse_from` consults the
+        // process environment, so an operator's `TWIGPINE_REQUIRE_PQ_AUTH`
+        // would decide this assertion instead of the crate.
+        use clap::CommandFactory;
+        let cmd = Config::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "require_pq_auth")
+            .expect("the argument must exist");
+        assert_eq!(
+            arg.get_default_values(),
+            ["false"],
+            "post-quantum authentication is opt-in while Ed25519 clients transition"
+        );
+        assert!(Config::parse_from(["twigpine-node", "--require-pq-auth"]).require_pq_auth);
     }
 
     fn authority_config(public_url: Option<&str>, aliases: &[&str], require: bool) -> Config {

@@ -1087,6 +1087,10 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::Extension(auth::SignatureAuthorities::from_config(
             &state.config,
         )))
+        // The signature middleware resolves keygraft logs through the database.
+        // Extension, rather than changing every middleware state's type, because
+        // optional and required signature paths already share one verifier.
+        .layer(axum::Extension(state.clone()))
         .with_state(state)
 }
 
