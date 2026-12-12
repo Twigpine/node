@@ -2829,6 +2829,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_issue_list_via_mcp() {
+        // An isolated identity directory: passing None would read the
+        // process-global TWIGPINE_KEY, which other tests mutate in parallel.
+        let dir = tempfile::TempDir::new().unwrap();
         let mut server = mockito::Server::new_async().await;
         let _m = server
             .mock(
@@ -2847,7 +2850,7 @@ mod tests {
             "issue_list",
             json!({"repo": "alice/myrepo"}),
             &server.url(),
-            None,
+            Some(dir.path()),
         )
         .await
         .unwrap();
