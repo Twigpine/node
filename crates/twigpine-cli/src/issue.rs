@@ -210,22 +210,104 @@ async fn cmd_create(
     Ok(())
 }
 
+/// Keep only the fields `issue list` renders. A page can carry megabytes of
+/// body text and the walk holds every page in memory, so retaining the full
+/// issue objects would multiply the memory cost for data nothing prints.
+fn display_row(issue: &Value) -> Value {
+    json!({
+        "id": issue["id"].clone(),
+        "title": issue["title"].clone(),
+        "status": issue["status"].clone(),
+        "created_at": issue["created_at"].clone(),
+    })
+}
+
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
     let client = signed_client(&node, dir.as_deref());
-    let path = format!("{}/issues", repo_api_path(&owner, &name)?);
-    let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
+    let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
 
-    let issues = resp["issues"].as_array().cloned().unwrap_or_default();
+    const MAX_PAGES: usize = 100;
+    let mut issues = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut incomplete = false;
+    // Sticky: a later page that reports no skips must not clear an earlier
+    // omission, or the listing would read as complete when it is not.
+    let mut skipped_any = false;
+
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        for page_number in 0..MAX_PAGES {
+            let path = crate::http::issue_page_path(&base_path, 200, cursor.as_deref());
+
+            let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
+
+            // A page without an `issues` array is not an empty page: treating
+            // it as one would silently truncate the listing at that point.
+            // An explicit empty array stays a valid last page.
+            let page = resp["issues"]
+                .as_array()
+                .context("issue list response is missing the 'issues' array")?;
+            issues.extend(page.iter().map(display_row));
+            skipped_any |= crate::http::skipped_issues(&resp) > 0;
+
+            // A paginated node always sends `next_cursor` (null on the last
+            // page). A legacy node omits it, which is fine on the first page
+            // but after a cursor a missing key would silently truncate the
+            // listing, so only an explicit null may end it there.
+            if page_number > 0 {
+                anyhow::ensure!(
+                    resp.get("next_cursor").is_some(),
+                    "continuation page is missing 'next_cursor'; the node may not support issue pagination"
+                );
+            }
+
+            match crate::http::decode_next_cursor(&resp)? {
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        anyhow::bail!("issue pagination returned a repeated cursor");
+                    }
+
+                    if page_number + 1 == MAX_PAGES {
+                        incomplete = true;
+                        break;
+                    }
+
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+
+        anyhow::Ok(())
+    })
+    .await
+    .context("issue pagination exceeded the 60-second deadline")??;
+
+    if incomplete {
+        eprintln!("Warning: issue list is truncated after {MAX_PAGES} pages.");
+    }
+    if skipped_any {
+        eprintln!(
+            "Warning: issue list is incomplete: the node skipped one or more issues that exceed the page budget."
+        );
+    }
 
     if issues.is_empty() {
-        println!("No issues for {owner}/{name}");
+        if skipped_any {
+            println!("No listable issues for {owner}/{name} (the node skipped one or more oversized issues).");
+        } else if incomplete {
+            println!("No issues found in the first {MAX_PAGES} pages of {owner}/{name}.");
+        } else {
+            println!("No issues for {owner}/{name}");
+        }
         return Ok(());
     }
 
     println!("Issues for {owner}/{name}");
     println!();
+
     for issue in &issues {
         let id = one_line(issue["id"].as_str().unwrap_or("?"));
         let title = one_line(issue["title"].as_str().unwrap_or("(no title)"));
@@ -235,13 +317,16 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
             .as_deref()
             .map(|s| crate::text::truncate(s, 10))
             .unwrap_or("?");
+
         let icon = match status {
             "open" => "○",
             "closed" => "✗",
             _ => "?",
         };
+
         println!("  {icon} {id:.8}  {created}  {title}");
     }
+
     Ok(())
 }
 
@@ -399,7 +484,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(500)
             .with_header("content-type", "application/json")
@@ -433,7 +520,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(502)
             .with_header("content-type", "text/html")
@@ -463,7 +552,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -489,7 +580,7 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string()),
             )
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -517,7 +608,7 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues$".to_string()),
+                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string()),
             )
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -532,6 +623,219 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    async fn mock_issue_page(
+        server: &mut mockito::ServerGuard,
+        query: &str,
+        body: &str,
+    ) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(format!(r"^/api/v1/repos/[^/]+/myrepo/issues\?{query}$")),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_follows_next_cursor_to_the_last_page() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"a","title":"one","status":"open"}],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let second = mock_issue_page(
+            &mut server,
+            "limit=200&after=c1",
+            r#"{"issues":[{"id":"b","title":"two","status":"open"}],"next_cursor":null}"#,
+        )
+        .await;
+
+        cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_continuation_page_without_next_cursor_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"a","title":"one","status":"open"}],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let _second = mock_issue_page(
+            &mut server,
+            "limit=200&after=c1",
+            r#"{"issues":[{"id":"b","title":"two","status":"open"}]}"#,
+        )
+        .await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a continuation page without next_cursor must not read as complete");
+        assert!(err.to_string().contains("missing 'next_cursor'"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_repeated_cursor_is_a_command_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let _second = mock_issue_page(
+            &mut server,
+            "limit=200&after=c1",
+            r#"{"issues":[],"next_cursor":"c1"}"#,
+        )
+        .await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a cursor that never advances must stop the walk");
+        assert!(err.to_string().contains("repeated cursor"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_malformed_cursor_is_a_command_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _page = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":42}"#,
+        )
+        .await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a non-string cursor must not read as a complete empty list");
+        assert!(
+            err.to_string().contains("invalid issue pagination cursor"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_missing_issues_array_is_a_command_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"a","title":"one","status":"open"}],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let second =
+            mock_issue_page(&mut server, "limit=200&after=c1", r#"{"next_cursor":null}"#).await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a continuation page without an issues array must not read as empty");
+        assert!(
+            err.to_string().contains("'issues' array"),
+            "unexpected error: {err:#}"
+        );
+
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[test]
+    fn display_row_drops_fields_the_list_does_not_print() {
+        let row = display_row(&json!({
+            "id": "a",
+            "title": "one",
+            "status": "open",
+            "created_at": "2026-01-01T00:00:00Z",
+            "body": "x".repeat(1024),
+            "signed_payload": { "signature": "sig" },
+        }));
+        assert_eq!(row["id"], "a");
+        assert_eq!(row["title"], "one");
+        assert_eq!(row["status"], "open");
+        assert_eq!(row["created_at"], "2026-01-01T00:00:00Z");
+        assert!(row.get("body").is_none());
+        assert!(row.get("signed_payload").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_stops_at_the_page_cap() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = served.clone();
+        let pages = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200(&after=c\d+)?$".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!(r#"{{"issues":[],"next_cursor":"c{n}"}}"#).into_bytes()
+            })
+            .expect(100)
+            .create_async()
+            .await;
+
+        cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        pages.assert_async().await;
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 100);
     }
 
     #[tokio::test]
@@ -846,7 +1150,9 @@ mod tests {
         let _m = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/alice/secret/issues$".to_string()),
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/alice/secret/issues\?limit=200$".to_string(),
+                ),
             )
             .with_status(404)
             .with_header("content-type", "application/json")

@@ -1,6 +1,6 @@
 //! Issue API endpoints — issues stored as git refs.
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -12,6 +12,14 @@ use crate::db::IssueComment;
 use crate::error::{AppError, Result};
 use crate::git::issues as git_issues;
 use crate::state::AppState;
+#[derive(Debug, Default, Deserialize)]
+pub struct ListIssuesQuery {
+    pub limit: Option<usize>,
+    pub after: Option<String>,
+}
+
+const DEFAULT_ISSUE_PAGE_LIMIT: usize = 200;
+const MAX_ISSUE_PAGE_LIMIT: usize = 200;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateIssueRequest {
@@ -153,6 +161,7 @@ fn issue_git_read_error(err: anyhow::Error) -> AppError {
 pub async fn list_issues(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
+    query: std::result::Result<Query<ListIssuesQuery>, axum::extract::rejection::QueryRejection>,
     auth: Option<Extension<AuthenticatedDid>>,
     crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
     headers: axum::http::HeaderMap,
@@ -161,24 +170,52 @@ pub async fn list_issues(
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
 
-    let issues: Vec<serde_json::Value> = super::repos::run_repo_git_read(
+    // The query is deserialized only after the read gate. Axum's `Query`
+    // extractor rejects a malformed query before the handler runs, which would
+    // answer 400 for a repo the caller may not read: a status the gate exists
+    // to keep uniform. Capturing the rejection keeps the gate first.
+    let Query(query) = query.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
+
+    let raw_limit = query.limit.unwrap_or(DEFAULT_ISSUE_PAGE_LIMIT);
+    if raw_limit < 1 {
+        return Err(AppError::BadRequest("limit must be at least 1".into()));
+    }
+    let limit = raw_limit.min(MAX_ISSUE_PAGE_LIMIT);
+
+    let after = query.after.filter(|value| !value.is_empty());
+
+    if let Some(after) = after.as_deref() {
+        if !git_issues::is_valid_issue_id(after) {
+            return Err(AppError::BadRequest("invalid issue cursor".into()));
+        }
+    }
+
+    let (issues, next_cursor, skipped) = super::repos::run_repo_git_read(
         &state,
         &headers,
         peer,
         &record,
         "issues",
-        |git_bin, path, deadline| {
-            let raw_issues =
-                git_issues::list_issues(git_bin, path, deadline).map_err(issue_git_read_error)?;
-            Ok(raw_issues
+        move |git_bin, path, deadline| {
+            let (raw_issues, next_cursor, skipped) =
+                git_issues::list_issues_page(git_bin, path, deadline, limit, after.as_deref())
+                    .map_err(issue_git_read_error)?;
+
+            let issues: Vec<serde_json::Value> = raw_issues
                 .into_iter()
                 .filter_map(|raw| serde_json::from_str(&raw).ok())
-                .collect())
+                .collect();
+
+            Ok((issues, next_cursor, skipped))
         },
     )
     .await?;
 
-    Ok(Json(serde_json::json!({ "issues": issues })))
+    Ok(Json(serde_json::json!({
+        "issues": issues,
+        "next_cursor": next_cursor,
+        "skipped": skipped
+    })))
 }
 
 /// GET /api/v1/repos/{owner}/{repo}/issues/{id}
@@ -3022,6 +3059,7 @@ mod corrupt_store_tests {
         let err = list_issues(
             State(state),
             Path((owner.to_string(), "corrupt-list".to_string())),
+            Ok(Query(ListIssuesQuery::default())),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3051,6 +3089,7 @@ mod corrupt_store_tests {
         let Json(body) = list_issues(
             State(state),
             Path((owner.to_string(), "list".to_string())),
+            Ok(Query(ListIssuesQuery::default())),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3059,10 +3098,14 @@ mod corrupt_store_tests {
         .unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"issues": [
-                {"id": id, "title": "t", "status": "open"},
-                {"title": "second"},
-            ]})
+            serde_json::json!({
+                "issues": [
+                    {"id": id, "title": "t", "status": "open"},
+                    {"title": "second"},
+                    ],
+                    "next_cursor": null,
+                    "skipped": 0
+            })
         );
     }
 
@@ -3093,6 +3136,7 @@ mod corrupt_store_tests {
         let err = list_issues(
             State(state),
             Path((owner.to_string(), "slow".to_string())),
+            Ok(Query(ListIssuesQuery::default())),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3203,5 +3247,220 @@ mod corrupt_store_tests {
         .await
         .expect_err("a missing issue is still not-found");
         assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_rejects_malformed_cursor(pool: PgPool) {
+        let owner = "did:key:zISSUECURSORAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+
+        state
+            .db
+            .create_repo(&seed_repo(owner, "cursor"))
+            .await
+            .unwrap();
+
+        let err = list_issues(
+            State(state),
+            Path((owner.to_string(), "cursor".to_string())),
+            Ok(Query(ListIssuesQuery {
+                limit: Some(10),
+                after: Some("invalid cursor!".to_string()),
+            })),
+            None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect_err("malformed cursor must be rejected");
+
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    async fn list_page(
+        state: &AppState,
+        owner: &str,
+        repo: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        list_issues(
+            State(state.clone()),
+            Path((owner.to_string(), repo.to_string())),
+            Ok(Query(ListIssuesQuery {
+                limit,
+                after: after.map(str::to_string),
+            })),
+            None,
+            crate::rate_limit::PeerAddr(None),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .map(|Json(body)| body)
+    }
+
+    fn issue_ids(body: &serde_json::Value) -> Vec<&str> {
+        body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[sqlx::test]
+    async fn list_issues_follows_next_cursor_to_the_last_page(pool: PgPool) {
+        let owner = "did:key:zISSUEPAGEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "page"))
+            .await
+            .unwrap();
+        let (path, first) = bare_repo_with_issue(dir.path(), owner, "page");
+        for id in ["bbbb", "cccc"] {
+            git_issues::create_issue(&path, id, &format!(r#"{{"id":"{id}"}}"#)).unwrap();
+        }
+
+        let page = list_page(&state, owner, "page", Some(2), None)
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page), [first.as_str(), "bbbb"]);
+        assert_eq!(page["next_cursor"], "bbbb");
+
+        let page = list_page(&state, owner, "page", Some(2), Some("bbbb"))
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page), ["cccc"]);
+        assert_eq!(page["next_cursor"], serde_json::Value::Null);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_treats_an_empty_after_as_the_first_page(pool: PgPool) {
+        let owner = "did:key:zISSUEEMPTYAFTERAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "empty-after"))
+            .await
+            .unwrap();
+        let (_, first) = bare_repo_with_issue(dir.path(), owner, "empty-after");
+
+        let page = list_page(&state, owner, "empty-after", None, Some(""))
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page), [first.as_str()]);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_rejects_a_zero_limit(pool: PgPool) {
+        let owner = "did:key:zISSUEZEROLIMITAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "zero"))
+            .await
+            .unwrap();
+        bare_repo_with_issue(dir.path(), owner, "zero");
+
+        let err = list_page(&state, owner, "zero", Some(0), None)
+            .await
+            .expect_err("a zero limit must be rejected");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[sqlx::test]
+    async fn list_issues_clamps_an_over_cap_limit_to_the_maximum(pool: PgPool) {
+        let owner = "did:key:zISSUEOVERCAPAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "overcap"))
+            .await
+            .unwrap();
+        let (path, _) = bare_repo_with_issue(dir.path(), owner, "overcap");
+        for n in 0..MAX_ISSUE_PAGE_LIMIT {
+            let id = format!("i{n:04}");
+            git_issues::create_issue(&path, &id, &format!(r#"{{"id":"{id}"}}"#)).unwrap();
+        }
+
+        let page = list_page(&state, owner, "overcap", Some(10_000), None)
+            .await
+            .unwrap();
+        assert_eq!(issue_ids(&page).len(), MAX_ISSUE_PAGE_LIMIT);
+        assert!(
+            page["next_cursor"].is_string(),
+            "201 issues must not fit in one capped page"
+        );
+    }
+
+    /// The read gate runs before the query is looked at: an anonymous caller on
+    /// a private repo gets the same not-found whether `limit` and `after` are
+    /// valid or not, so the parameters are not an existence oracle.
+    #[sqlx::test]
+    async fn list_issues_on_a_private_repo_is_not_found_for_any_query(pool: PgPool) {
+        let owner = "did:key:zISSUEPRIVATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        let mut repo = seed_repo(owner, "private");
+        repo.is_public = false;
+        state.db.create_repo(&repo).await.unwrap();
+        bare_repo_with_issue(dir.path(), owner, "private");
+
+        for (limit, after) in [
+            (None, None),
+            (Some(10), Some("aaaabbbb-0000-0000-0000-000000000000")),
+            (Some(0), Some("not a cursor!")),
+        ] {
+            let err = list_page(&state, owner, "private", limit, after)
+                .await
+                .expect_err("an anonymous caller must not read a private repo");
+            assert_eq!(
+                err.into_response().status(),
+                StatusCode::NOT_FOUND,
+                "limit={limit:?} after={after:?}"
+            );
+        }
+    }
+
+    /// Through the real router: a malformed query must not answer before the
+    /// read gate. An anonymous caller on a private repo still gets the gate's
+    /// 404, while a readable repo gets the 400 for the bad parameter.
+    #[sqlx::test]
+    async fn list_issues_malformed_query_is_not_an_existence_oracle(pool: PgPool) {
+        let owner = "did:key:zISSUEQUERYGATEAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        let mut private = seed_repo(owner, "private");
+        private.is_public = false;
+        state.db.create_repo(&private).await.unwrap();
+        state
+            .db
+            .create_repo(&seed_repo(owner, "public"))
+            .await
+            .unwrap();
+        bare_repo_with_issue(dir.path(), owner, "private");
+        bare_repo_with_issue(dir.path(), owner, "public");
+
+        let router = crate::server::build_router(state);
+
+        for (repo, expected) in [
+            ("private", StatusCode::NOT_FOUND),
+            ("public", StatusCode::BAD_REQUEST),
+        ] {
+            let request =
+                axum::http::Request::get(format!("/api/v1/repos/{owner}/{repo}/issues?limit=abc"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            let response = tower::ServiceExt::oneshot(router.clone(), request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{repo}");
+        }
     }
 }

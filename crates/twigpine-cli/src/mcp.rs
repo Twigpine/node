@@ -608,7 +608,9 @@ fn tool_definitions() -> Value {
                 "required": ["repo"],
                 "properties": {
                     "repo": { "type": "string", "description": "Repository in owner/name format" },
-                    "owner": { "type": "string", "description": "Repo owner (optional, defaults to node owner)" }
+                    "owner": { "type": "string", "description": "Repo owner (optional, defaults to node owner)" },
+                    "after": { "type": "string", "description": "Resume from a previous call's next_cursor. Pass it back unchanged; do not derive it from the last issue in `issues`." },
+                    "limit": { "type": "integer", "description": "Maximum issues to return per page (1-200, default 200)" }
                 }
             }
         },
@@ -1373,19 +1375,76 @@ async fn call_tool(
         // ── Issue tools ───────────────────────────────────────────────────
         "issue_list" => {
             let repo = args["repo"].as_str().context("missing 'repo'")?;
+            // Validate the pagination arguments before any owner lookup: a bad
+            // `limit` or `after` must be an argument error even when the node
+            // is unreachable, not a lookup failure.
+            let limit = match args.get("limit") {
+                None | Some(serde_json::Value::Null) => 200,
+                Some(value) => value
+                    .as_u64()
+                    .context("'limit' must be a positive integer")?
+                    as usize,
+            };
+            anyhow::ensure!(
+                (1..=200).contains(&limit),
+                "'limit' must be between 1 and 200"
+            );
+
+            let cursor = match args.get("after") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => {
+                    let after = value.as_str().context("'after' must be a string")?;
+                    if after.is_empty() {
+                        None
+                    } else {
+                        Some(after.to_string())
+                    }
+                }
+            };
+            // Only a caller-specified page counts as explicit: the tool always
+            // sends `limit`, but a node that predates pagination ignores it.
+            let explicit_page_request =
+                args.get("limit").is_some_and(|value| !value.is_null()) || cursor.is_some();
+
             let (owner, name) = if let Some((o, n)) = repo.split_once('/') {
                 (o.to_string(), n.to_string())
             } else {
                 let owner = resolve_owner(&args, &client).await?;
                 (owner, repo.to_string())
             };
-            let resp = json_ok(
-                "issue_list",
-                client
-                    .get_authed(&format!("{}/issues", repo_api_path(&owner, &name)?))
-                    .await?,
-            )
-            .await?;
+            let base_path = format!("{}/issues", repo_api_path(&owner, &name)?);
+            let path = crate::http::issue_page_path(&base_path, limit, cursor.as_deref());
+
+            let page = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                json_ok("issue_list", client.get_authed(&path).await?).await
+            })
+            .await
+            .context("issue listing exceeded the 60-second deadline")??;
+
+            // A non-array `issues` field is a malformed page, not an empty one:
+            // projecting it to [] would report a truncated list as complete.
+            let issues = page["issues"]
+                .as_array()
+                .cloned()
+                .context("'issues' must be an array in the node response")?;
+            let next_cursor = crate::http::decode_next_cursor(&page)?;
+            // A paginated node always sends `next_cursor` (null on the last
+            // page). A node that ignores `limit`/`after` omits it entirely, so
+            // an explicit page request against one must not read as complete.
+            anyhow::ensure!(
+                !explicit_page_request || page.get("next_cursor").is_some(),
+                "the node does not support issue pagination; retry without 'limit' or 'after'"
+            );
+            let incomplete = next_cursor.is_some();
+            let skipped = crate::http::skipped_issues(&page);
+
+            let resp = serde_json::json!({
+                "issues": issues,
+                "complete": !incomplete && skipped == 0,
+                "incomplete": incomplete || skipped > 0,
+                "skipped": skipped,
+                "next_cursor": next_cursor
+            });
             Ok(serde_json::to_string_pretty(&resp)?)
         }
 
@@ -2770,9 +2829,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_issue_list_via_mcp() {
+        // An isolated identity directory: passing None would read the
+        // process-global TWIGPINE_KEY, which other tests mutate in parallel.
+        let dir = tempfile::TempDir::new().unwrap();
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/repos/alice/myrepo/issues")
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/alice/myrepo/issues\?limit=200$".to_string(),
+                ),
+            )
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"issues":[{"id":"i1","title":"Bug","status":"open"}]}"#)
@@ -2783,12 +2850,257 @@ mod tests {
             "issue_list",
             json!({"repo": "alice/myrepo"}),
             &server.url(),
-            None,
+            Some(dir.path()),
         )
         .await
         .unwrap();
         let parsed: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(parsed["issues"][0]["id"], "i1");
+    }
+    #[tokio::test]
+    async fn test_issue_list_resumes_after_cursor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock(
+                "GET",
+                "/api/v1/repos/alice/myrepo/issues?limit=200&after=issue-100",
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"issues":[{"id":"issue-101","title":"Next issue"}],"next_cursor":null}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo", "after": "issue-100"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["issues"][0]["id"], "issue-101");
+        assert_eq!(parsed["complete"], true);
+        _m.assert_async().await;
+    }
+
+    async fn mock_mcp_issue_page(
+        server: &mut mockito::ServerGuard,
+        query: &str,
+        body: &str,
+    ) -> mockito::Mock {
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(format!(r"^/api/v1/repos/alice/myrepo/issues\?{query}$")),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_reports_a_remaining_cursor_as_incomplete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"i1"}],"next_cursor":"i1"}"#,
+        )
+        .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["complete"], false);
+        assert_eq!(parsed["incomplete"], true);
+        assert_eq!(parsed["next_cursor"], "i1");
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_reports_skipped_issues_as_incomplete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":null,"skipped":1}"#,
+        )
+        .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["skipped"], 1);
+        assert_eq!(parsed["complete"], false);
+        assert_eq!(parsed["incomplete"], true);
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_forwards_limit_and_treats_empty_after_as_omitted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let page = mock_mcp_issue_page(
+            &mut server,
+            "limit=5",
+            r#"{"issues":[],"next_cursor":null}"#,
+        )
+        .await;
+
+        call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo", "limit": 5, "after": ""}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_malformed_arguments_before_any_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = mockito::Server::new_async().await;
+        for args in [
+            json!({"repo": "alice/myrepo", "limit": 0}),
+            json!({"repo": "alice/myrepo", "limit": 201}),
+            json!({"repo": "alice/myrepo", "limit": "5"}),
+            json!({"repo": "alice/myrepo", "limit": -1}),
+            json!({"repo": "alice/myrepo", "after": 7}),
+            // A bare repo name must fail on the argument, not on the owner
+            // lookup the node would otherwise be asked for first.
+            json!({"repo": "myrepo", "limit": 0}),
+        ] {
+            let err = call_tool("issue_list", args.clone(), &server.url(), Some(dir.path()))
+                .await
+                .expect_err(&format!("{args} must be rejected"));
+            assert!(
+                err.to_string().contains("'limit'") || err.to_string().contains("'after'"),
+                "{args}: {err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_a_malformed_next_cursor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":42}"#,
+        )
+        .await;
+
+        let err = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .expect_err("a non-string cursor must not read as a complete list");
+        assert!(
+            err.to_string().contains("invalid issue pagination cursor"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_a_node_that_ignores_an_explicit_page_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        // A node without pagination: it ignores `limit` and sends no
+        // `next_cursor` field at all.
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=5",
+            r#"{"issues":[{"id":"i1"},{"id":"i2"}]}"#,
+        )
+        .await;
+
+        let err = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo", "limit": 5}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .expect_err("an ignored page request must not read as a complete list");
+        assert!(
+            err.to_string()
+                .contains("does not support issue pagination"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_keeps_the_legacy_full_list_when_pagination_is_not_requested() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        // No caller-supplied limit or after: a node that predates pagination
+        // still answers with the full list and no `next_cursor` field.
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"i1"},{"id":"i2"}]}"#,
+        )
+        .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["issues"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["complete"], true);
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_a_malformed_issues_field() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":{},"next_cursor":null}"#,
+        )
+        .await;
+
+        let err = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .expect_err("a non-array issues field must not read as a complete empty list");
+        assert!(err.to_string().contains("'issues'"), "{err:#}");
     }
 
     #[tokio::test]
@@ -4349,7 +4661,12 @@ mod ucan_show_tests {
     async fn issue_list_surfaces_denial_not_empty() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/repos/alice/secret/issues")
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/api/v1/repos/alice/secret/issues\?limit=200$".to_string(),
+                ),
+            )
             .with_status(404)
             .with_header("content-type", "application/json")
             .with_body(r#"{"message":"repository 'alice/secret' not found"}"#)

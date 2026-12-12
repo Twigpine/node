@@ -110,33 +110,125 @@ pub async fn run(args: StatusArgs) -> Result<()> {
         }
 
         // ── Open issues ───────────────────────────────────────────────────
-        let issue_resp = client.get(&format!("{repo_path}/issues")).await;
-        if let Some(line) = section_unavailable_line("issues", &issue_resp) {
-            println!("{line}");
-        } else if let Ok(r) = issue_resp {
-            if let Ok(body) = crate::http::read_json(r, "issues").await {
-                let issues = body["issues"].as_array().cloned().unwrap_or_default();
-                let open: Vec<_> = issues
-                    .iter()
-                    .filter(|i| i["status"].as_str() == Some("open"))
-                    .collect();
-                if open.is_empty() {
-                    println!("  issues    no open issues");
-                } else {
-                    println!("  issues    {} open", open.len());
-                    for issue in open.iter().take(3) {
-                        let id = sanitize_node_msg(issue["id"].as_str().unwrap_or("?"));
-                        let title = sanitize_node_msg(issue["title"].as_str().unwrap_or("?"));
-                        println!("            {:.8}  {title}", id);
+        const MAX_PAGES: usize = 100;
+        let mut open_count = 0usize;
+        let mut open_issues = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut complete = true;
+        // Sticky for the whole walk: a later page reporting no skips must not
+        // clear an earlier omission and restore an exact-looking count.
+        let mut skipped_any = false;
+
+        let pagination_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for page_number in 0..MAX_PAGES {
+                let path = crate::http::issue_page_path(
+                    &format!("{repo_path}/issues"),
+                    200,
+                    cursor.as_deref(),
+                );
+
+                let response = match client.get(&path).await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        println!("  issues    unavailable ({})", r.status());
+                        complete = false;
+                        break;
                     }
-                    if open.len() > 3 {
-                        println!("            … and {} more", open.len() - 3);
+                    Err(_) => {
+                        println!("  issues    unavailable");
+                        complete = false;
+                        break;
                     }
+                };
+
+                let body = match crate::http::read_json(response, "issues").await {
+                    Ok(body) => body,
+                    Err(_) => {
+                        println!("  issues    unavailable");
+                        complete = false;
+                        break;
+                    }
+                };
+
+                // A page without an `issues` array is not an empty page: counting
+                // it as one would print a short open count as if it were exact.
+                // An explicit empty array stays a valid last page.
+                let Some(page_issues) = body["issues"].as_array() else {
+                    println!("  issues    unavailable (invalid issue page)");
+                    complete = false;
+                    break;
+                };
+                for issue in page_issues {
+                    if issue["status"].as_str() == Some("open") {
+                        open_count += 1;
+                        if open_issues.len() < 3 {
+                            open_issues.push(issue.clone());
+                        }
+                    }
+                }
+                skipped_any |= crate::http::skipped_issues(&body) > 0;
+
+                // A legacy node omits `next_cursor` and returns the whole list,
+                // which is fine on the first page. After a cursor it would
+                // silently truncate the count, so require the field there.
+                if cursor.is_some() && body.get("next_cursor").is_none() {
+                    println!("  issues    unavailable (continuation page is missing next_cursor)");
+                    complete = false;
+                    break;
+                }
+
+                match crate::http::decode_next_cursor(&body) {
+                    Ok(Some(next)) => {
+                        if !seen_cursors.insert(next.clone()) {
+                            println!("  issues    list truncated (repeated cursor)");
+                            complete = false;
+                            break;
+                        }
+                        if page_number + 1 == MAX_PAGES {
+                            println!("  issues    list truncated (page limit reached)");
+                            complete = false;
+                            break;
+                        }
+                        cursor = Some(next);
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        println!("  issues    unavailable (invalid pagination cursor)");
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        if pagination_result.is_err() {
+            println!("  issues    list truncated (60-second deadline reached)");
+            complete = false;
+        }
+
+        if skipped_any {
+            println!("  issues    list incomplete (some issues were skipped)");
+            complete = false;
+        }
+
+        if complete {
+            if open_count == 0 {
+                println!("  issues    no open issues");
+            } else {
+                println!("  issues    {open_count} open");
+                for issue in &open_issues {
+                    let id = sanitize_node_msg(issue["id"].as_str().unwrap_or("?"));
+                    let title = sanitize_node_msg(issue["title"].as_str().unwrap_or("?"));
+                    println!("            {:.8}  {title}", id);
+                }
+                if open_count > 3 {
+                    println!("            … and {} more", open_count - 3);
                 }
             }
         }
     }
-
     println!();
     Ok(())
 }

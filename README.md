@@ -410,12 +410,14 @@ GET /api/v1/repos/{owner}/{repo}/tags
 GET /api/v1/repos/{owner}/{repo}/commits?limit=&before=
 GET /api/v1/repos/{owner}/{repo}/tree
 GET /api/v1/repos/{owner}/{repo}/blob/{path}
-GET /api/v1/repos/{owner}/{repo}/issues
+GET /api/v1/repos/{owner}/{repo}/issues?limit=&after=
 GET /api/v1/repos/{owner}/{repo}/pulls
 GET /api/v1/peers
 GET /{owner}/{repo}/info/refs
 POST /{owner}/{repo}/git-upload-pack
 ```
+
+The issue list returns one page in issue-id order. `limit` defaults to 200 and is capped at 200; `after` is the previous response's `next_cursor`, passed back unchanged. The response carries `next_cursor`, which is `null` on the last page. A page also ends early when the next issue would push the response past about 7 MiB, so follow `next_cursor` until it is `null` instead of counting results. A page can contain no issues and still carry a cursor (an issue too large for a page is skipped and the cursor advances past it), so never derive `after` from the last item in `issues`.
 
 Signed write routes include:
 

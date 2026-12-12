@@ -64,13 +64,9 @@ pub fn create_issue(repo_path: &Path, issue_id: &str, json: &str) -> Result<()> 
 /// Issue ids are UUIDs; refs under `refs/gitlawb/issues/` only ever carry
 /// `[0-9a-zA-Z_-]` names. Anything else is not a value we pass to git.
 fn issue_ref_name_is_safe(ref_name: &str) -> bool {
-    let Some(id) = ref_name.strip_prefix("refs/gitlawb/issues/") else {
-        return false;
-    };
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    ref_name
+        .strip_prefix("refs/gitlawb/issues/")
+        .is_some_and(is_valid_issue_id)
 }
 
 /// True iff `ref_name` appears verbatim in a `for-each-ref` listing.
@@ -366,19 +362,307 @@ pub fn list_issues(
     Ok(issues)
 }
 
+/// List one page of issues under the supplied deadline.
+///
+/// Refs are ordered by Git's `for-each-ref` order. `after` is an exclusive
+/// issue-id cursor. Only the selected page is passed to `cat-file --batch`.
+///
+/// Returns the issue JSON blobs, the next cursor, and the number of issues
+/// skipped because they could not fit a page (they stay readable by id). The
+/// cursor is `Some` only when another page exists.
+pub fn list_issues_page(
+    git_bin: &str,
+    repo_path: &Path,
+    deadline: std::time::Instant,
+    limit: usize,
+    after: Option<&str>,
+) -> Result<(Vec<String>, Option<String>, usize)> {
+    let check_deadline = || {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            crate::git::smart_http::GitServiceTimeout
+        );
+        Ok(())
+    };
+
+    anyhow::ensure!(limit > 0, "issue page limit must be at least 1");
+    anyhow::ensure!(after.is_none_or(is_valid_issue_id), "invalid issue cursor");
+
+    check_deadline()?;
+
+    let list_output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitlawb/issues/",
+        ],
+        repo_path,
+        b"",
+        deadline,
+    )?;
+
+    let refs_str = String::from_utf8_lossy(&list_output);
+    let mut eligible_refs = Vec::new();
+
+    for ref_name in refs_str
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !issue_ref_name_is_safe(ref_name) {
+            anyhow::bail!("refusing issue ref outside the issues namespace: {ref_name}");
+        }
+
+        let id = ref_name
+            .strip_prefix("refs/gitlawb/issues/")
+            .context("unexpected issue ref namespace")?;
+
+        if after.is_none_or(|cursor| id > cursor) {
+            eligible_refs.push(ref_name);
+        }
+    }
+
+    // Inspect object sizes before reading blobs so the response stays below
+    // the API's 8 MiB JSON body limit, including its JSON envelope.
+    const PAGE_BYTE_BUDGET: usize = 7 * 1024 * 1024;
+
+    let candidates: Vec<&str> = eligible_refs.iter().take(limit).copied().collect();
+    if candidates.is_empty() {
+        return Ok((Vec::new(), None, 0));
+    }
+
+    let mut check_input = Vec::new();
+    for ref_name in &candidates {
+        check_input.extend_from_slice(ref_name.as_bytes());
+        check_input.push(b'\n');
+    }
+
+    check_deadline()?;
+    let size_output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &["cat-file", "--batch-check"],
+        repo_path,
+        &check_input,
+        deadline,
+    )?;
+
+    let size_output = String::from_utf8_lossy(&size_output);
+    let mut page_refs = Vec::with_capacity(candidates.len());
+    let mut total_bytes = 0usize;
+    let mut consumed_candidates = 0usize;
+    let mut skipped = 0usize;
+
+    for (ref_name, line) in candidates.iter().zip(size_output.lines()) {
+        let mut parts = line.split_whitespace();
+        let object = parts
+            .next()
+            .context("invalid cat-file --batch-check output")?;
+        let object_type = parts
+            .next()
+            .context("invalid cat-file --batch-check output")?;
+
+        let size = if object_type == "missing" {
+            0
+        } else {
+            anyhow::ensure!(
+                object_type == "blob",
+                "issue ref {ref_name} resolves to a non-blob object"
+            );
+            parts
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .context("invalid cat-file --batch-check object size")?
+        };
+
+        anyhow::ensure!(
+            parts.next().is_none(),
+            "unexpected cat-file --batch-check output"
+        );
+
+        if size > PAGE_BYTE_BUDGET {
+            tracing::warn!(
+                ref_name = *ref_name,
+                size,
+                "skipping an issue larger than the page byte budget"
+            );
+            consumed_candidates += 1;
+            skipped += 1;
+            continue;
+        }
+
+        if total_bytes.saturating_add(size) > PAGE_BYTE_BUDGET {
+            break;
+        }
+
+        total_bytes += size;
+        consumed_candidates += 1;
+        page_refs.push(((*ref_name).to_string(), object.to_string()));
+    }
+
+    anyhow::ensure!(
+        size_output.lines().count() == candidates.len(),
+        "unexpected number of cat-file --batch-check records"
+    );
+
+    let next_cursor = if eligible_refs.len() > consumed_candidates {
+        candidates[..consumed_candidates]
+            .last()
+            .and_then(|ref_name| ref_name.strip_prefix("refs/gitlawb/issues/"))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    let mut input = Vec::new();
+    for (_, object) in &page_refs {
+        input.extend_from_slice(object.as_bytes());
+        input.push(b'\n');
+    }
+
+    check_deadline()?;
+
+    let output = crate::git::visibility_pack::run_bounded_git(
+        git_bin,
+        &["cat-file", "--batch"],
+        repo_path,
+        &input,
+        deadline,
+    )?;
+
+    let mut stdout = output.as_slice();
+    let mut read_issues = Vec::with_capacity(page_refs.len());
+
+    for (ref_name, object) in page_refs {
+        match read_batch_record(&object, &mut stdout)? {
+            Some(content) => {
+                // The cursor is an issue id, not a ref name: `after` is
+                // validated with `is_valid_issue_id` on the next request.
+                let id = ref_name
+                    .strip_prefix("refs/gitlawb/issues/")
+                    .unwrap_or(&ref_name)
+                    .to_string();
+                read_issues.push((id, content));
+            }
+            None => {
+                check_deadline()?;
+                if ref_name_resolves_bounded(git_bin, repo_path, &ref_name, deadline)? {
+                    anyhow::bail!("issue ref resolves but its object is unreadable: {ref_name}");
+                }
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        stdout.is_empty(),
+        "unexpected extra git cat-file --batch output"
+    );
+
+    let (kept, cursor, encoded_skipped) =
+        cap_encoded_page(read_issues, next_cursor, PAGE_RESPONSE_BUDGET);
+
+    Ok((kept, cursor, skipped + encoded_skipped))
+}
+
+/// Ceiling for the encoded issue page, below the API's 8 MiB JSON body limit.
+const PAGE_RESPONSE_BUDGET: usize = 7 * 1024 * 1024;
+
+/// Envelope of the response around its issue elements
+/// (`{"issues":[...],"next_cursor":...}`), with slack for the cursor string.
+const PAGE_RESPONSE_ENVELOPE: usize = 64;
+
+/// Cap the page by the size it will have on the wire, not by its blob bytes.
+///
+/// The raw budget above counts blob bytes, but the response is the parsed and
+/// re-serialized issues: lossy UTF-8 replacement turns one invalid byte into a
+/// 3-byte U+FFFD and escape normalization can change the rest. A page that fits
+/// the raw budget can therefore still exceed the client's 8 MiB body cap and
+/// fail every request, leaving the cursor unreachable.
+///
+/// Keeps issues in order while the encoded total stays inside `budget`. An
+/// issue that cannot fit on its own is skipped with a warning and the cursor
+/// advances past it (the same policy as the raw oversize path); an issue that
+/// no longer fits after earlier ones ends the page, with the cursor naming the
+/// last included issue so nothing unread is skipped.
+fn cap_encoded_page(
+    entries: Vec<(String, String)>,
+    next_cursor: Option<String>,
+    budget: usize,
+) -> (Vec<String>, Option<String>, usize) {
+    let mut used = PAGE_RESPONSE_ENVELOPE + next_cursor.as_ref().map_or(0, String::len);
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut cursor = next_cursor;
+    let mut last_kept: Option<String> = None;
+    let mut last_skipped: Option<String> = None;
+    let mut skipped = 0usize;
+
+    for (id, raw) in entries {
+        // Measure exactly what the API will serialize: it parses each blob and
+        // re-encodes the value, dropping unparseable blobs entirely.
+        let encoded = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|value| serde_json::to_string(&value).ok())
+            .map_or(0, |json| json.len());
+
+        if used.saturating_add(encoded).saturating_add(1) <= budget {
+            used += encoded + 1;
+            last_kept = Some(id);
+            last_skipped = None;
+            kept.push(raw);
+        } else if PAGE_RESPONSE_ENVELOPE
+            .saturating_add(encoded)
+            .saturating_add(1)
+            > budget
+        {
+            // Too large for a page of its own: skip it and move the cursor
+            // past it, as the raw oversize path does, or it would wedge every
+            // page it appears on.
+            tracing::warn!(
+                issue = %id,
+                "skipping an issue whose encoded form exceeds the page response budget"
+            );
+            last_skipped = Some(id);
+            skipped += 1;
+        } else if kept.is_empty() {
+            // It would fit on an empty page; only the cursor estimate tipped
+            // it over. Include it rather than lose it: the envelope slack
+            // covers the cursor.
+            used = used.saturating_add(encoded).saturating_add(1);
+            last_kept = Some(id);
+            // This issue is included, so an earlier skip must not become the
+            // cursor: that would replay this issue on the next page.
+            last_skipped = None;
+            kept.push(raw);
+        } else {
+            // Stop before this issue and point the cursor at the last one
+            // actually included, so the next page starts exactly here.
+            return (kept, last_kept, skipped);
+        }
+    }
+
+    if last_skipped.is_some() {
+        // The final issue was skipped: let the client move past it.
+        cursor = last_skipped;
+    }
+    (kept, cursor, skipped)
+}
+
+pub(crate) fn is_valid_issue_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The (exact ref, enumeration glob) an issue id or prefix resolves through, or
 /// `None` when the input is not a possible issue id at all. Shared by the
 /// unbounded and bounded resolvers so both apply the same id validation.
 fn issue_lookup_refs(id_or_prefix: &str) -> Option<(String, String)> {
     // The id comes from the request path and is spliced into a git revision and a
-    // for-each-ref pattern. Issue ids are UUIDs, so accept only ASCII
-    // alphanumerics and '-': anything else (`^{blob}`, `@{0}`, `*`, `/`, `..`) is
-    // revision or glob syntax, never an issue id, and is reported as not found.
-    if id_or_prefix.is_empty()
-        || !id_or_prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    // for-each-ref pattern, so `is_valid_issue_id` keeps anything that is revision
+    // or glob syntax (`^{blob}`, `@{0}`, `*`, `/`, `..`) out: it is never an issue
+    // id and is reported as not found.
+    if !is_valid_issue_id(id_or_prefix) {
         return None;
     }
 
@@ -1023,6 +1307,205 @@ mod tests {
     }
 
     #[test]
+    fn test_list_issues_page_empty_repository() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let (issues, next_cursor, skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
+
+        assert!(issues.is_empty());
+        assert_eq!(next_cursor, None);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_list_issues_page_exact_limit_has_no_next_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let first_id = "aaa00000-0000-0000-0000-000000000000";
+        let second_id = "bbb00000-0000-0000-0000-000000000000";
+        let first = r#"{"id":"aaa00000-0000-0000-0000-000000000000"}"#;
+        let second = r#"{"id":"bbb00000-0000-0000-0000-000000000000"}"#;
+
+        create_issue(dir.path(), second_id, second).unwrap();
+        create_issue(dir.path(), first_id, first).unwrap();
+
+        let (issues, next_cursor, skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
+
+        assert_eq!(issues, vec![first.to_string(), second.to_string()]);
+        assert_eq!(next_cursor, None);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_list_issues_page_limit_plus_one_returns_next_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let first_id = "aaa00000-0000-0000-0000-000000000000";
+        let second_id = "bbb00000-0000-0000-0000-000000000000";
+        let third_id = "ccc00000-0000-0000-0000-000000000000";
+
+        let first = r#"{"id":"aaa00000-0000-0000-0000-000000000000"}"#;
+        let second = r#"{"id":"bbb00000-0000-0000-0000-000000000000"}"#;
+        let third = r#"{"id":"ccc00000-0000-0000-0000-000000000000"}"#;
+
+        create_issue(dir.path(), third_id, third).unwrap();
+        create_issue(dir.path(), first_id, first).unwrap();
+        create_issue(dir.path(), second_id, second).unwrap();
+
+        let (first_page, next_cursor, skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
+
+        assert_eq!(first_page, vec![first.to_string(), second.to_string()]);
+        assert_eq!(next_cursor.as_deref(), Some(second_id));
+        assert_eq!(skipped, 0);
+
+        let (second_page, final_cursor, skipped) = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            2,
+            next_cursor.as_deref(),
+        )
+        .unwrap();
+
+        assert_eq!(second_page, vec![third.to_string()]);
+        assert_eq!(final_cursor, None);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_list_issues_page_accepts_underscore_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        create_issue(dir.path(), "a_b", r#"{"id":"a_b"}"#).unwrap();
+        create_issue(dir.path(), "z", r#"{"id":"z"}"#).unwrap();
+
+        let (first_page, next_cursor, _skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
+
+        assert_eq!(first_page, vec![r#"{"id":"a_b"}"#.to_string()]);
+        assert_eq!(next_cursor.as_deref(), Some("a_b"));
+
+        let (second_page, final_cursor, _skipped) = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            1,
+            next_cursor.as_deref(),
+        )
+        .unwrap();
+
+        assert_eq!(second_page, vec![r#"{"id":"z"}"#.to_string()]);
+        assert_eq!(final_cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_rejects_malformed_cursor() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        let result = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            2,
+            Some("invalid/cursor"),
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_list_issues_page_after_last_issue_returns_empty_page() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        create_issue(
+            dir.path(),
+            "aaa00000-0000-0000-0000-000000000000",
+            r#"{"id":"aaa00000-0000-0000-0000-000000000000"}"#,
+        )
+        .unwrap();
+
+        let (issues, next_cursor, _skipped) = list_issues_page(
+            "git",
+            dir.path(),
+            bounded_deadline(),
+            2,
+            Some("zzz00000-0000-0000-0000-000000000000"),
+        )
+        .unwrap();
+
+        assert!(issues.is_empty());
+        assert_eq!(next_cursor, None);
+    }
+
+    fn sized_issue(id: &str, body_bytes: usize) -> String {
+        format!(r#"{{"id":"{id}","body":"{}"}}"#, "x".repeat(body_bytes))
+    }
+
+    #[test]
+    fn test_list_issues_page_splits_pages_at_the_byte_budget() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        for id in ["aaa", "bbb", "ccc"] {
+            create_issue(dir.path(), id, &sized_issue(id, 3 * 1024 * 1024)).unwrap();
+        }
+
+        let (first, cursor, _skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 200, None).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(cursor.as_deref(), Some("bbb"));
+
+        let (second, cursor, _skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 200, Some("bbb")).unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].contains(r#""id":"ccc""#));
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn test_list_issues_page_skips_an_issue_over_the_page_budget() {
+        let dir = TempDir::new().unwrap();
+        init_repo(&dir);
+
+        create_issue(dir.path(), "aaa", &sized_issue("aaa", 10)).unwrap();
+        create_issue(dir.path(), "bbb", &sized_issue("bbb", 8 * 1024 * 1024)).unwrap();
+        create_issue(dir.path(), "ccc", &sized_issue("ccc", 10)).unwrap();
+
+        let (all, cursor, skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 200, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].contains(r#""id":"aaa""#));
+        assert!(all[1].contains(r#""id":"ccc""#));
+        assert_eq!(cursor, None);
+        assert_eq!(skipped, 1);
+
+        let (page, cursor, _skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(cursor.as_deref(), Some("aaa"));
+
+        let (page, cursor, _skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, Some("aaa")).unwrap();
+        assert!(page.is_empty());
+        assert_eq!(cursor.as_deref(), Some("bbb"));
+
+        let (page, cursor, _skipped) =
+            list_issues_page("git", dir.path(), bounded_deadline(), 1, Some("bbb")).unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(page[0].contains(r#""id":"ccc""#));
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
     fn test_read_batch_record_skips_missing_before_next_issue() {
         let mut stdout = &b"refs/gitlawb/issues/missing missing\n0000 blob 5\na\nb\xff\n\n"[..];
         assert_eq!(
@@ -1034,5 +1517,96 @@ mod tests {
             Some("a\nb\u{fffd}\n".to_owned())
         );
         assert!(stdout.is_empty());
+    }
+
+    fn encoded_len(raw: &str) -> usize {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        serde_json::to_string(&value).unwrap().len()
+    }
+
+    #[test]
+    fn cap_encoded_page_keeps_issues_within_the_budget() {
+        let entries = vec![
+            ("a".to_string(), r#"{"id":"a"}"#.to_string()),
+            ("b".to_string(), r#"{"id":"b"}"#.to_string()),
+        ];
+
+        let (kept, cursor, skipped) = cap_encoded_page(entries, None, 1024);
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(cursor, None);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn cap_encoded_page_stops_before_an_issue_that_no_longer_fits() {
+        let entries: Vec<(String, String)> = ["a", "b", "c"]
+            .iter()
+            .map(|id| (id.to_string(), format!(r#"{{"id":"{id}"}}"#)))
+            .collect();
+        let fits_two = PAGE_RESPONSE_ENVELOPE
+            + 1 // the cursor string below
+            + entries[..2].iter().map(|(_, raw)| encoded_len(raw) + 1).sum::<usize>();
+
+        let (kept, cursor, skipped) = cap_encoded_page(entries, Some("z".to_string()), fits_two);
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(cursor.as_deref(), Some("b"));
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn cap_encoded_page_skips_a_solo_oversize_issue_and_cursors_past_it() {
+        let small = r#"{"id":"a"}"#.to_string();
+        let huge = format!(r#"{{"id":"b","body":"{}"}}"#, "x".repeat(4096));
+        let budget = PAGE_RESPONSE_ENVELOPE + encoded_len(&small) + 1;
+
+        let (kept, cursor, skipped) = cap_encoded_page(
+            vec![("a".to_string(), small), ("b".to_string(), huge)],
+            None,
+            budget,
+        );
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(cursor.as_deref(), Some("b"));
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn cap_encoded_page_does_not_cursor_to_a_skipped_issue_after_including_one() {
+        let huge = format!(r#"{{"id":"h","body":"{}"}}"#, "x".repeat(4096));
+        let medium = r#"{"id":"m"}"#.to_string();
+        // Fits `medium` alone, but not with the cursor estimate already spent.
+        let budget = PAGE_RESPONSE_ENVELOPE + encoded_len(&medium) + 1;
+
+        let (kept, cursor, skipped) = cap_encoded_page(
+            vec![("h".to_string(), huge), ("m".to_string(), medium)],
+            Some("c0".to_string()),
+            budget,
+        );
+
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].contains(r#""id":"m""#));
+        assert_eq!(
+            cursor.as_deref(),
+            Some("c0"),
+            "cursor must not name the earlier skipped issue"
+        );
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn cap_encoded_page_measures_the_reserialized_issue_not_the_blob() {
+        // `1e9` is 3 bytes of blob but `1000000000.0` once parsed and encoded,
+        // so a budget that fits the raw text must still reject the response form.
+        let raw = r#"{"id":"a","n":1e9}"#.to_string();
+        assert!(encoded_len(&raw) > raw.len());
+        let budget = PAGE_RESPONSE_ENVELOPE + raw.len();
+
+        let (kept, cursor, skipped) = cap_encoded_page(vec![("a".to_string(), raw)], None, budget);
+
+        assert!(kept.is_empty());
+        assert_eq!(cursor.as_deref(), Some("a"));
+        assert_eq!(skipped, 1);
     }
 }

@@ -50,6 +50,30 @@ pub(crate) const GIT_REFS_BODY_CAP: usize = 256 * 1024;
 /// Ceiling for ordinary CLI and MCP API JSON, including lists and trees.
 pub(crate) const API_JSON_BODY_CAP: usize = 8 * 1024 * 1024;
 
+/// Request path for one page of an issue listing. The cursor is percent-encoded
+/// so a value from the node or an MCP caller cannot add query parameters.
+pub(crate) fn issue_page_path(base: &str, limit: usize, after: Option<&str>) -> String {
+    match after {
+        Some(after) => format!("{base}?limit={limit}&after={}", urlencoding::encode(after)),
+        None => format!("{base}?limit={limit}"),
+    }
+}
+
+/// Issues the node omitted from one page because they exceed the page budget.
+/// A legacy node omits the field; a malformed value counts as none so an
+/// unknown field never turns a complete listing into an error.
+pub(crate) fn skipped_issues(body: &Value) -> u64 {
+    body["skipped"].as_u64().unwrap_or(0)
+}
+
+pub(crate) fn decode_next_cursor(body: &Value) -> Result<Option<String>> {
+    match body.get("next_cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) if !cursor.is_empty() => Ok(Some(cursor.clone())),
+        Some(_) => anyhow::bail!("invalid issue pagination cursor in response"),
+    }
+}
+
 /// Max characters of a node-supplied message we will echo to the terminal.
 const NODE_MSG_CHARS: usize = 200;
 
@@ -1090,6 +1114,55 @@ pub(crate) fn signature_binds_wire_target(req: &mockito::Request) -> bool {
 mod tests {
     use super::*;
     use mockito::Server;
+
+    #[test]
+    fn decode_next_cursor_reads_a_string_and_treats_absent_or_null_as_done() {
+        assert_eq!(
+            decode_next_cursor(&serde_json::json!({"next_cursor": "c1"})).unwrap(),
+            Some("c1".to_string())
+        );
+        assert_eq!(
+            decode_next_cursor(&serde_json::json!({"next_cursor": null})).unwrap(),
+            None
+        );
+        assert_eq!(decode_next_cursor(&serde_json::json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn skipped_issues_reads_the_count_and_tolerates_legacy_or_malformed_pages() {
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": 2})), 2);
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": 0})), 0);
+        // A legacy node has no field at all.
+        assert_eq!(skipped_issues(&serde_json::json!({})), 0);
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": null})), 0);
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": "1"})), 0);
+    }
+
+    #[test]
+    fn issue_page_path_encodes_the_cursor() {
+        assert_eq!(issue_page_path("/i", 200, None), "/i?limit=200");
+        assert_eq!(
+            issue_page_path("/i", 5, Some("a-b_c")),
+            "/i?limit=5&after=a-b_c"
+        );
+        assert_eq!(
+            issue_page_path("/i", 5, Some("x&limit=1#y")),
+            "/i?limit=5&after=x%26limit%3D1%23y"
+        );
+    }
+
+    #[test]
+    fn decode_next_cursor_rejects_every_other_shape() {
+        for bad in [
+            serde_json::json!({"next_cursor": 42}),
+            serde_json::json!({"next_cursor": ""}),
+            serde_json::json!({"next_cursor": true}),
+            serde_json::json!({"next_cursor": ["c1"]}),
+            serde_json::json!({"next_cursor": {"id": "c1"}}),
+        ] {
+            assert!(decode_next_cursor(&bad).is_err(), "{bad}");
+        }
+    }
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard};
     use twigpine_core::identity::Keypair;
