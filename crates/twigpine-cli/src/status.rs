@@ -116,6 +116,9 @@ pub async fn run(args: StatusArgs) -> Result<()> {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
         let mut complete = true;
+        // Sticky for the whole walk: a later page reporting no skips must not
+        // clear an earlier omission and restore an exact-looking count.
+        let mut skipped_any = false;
 
         let pagination_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             for page_number in 0..MAX_PAGES {
@@ -164,6 +167,7 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                         }
                     }
                 }
+                skipped_any |= crate::http::skipped_issues(&body) > 0;
 
                 // A legacy node omits `next_cursor` and returns the whole list,
                 // which is fine on the first page. After a cursor it would
@@ -201,6 +205,11 @@ pub async fn run(args: StatusArgs) -> Result<()> {
 
         if pagination_result.is_err() {
             println!("  issues    list truncated (60-second deadline reached)");
+            complete = false;
+        }
+
+        if skipped_any {
+            println!("  issues    list incomplete (some issues were skipped)");
             complete = false;
         }
 

@@ -233,6 +233,9 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     let mut cursor: Option<String> = None;
     let mut seen_cursors = std::collections::HashSet::new();
     let mut incomplete = false;
+    // Sticky: a later page that reports no skips must not clear an earlier
+    // omission, or the listing would read as complete when it is not.
+    let mut skipped_any = false;
 
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         for page_number in 0..MAX_PAGES {
@@ -247,6 +250,7 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
                 .as_array()
                 .context("issue list response is missing the 'issues' array")?;
             issues.extend(page.iter().map(display_row));
+            skipped_any |= crate::http::skipped_issues(&resp) > 0;
 
             // A paginated node always sends `next_cursor` (null on the last
             // page). A legacy node omits it, which is fine on the first page
@@ -284,9 +288,16 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
     if incomplete {
         eprintln!("Warning: issue list is truncated after {MAX_PAGES} pages.");
     }
+    if skipped_any {
+        eprintln!(
+            "Warning: issue list is incomplete: the node skipped one or more issues that exceed the page budget."
+        );
+    }
 
     if issues.is_empty() {
-        if incomplete {
+        if skipped_any {
+            println!("No listable issues for {owner}/{name} (the node skipped one or more oversized issues).");
+        } else if incomplete {
             println!("No issues found in the first {MAX_PAGES} pages of {owner}/{name}.");
         } else {
             println!("No issues for {owner}/{name}");

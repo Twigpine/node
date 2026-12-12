@@ -1436,11 +1436,13 @@ async fn call_tool(
                 "the node does not support issue pagination; retry without 'limit' or 'after'"
             );
             let incomplete = next_cursor.is_some();
+            let skipped = crate::http::skipped_issues(&page);
 
             let resp = serde_json::json!({
                 "issues": issues,
-                "complete": !incomplete,
-                "incomplete": incomplete,
+                "complete": !incomplete && skipped == 0,
+                "incomplete": incomplete || skipped > 0,
+                "skipped": skipped,
                 "next_cursor": next_cursor
             });
             Ok(serde_json::to_string_pretty(&resp)?)
@@ -2924,6 +2926,31 @@ mod tests {
         assert_eq!(parsed["complete"], false);
         assert_eq!(parsed["incomplete"], true);
         assert_eq!(parsed["next_cursor"], "i1");
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_reports_skipped_issues_as_incomplete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[],"next_cursor":null,"skipped":1}"#,
+        )
+        .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["skipped"], 1);
+        assert_eq!(parsed["complete"], false);
+        assert_eq!(parsed["incomplete"], true);
     }
 
     #[tokio::test]

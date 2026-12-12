@@ -59,6 +59,13 @@ pub(crate) fn issue_page_path(base: &str, limit: usize, after: Option<&str>) -> 
     }
 }
 
+/// Issues the node omitted from one page because they exceed the page budget.
+/// A legacy node omits the field; a malformed value counts as none so an
+/// unknown field never turns a complete listing into an error.
+pub(crate) fn skipped_issues(body: &Value) -> u64 {
+    body["skipped"].as_u64().unwrap_or(0)
+}
+
 pub(crate) fn decode_next_cursor(body: &Value) -> Result<Option<String>> {
     match body.get("next_cursor") {
         None | Some(Value::Null) => Ok(None),
@@ -1025,6 +1032,16 @@ mod tests {
             None
         );
         assert_eq!(decode_next_cursor(&serde_json::json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn skipped_issues_reads_the_count_and_tolerates_legacy_or_malformed_pages() {
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": 2})), 2);
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": 0})), 0);
+        // A legacy node has no field at all.
+        assert_eq!(skipped_issues(&serde_json::json!({})), 0);
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": null})), 0);
+        assert_eq!(skipped_issues(&serde_json::json!({"skipped": "1"})), 0);
     }
 
     #[test]
