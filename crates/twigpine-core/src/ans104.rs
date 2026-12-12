@@ -866,25 +866,6 @@ fn deep_hash_list_chunk(items: &[DeepHashChunk]) -> [u8; 48] {
     acc
 }
 
-/// Compute the Arweave 2.0 deep-hash of a flat list of byte slices.
-/// The deep-hash primitive for byte items is the same recursive
-/// fold as [`deep_hash_list_chunk`]; this is a convenience wrapper
-/// kept for the round-2 reference-vector tests in
-/// [`external_reference_vectors`], which assert the spec-correct
-/// blob/list primitives independently of the fold shape.
-#[allow(dead_code)] // kept for future test helpers
-fn deep_hash_list(items: &[&[u8]]) -> [u8; 48] {
-    let mut acc = sha384(format!("list{}", items.len()).as_bytes());
-    for item in items {
-        let item_hash = deep_hash_blob(item);
-        let mut concat = Vec::with_capacity(acc.len() + item_hash.len());
-        concat.extend_from_slice(&acc);
-        concat.extend_from_slice(&item_hash);
-        acc = sha384(&concat);
-    }
-    acc
-}
-
 /// Hash a single value as a blob (leaf). The blob path is
 /// `SHA384( SHA384("blob" || decimal(len)) || SHA384(blob) )`.
 fn deep_hash_blob(blob: &[u8]) -> [u8; 48] {
