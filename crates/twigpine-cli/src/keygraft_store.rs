@@ -17,7 +17,13 @@ pub(crate) const PENDING_FILE: &str = "keygraft-pending.json";
 const CURRENT_SCHEMA: &str = "twigpine-keygraft-current-v1";
 const NEXT_SCHEMA: &str = "twigpine-keygraft-next-v1";
 const PENDING_SCHEMA: &str = "twigpine-keygraft-pending-v1";
-const MAX_STORE_BYTES: u64 = 12 * 1024 * 1024;
+/// The node's `MAX_KEYGRAFT_INPUT_BYTES`: a publish body above this is refused
+/// with "keygraft input exceeds the 10 MiB limit".
+pub(crate) const MAX_PUBLISH_BYTES: usize = 10 * 1024 * 1024;
+/// The local store holds the publish body plus key material and metadata, so it
+/// is bounded by the same figure: a log that cannot be published must not be
+/// stored as if it could.
+const MAX_STORE_BYTES: u64 = MAX_PUBLISH_BYTES as u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct KeyMaterial {
@@ -314,6 +320,12 @@ where
 
 fn store_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        bail!(
+            "keygraft state would exceed the node's 10 MiB publish limit; \
+             rotate or compact the log before adding more records"
+        );
+    }
     crate::secret_file::write_atomic(path, &bytes)
         .with_context(|| format!("failed to write {}", path.display()))
 }

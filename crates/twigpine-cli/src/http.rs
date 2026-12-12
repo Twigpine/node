@@ -280,6 +280,21 @@ pub struct NodeClient {
     bind_authority: AtomicBool,
 }
 
+/// Whether the node marks this route `PersistsSignedBody`: it stores the
+/// signed request as long-lived provenance, so a keygraft (post-quantum)
+/// signature is refused there until the historical provenance format exists.
+/// Such writes stay Ed25519. Mirrors the marker in the node's router: the
+/// status claim write and the model claim write.
+fn persists_signed_provenance(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["api", "v1", "repos", _, _, "models", "claims"]
+            | ["api", "v1", "repos", _, _, "statuses", _]
+    )
+}
+
 fn load_pq_secret_for_identity(did: &str) -> Option<Vec<u8>> {
     let dir = crate::identity::remembered_identity_dir(did)
         .or_else(|| crate::identity::identity_dir(None).ok())?;
@@ -550,8 +565,15 @@ impl NodeClient {
         body: &[u8],
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> reqwest::Result<reqwest::Response> {
+        // The node refuses a post-quantum signature on routes that persist the
+        // signed body as provenance, so those writes keep Ed25519 even when a
+        // published keygraft binding would otherwise upgrade them.
+        let pq_secret = self
+            .pq_secret
+            .as_deref()
+            .filter(|_| !persists_signed_provenance(path));
         if self.bind_authority.load(Ordering::Relaxed) {
-            let bound = match &self.pq_secret {
+            let bound = match pq_secret {
                 Some(secret) => sign_request_ml_dsa_65_for(
                     &kp.did(),
                     secret,
@@ -575,7 +597,7 @@ impl NodeClient {
                 }
             }
         }
-        let signed = match &self.pq_secret {
+        let signed = match pq_secret {
             Some(secret) => sign_request_ml_dsa_65(&kp.did(), secret, method, path, body)
                 .expect("ML-DSA-65 signing over a locally constructed signing string cannot fail"),
             None => sign_request(kp, method, path, body),
@@ -1168,6 +1190,66 @@ mod tests {
         let resp = client.post("/write", b"{}").await.unwrap();
         assert_eq!(resp.status(), 200);
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn published_keygraft_binding_keeps_ed25519_on_persist_provenance_routes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = keygraft_fixture(&dir, true);
+        let mut server = Server::new_async().await;
+        let claims = server
+            .mock("POST", "/api/v1/repos/alice/myrepo/models/claims")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ed25519""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let other = server
+            .mock("POST", "/write")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ml-dsa-65""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(kp));
+        let resp = client
+            .post("/api/v1/repos/alice/myrepo/models/claims", b"{}")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let resp = client.post("/write", b"{}").await.unwrap();
+        assert_eq!(resp.status(), 200);
+        claims.assert_async().await;
+        other.assert_async().await;
+    }
+
+    #[test]
+    fn persist_provenance_routes_match_the_node_marker() {
+        assert!(persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/models/claims"
+        ));
+        assert!(persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/statuses/abc123"
+        ));
+        assert!(persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/models/claims?trace=1"
+        ));
+        assert!(!persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/models/blocks/abc"
+        ));
+        assert!(!persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/statuses"
+        ));
+        assert!(!persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/issues/1"
+        ));
+        assert!(!persists_signed_provenance("/write"));
     }
 
     #[tokio::test]
