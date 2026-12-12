@@ -629,6 +629,9 @@ fn cap_encoded_page(
             // covers the cursor.
             used = used.saturating_add(encoded).saturating_add(1);
             last_kept = Some(id);
+            // This issue is included, so an earlier skip must not become the
+            // cursor: that would replay this issue on the next page.
+            last_skipped = None;
             kept.push(raw);
         } else {
             // Stop before this issue and point the cursor at the last one
@@ -1566,6 +1569,29 @@ mod tests {
 
         assert_eq!(kept.len(), 1);
         assert_eq!(cursor.as_deref(), Some("b"));
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn cap_encoded_page_does_not_cursor_to_a_skipped_issue_after_including_one() {
+        let huge = format!(r#"{{"id":"h","body":"{}"}}"#, "x".repeat(4096));
+        let medium = r#"{"id":"m"}"#.to_string();
+        // Fits `medium` alone, but not with the cursor estimate already spent.
+        let budget = PAGE_RESPONSE_ENVELOPE + encoded_len(&medium) + 1;
+
+        let (kept, cursor, skipped) = cap_encoded_page(
+            vec![("h".to_string(), huge), ("m".to_string(), medium)],
+            Some("c0".to_string()),
+            budget,
+        );
+
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].contains(r#""id":"m""#));
+        assert_eq!(
+            cursor.as_deref(),
+            Some("c0"),
+            "cursor must not name the earlier skipped issue"
+        );
         assert_eq!(skipped, 1);
     }
 

@@ -165,6 +165,15 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                     }
                 }
 
+                // A legacy node omits `next_cursor` and returns the whole list,
+                // which is fine on the first page. After a cursor it would
+                // silently truncate the count, so require the field there.
+                if cursor.is_some() && body.get("next_cursor").is_none() {
+                    println!("  issues    unavailable (continuation page is missing next_cursor)");
+                    complete = false;
+                    break;
+                }
+
                 match crate::http::decode_next_cursor(&body) {
                     Ok(Some(next)) => {
                         if !seen_cursors.insert(next.clone()) {
