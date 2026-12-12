@@ -22,6 +22,7 @@ mod graphql;
 mod icaptcha;
 mod identity_key;
 mod ipfs_pin;
+mod keygraft_log;
 mod metrics;
 pub mod models;
 mod operator;

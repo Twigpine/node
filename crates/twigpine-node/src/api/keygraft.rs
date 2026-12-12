@@ -11,13 +11,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use keygraft::crypto::aws_lc::AwsLcBackend;
-use keygraft::record::Envelope;
-use keygraft::verify::{verify_log, VerifierConfig, MAX_LOG_RECORDS};
-use keygraft::ErrorCode;
+use keygraft::verify::MAX_LOG_RECORDS;
 use serde_json::json;
 
-use crate::db::KeygraftLogRow;
+use crate::keygraft_log::{accept_log, KeygraftAcceptError};
 use crate::state::AppState;
 
 /// Outer POST body cap, counted before JSON parsing. The array wrapper adds
@@ -51,113 +48,43 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
         );
     }
 
-    let envelope_bytes: Vec<Vec<u8>> = envelopes.iter().map(|s| s.as_bytes().to_vec()).collect();
-    let first = match Envelope::parse(&envelope_bytes[0]) {
-        Ok(first) => first,
-        Err(err) => return verification_error(err),
-    };
-    let did = first.body.did.clone();
-
-    let mut write = match state.db.begin_keygraft_write(&did).await {
-        Ok(write) => write,
-        Err(err) => return internal_error("opening keygraft write transaction", err),
-    };
-    let stored = match write.rows(&did).await {
-        Ok(rows) => rows,
-        Err(err) => return internal_error("loading keygraft log rows", err),
-    };
-    if envelopes.len() < stored.len() {
-        return keygraft_error(
-            StatusCode::BAD_REQUEST,
-            "KG_BAD_CHAIN",
-            "submitted log is shorter than the stored log",
-        );
-    }
-    let mut verifier_state = match write.verifier_state(&did).await {
-        Ok(state) => state,
-        Err(err) => return internal_error("loading keygraft verifier state", err),
-    };
-
-    let refs: Vec<&[u8]> = envelope_bytes.iter().map(Vec::as_slice).collect();
-    let backend = AwsLcBackend;
-    let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs(),
-        Err(_) => {
-            return internal_error(
-                "reading system clock",
-                anyhow::anyhow!("system clock is before the Unix epoch"),
+    let accepted = match accept_log(&state.db, &envelopes).await {
+        Ok(accepted) => accepted,
+        Err(KeygraftAcceptError::BadLog(err)) => return verification_error(err),
+        Err(KeygraftAcceptError::ShortLog) => {
+            return keygraft_error(
+                StatusCode::BAD_REQUEST,
+                "KG_BAD_CHAIN",
+                "submitted log is shorter than the stored log",
             )
         }
-    };
-    let output = match verify_log(
-        &refs,
-        &[],
-        Some(&mut verifier_state),
-        now,
-        &VerifierConfig::default(),
-        &backend,
-    ) {
-        Ok(output) => output,
-        Err(err) if err.code() == ErrorCode::Fork => {
-            if let Err(db_err) = write.mark_forked(&did).await {
-                return internal_error("persisting keygraft fork state", db_err);
-            }
-            if let Err(db_err) = write.commit().await {
-                return internal_error("committing keygraft fork state", db_err);
-            }
-            return keygraft_error(StatusCode::CONFLICT, "KG_FORK", err.message());
+        Err(KeygraftAcceptError::Fork(message)) => {
+            return keygraft_error(StatusCode::CONFLICT, "KG_FORK", &message)
         }
-        Err(err) => return verification_error(err),
+        Err(KeygraftAcceptError::Internal(action, err)) => return internal_error(action, err),
     };
 
-    let mut parsed = Vec::with_capacity(envelope_bytes.len());
-    for bytes in &envelope_bytes {
-        match Envelope::parse(bytes) {
-            Ok(envelope) => parsed.push(envelope),
-            Err(err) => return verification_error(err),
+    // Gossip only after the transaction committed, and only when this POST
+    // taught the node new records. A duplicate publication is valid but carries
+    // no replication value, while broadcasting before commit would advertise
+    // state this node does not actually anchor.
+    if accepted.new_records > 0 {
+        if let Some(p2p) = &state.p2p {
+            p2p.publish_keygraft_log(crate::p2p::KeygraftLogRecord {
+                did: accepted.did.clone(),
+                envelopes: envelopes.clone(),
+            })
+            .await;
         }
-    }
-
-    let mut new_rows = Vec::new();
-    for (index, envelope) in parsed.iter().enumerate() {
-        let row = KeygraftLogRow {
-            seq: envelope.body.seq,
-            record_id: envelope.record_id().as_str().to_owned(),
-            envelope_json: envelopes[index].clone(),
-        };
-        match stored.iter().find(|stored| stored.seq == row.seq) {
-            Some(existing) if existing.record_id == row.record_id => {}
-            Some(_) => {
-                if let Err(db_err) = write.mark_forked(&did).await {
-                    return internal_error("persisting keygraft fork state", db_err);
-                }
-                if let Err(db_err) = write.commit().await {
-                    return internal_error("committing keygraft fork state", db_err);
-                }
-                return keygraft_error(
-                    StatusCode::CONFLICT,
-                    "KG_FORK",
-                    "stored record conflicts with submitted record",
-                );
-            }
-            None => new_rows.push(row),
-        }
-    }
-
-    if let Err(err) = write.insert_rows(&did, &new_rows).await {
-        return internal_error("storing keygraft log rows", err);
-    }
-    if let Err(err) = write.commit().await {
-        return internal_error("committing keygraft log rows", err);
     }
 
     (
         StatusCode::OK,
         Json(json!({
-            "did": did,
-            "current_keys": output.current_keys().iter().map(|key| key.multibase()).collect::<Vec<_>>(),
-            "revoked": output.revoked(),
-            "anchored": output.anchored(),
+            "did": accepted.did,
+            "current_keys": accepted.output.current_keys().iter().map(|key| key.multibase()).collect::<Vec<_>>(),
+            "revoked": accepted.output.revoked(),
+            "anchored": accepted.output.anchored(),
         })),
     )
         .into_response()
@@ -233,6 +160,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
+    use keygraft::crypto::aws_lc::AwsLcBackend;
     use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
     use keygraft::keys::{Commitment, PublicKey, RootDid};
     use keygraft::record::{key_list_json, Envelope};
@@ -494,6 +422,82 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
+    }
+
+    #[sqlx::test]
+    async fn short_rival_binding_marks_fork_instead_of_only_failing_length(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let app = crate::test_support::app(pool).await;
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding, &fixture.rotation]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(post_log(vec![&fixture.rival_binding]))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error_code"], "KG_FORK");
+    }
+
+    #[sqlx::test]
+    async fn accepted_post_enqueues_verified_log_for_gossip(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let mut state = crate::test_support::test_state(pool).await;
+        let (p2p, mut commands) = crate::p2p::P2pHandle::test_channel();
+        let p2p = std::sync::Arc::new(p2p);
+        // Keep one Arc outside the router: `oneshot` consumes the router and
+        // drops its state before the no-second-publication assertion reads the
+        // command channel.
+        state.p2p = Some(p2p.clone());
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/identity/keygraft",
+                axum::routing::post(post_keygraft_log),
+            )
+            .with_state(state);
+
+        let envelopes = vec![fixture.binding.clone(), fixture.rotation.clone()];
+        let response = app
+            .clone()
+            .oneshot(post_log(envelopes.iter().map(String::as_str).collect()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let command = tokio::time::timeout(std::time::Duration::from_secs(1), commands.recv())
+            .await
+            .expect("accepted new keygraft records must be enqueued for gossip")
+            .expect("p2p command channel must stay open");
+        match command {
+            crate::p2p::P2pCommand::PublishKeygraftLog(record) => {
+                assert_eq!(record.did, fixture.did);
+                assert_eq!(record.envelopes, envelopes);
+            }
+            other => panic!("unexpected p2p command: {other:?}"),
+        }
+
+        let response = app
+            .oneshot(post_log(vec![&fixture.binding, &fixture.rotation]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        if let Ok(duplicate) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), commands.recv()).await
+        {
+            panic!("a duplicate post must not enqueue another gossip publication: {duplicate:?}");
+        }
     }
 
     #[sqlx::test]
