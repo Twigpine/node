@@ -23,9 +23,9 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use super::store;
-use super::tigris::{
-    ArchiveTooLarge, AttemptDelete, PublishAttemptId, PublishStage, PublishStageCell, TigrisClient,
-    UploadError, UploadPrecondition,
+use crate::storage::archive::{
+    ArchiveTooLarge, AttemptDelete, DownloadExtract, PublishAttemptId, PublishStage,
+    PublishStageCell, RepoArchive, UploadError, UploadPrecondition,
 };
 
 /// A live tree this store has decided it may hand out: its quarantine sidecar
@@ -62,7 +62,7 @@ impl InitializedRepo {
 
     pub(crate) fn remove_if_ours(self) -> Result<()> {
         let path = self.path.as_path();
-        let lock = super::tigris::publish_lock(path);
+        let lock = crate::storage::archive::publish_lock(path);
         let _publish = lock.lock().expect("publish lock poisoned");
         let Some(identity) = self.identity else {
             anyhow::bail!("initialized repo identity could not be established");
@@ -84,7 +84,7 @@ impl InitializedRepo {
 #[derive(Clone)]
 pub struct RepoStore {
     repos_dir: PathBuf,
-    tigris: Option<TigrisClient>,
+    tigris: Option<RepoArchive>,
     /// Dedicated Postgres pool that advisory-lock connections come from, kept
     /// separate from the pool serving ordinary request handlers. Each write guard
     /// pins one connection here for its whole lifetime, so a push burst consumes
@@ -214,7 +214,7 @@ impl RepoStore {
     pub fn for_testing_with_tigris(
         repos_dir: PathBuf,
         lock_pool: PgPool,
-        tigris: TigrisClient,
+        tigris: RepoArchive,
     ) -> Self {
         Self::new(repos_dir, Some(tigris), lock_pool, Duration::from_secs(300))
     }
@@ -257,7 +257,7 @@ impl RepoStore {
 
     pub fn new(
         repos_dir: PathBuf,
-        tigris: Option<TigrisClient>,
+        tigris: Option<RepoArchive>,
         lock_pool: PgPool,
         lock_held_transfer_timeout: Duration,
     ) -> Self {
@@ -634,7 +634,7 @@ impl RepoStore {
 
     async fn archive_for_backfill(
         &self,
-        tigris: &TigrisClient,
+        tigris: &RepoArchive,
         owner_did: &str,
         repo_name: &str,
         local_path: ValidatedRepoDiskPath,
@@ -847,10 +847,8 @@ impl RepoStore {
                             }
                         })?;
                     return match snapshot {
-                        super::tigris::DownloadExtract::Snapshot(dir) => {
-                            Ok(dir.into_repo_snapshot())
-                        }
-                        super::tigris::DownloadExtract::Published(_) => {
+                        DownloadExtract::Snapshot(dir) => Ok(dir.into_repo_snapshot()),
+                        DownloadExtract::Published(_) => {
                             unreachable!("snapshot downloads never publish into the live path")
                         }
                     };
@@ -1279,7 +1277,7 @@ impl RepoStore {
         repo_name: &str,
     ) -> Result<InitializedRepo> {
         let (_, local_path) = self.local_path(owner_did, repo_name)?;
-        let lock = super::tigris::publish_lock(local_path.as_path());
+        let lock = crate::storage::archive::publish_lock(local_path.as_path());
         let _publish = lock.lock().expect("publish lock poisoned");
         store::init_bare_with_git(git_bin, &local_path).context("initializing bare repo")?;
 
@@ -1775,7 +1773,7 @@ pub(crate) fn remove_fork_clone_if_ours(
 }
 
 async fn retry_fork_archive_delete(
-    tigris: &TigrisClient,
+    tigris: &RepoArchive,
     owner_slug: &str,
     repo_name: &str,
     attempt: &PublishAttemptId,
@@ -1925,7 +1923,7 @@ pub(crate) fn swap_extracted_into_validated_repo(
     swap_authority: Option<&Arc<AtomicBool>>,
 ) -> Result<()> {
     let live = validated_path.as_path();
-    let lock = super::tigris::publish_lock(live);
+    let lock = crate::storage::archive::publish_lock(live);
     let _publish = lock.lock().expect("publish lock poisoned");
     if let Some(authority) = swap_authority {
         if !try_claim_swap_commit(authority) {
@@ -2218,7 +2216,7 @@ impl RepoStore {
             "recovery backup is not a bare repository: {}",
             staged.display()
         );
-        let lock = super::tigris::publish_lock(live);
+        let lock = crate::storage::archive::publish_lock(live);
         let _publish = lock.lock().expect("publish lock poisoned");
         if live.try_exists()? {
             let saved = parent.join(format!(
@@ -2615,7 +2613,7 @@ pub struct RepoWriteGuard {
     /// what makes `release` land on the right backend instead of an arbitrary
     /// pooled one.
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
-    tigris: Option<TigrisClient>,
+    tigris: Option<RepoArchive>,
     /// Bound on the release-side upload, which runs with the lock still held.
     lock_held_transfer_timeout: Duration,
     /// The instant this guard's lock-pool hold expires, stamped at lock-take
@@ -2795,7 +2793,7 @@ impl RepoWriteGuard {
     ///
     /// Hard bound of two PUT attempts per release. No loop, no recursion: a
     /// third attempt would have no more reason to terminate than the second.
-    async fn publish(&self, tigris: &TigrisClient) -> std::result::Result<(), PublishRefusal> {
+    async fn publish(&self, tigris: &RepoArchive) -> std::result::Result<(), PublishRefusal> {
         match tigris
             .upload_tracked(
                 &self.owner_slug,
@@ -2944,7 +2942,7 @@ impl RepoWriteGuard {
     /// and upgrades the outcome to `Released`. A `false` is NOT a refutation: the
     /// request may still be in flight, so it stays unknowable and the tree is
     /// quarantined rather than deleted.
-    async fn resolve_unfinished_publish(&self, tigris: &TigrisClient) -> ReleaseOutcome {
+    async fn resolve_unfinished_publish(&self, tigris: &RepoArchive) -> ReleaseOutcome {
         let stage = self.publish_stage.get();
         if !stage.may_have_published() {
             warn!(
@@ -3795,7 +3793,7 @@ pub(crate) fn advisory_lock_key(owner_slug: &str, repo_name: &str) -> i64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::git::tigris::ATTEMPT_METADATA_KEY;
+    use crate::git::publish::ATTEMPT_METADATA_KEY;
     use std::collections::HashMap;
 
     #[test]
@@ -5645,8 +5643,8 @@ pub(crate) mod tests {
     /// transport layer promptly and `exists()` returns `Err` rather than
     /// `Ok(false)`.
     #[cfg(test)]
-    fn unreachable_tigris() -> TigrisClient {
-        TigrisClient::for_testing_with_endpoint("test-bucket", "http://127.0.0.1:1")
+    fn unreachable_tigris() -> RepoArchive {
+        RepoArchive::for_testing_s3_endpoint("test-bucket", "http://127.0.0.1:1")
     }
 
     /// The under-lock sibling of the above. `acquire_write` already refuses on
@@ -5734,7 +5732,7 @@ pub(crate) mod tests {
         let store = RepoStore::for_testing_with_tigris(
             repos.path().to_path_buf(),
             lock_pool,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
 
         let err = store
@@ -5810,7 +5808,7 @@ pub(crate) mod tests {
         let store = RepoStore::for_testing_with_tigris(
             PathBuf::from("/tmp/gitlawb-getfail-write"),
             lock_pool,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
 
         let err = match store
@@ -5874,7 +5872,7 @@ pub(crate) mod tests {
         let store = RepoStore::for_testing_with_tigris(
             base.path().to_path_buf(),
             lock_pool,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
 
         let err = match store.acquire_write(owner, repo_name).await {
@@ -5980,7 +5978,7 @@ pub(crate) mod tests {
         let store = RepoStore::for_testing_with_tigris(
             PathBuf::from("/tmp/gitlawb-snapshot-nonmut"),
             lock_pool,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
 
         let owner_did = "did:key:z6MkSnap";
@@ -6073,7 +6071,7 @@ pub(crate) mod tests {
         let store = RepoStore::for_testing_with_tigris(
             base.path().to_path_buf(),
             lock_pool,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint)
                 .with_max_archive_bytes(cap),
         );
 
@@ -6088,7 +6086,7 @@ pub(crate) mod tests {
             }
         };
         let typed = err
-            .downcast_ref::<crate::git::tigris::ArchiveTooLarge>()
+            .downcast_ref::<crate::storage::archive::ArchiveTooLarge>()
             .expect("the byte-ceiling rejection must survive read_snapshot as its typed error");
         assert_eq!(typed.limit, cap);
         assert!(
@@ -6130,7 +6128,7 @@ pub(crate) mod tests {
         let store = RepoStore::for_testing_with_tigris(
             base.path().to_path_buf(),
             no_reap_pool(&pool.connect_options(), 2).await,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint)
                 .with_max_archive_bytes(cap),
         );
         let owner = "did:key:z6MkOverCap";
@@ -6293,7 +6291,7 @@ pub(crate) mod tests {
         let store = Arc::new(RepoStore::for_testing_with_tigris(
             repos.path().to_path_buf(),
             no_reap_pool(&opts, 2).await,
-            TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         ));
         let owner = "did:key:z6MkColdFlightAAAAAAAAAAAAAAAAAAAAAAAAA";
         let repo = "cold-flight-repo";
@@ -6354,7 +6352,7 @@ pub(crate) mod tests {
             let archive = {
                 let dir = TempDir::new().unwrap();
                 seed_bare_repo(dir.path());
-                Arc::new(crate::git::tigris::compress_repo(dir.path()).unwrap())
+                Arc::new(crate::storage::archive::compress_repo(dir.path()).unwrap())
             };
             let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let get_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6427,8 +6425,8 @@ pub(crate) mod tests {
             }
         }
 
-        fn client(&self) -> TigrisClient {
-            TigrisClient::for_testing_with_endpoint("test-bucket", &self.endpoint)
+        fn client(&self) -> RepoArchive {
+            RepoArchive::for_testing_s3_endpoint("test-bucket", &self.endpoint)
         }
 
         fn gets(&self) -> usize {
@@ -6446,7 +6444,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn cold_store(pool: &PgPool, repos: &Path, client: TigrisClient) -> Arc<RepoStore> {
+    async fn cold_store(pool: &PgPool, repos: &Path, client: RepoArchive) -> Arc<RepoStore> {
         let opts = (*pool.connect_options()).clone();
         Arc::new(RepoStore::for_testing_with_tigris(
             repos.to_path_buf(),
@@ -6519,7 +6517,7 @@ pub(crate) mod tests {
     #[sqlx::test]
     async fn a_leader_cancelled_mid_extract_keeps_the_repo_until_the_extract_returns(pool: PgPool) {
         let mock = ColdMock::start(vec![ColdGet::Whole(Duration::ZERO)], None).await;
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let repos = TempDir::new().unwrap();
         let store = cold_store(
             &pool,
@@ -6627,7 +6625,7 @@ pub(crate) mod tests {
         let archive = {
             let dir = TempDir::new().unwrap();
             seed_bare_repo(dir.path());
-            Arc::new(crate::git::tigris::compress_repo(dir.path()).unwrap())
+            Arc::new(crate::storage::archive::compress_repo(dir.path()).unwrap())
         };
         let state = Arc::new(std::sync::Mutex::new(Some("\"gen-1\"".to_string())));
 
@@ -6672,8 +6670,8 @@ pub(crate) mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint)
             .with_extract_gate(gate.clone());
         let repos = TempDir::new().unwrap();
         let store = cold_store(&pool, repos.path(), client).await;
@@ -6703,9 +6701,9 @@ pub(crate) mod tests {
 
         // 2. Archive generation moves ("gen-1" -> "gen-2") while paused: stale
         // download must fail retryably without publishing the old tree.
-        let gate2 = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate2 = Arc::new(crate::storage::archive::BlockingGate::shut());
         *state.lock().unwrap() = Some("\"gen-1\"".to_string());
-        let client2 = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint)
+        let client2 = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint)
             .with_extract_gate(gate2.clone());
         let store2 = cold_store(&pool, repos.path(), client2).await;
         let repo2 = "generation-moved-mid-cold-acquire";
@@ -6916,7 +6914,7 @@ pub(crate) mod tests {
     ) -> RepoStore {
         RepoStore::new(
             repos_dir.to_path_buf(),
-            Some(TigrisClient::for_testing_with_endpoint(
+            Some(RepoArchive::for_testing_s3_endpoint(
                 "test-bucket",
                 mock.endpoint(),
             )),
@@ -7872,7 +7870,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_if_match_with_the_current_etag_publishes_and_sends_the_header() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         let seeded = mock_put(&mock_s3_client(mock.endpoint()), b"seed", None, None)
             .await
             .expect("seeding PUT");
@@ -7907,7 +7905,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_if_match_with_a_stale_etag_is_precondition_lost() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         mock_put(&mock_s3_client(mock.endpoint()), b"seed", None, None)
             .await
             .expect("seeding PUT");
@@ -7938,7 +7936,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_if_absent_into_an_empty_store_publishes() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
 
         let dir = payload_dir("first");
         client
@@ -7957,7 +7955,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_if_absent_over_an_existing_object_is_precondition_lost() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         mock_put(&mock_s3_client(mock.endpoint()), b"seed", None, None)
             .await
             .expect("seeding PUT");
@@ -7983,7 +7981,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_unconditional_overwrites_regardless() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         mock_put(&mock_s3_client(mock.endpoint()), b"seed", None, None)
             .await
             .expect("seeding PUT");
@@ -8017,7 +8015,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_classifies_409_under_if_absent_as_precondition_lost() {
         let (endpoint, server) = start_fixed_status_stub(409).await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
         let dir = payload_dir("conflict");
 
         let err = client
@@ -8056,7 +8054,7 @@ pub(crate) mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
         let dir = payload_dir("unparsable-conflict");
 
         let err = client
@@ -8084,7 +8082,7 @@ pub(crate) mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
         let dir = payload_dir("unparsable-stale");
 
         let err = client
@@ -8113,7 +8111,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn release_after_write_refuses_when_the_key_already_exists() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         // Seed an orphan under the fork's would-be key.
         mock_put(&mock_s3_client(mock.endpoint()), b"orphan", None, None)
             .await
@@ -8166,7 +8164,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_classifies_404_as_a_definite_non_publication() {
         let (endpoint, server) = start_fixed_status_stub(404).await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
 
         for precondition in [
             UploadPrecondition::IfAbsent,
@@ -8198,7 +8196,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_classifies_500_as_ambiguous_not_definite_failure() {
         let (endpoint, server) = start_fixed_status_stub(500).await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
 
         for precondition in [
             UploadPrecondition::IfAbsent,
@@ -8226,7 +8224,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn head_etag_reports_the_current_etag_and_none_when_absent() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
 
         assert_eq!(
             client.head_etag("owner", "repo").await.expect("HEAD"),
@@ -8263,7 +8261,7 @@ pub(crate) mod tests {
     ) -> RepoStore {
         RepoStore::new(
             repos_dir.to_path_buf(),
-            Some(TigrisClient::for_testing_with_endpoint(
+            Some(RepoArchive::for_testing_s3_endpoint(
                 "test-bucket",
                 mock.endpoint(),
             )),
@@ -8274,8 +8272,8 @@ pub(crate) mod tests {
 
     /// A client aimed at the same key the store under test publishes to, so a
     /// test can seed the archive or land an interfering publish of its own.
-    pub(crate) fn mock_tigris(mock: &S3Mock) -> TigrisClient {
-        TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint())
+    pub(crate) fn mock_tigris(mock: &S3Mock) -> RepoArchive {
+        RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint())
     }
 
     /// The slug `local_path` derives from a DID, needed because a test seeds
@@ -8707,7 +8705,7 @@ pub(crate) mod tests {
     ) -> RepoStore {
         RepoStore::new(
             repos_dir.to_path_buf(),
-            Some(TigrisClient::for_testing_with_endpoint(
+            Some(RepoArchive::for_testing_s3_endpoint(
                 "test-bucket",
                 mock.endpoint(),
             )),
@@ -9000,7 +8998,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn mock_round_trips_the_attempt_metadata_a_put_stamped() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
 
         let dir = payload_dir("stamped");
         let attempt = PublishAttemptId::new();
@@ -9057,7 +9055,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_put_that_commits_and_loses_its_response_is_ambiguous_and_reconcilable() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
 
         let dir = payload_dir("committed-but-unreported");
         let attempt = PublishAttemptId::new();
@@ -9129,7 +9127,7 @@ pub(crate) mod tests {
             }
         });
 
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
         let dir = payload_dir("no-answer");
         let err = client
             .upload("owner", "repo", dir.path(), UploadPrecondition::IfAbsent)
@@ -9151,7 +9149,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_generation_that_moves_between_the_head_and_the_delete_is_not_deleted() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         let attempt = PublishAttemptId::new();
 
         mock_put_as(
@@ -9187,7 +9185,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_attempts_own_object_is_deleted_and_a_foreign_one_is_not() {
         let mock = S3Mock::start().await;
-        let client = TigrisClient::for_testing_with_endpoint("test-bucket", mock.endpoint());
+        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint());
         let mine = PublishAttemptId::new();
         let theirs = PublishAttemptId::new();
 
@@ -9429,7 +9427,7 @@ pub(crate) mod tests {
     async fn lazy_backfill_holds_the_lock_only_through_archive_capture(pool: PgPool) {
         let mock = S3Mock::start().await;
         let repos = TempDir::new().unwrap();
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let store = RepoStore::for_testing_with_tigris(
             repos.path().to_path_buf(),
             pool,
@@ -9488,7 +9486,7 @@ pub(crate) mod tests {
         opts: &sqlx::postgres::PgConnectOptions,
         repos_dir: &Path,
         bound: std::time::Duration,
-        gate: Arc<crate::git::tigris::BlockingGate>,
+        gate: Arc<crate::storage::archive::BlockingGate>,
     ) -> RepoStore {
         RepoStore::new(
             repos_dir.to_path_buf(),
@@ -9512,7 +9510,7 @@ pub(crate) mod tests {
         let mock = S3Mock::start().await;
         let opts = (*pool.connect_options()).clone();
         let repos = TempDir::new().unwrap();
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let owner = "did:key:z6MkStageCompress";
         let repo = "stage-compress-repo";
 
@@ -10453,7 +10451,7 @@ pub(crate) mod tests {
             .await
             .expect("seeding the archive");
 
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let store = compression_gated_store(
             &mock,
             &opts,
@@ -10536,7 +10534,7 @@ pub(crate) mod tests {
         store::init_bare(&staged).expect("stage known-good backup");
         std::fs::copy(local_path.join("MARKER"), staged.join("MARKER")).unwrap();
 
-        let gate = Arc::new(crate::git::tigris::BlockingGate::shut());
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
         let store = compression_gated_store(
             &mock,
             &opts,
@@ -11295,7 +11293,7 @@ pub(crate) mod tests {
             local_path,
             lock_key,
             conn: Some(pool.acquire().await.unwrap()),
-            tigris: Some(TigrisClient::for_testing_with_endpoint(
+            tigris: Some(RepoArchive::for_testing_s3_endpoint(
                 "test-bucket",
                 &endpoint,
             )),

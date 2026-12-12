@@ -7024,11 +7024,12 @@ mod tests {
             Default::default();
         let endpoint = fake_s3_endpoint(objects.clone()).await;
         let client =
-            crate::git::tigris::TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+            crate::storage::archive::RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
         // Owner DID → slug mirrors `RepoStore::local_path`.
         let owner = "did:key:zTigOwner";
         let slug = owner.replace([':', '/'], "_");
-        let archive = crate::git::tigris::compress_repo(&staging).expect("compress staging repo");
+        let archive =
+            crate::storage::archive::compress_repo(&staging).expect("compress staging repo");
         objects
             .lock()
             .unwrap()
@@ -7165,7 +7166,7 @@ mod tests {
             }
         });
         let client =
-            crate::git::tigris::TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint);
+            crate::storage::archive::RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
         let store_dir = tempfile::TempDir::new().unwrap();
         let store = crate::git::repo_store::RepoStore::new(
             store_dir.path().to_path_buf(),

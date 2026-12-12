@@ -1531,7 +1531,7 @@ mod db_tests {
     // ── Tigris-authoritative purge (P1b) ───────────────────────────────────
 
     use crate::git::repo_store::tests as rs_tests;
-    use crate::git::tigris::{TigrisClient, UploadPrecondition};
+    use crate::storage::archive::{RepoArchive, UploadPrecondition};
 
     /// A RepoStore backed by the conditional-semantics S3 mock, so the purge
     /// tool's authoritative recheck can be driven without a live bucket; the
@@ -1545,7 +1545,7 @@ mod db_tests {
         crate::git::repo_store::RepoStore::for_testing_with_tigris(
             repos_dir.to_path_buf(),
             pool.clone(),
-            TigrisClient::for_testing_with_endpoint("test-bucket", endpoint),
+            RepoArchive::for_testing_s3_endpoint("test-bucket", endpoint),
         )
     }
 

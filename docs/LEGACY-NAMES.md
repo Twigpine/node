@@ -29,7 +29,7 @@ or would invalidate data already stored, and would buy nothing a user can see.
 | `gitlawb/tasks-cursor-key/v1`, `-tag/v1`, `-stream/v1` | `twigpine-node/src/api/task_cursor.rs` | Key derivation and domain separation for task-list cursors. |
 | `gitlawb-push-cursor:v1:` | `twigpine-node/src/api/events.rs` | Domain prefix of push-event cursors that clients hold. |
 | `gitlawb-attest-sig/v1` | `SIGNING_DOMAIN` in `twigpine-attest/src/attestation.rs` | Signing domain of attestations; pinned by the canonical-vector tests. |
-| `gitlawb-attempt` | `ATTEMPT_METADATA_KEY` in `twigpine-node/src/git/publish.rs`, read back in `git/tigris.rs` | Object-metadata key on objects already in storage. |
+| `gitlawb-attempt` | `ATTEMPT_METADATA_KEY` in `twigpine-node/src/git/publish.rs`, read back in `storage/s3.rs` | Object-metadata key on objects already in storage. |
 | `gitlawb-request:<id>` | Reflog action in `twigpine-node/src/api/repos.rs`, read by the recovery in `durable_outbox.rs` | Recovery matches reflog entries written before an upgrade. |
 | `did:gitlawb` | `twigpine-core/src/did.rs` | A DID method the code accepts. Nothing creates one. Renaming an identity method is its own decision, not part of the rename. |
 | `gitlawb://alpha` | Bootstrap UCAN resource in `twigpine-core/src/ucan.rs` | The resource of the network-join capability in bootstrap tokens. Nothing compares it with the `twigpine://` spelling. |

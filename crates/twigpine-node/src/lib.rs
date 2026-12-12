@@ -34,6 +34,7 @@ mod reconciliation;
 mod resolver_policy;
 pub mod server;
 pub mod state;
+pub mod storage;
 mod sync;
 #[cfg(feature = "test-harness")]
 pub mod test_harness;
@@ -413,28 +414,10 @@ pub async fn run() -> Result<()> {
         info!("  fly machine: {mid}");
     }
 
-    // Initialize Tigris S3 client if bucket is configured
-    let tigris = if !config.tigris_bucket.is_empty() {
-        match git::tigris::TigrisClient::new(
-            &config.tigris_bucket,
-            config.max_tigris_archive_bytes,
-            std::time::Duration::from_secs(config.git_acquire_timeout_secs),
-        )
-        .await
-        {
-            Ok(client) => {
-                info!(bucket = %config.tigris_bucket, "tigris storage enabled");
-                Some(client)
-            }
-            Err(e) => {
-                tracing::warn!(err = %e, "failed to initialize Tigris client — using local-only storage");
-                None
-            }
-        }
-    } else {
-        info!("tigris storage disabled (no bucket configured)");
-        None
-    };
+    // Initialize pluggable durable repo-archive storage (`s3` or `fs`). Fail
+    // closed on misconfiguration so a broken storage config never silently
+    // degrades to local-only mode.
+    let archive = init_repo_archive(&config).await?;
 
     // Content-addressed model block storage. Built only when model hosting is
     // enabled; a misconfigured backend is fatal (fail closed, like purge-spam's
@@ -460,7 +443,7 @@ pub async fn run() -> Result<()> {
     )?;
     let repo_store = git::repo_store::RepoStore::new(
         config.repos_dir.clone(),
-        tigris,
+        archive,
         lock_pool,
         std::time::Duration::from_secs(config.lock_held_transfer_timeout_secs),
     )
@@ -1101,6 +1084,26 @@ fn build_ip_limiter(var: &str, default: usize, label: &str) -> rate_limit::RateL
     limiter
 }
 
+/// Build the configured durable repo-archive storage layer, failing closed on
+/// misconfiguration so neither daemon startup nor admin commands silently
+/// degrade to local-only mode.
+async fn init_repo_archive(
+    config: &Config,
+) -> Result<Option<crate::storage::archive::RepoArchive>> {
+    crate::storage::build(config)
+        .await
+        .context("repo object storage failed to initialize")
+        .map(|opt| {
+            opt.map(|store| {
+                crate::storage::archive::RepoArchive::new(
+                    store,
+                    config.max_tigris_archive_bytes,
+                    std::time::Duration::from_secs(config.git_acquire_timeout_secs),
+                )
+            })
+        })
+}
+
 /// Dispatch an admin subcommand. Connects the database directly (no server, no
 /// p2p, no metrics) and runs the requested tool to completion, then exits.
 async fn run_admin_command(command: config::Command, config: &Config) -> Result<()> {
@@ -1109,17 +1112,10 @@ async fn run_admin_command(command: config::Command, config: &Config) -> Result<
             owner_did,
             repo_name,
         } => {
-            anyhow::ensure!(
-                !config.tigris_bucket.is_empty(),
-                "recover-quarantined-repo requires the node's configured Tigris bucket"
-            );
-            let tigris = git::tigris::TigrisClient::new(
-                &config.tigris_bucket,
-                config.max_tigris_archive_bytes,
-                std::time::Duration::from_secs(config.git_acquire_timeout_secs),
-            )
-            .await
-            .context("connecting to Tigris for repository recovery")?;
+            let archive = init_repo_archive(config)
+                .await
+                .context("initializing repo object storage for repository recovery")?
+                .context("recover-quarantined-repo requires configured repo object storage")?;
             let lock_pool = Db::lock_pool(
                 &config.database_url,
                 config.db_lock_pool_max_connections,
@@ -1127,7 +1123,7 @@ async fn run_admin_command(command: config::Command, config: &Config) -> Result<
             )?;
             let repo_store = git::repo_store::RepoStore::new(
                 config.repos_dir.clone(),
-                Some(tigris),
+                Some(archive),
                 lock_pool,
                 std::time::Duration::from_secs(config.lock_held_transfer_timeout_secs),
             );
@@ -1144,34 +1140,16 @@ async fn run_admin_command(command: config::Command, config: &Config) -> Result<
             )
             .await
             .context("connecting to database for purge-spam")?;
-            // Build the object store so purge is authoritative against remote
-            // state: the emptiness recheck consults the archive (not just
-            // possibly-stale local disk) and a successful purge deletes the
-            // archive too. When no bucket is configured this stays None and purge
-            // is local-only, exactly as before.
-            let object_store: Option<git::tigris::TigrisClient> = if config.tigris_bucket.is_empty()
-            {
-                None
-            } else {
-                match git::tigris::TigrisClient::new(
-                    &config.tigris_bucket,
-                    config.max_tigris_archive_bytes,
-                    std::time::Duration::from_secs(config.git_acquire_timeout_secs),
-                )
-                .await
-                {
-                    Ok(client) => Some(client),
-                    Err(e) => {
-                        // Fail closed: without the configured store we cannot
-                        // do the authoritative recheck, and a local-only purge
-                        // on a Tigris deployment is the stale-view delete this
-                        // guards against. Refuse to run rather than fall back.
-                        anyhow::bail!(
-                                "purge-spam: TWIGPINE_TIGRIS_BUCKET is set but the object-store client failed to initialize ({e}); refusing to run a local-only purge on a Tigris deployment"
-                            );
-                    }
-                }
-            };
+            // Build the configured object store so purge is authoritative
+            // against remote state: the emptiness recheck consults the archive
+            // (not just possibly-stale local disk) and a successful purge
+            // deletes the archive too. Fail closed if configured storage fails
+            // to initialize so we never run a local-only purge on a remote
+            // deployment.
+            let object_store = init_repo_archive(config).await.context(
+                "purge-spam: configured repo object storage failed to initialize; \
+                 refusing to run a local-only purge",
+            )?;
             // Give the purge-spam store a dedicated advisory-lock pool, separate
             // from `db`'s app pool. The guard then holds a lock-pool connection
             // while `delete_repo_by_id` runs on the app pool, so a purge at
@@ -3450,5 +3428,78 @@ mod degraded_lifecycle_tests {
             .expect("degraded server must exit promptly on shutdown")
             .expect("degraded task did not panic")
             .expect("degraded server exited cleanly");
+    }
+
+    #[tokio::test]
+    async fn init_repo_archive_fails_closed_on_storage_error() {
+        use clap::Parser;
+
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend = "s3".to_string();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir.clear();
+        let err = crate::init_repo_archive(&cfg)
+            .await
+            .err()
+            .expect("daemon startup archive init must fail closed on storage::build error");
+        assert!(
+            format!("{err:#}").contains("repo object storage failed to initialize"),
+            "unexpected error: {err:#}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("unmounted-fs-root");
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend = "fs".to_string();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir = missing.to_str().unwrap().to_string();
+        assert!(
+            crate::init_repo_archive(&cfg).await.is_err(),
+            "missing fs root must fail closed in init_repo_archive"
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_quarantined_repo_uses_pluggable_storage_and_fails_closed() {
+        use clap::Parser;
+
+        let cmd = crate::config::Command::RecoverQuarantinedRepo {
+            owner_did: "did:key:z6MkRecover".to_string(),
+            repo_name: "demo".to_string(),
+        };
+
+        // No storage configured -> refuses cleanly.
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend.clear();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir.clear();
+        let err = crate::run_admin_command(cmd.clone(), &cfg)
+            .await
+            .expect_err("recovery without configured storage must fail closed");
+        assert!(
+            format!("{err:#}").contains("requires configured repo object storage"),
+            "unexpected error: {err:#}"
+        );
+
+        // Configured fs storage passes storage init without requiring tigris_bucket,
+        // only failing afterward on the intentionally invalid database_url.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::parse_from(["twigpine-node"]);
+        cfg.storage_backend.clear();
+        cfg.s3_bucket.clear();
+        cfg.tigris_bucket.clear();
+        cfg.storage_fs_dir = dir.path().to_str().unwrap().to_string();
+        cfg.database_url = "not-a-valid-postgres-url".to_string();
+        let err = crate::run_admin_command(cmd, &cfg)
+            .await
+            .expect_err("invalid database_url should fail after storage init");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("repo object storage") && !msg.contains("Tigris"),
+            "fs storage must be accepted by recover-quarantined-repo; got: {msg}"
+        );
     }
 }
