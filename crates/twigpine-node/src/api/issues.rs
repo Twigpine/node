@@ -161,7 +161,7 @@ fn issue_git_read_error(err: anyhow::Error) -> AppError {
 pub async fn list_issues(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
-    Query(query): Query<ListIssuesQuery>,
+    query: std::result::Result<Query<ListIssuesQuery>, axum::extract::rejection::QueryRejection>,
     auth: Option<Extension<AuthenticatedDid>>,
     crate::rate_limit::PeerAddr(peer): crate::rate_limit::PeerAddr,
     headers: axum::http::HeaderMap,
@@ -169,6 +169,12 @@ pub async fn list_issues(
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, caller, "/").await?;
+
+    // The query is deserialized only after the read gate. Axum's `Query`
+    // extractor rejects a malformed query before the handler runs, which would
+    // answer 400 for a repo the caller may not read: a status the gate exists
+    // to keep uniform. Capturing the rejection keeps the gate first.
+    let Query(query) = query.map_err(|rejection| AppError::BadRequest(rejection.body_text()))?;
 
     let raw_limit = query.limit.unwrap_or(DEFAULT_ISSUE_PAGE_LIMIT);
     if raw_limit < 1 {
@@ -3052,7 +3058,7 @@ mod corrupt_store_tests {
         let err = list_issues(
             State(state),
             Path((owner.to_string(), "corrupt-list".to_string())),
-            Query(ListIssuesQuery::default()),
+            Ok(Query(ListIssuesQuery::default())),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3082,7 +3088,7 @@ mod corrupt_store_tests {
         let Json(body) = list_issues(
             State(state),
             Path((owner.to_string(), "list".to_string())),
-            Query(ListIssuesQuery::default()),
+            Ok(Query(ListIssuesQuery::default())),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3128,7 +3134,7 @@ mod corrupt_store_tests {
         let err = list_issues(
             State(state),
             Path((owner.to_string(), "slow".to_string())),
-            Query(ListIssuesQuery::default()),
+            Ok(Query(ListIssuesQuery::default())),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3256,10 +3262,10 @@ mod corrupt_store_tests {
         let err = list_issues(
             State(state),
             Path((owner.to_string(), "cursor".to_string())),
-            Query(ListIssuesQuery {
+            Ok(Query(ListIssuesQuery {
                 limit: Some(10),
                 after: Some("invalid cursor!".to_string()),
-            }),
+            })),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3280,10 +3286,10 @@ mod corrupt_store_tests {
         list_issues(
             State(state.clone()),
             Path((owner.to_string(), repo.to_string())),
-            Query(ListIssuesQuery {
+            Ok(Query(ListIssuesQuery {
                 limit,
                 after: after.map(str::to_string),
-            }),
+            })),
             None,
             crate::rate_limit::PeerAddr(None),
             axum::http::HeaderMap::new(),
@@ -3417,6 +3423,42 @@ mod corrupt_store_tests {
                 StatusCode::NOT_FOUND,
                 "limit={limit:?} after={after:?}"
             );
+        }
+    }
+
+    /// Through the real router: a malformed query must not answer before the
+    /// read gate. An anonymous caller on a private repo still gets the gate's
+    /// 404, while a readable repo gets the 400 for the bad parameter.
+    #[sqlx::test]
+    async fn list_issues_malformed_query_is_not_an_existence_oracle(pool: PgPool) {
+        let owner = "did:key:zISSUEQUERYGATEAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = TempDir::new().unwrap();
+        let state = state_with_repos_dir(&pool, dir.path()).await;
+        let mut private = seed_repo(owner, "private");
+        private.is_public = false;
+        state.db.create_repo(&private).await.unwrap();
+        state
+            .db
+            .create_repo(&seed_repo(owner, "public"))
+            .await
+            .unwrap();
+        bare_repo_with_issue(dir.path(), owner, "private");
+        bare_repo_with_issue(dir.path(), owner, "public");
+
+        let router = crate::server::build_router(state);
+
+        for (repo, expected) in [
+            ("private", StatusCode::NOT_FOUND),
+            ("public", StatusCode::BAD_REQUEST),
+        ] {
+            let request =
+                axum::http::Request::get(format!("/api/v1/repos/{owner}/{repo}/issues?limit=abc"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            let response = tower::ServiceExt::oneshot(router.clone(), request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{repo}");
         }
     }
 }

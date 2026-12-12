@@ -1401,6 +1401,10 @@ async fn call_tool(
                     }
                 }
             };
+            // Only a caller-specified page counts as explicit: the tool always
+            // sends `limit`, but a node that predates pagination ignores it.
+            let explicit_page_request =
+                args.get("limit").is_some_and(|value| !value.is_null()) || cursor.is_some();
 
             let (owner, name) = if let Some((o, n)) = repo.split_once('/') {
                 (o.to_string(), n.to_string())
@@ -1424,6 +1428,13 @@ async fn call_tool(
                 .cloned()
                 .context("'issues' must be an array in the node response")?;
             let next_cursor = crate::http::decode_next_cursor(&page)?;
+            // A paginated node always sends `next_cursor` (null on the last
+            // page). A node that ignores `limit`/`after` omits it entirely, so
+            // an explicit page request against one must not read as complete.
+            anyhow::ensure!(
+                !explicit_page_request || page.get("next_cursor").is_some(),
+                "the node does not support issue pagination; retry without 'limit' or 'after'"
+            );
             let incomplete = next_cursor.is_some();
 
             let resp = serde_json::json!({
@@ -2984,6 +2995,60 @@ mod tests {
             err.to_string().contains("invalid issue pagination cursor"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_rejects_a_node_that_ignores_an_explicit_page_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        // A node without pagination: it ignores `limit` and sends no
+        // `next_cursor` field at all.
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=5",
+            r#"{"issues":[{"id":"i1"},{"id":"i2"}]}"#,
+        )
+        .await;
+
+        let err = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo", "limit": 5}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .expect_err("an ignored page request must not read as a complete list");
+        assert!(
+            err.to_string()
+                .contains("does not support issue pagination"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_list_keeps_the_legacy_full_list_when_pagination_is_not_requested() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        // No caller-supplied limit or after: a node that predates pagination
+        // still answers with the full list and no `next_cursor` field.
+        let _m = mock_mcp_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"i1"},{"id":"i2"}]}"#,
+        )
+        .await;
+
+        let result = call_tool(
+            "issue_list",
+            json!({"repo": "alice/myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["issues"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["complete"], true);
     }
 
     #[tokio::test]
