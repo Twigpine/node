@@ -3103,7 +3103,8 @@ mod corrupt_store_tests {
                     {"id": id, "title": "t", "status": "open"},
                     {"title": "second"},
                     ],
-                    "next_cursor": null
+                    "next_cursor": null,
+                    "skipped": 0
             })
         );
     }
