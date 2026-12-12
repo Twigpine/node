@@ -326,11 +326,14 @@ fn load_pq_secret_for_identity(did: &str) -> Option<Vec<u8>> {
             return None;
         }
     };
-    if current.did != did || current.published_records != current.envelopes.len() {
-        return None;
-    }
+    // Validate before deciding the binding is merely unpublished: an
+    // impossible publication count is invalid state, not a normal reason to
+    // stay on Ed25519, and must not fall back silently.
     if let Err(err) = crate::keygraft_store::validate_current(&current) {
         eprintln!("warning: keygraft identity state is invalid: {err:#} (using Ed25519)");
+        return None;
+    }
+    if current.did != did || current.published_records != current.envelopes.len() {
         return None;
     }
     match current.keys.ml_dsa_65_secret_bytes() {

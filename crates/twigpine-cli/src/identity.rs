@@ -359,50 +359,36 @@ fn keygraft_identity_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
 /// records the other as a fork, after which it rejects the DID for both PQ and
 /// Ed25519 authentication. Held from the first state read through publication
 /// and local finalization.
-#[cfg(unix)]
+///
+/// `std::fs::File::lock` is an exclusive advisory lock on every platform
+/// (flock on Unix, `LockFileEx` on Windows), so the guarantee does not depend
+/// on the host OS.
 struct KeygraftLock {
     file: std::fs::File,
 }
 
-#[cfg(unix)]
 impl KeygraftLock {
     fn acquire(dir: &Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
             .open(dir.join("keygraft.lock"))
             .with_context(|| format!("failed to open keygraft lock in {}", dir.display()))?;
         // Blocking: the command has nothing else to do while another process
         // finishes its update, and the critical section is short.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("failed to lock keygraft state");
-        }
+        file.lock().context("failed to lock keygraft state")?;
         Ok(Self { file })
     }
 }
 
-#[cfg(unix)]
 impl Drop for KeygraftLock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-struct KeygraftLock;
-
-#[cfg(not(unix))]
-impl KeygraftLock {
-    fn acquire(_dir: &Path) -> Result<Self> {
-        Ok(Self)
+        let _ = self.file.unlock();
     }
 }
 
@@ -851,7 +837,21 @@ async fn cmd_restore_with_reader(
 
     // Validate every bundled component with the store's own checks before
     // touching the destination: a malformed sidecar must not be written and
-    // then reported as restored.
+    // then reported as restored. The store's size bound applies first: a
+    // component over it parses but the next lifecycle read rejects it.
+    for (name, component) in [
+        ("current", bundle.keygraft_current.as_deref()),
+        ("next", bundle.keygraft_next.as_deref()),
+        ("pending", bundle.keygraft_pending.as_deref()),
+    ] {
+        if let Some(text) = component {
+            anyhow::ensure!(
+                text.len() <= keygraft_store::MAX_PUBLISH_BYTES,
+                "backup keygraft {name} state is {} bytes, over the node's 10 MiB publish limit",
+                text.len()
+            );
+        }
+    }
     let restored_did = keypair.did().to_string();
     let parsed_current = bundle
         .keygraft_current
@@ -1307,6 +1307,51 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("not a regular file"));
+        assert_eq!(
+            load_keypair_from_dir(Some(dst_dir.path())).unwrap().did(),
+            original_did
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_an_oversized_keygraft_component_before_writing() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        cmd_new(Some(dst_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let original_did = load_keypair_from_dir(Some(dst_dir.path())).unwrap().did();
+        let pem = std::fs::read_to_string(src_dir.path().join("identity.pem")).unwrap();
+        bind_keygraft_fixture(src_dir.path(), true);
+        let mut current =
+            std::fs::read_to_string(crate::keygraft_store::current_path(src_dir.path())).unwrap();
+        // Whitespace padding still parses, but the component is over the
+        // store's bound and the next lifecycle read would reject it.
+        current.push_str(&" ".repeat(crate::keygraft_store::MAX_PUBLISH_BYTES + 1 - current.len()));
+        let bundle = IdentityBackup {
+            schema: BACKUP_SCHEMA.to_owned(),
+            identity_pem: pem,
+            keygraft_current: Some(current),
+            keygraft_next: None,
+            keygraft_pending: None,
+        };
+        let backup = src_dir.path().join("oversized.backup.json");
+        std::fs::write(&backup, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        let err = cmd_restore_with_reader(
+            backup,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("10 MiB"), "{err:#}");
+        // The destination PEM is untouched.
         assert_eq!(
             load_keypair_from_dir(Some(dst_dir.path())).unwrap().did(),
             original_did
