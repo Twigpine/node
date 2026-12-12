@@ -609,7 +609,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "repo": { "type": "string", "description": "Repository in owner/name format" },
                     "owner": { "type": "string", "description": "Repo owner (optional, defaults to node owner)" },
-                    "after": { "type": "string", "description": "Resume listing after this issue ID (optional pagination cursor)" },
+                    "after": { "type": "string", "description": "Resume from a previous call's next_cursor. Pass it back unchanged; do not derive it from the last issue in `issues`." },
                     "limit": { "type": "integer", "description": "Maximum issues to return per page (1-200, default 200)" }
                 }
             }
