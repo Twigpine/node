@@ -298,14 +298,48 @@ fn persists_signed_provenance(path: &str) -> bool {
 fn load_pq_secret_for_identity(did: &str) -> Option<Vec<u8>> {
     let dir = crate::identity::remembered_identity_dir(did)
         .or_else(|| crate::identity::identity_dir(None).ok())?;
-    let current = crate::keygraft_store::load_current(&dir).ok()??;
-    if current.did != did
-        || current.published_records != current.envelopes.len()
-        || crate::keygraft_store::validate_current(&current).is_err()
-    {
+    // A pending rotation journal means `current` may be the retired
+    // pre-rotation key set: the node accepted the rotation but this CLI stopped
+    // before `store_current`. Signing with it only earns a rejection, so fall
+    // back to Ed25519 and tell the operator to finish the rotation.
+    match crate::keygraft_store::load_pending(&dir) {
+        Ok(Some(_)) => {
+            eprintln!(
+                "warning: a keygraft rotation is pending; run `twigpine identity rotate` \
+                 to finish it (using Ed25519 meanwhile)"
+            );
+            return None;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("warning: cannot read keygraft pending state: {err:#} (using Ed25519)");
+            return None;
+        }
+    }
+    let current = match crate::keygraft_store::load_current(&dir) {
+        Ok(Some(current)) => current,
+        Ok(None) => return None,
+        Err(err) => {
+            // An unreadable or malformed sidecar is not an unbound identity: a
+            // silent Ed25519 fallback would hide the loss of PQ authentication.
+            eprintln!("warning: cannot read keygraft identity state: {err:#} (using Ed25519)");
+            return None;
+        }
+    };
+    if current.did != did || current.published_records != current.envelopes.len() {
         return None;
     }
-    current.keys.ml_dsa_65_secret_bytes().ok()
+    if let Err(err) = crate::keygraft_store::validate_current(&current) {
+        eprintln!("warning: keygraft identity state is invalid: {err:#} (using Ed25519)");
+        return None;
+    }
+    match current.keys.ml_dsa_65_secret_bytes() {
+        Ok(secret) => Some(secret),
+        Err(err) => {
+            eprintln!("warning: keygraft PQ secret is invalid: {err:#} (using Ed25519)");
+            None
+        }
+    }
 }
 
 impl NodeClient {
@@ -567,11 +601,14 @@ impl NodeClient {
     ) -> reqwest::Result<reqwest::Response> {
         // The node refuses a post-quantum signature on routes that persist the
         // signed body as provenance, so those writes keep Ed25519 even when a
-        // published keygraft binding would otherwise upgrade them.
+        // published keygraft binding would otherwise upgrade them. Signed reads
+        // also keep Ed25519: a read may target a node that does not hold this
+        // DID's keygraft log (an independent node), where the PQ key is unknown
+        // but the classical DID key still authenticates.
         let pq_secret = self
             .pq_secret
             .as_deref()
-            .filter(|_| !persists_signed_provenance(path));
+            .filter(|_| method != "GET" && !persists_signed_provenance(path));
         if self.bind_authority.load(Ordering::Relaxed) {
             let bound = match pq_secret {
                 Some(secret) => sign_request_ml_dsa_65_for(
@@ -1227,6 +1264,30 @@ mod tests {
         assert_eq!(resp.status(), 200);
         claims.assert_async().await;
         other.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn published_keygraft_binding_keeps_ed25519_on_signed_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = keygraft_fixture(&dir, true);
+        let mut server = Server::new_async().await;
+        let read = server
+            .mock("GET", "/api/v1/repos/alice/myrepo/issues")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ed25519""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(kp));
+        let resp = client
+            .get_signed("/api/v1/repos/alice/myrepo/issues")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        read.assert_async().await;
     }
 
     #[test]

@@ -99,7 +99,11 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
             let result = file
                 .write_all(contents)
                 .and_then(|()| file.sync_all())
-                .and_then(|()| std::fs::rename(&tmp, path));
+                .and_then(|()| std::fs::rename(&tmp, path))
+                // The file's data is durable after sync_all, but its directory
+                // entry is not: sync the parent so a crash cannot lose the
+                // renamed journal that records an accepted rotation.
+                .and_then(|()| std::fs::File::open(parent)?.sync_all());
             drop(file);
             if result.is_err() {
                 let _ = std::fs::remove_file(&tmp);

@@ -20,6 +20,9 @@ const PENDING_SCHEMA: &str = "twigpine-keygraft-pending-v1";
 /// The node's `MAX_KEYGRAFT_INPUT_BYTES`: a publish body above this is refused
 /// with "keygraft input exceeds the 10 MiB limit".
 pub(crate) const MAX_PUBLISH_BYTES: usize = 10 * 1024 * 1024;
+/// The node's `MAX_LOG_RECORDS`: a log longer than this is refused, so the
+/// local store must never grow past it (and revocation needs one spare slot).
+pub(crate) const MAX_RECORDS: usize = 1024;
 /// The local store holds the publish body plus key material and metadata, so it
 /// is bounded by the same figure: a log that cannot be published must not be
 /// stored as if it could.
@@ -170,6 +173,11 @@ pub(crate) fn store_next(dir: &Path, next: &NextKeygraft) -> Result<()> {
 }
 
 pub(crate) fn store_pending(dir: &Path, pending: &PendingRotation) -> Result<()> {
+    validate_pending(pending)?;
+    store_json(&pending_path(dir), pending)
+}
+
+pub(crate) fn validate_pending(pending: &PendingRotation) -> Result<()> {
     if pending.schema != PENDING_SCHEMA {
         bail!("keygraft pending file has the wrong schema");
     }
@@ -178,7 +186,37 @@ pub(crate) fn store_pending(dir: &Path, pending: &PendingRotation) -> Result<()>
     if pending.current.did != pending.did || pending.next.did != pending.did {
         bail!("keygraft pending file mixes DIDs");
     }
-    store_json(&pending_path(dir), pending)
+    Ok(())
+}
+
+/// Parse and validate a keygraft sidecar from a backup bundle, using the same
+/// checks as the on-disk store. Restore must not write a component that the
+/// next lifecycle command would refuse to load.
+pub(crate) fn parse_current(text: &str) -> Result<CurrentKeygraft> {
+    let value: CurrentKeygraft =
+        serde_json::from_str(text).context("backup keygraft current state is not valid JSON")?;
+    if value.schema != CURRENT_SCHEMA {
+        bail!("backup keygraft current state has the wrong schema");
+    }
+    validate_current(&value)?;
+    Ok(value)
+}
+
+pub(crate) fn parse_next(text: &str) -> Result<NextKeygraft> {
+    let value: NextKeygraft =
+        serde_json::from_str(text).context("backup keygraft next state is not valid JSON")?;
+    if value.schema != NEXT_SCHEMA {
+        bail!("backup keygraft next state has the wrong schema");
+    }
+    validate_next(&value)?;
+    Ok(value)
+}
+
+pub(crate) fn parse_pending(text: &str) -> Result<PendingRotation> {
+    let value: PendingRotation =
+        serde_json::from_str(text).context("backup keygraft pending state is not valid JSON")?;
+    validate_pending(&value)?;
+    Ok(value)
 }
 
 pub(crate) fn remove_pending(dir: &Path) -> Result<()> {
