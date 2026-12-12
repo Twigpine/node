@@ -248,6 +248,17 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
                 .context("issue list response is missing the 'issues' array")?;
             issues.extend(page.iter().map(display_row));
 
+            // A paginated node always sends `next_cursor` (null on the last
+            // page). A legacy node omits it, which is fine on the first page
+            // but after a cursor a missing key would silently truncate the
+            // listing, so only an explicit null may end it there.
+            if page_number > 0 {
+                anyhow::ensure!(
+                    resp.get("next_cursor").is_some(),
+                    "continuation page is missing 'next_cursor'; the node may not support issue pagination"
+                );
+            }
+
             match crate::http::decode_next_cursor(&resp)? {
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
@@ -649,6 +660,34 @@ mod tests {
 
         first.assert_async().await;
         second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_continuation_page_without_next_cursor_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"a","title":"one","status":"open"}],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let _second = mock_issue_page(
+            &mut server,
+            "limit=200&after=c1",
+            r#"{"issues":[{"id":"b","title":"two","status":"open"}]}"#,
+        )
+        .await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a continuation page without next_cursor must not read as complete");
+        assert!(err.to_string().contains("missing 'next_cursor'"), "{err:#}");
     }
 
     #[tokio::test]

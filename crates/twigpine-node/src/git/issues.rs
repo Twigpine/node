@@ -367,15 +367,16 @@ pub fn list_issues(
 /// Refs are ordered by Git's `for-each-ref` order. `after` is an exclusive
 /// issue-id cursor. Only the selected page is passed to `cat-file --batch`.
 ///
-/// Returns the issue JSON blobs and the next cursor. The cursor is `Some`
-/// only when another page exists.
+/// Returns the issue JSON blobs, the next cursor, and the number of issues
+/// skipped because they could not fit a page (they stay readable by id). The
+/// cursor is `Some` only when another page exists.
 pub fn list_issues_page(
     git_bin: &str,
     repo_path: &Path,
     deadline: std::time::Instant,
     limit: usize,
     after: Option<&str>,
-) -> Result<(Vec<String>, Option<String>)> {
+) -> Result<(Vec<String>, Option<String>, usize)> {
     let check_deadline = || {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
@@ -428,7 +429,7 @@ pub fn list_issues_page(
 
     let candidates: Vec<&str> = eligible_refs.iter().take(limit).copied().collect();
     if candidates.is_empty() {
-        return Ok((Vec::new(), None));
+        return Ok((Vec::new(), None, 0));
     }
 
     let mut check_input = Vec::new();
@@ -450,6 +451,7 @@ pub fn list_issues_page(
     let mut page_refs = Vec::with_capacity(candidates.len());
     let mut total_bytes = 0usize;
     let mut consumed_candidates = 0usize;
+    let mut skipped = 0usize;
 
     for (ref_name, line) in candidates.iter().zip(size_output.lines()) {
         let mut parts = line.split_whitespace();
@@ -485,6 +487,7 @@ pub fn list_issues_page(
                 "skipping an issue larger than the page byte budget"
             );
             consumed_candidates += 1;
+            skipped += 1;
             continue;
         }
 
@@ -532,7 +535,15 @@ pub fn list_issues_page(
 
     for (ref_name, object) in page_refs {
         match read_batch_record(&object, &mut stdout)? {
-            Some(content) => read_issues.push((ref_name, content)),
+            Some(content) => {
+                // The cursor is an issue id, not a ref name: `after` is
+                // validated with `is_valid_issue_id` on the next request.
+                let id = ref_name
+                    .strip_prefix("refs/gitlawb/issues/")
+                    .unwrap_or(&ref_name)
+                    .to_string();
+                read_issues.push((id, content));
+            }
             None => {
                 check_deadline()?;
                 if ref_name_resolves_bounded(git_bin, repo_path, &ref_name, deadline)? {
@@ -547,11 +558,10 @@ pub fn list_issues_page(
         "unexpected extra git cat-file --batch output"
     );
 
-    Ok(cap_encoded_page(
-        read_issues,
-        next_cursor,
-        PAGE_RESPONSE_BUDGET,
-    ))
+    let (kept, cursor, encoded_skipped) =
+        cap_encoded_page(read_issues, next_cursor, PAGE_RESPONSE_BUDGET);
+
+    Ok((kept, cursor, skipped + encoded_skipped))
 }
 
 /// Ceiling for the encoded issue page, below the API's 8 MiB JSON body limit.
@@ -578,12 +588,13 @@ fn cap_encoded_page(
     entries: Vec<(String, String)>,
     next_cursor: Option<String>,
     budget: usize,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Option<String>, usize) {
     let mut used = PAGE_RESPONSE_ENVELOPE + next_cursor.as_ref().map_or(0, String::len);
     let mut kept = Vec::with_capacity(entries.len());
     let mut cursor = next_cursor;
     let mut last_kept: Option<String> = None;
     let mut last_skipped: Option<String> = None;
+    let mut skipped = 0usize;
 
     for (id, raw) in entries {
         // Measure exactly what the API will serialize: it parses each blob and
@@ -611,6 +622,7 @@ fn cap_encoded_page(
                 "skipping an issue whose encoded form exceeds the page response budget"
             );
             last_skipped = Some(id);
+            skipped += 1;
         } else if kept.is_empty() {
             // It would fit on an empty page; only the cursor estimate tipped
             // it over. Include it rather than lose it: the envelope slack
@@ -621,7 +633,7 @@ fn cap_encoded_page(
         } else {
             // Stop before this issue and point the cursor at the last one
             // actually included, so the next page starts exactly here.
-            return (kept, last_kept);
+            return (kept, last_kept, skipped);
         }
     }
 
@@ -629,7 +641,7 @@ fn cap_encoded_page(
         // The final issue was skipped: let the client move past it.
         cursor = last_skipped;
     }
-    (kept, cursor)
+    (kept, cursor, skipped)
 }
 
 pub(crate) fn is_valid_issue_id(id: &str) -> bool {
@@ -1296,11 +1308,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         init_repo(&dir);
 
-        let (issues, next_cursor) =
+        let (issues, next_cursor, skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
 
         assert!(issues.is_empty());
         assert_eq!(next_cursor, None);
+        assert_eq!(skipped, 0);
     }
 
     #[test]
@@ -1316,11 +1329,12 @@ mod tests {
         create_issue(dir.path(), second_id, second).unwrap();
         create_issue(dir.path(), first_id, first).unwrap();
 
-        let (issues, next_cursor) =
+        let (issues, next_cursor, skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
 
         assert_eq!(issues, vec![first.to_string(), second.to_string()]);
         assert_eq!(next_cursor, None);
+        assert_eq!(skipped, 0);
     }
 
     #[test]
@@ -1340,13 +1354,14 @@ mod tests {
         create_issue(dir.path(), first_id, first).unwrap();
         create_issue(dir.path(), second_id, second).unwrap();
 
-        let (first_page, next_cursor) =
+        let (first_page, next_cursor, skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 2, None).unwrap();
 
         assert_eq!(first_page, vec![first.to_string(), second.to_string()]);
         assert_eq!(next_cursor.as_deref(), Some(second_id));
+        assert_eq!(skipped, 0);
 
-        let (second_page, final_cursor) = list_issues_page(
+        let (second_page, final_cursor, skipped) = list_issues_page(
             "git",
             dir.path(),
             bounded_deadline(),
@@ -1357,6 +1372,7 @@ mod tests {
 
         assert_eq!(second_page, vec![third.to_string()]);
         assert_eq!(final_cursor, None);
+        assert_eq!(skipped, 0);
     }
 
     #[test]
@@ -1367,13 +1383,13 @@ mod tests {
         create_issue(dir.path(), "a_b", r#"{"id":"a_b"}"#).unwrap();
         create_issue(dir.path(), "z", r#"{"id":"z"}"#).unwrap();
 
-        let (first_page, next_cursor) =
+        let (first_page, next_cursor, _skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
 
         assert_eq!(first_page, vec![r#"{"id":"a_b"}"#.to_string()]);
         assert_eq!(next_cursor.as_deref(), Some("a_b"));
 
-        let (second_page, final_cursor) = list_issues_page(
+        let (second_page, final_cursor, _skipped) = list_issues_page(
             "git",
             dir.path(),
             bounded_deadline(),
@@ -1414,7 +1430,7 @@ mod tests {
         )
         .unwrap();
 
-        let (issues, next_cursor) = list_issues_page(
+        let (issues, next_cursor, _skipped) = list_issues_page(
             "git",
             dir.path(),
             bounded_deadline(),
@@ -1440,12 +1456,12 @@ mod tests {
             create_issue(dir.path(), id, &sized_issue(id, 3 * 1024 * 1024)).unwrap();
         }
 
-        let (first, cursor) =
+        let (first, cursor, _skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 200, None).unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(cursor.as_deref(), Some("bbb"));
 
-        let (second, cursor) =
+        let (second, cursor, _skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 200, Some("bbb")).unwrap();
         assert_eq!(second.len(), 1);
         assert!(second[0].contains(r#""id":"ccc""#));
@@ -1461,24 +1477,25 @@ mod tests {
         create_issue(dir.path(), "bbb", &sized_issue("bbb", 8 * 1024 * 1024)).unwrap();
         create_issue(dir.path(), "ccc", &sized_issue("ccc", 10)).unwrap();
 
-        let (all, cursor) =
+        let (all, cursor, skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 200, None).unwrap();
         assert_eq!(all.len(), 2);
         assert!(all[0].contains(r#""id":"aaa""#));
         assert!(all[1].contains(r#""id":"ccc""#));
         assert_eq!(cursor, None);
+        assert_eq!(skipped, 1);
 
-        let (page, cursor) =
+        let (page, cursor, _skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 1, None).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(cursor.as_deref(), Some("aaa"));
 
-        let (page, cursor) =
+        let (page, cursor, _skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 1, Some("aaa")).unwrap();
         assert!(page.is_empty());
         assert_eq!(cursor.as_deref(), Some("bbb"));
 
-        let (page, cursor) =
+        let (page, cursor, _skipped) =
             list_issues_page("git", dir.path(), bounded_deadline(), 1, Some("bbb")).unwrap();
         assert_eq!(page.len(), 1);
         assert!(page[0].contains(r#""id":"ccc""#));
@@ -1511,10 +1528,11 @@ mod tests {
             ("b".to_string(), r#"{"id":"b"}"#.to_string()),
         ];
 
-        let (kept, cursor) = cap_encoded_page(entries, None, 1024);
+        let (kept, cursor, skipped) = cap_encoded_page(entries, None, 1024);
 
         assert_eq!(kept.len(), 2);
         assert_eq!(cursor, None);
+        assert_eq!(skipped, 0);
     }
 
     #[test]
@@ -1527,10 +1545,11 @@ mod tests {
             + 1 // the cursor string below
             + entries[..2].iter().map(|(_, raw)| encoded_len(raw) + 1).sum::<usize>();
 
-        let (kept, cursor) = cap_encoded_page(entries, Some("z".to_string()), fits_two);
+        let (kept, cursor, skipped) = cap_encoded_page(entries, Some("z".to_string()), fits_two);
 
         assert_eq!(kept.len(), 2);
         assert_eq!(cursor.as_deref(), Some("b"));
+        assert_eq!(skipped, 0);
     }
 
     #[test]
@@ -1539,7 +1558,7 @@ mod tests {
         let huge = format!(r#"{{"id":"b","body":"{}"}}"#, "x".repeat(4096));
         let budget = PAGE_RESPONSE_ENVELOPE + encoded_len(&small) + 1;
 
-        let (kept, cursor) = cap_encoded_page(
+        let (kept, cursor, skipped) = cap_encoded_page(
             vec![("a".to_string(), small), ("b".to_string(), huge)],
             None,
             budget,
@@ -1547,6 +1566,7 @@ mod tests {
 
         assert_eq!(kept.len(), 1);
         assert_eq!(cursor.as_deref(), Some("b"));
+        assert_eq!(skipped, 1);
     }
 
     #[test]
@@ -1557,9 +1577,10 @@ mod tests {
         assert!(encoded_len(&raw) > raw.len());
         let budget = PAGE_RESPONSE_ENVELOPE + raw.len();
 
-        let (kept, cursor) = cap_encoded_page(vec![("a".to_string(), raw)], None, budget);
+        let (kept, cursor, skipped) = cap_encoded_page(vec![("a".to_string(), raw)], None, budget);
 
         assert!(kept.is_empty());
         assert_eq!(cursor.as_deref(), Some("a"));
+        assert_eq!(skipped, 1);
     }
 }

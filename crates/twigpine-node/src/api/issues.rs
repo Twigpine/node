@@ -190,14 +190,14 @@ pub async fn list_issues(
         }
     }
 
-    let (issues, next_cursor) = super::repos::run_repo_git_read(
+    let (issues, next_cursor, skipped) = super::repos::run_repo_git_read(
         &state,
         &headers,
         peer,
         &record,
         "issues",
         move |git_bin, path, deadline| {
-            let (raw_issues, next_cursor) =
+            let (raw_issues, next_cursor, skipped) =
                 git_issues::list_issues_page(git_bin, path, deadline, limit, after.as_deref())
                     .map_err(issue_git_read_error)?;
 
@@ -206,14 +206,15 @@ pub async fn list_issues(
                 .filter_map(|raw| serde_json::from_str(&raw).ok())
                 .collect();
 
-            Ok((issues, next_cursor))
+            Ok((issues, next_cursor, skipped))
         },
     )
     .await?;
 
     Ok(Json(serde_json::json!({
         "issues": issues,
-        "next_cursor": next_cursor
+        "next_cursor": next_cursor,
+        "skipped": skipped
     })))
 }
 
