@@ -26,8 +26,6 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tracing::info;
 
 use crate::config::Config;
@@ -38,22 +36,6 @@ use crate::git::publish::{
 pub mod archive;
 pub mod fs;
 pub mod s3;
-
-/// Magic header for single-file framed blobs used by the filesystem backend.
-/// Keeping metadata and payload in one framed unit eliminates sidecar-before-
-/// blob crash races.
-pub(crate) const BLOB_FRAME_MAGIC: &[u8; 8] = b"TPBLOB01";
-
-/// Upper bound on serialized JSON header size in a framed blob.
-pub(crate) const MAX_BLOB_HEADER_LEN: usize = 16 * 1024;
-
-/// Metadata embedded at the head of a framed blob.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct BlobFrameHeader {
-    pub etag: String,
-    pub attempt: Option<String>,
-    pub size: u64,
-}
 
 /// Metadata about a stored object.
 ///
@@ -153,6 +135,18 @@ pub trait BlobStore: Send + Sync {
 /// `TWIGPINE_IPFS_API` configures the filtered/encrypted per-object pinning
 /// tier only and is never used for bare-repo archives.
 pub async fn build(config: &Config) -> Result<Option<Arc<dyn BlobStore>>> {
+    build_with_sdk(
+        config,
+        aws_config::load_defaults(aws_config::BehaviorVersion::latest()),
+    )
+    .await
+}
+
+// Resolve AWS settings only if selection reaches the S3 backend.
+async fn build_with_sdk(
+    config: &Config,
+    sdk: impl std::future::Future<Output = aws_config::SdkConfig>,
+) -> Result<Option<Arc<dyn BlobStore>>> {
     let bucket = if !config.s3_bucket.is_empty() {
         config.s3_bucket.clone()
     } else {
@@ -182,9 +176,14 @@ pub async fn build(config: &Config) -> Result<Option<Arc<dyn BlobStore>>> {
             // configured lock-held transfer bound so raising the transfer bound
             // for large repos is not silently clipped by the SDK client.
             let op_timeout = Duration::from_secs(config.lock_held_transfer_timeout_secs.max(300));
-            let s = s3::S3BlobStore::new(&bucket, endpoint, config.s3_force_path_style, op_timeout)
-                .await
-                .context("initializing S3 storage")?;
+            let s = s3::S3BlobStore::from_sdk_config(
+                &sdk.await,
+                &bucket,
+                endpoint,
+                config.s3_force_path_style,
+                op_timeout,
+            )
+            .context("initializing S3 storage")?;
             info!(bucket = %bucket, backend = "s3", "object storage enabled");
             Ok(Some(Arc::new(s) as Arc<dyn BlobStore>))
         }
@@ -231,87 +230,6 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Mint a generation-specific ETag for a framed publication so two distinct
-/// publications with identical archive bytes never share an ETag.
-pub(crate) fn generation_etag(body: &[u8]) -> String {
-    let digest = hex::encode(Sha256::digest(body));
-    format!("\"{}-{}\"", &digest[..16], uuid::Uuid::new_v4().simple())
-}
-
-/// Encode only the frame header (`TPBLOB01` + length + JSON) for a payload of
-/// `size` bytes, so callers can write header and payload sequentially without
-/// copying large archives into a second buffer.
-pub(crate) fn encode_framed_header(
-    size: u64,
-    etag: String,
-    attempt: Option<String>,
-) -> Result<Vec<u8>> {
-    let header = BlobFrameHeader {
-        etag,
-        attempt,
-        size,
-    };
-    let header_json = serde_json::to_vec(&header).context("serializing blob frame header")?;
-    if header_json.len() > MAX_BLOB_HEADER_LEN {
-        anyhow::bail!(
-            "blob frame header exceeds limit ({} > {MAX_BLOB_HEADER_LEN})",
-            header_json.len()
-        );
-    }
-    let header_len =
-        u32::try_from(header_json.len()).context("blob frame header length overflow")?;
-    let mut out = Vec::with_capacity(BLOB_FRAME_MAGIC.len() + 4 + header_json.len());
-    out.extend_from_slice(BLOB_FRAME_MAGIC);
-    out.extend_from_slice(&header_len.to_be_bytes());
-    out.extend_from_slice(&header_json);
-    Ok(out)
-}
-
-/// Encode metadata and payload into a single framed blob buffer (used in tests).
-#[cfg(test)]
-pub(crate) fn encode_framed_blob(
-    body: &[u8],
-    etag: String,
-    attempt: Option<String>,
-) -> Result<Vec<u8>> {
-    let mut out = encode_framed_header(body.len() as u64, etag, attempt)?;
-    out.extend_from_slice(body);
-    Ok(out)
-}
-
-/// Parse a framed blob header from a buffer prefix.
-///
-/// Returns `Ok(None)` when the bytes do not start with [`BLOB_FRAME_MAGIC`].
-/// Returns `Ok(Some((header, payload_offset)))` when a valid frame header is
-/// present.
-pub(crate) fn parse_framed_prefix(bytes: &[u8]) -> Result<Option<(BlobFrameHeader, usize)>> {
-    if !bytes.starts_with(BLOB_FRAME_MAGIC) {
-        return Ok(None);
-    }
-    let prefix_len = BLOB_FRAME_MAGIC.len() + 4;
-    if bytes.len() < prefix_len {
-        anyhow::bail!("truncated framed blob header prefix");
-    }
-    let header_len = u32::from_be_bytes(
-        bytes[BLOB_FRAME_MAGIC.len()..prefix_len]
-            .try_into()
-            .expect("4-byte slice"),
-    ) as usize;
-    if header_len > MAX_BLOB_HEADER_LEN {
-        anyhow::bail!("framed blob header length {header_len} exceeds limit {MAX_BLOB_HEADER_LEN}");
-    }
-    let payload_offset = prefix_len + header_len;
-    if bytes.len() < payload_offset {
-        anyhow::bail!(
-            "truncated framed blob header: expected {payload_offset} bytes, got {}",
-            bytes.len()
-        );
-    }
-    let header: BlobFrameHeader = serde_json::from_slice(&bytes[prefix_len..payload_offset])
-        .context("parsing framed blob header JSON")?;
-    Ok(Some((header, payload_offset)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,28 +268,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn framed_blob_round_trips_and_detects_unframed_legacy() {
-        let body = b"raw-tar-zst-bytes";
-        let etag = generation_etag(body);
-        let etag2 = generation_etag(body);
-        assert_ne!(
-            etag, etag2,
-            "identical payloads must mint distinct generation ETags"
-        );
-        let framed = encode_framed_blob(body, etag.clone(), Some("attempt-42".into())).unwrap();
-        let (header, offset) = parse_framed_prefix(&framed).unwrap().unwrap();
-        assert_eq!(header.etag, etag);
-        assert_eq!(header.attempt.as_deref(), Some("attempt-42"));
-        assert_eq!(header.size, body.len() as u64);
-        assert_eq!(&framed[offset..], body);
-
-        // Unframed bytes return Ok(None) so legacy objects remain readable.
-        assert!(parse_framed_prefix(b"plain-legacy-archive")
-            .unwrap()
-            .is_none());
-    }
-
     #[tokio::test]
     async fn build_selection_rules_and_fail_closed() {
         // Default: no storage configured -> local-only Ok(None).
@@ -406,37 +302,6 @@ mod tests {
         cfg.storage_backend = "fs".to_string();
         assert!(build(&cfg).await.is_err());
 
-        // Legacy TWIGPINE_TIGRIS_BUCKET fallback must select s3 (never degrade
-        // to local-only Ok(None)) both in auto-detect and explicit backend=s3.
-        let mut cfg = clean_storage_config();
-        cfg.tigris_bucket = "legacy-tigris-bucket".to_string();
-        match build(&cfg).await {
-            Ok(Some(store)) => assert_eq!(store.backend_name(), "s3"),
-            Ok(None) => panic!("legacy tigris_bucket must select s3, not local-only Ok(None)"),
-            Err(err) => {
-                let msg = format!("{err:#}");
-                assert!(
-                    msg.contains("legacy-tigris-bucket"),
-                    "legacy tigris_bucket must reach S3 init for that bucket, got: {msg}"
-                );
-            }
-        }
-
-        let mut cfg = clean_storage_config();
-        cfg.storage_backend = "s3".to_string();
-        cfg.tigris_bucket = "legacy-explicit-bucket".to_string();
-        match build(&cfg).await {
-            Ok(Some(store)) => assert_eq!(store.backend_name(), "s3"),
-            Ok(None) => panic!("explicit s3 with tigris_bucket must not return Ok(None)"),
-            Err(err) => {
-                let msg = format!("{err:#}");
-                assert!(
-                    msg.contains("legacy-explicit-bucket"),
-                    "explicit s3 must honor tigris_bucket fallback, got: {msg}"
-                );
-            }
-        }
-
         // Missing fs storage root must fail closed instead of creating it.
         let missing_dir = dir.path().join("does-not-exist");
         let mut cfg = clean_storage_config();
@@ -448,6 +313,52 @@ mod tests {
         let mut cfg = clean_storage_config();
         cfg.storage_backend = "gcs".to_string();
         assert!(build(&cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn s3_selection_routes_requests_to_the_configured_bucket() {
+        use aws_sdk_s3::config::{Credentials, Region, SharedCredentialsProvider};
+
+        let sdk = aws_config::SdkConfig::builder()
+            .region(Region::new("auto"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "test", "test", None, None, "test",
+            )))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        for (backend, bucket, legacy, fs, expected) in [
+            ("", "direct", "", false, "direct"),
+            ("", "preferred", "legacy", true, "preferred"),
+            ("", "", "fallback", true, "fallback"),
+            ("s3", "", "explicit", false, "explicit"),
+        ] {
+            let mut cfg = clean_storage_config();
+            cfg.storage_backend = backend.into();
+            cfg.s3_bucket = bucket.into();
+            cfg.tigris_bucket = legacy.into();
+            if fs {
+                cfg.storage_fs_dir = dir.path().to_str().unwrap().into();
+            }
+            // A hostname allows virtual-host addressing by default, so the
+            // bucket in the path also verifies the path-style override.
+            cfg.s3_endpoint = server.url().replace("127.0.0.1", "localhost");
+            cfg.s3_force_path_style = true;
+            let request = server
+                .mock("HEAD", format!("/{expected}/probe").as_str())
+                .with_header("etag", "selected")
+                .create_async()
+                .await;
+            let store = build_with_sdk(&cfg, std::future::ready(sdk.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+            let meta = store.head("probe").await.unwrap().unwrap();
+            assert_eq!(meta.etag.as_deref(), Some("selected"));
+            request.assert_async().await;
+        }
     }
 
     #[test]

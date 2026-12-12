@@ -46,6 +46,7 @@ instance_type = "t4g.small" # ARM/Graviton; node image is multi-arch
 # s3_access_key_id     = "..." # stored in SSM SecureString, not user-data
 # s3_secret_access_key = "..." # stored in SSM SecureString, not user-data
 # s3_endpoint_url      = "https://fly.storage.tigris.dev"
+# s3_region            = "auto" # Tigris. For AWS S3 or MinIO use the bucket region.
 
 # Encrypt SSM secrets with a customer-managed KMS key instead of aws/ssm
 # ssm_kms_key_id = "alias/my-key"

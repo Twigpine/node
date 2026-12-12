@@ -90,23 +90,7 @@ pub struct S3BlobStore {
 impl S3BlobStore {
     /// Build a production S3 client. `endpoint` overrides `AWS_ENDPOINT_URL_S3`;
     /// `force_path_style` is required by MinIO and some S3-compatibles.
-    pub async fn new(
-        bucket: &str,
-        endpoint: Option<String>,
-        force_path_style: bool,
-        operation_timeout: Duration,
-    ) -> Result<Self> {
-        let shared = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-        Self::from_sdk_config(
-            &shared,
-            bucket,
-            endpoint,
-            force_path_style,
-            operation_timeout,
-        )
-    }
-
-    fn from_sdk_config(
+    pub(super) fn from_sdk_config(
         shared: &aws_config::SdkConfig,
         bucket: &str,
         endpoint: Option<String>,

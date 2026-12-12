@@ -552,7 +552,11 @@ impl RepoArchive {
         file.flush().await.context("flushing download spool file")?;
         drop(file);
 
-        Ok(DownloadedSpool { spool, etag: stream.etag, key })
+        Ok(DownloadedSpool {
+            spool,
+            etag: stream.etag,
+            key,
+        })
     }
 
     /// Stream a repo archive from storage to an on-disk spool file and extract
@@ -572,8 +576,11 @@ impl RepoArchive {
         swap_authority: Option<Arc<AtomicBool>>,
         hold: Option<Box<dyn Send>>,
     ) -> Result<DownloadExtract> {
-        let downloaded = self.download_to_spool(owner_slug, repo_name, target).await?;
-        self.extract_spool(downloaded, target, publish, swap_authority, hold).await
+        let downloaded = self
+            .download_to_spool(owner_slug, repo_name, target)
+            .await?;
+        self.extract_spool(downloaded, target, publish, swap_authority, hold)
+            .await
     }
 
     pub(crate) async fn unpack_spool_to_snapshot(
@@ -581,7 +588,10 @@ impl RepoArchive {
         downloaded: DownloadedSpool,
         target: &crate::git::repo_store::ValidatedRepoDiskPath,
     ) -> Result<TempSnapshotDir> {
-        match self.extract_spool(downloaded, target, false, None, None).await? {
+        match self
+            .extract_spool(downloaded, target, false, None, None)
+            .await?
+        {
             DownloadExtract::Snapshot(dir) => Ok(dir),
             DownloadExtract::Published(_) => unreachable!("snapshot extraction cannot publish"),
         }
@@ -598,7 +608,10 @@ impl RepoArchive {
         let DownloadedSpool { spool, key, .. } = downloaded;
         let backend = self.store.backend_name();
         let parent = target.parent().context("repo path has no parent")?;
-        let file_name = target.file_name().context("repo path has no file name")?.to_string_lossy();
+        let file_name = target
+            .file_name()
+            .context("repo path has no file name")?
+            .to_string_lossy();
         let snapshot_tmp = if publish {
             None
         } else {

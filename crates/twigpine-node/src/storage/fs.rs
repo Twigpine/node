@@ -54,6 +54,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
 
@@ -62,10 +63,23 @@ use crate::git::publish::{
     UploadReceipt,
 };
 
-use super::{
-    encode_framed_header, generation_etag, parse_framed_prefix, validate_key, BlobStore,
-    BlobStream, DeleteOutcome, ObjectMeta, BLOB_FRAME_MAGIC, MAX_BLOB_HEADER_LEN,
-};
+use super::{validate_key, BlobStore, BlobStream, DeleteOutcome, ObjectMeta};
+
+/// Magic header for single-file framed blobs used by the filesystem backend.
+/// Keeping metadata and payload in one framed unit eliminates sidecar-before-
+/// blob crash races.
+const BLOB_FRAME_MAGIC: &[u8; 8] = b"TPBLOB01";
+
+/// Upper bound on serialized JSON header size in a framed blob.
+const MAX_BLOB_HEADER_LEN: usize = 16 * 1024;
+
+/// Metadata embedded at the head of a framed blob.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlobFrameHeader {
+    etag: String,
+    attempt: Option<String>,
+    size: u64,
+}
 
 /// Internal top-level directories under the storage root.
 const BLOBS_DIR_NAME: &str = "blobs";
@@ -403,6 +417,46 @@ impl Drop for AbortBeforeRename {
     }
 }
 
+/// Mint a generation-specific ETag for a framed publication so two distinct
+/// publications with identical archive bytes never share an ETag.
+fn generation_etag(body: &[u8]) -> String {
+    let digest = hex::encode(Sha256::digest(body));
+    format!("\"{}-{}\"", &digest[..16], uuid::Uuid::new_v4().simple())
+}
+
+/// Encode only the frame header (`TPBLOB01` + length + JSON) for a payload of
+/// `size` bytes, so callers can write header and payload sequentially without
+/// copying large archives into a second buffer.
+fn encode_framed_header(size: u64, etag: String, attempt: Option<String>) -> Result<Vec<u8>> {
+    let header = BlobFrameHeader {
+        etag,
+        attempt,
+        size,
+    };
+    let header_json = serde_json::to_vec(&header).context("serializing blob frame header")?;
+    if header_json.len() > MAX_BLOB_HEADER_LEN {
+        anyhow::bail!(
+            "blob frame header exceeds limit ({} > {MAX_BLOB_HEADER_LEN})",
+            header_json.len()
+        );
+    }
+    let header_len =
+        u32::try_from(header_json.len()).context("blob frame header length overflow")?;
+    let mut out = Vec::with_capacity(BLOB_FRAME_MAGIC.len() + 4 + header_json.len());
+    out.extend_from_slice(BLOB_FRAME_MAGIC);
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(&header_json);
+    Ok(out)
+}
+
+/// Encode metadata and payload into a single framed blob buffer (used in tests).
+#[cfg(test)]
+fn encode_framed_blob(body: &[u8], etag: String, attempt: Option<String>) -> Result<Vec<u8>> {
+    let mut out = encode_framed_header(body.len() as u64, etag, attempt)?;
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
 /// Parsed framing info for an open file positioned at the payload start.
 struct OpenedBlob {
     file: File,
@@ -417,10 +471,10 @@ fn inspect_open_blob(mut file: File, path: &Path) -> Result<OpenedBlob> {
         .with_context(|| format!("stat {}", path.display()))?
         .len();
 
-    let mut magic = [0u8; 8];
-    let n = read_up_to(&mut file, &mut magic)
+    let mut magic = [0u8; BLOB_FRAME_MAGIC.len()];
+    file.read_exact(&mut magic)
         .with_context(|| format!("reading magic from {}", path.display()))?;
-    if n != magic.len() || &magic != BLOB_FRAME_MAGIC {
+    if &magic != BLOB_FRAME_MAGIC {
         anyhow::bail!("corrupt or unframed canonical blob {}", path.display());
     }
     let mut len_buf = [0u8; 4];
@@ -433,14 +487,12 @@ fn inspect_open_blob(mut file: File, path: &Path) -> Result<OpenedBlob> {
             path.display()
         );
     }
-    let mut prefix = Vec::with_capacity(12 + header_len);
-    prefix.extend_from_slice(&magic);
-    prefix.extend_from_slice(&len_buf);
-    prefix.resize(12 + header_len, 0);
-    file.read_exact(&mut prefix[12..])
+    let mut json = vec![0; header_len];
+    file.read_exact(&mut json)
         .with_context(|| format!("reading frame header from {}", path.display()))?;
-    let (header, payload_offset) =
-        parse_framed_prefix(&prefix)?.expect("magic already matched BLOB_FRAME_MAGIC");
+    let header: BlobFrameHeader = serde_json::from_slice(&json)
+        .with_context(|| format!("parsing frame header from {}", path.display()))?;
+    let payload_offset = magic.len() + len_buf.len() + header_len;
     let expected_file_len = (payload_offset as u64)
         .checked_add(header.size)
         .context("framed blob size overflow")?;
@@ -468,19 +520,6 @@ fn read_head_sync(path: &Path) -> Result<Option<ObjectMeta>> {
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
     Ok(Some(inspect_open_blob(file, path)?.meta))
-}
-
-fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match reader.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(total)
 }
 
 fn key_hash(key: &str) -> String {
@@ -903,7 +942,6 @@ impl BlobStore for FsBlobStore {
 mod tests {
     use super::*;
     use crate::storage::archive::{RepoArchive, DEFAULT_MAX_ARCHIVE_BYTES};
-    use crate::storage::encode_framed_blob;
     use futures::StreamExt;
 
     async fn read_all(store: &FsBlobStore, key: &str) -> Result<Option<Bytes>> {
@@ -916,6 +954,23 @@ mod tests {
         }
         assert_eq!(stream.content_length, Some(buf.len() as u64));
         Ok(Some(Bytes::from(buf)))
+    }
+
+    #[test]
+    fn canonical_blobs_reject_invalid_framing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.blob");
+        let mut frame = encode_framed_blob(b"body", "etag".into(), None).unwrap();
+        frame.pop();
+        for invalid in [
+            b"plain-legacy-archive".to_vec(),
+            b"TPBLOB01\xff\xff\xff\xff".to_vec(),
+            b"TPBLOB01\0\0\0\x04{}".to_vec(),
+            frame,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(read_head_sync(&path).is_err());
+        }
     }
 
     #[tokio::test]
@@ -955,6 +1010,13 @@ mod tests {
         let meta = store.head(key).await.unwrap().unwrap();
         assert_eq!(meta.size, body.len() as u64);
         assert_eq!(meta.etag.as_deref(), Some(etag.as_str()));
+        let stream = store
+            .get_stream(key, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.etag, meta.etag);
+        drop(stream);
         assert_eq!(meta.attempt.as_deref(), Some("attempt-1"));
 
         assert_eq!(

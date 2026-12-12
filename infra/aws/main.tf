@@ -321,6 +321,7 @@ locals {
     contract_node_staking = var.contract_node_staking
     tigris_bucket         = var.tigris_bucket
     s3_endpoint_url       = var.s3_endpoint_url
+    s3_region             = coalesce(var.s3_region, var.region)
     ecr_registry          = local.ecr_registry
     compose_yaml          = local.compose_yaml
   })
