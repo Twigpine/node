@@ -551,7 +551,12 @@ async fn cmd_rotate(dir: Option<PathBuf>, node: String) -> Result<()> {
     }
 
     let (mut current, next) = load_bound_state(&dir, &did)?;
-    publish_current_with_node(&dir, &node, &mut current, false).await?;
+    // `published_records` is a local watermark, not proof this node has the
+    // log: a restored backup can claim a fully published prefix that the node
+    // has since extended. Republish the prefix before signing another record;
+    // the node rejects it as shorter than its stored log instead of recording
+    // a competing record at the same sequence number.
+    publish_current_with_node(&dir, &node, &mut current, true).await?;
     let last = keygraft_store::last_envelope(&current.envelopes)?;
     if last.body.record_type == keygraft::crypto::SignatureType::Revocation {
         anyhow::bail!("keygraft identity is revoked and cannot rotate");
@@ -763,6 +768,10 @@ async fn cmd_backup(out: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // A rotation replaces current, next and pending in sequence. Hold the same
+    // lock the lifecycle commands take so the three reads capture one state
+    // rather than a mix that restore would accept but the next rotate rejects.
+    let _lock = KeygraftLock::acquire(&base)?;
     let bundle = IdentityBackup {
         schema: BACKUP_SCHEMA.to_owned(),
         identity_pem: pem,
@@ -800,6 +809,10 @@ async fn cmd_restore_with_reader(
 ) -> Result<()> {
     let text = fs::read_to_string(&src)
         .with_context(|| format!("could not read backup file {}", src.display()))?;
+    // A JSON bundle is authoritative: it was written by `identity backup`, so
+    // an omitted component means the identity had none. A bare PEM is a legacy
+    // backup that cannot describe keygraft state at all.
+    let versioned = text.trim_start().starts_with('{');
     let bundle = parse_backup(&text)?;
     let pem = bundle.identity_pem;
 
@@ -903,8 +916,11 @@ async fn cmd_restore_with_reader(
     crate::secret_file::write(&dest, pem.as_bytes())?;
 
     // Sidecars already on disk that belong to the restored DID are kept when
-    // the bundle has no copy: a legacy PEM-only backup cannot reconstruct them,
-    // and deleting them would force a re-bind that forks the node's log.
+    // a legacy PEM-only backup has no copy: the PEM cannot reconstruct them,
+    // and deleting them would force a re-bind that forks the node's log. A
+    // versioned bundle is authoritative, so an omitted sidecar is removed even
+    // when its DID matches: keeping an obsolete pending journal would publish a
+    // shorter log on the next rotate and block bind and revoke as well.
     let existing_dids = [
         keygraft_store::load_current(&base)
             .ok()
@@ -927,7 +943,8 @@ async fn cmd_restore_with_reader(
                     .with_context(|| format!("failed to restore {}", path.display()))?;
                 restored_keygraft = true;
             }
-            None if existing_dids[index].as_deref() == Some(restored_did.as_str()) => {}
+            None if !versioned
+                && existing_dids[index].as_deref() == Some(restored_did.as_str()) => {}
             None => match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1241,6 +1258,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_restore_versioned_bundle_drops_an_omitted_pending_journal() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let kp = bind_keygraft_fixture(src_dir.path(), true);
+        let backup_path = src_dir.path().join("identity.backup.json");
+        cmd_backup(
+            Some(backup_path.clone()),
+            Some(src_dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        cmd_restore(
+            backup_path.clone(),
+            Some(dst_dir.path().to_path_buf()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // The destination holds an in-flight rotation the bundle does not.
+        let current = crate::keygraft_store::load_current(dst_dir.path())
+            .unwrap()
+            .unwrap();
+        let next = crate::keygraft_store::load_next(dst_dir.path())
+            .unwrap()
+            .unwrap();
+        let pending =
+            crate::keygraft_store::PendingRotation::new(kp.did().to_string(), current, next);
+        crate::keygraft_store::store_pending(dst_dir.path(), &pending).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        cmd_restore_with_reader(
+            backup_path,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap();
+
+        // A versioned bundle is authoritative: keeping the obsolete journal
+        // would publish a shorter log on the next rotate.
+        assert!(!crate::keygraft_store::pending_path(dst_dir.path()).exists());
+        assert!(crate::keygraft_store::load_current(dst_dir.path())
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn test_restore_rejects_a_malformed_keygraft_component_before_writing() {
         let src_dir = TempDir::new().unwrap();
         let dst_dir = TempDir::new().unwrap();
@@ -1519,7 +1589,7 @@ mod tests {
             .mock("POST", "/api/v1/identity/keygraft")
             .with_status(200)
             .with_body(format!(r#"{{"did":"{did}"}}"#))
-            .expect(3)
+            .expect(4)
             .create_async()
             .await;
 
