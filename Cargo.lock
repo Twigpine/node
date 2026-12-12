@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-twigpine"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "icaptcha-client"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "mockito",
@@ -7276,7 +7276,7 @@ dependencies = [
 
 [[package]]
 name = "twigpine-attest"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
@@ -7293,7 +7293,7 @@ dependencies = [
 
 [[package]]
 name = "twigpine-cli"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "alloy",
  "anyhow",
@@ -7325,7 +7325,7 @@ dependencies = [
 
 [[package]]
 name = "twigpine-core"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7353,7 +7353,7 @@ dependencies = [
 
 [[package]]
 name = "twigpine-node"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "alloy",
  "anyhow",
