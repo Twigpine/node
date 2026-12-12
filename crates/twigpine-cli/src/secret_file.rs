@@ -61,6 +61,60 @@ pub(crate) fn write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Write `contents` to `path` atomically with owner-only permissions.
+///
+/// The temporary file is created in the same directory with `create_new` and
+/// `O_NOFOLLOW`, then renamed over `path`. A crash can leave the temporary
+/// file behind, but cannot leave a truncated `path`.
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        let mut attempt = 0u32;
+        loop {
+            let tmp = parent.join(format!(
+                ".{file_name}.tmp.{}.{}",
+                std::process::id(),
+                attempt
+            ));
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp);
+            let mut file = match opened {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 128 => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let result = file
+                .write_all(contents)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| std::fs::rename(&tmp, path))
+                // The file's data is durable after sync_all, but its directory
+                // entry is not: sync the parent so a crash cannot lose the
+                // renamed journal that records an accepted rotation.
+                .and_then(|()| std::fs::File::open(parent)?.sync_all());
+            drop(file);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return result;
+        }
+    }
+    #[cfg(not(unix))]
+    write(path, contents)
+}
+
 /// Write `contents` to a `path` that must not already exist.
 ///
 /// `create_new` makes the existence check and the create one atomic open, so

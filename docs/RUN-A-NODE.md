@@ -32,6 +32,9 @@ twigpine identity show
 # → did:key:z6Mk...
 ```
 
+To bind this DID to a post-quantum keygraft log, or rotate or revoke it, use
+`twigpine identity bind`, `rotate`, and `revoke` (see the README).
+
 This is your **node DID** — it's distinct from your Ethereum wallet.
 
 ## 3. Register your node on-chain

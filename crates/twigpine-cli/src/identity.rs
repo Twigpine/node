@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use twigpine_core::did::DidDocument;
 use twigpine_core::identity::Keypair;
+
+use crate::keygraft_store::{self, CurrentKeygraft, NextKeygraft, PendingRotation};
 
 #[derive(Subcommand)]
 pub enum IdentityCmd {
@@ -33,7 +37,7 @@ pub enum IdentityCmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Back up your identity key to a secure location
+    /// Back up your identity key (and any keygraft state) to a secure location
     Backup {
         /// Destination path for the backup file (default: ./identity.pem.bak)
         #[arg(long)]
@@ -43,13 +47,46 @@ pub enum IdentityCmd {
     },
     /// Restore your identity key from a backup file
     Restore {
-        /// Path to the backup PEM file
+        /// Path to the backup file (identity bundle or legacy PEM)
         src: PathBuf,
         #[arg(long)]
         dir: Option<PathBuf>,
         /// Overwrite existing identity without prompting
         #[arg(long)]
         force: bool,
+    },
+    /// Bind this DID to a post-quantum keygraft identity log
+    Bind {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value = "https://node.twigpine.com",
+            env = "TWIGPINE_NODE"
+        )]
+        node: String,
+    },
+    /// Rotate the post-quantum keygraft key set
+    Rotate {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value = "https://node.twigpine.com",
+            env = "TWIGPINE_NODE"
+        )]
+        node: String,
+    },
+    /// Revoke the post-quantum keygraft identity log
+    Revoke {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value = "https://node.twigpine.com",
+            env = "TWIGPINE_NODE"
+        )]
+        node: String,
     },
 }
 
@@ -61,6 +98,9 @@ pub async fn run(cmd: IdentityCmd) -> Result<()> {
         IdentityCmd::Sign { message, dir } => cmd_sign(message, dir).await,
         IdentityCmd::Backup { out, dir } => cmd_backup(out, dir).await,
         IdentityCmd::Restore { src, dir, force } => cmd_restore(src, dir, force).await,
+        IdentityCmd::Bind { dir, node } => cmd_bind(dir, node).await,
+        IdentityCmd::Rotate { dir, node } => cmd_rotate(dir, node).await,
+        IdentityCmd::Revoke { dir, node } => cmd_revoke(dir, node).await,
     }
 }
 
@@ -129,6 +169,24 @@ pub(crate) fn refuse_if_stranded(path: &Path) -> Result<()> {
     }
 }
 
+fn identity_dir_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_identity_dir(did: &str, dir: &Path) {
+    if let Ok(mut cache) = identity_dir_cache().lock() {
+        cache.insert(did.to_owned(), dir.to_path_buf());
+    }
+}
+
+pub(crate) fn remembered_identity_dir(did: &str) -> Option<PathBuf> {
+    identity_dir_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(did).cloned())
+}
+
 fn load_keypair(dir: Option<PathBuf>) -> Result<Keypair> {
     load_keypair_from_dir(dir.as_deref())
 }
@@ -159,7 +217,12 @@ pub fn load_keypair_from_dir(dir: Option<&std::path::Path>) -> Result<Keypair> {
             ),
         }
     })?;
-    Keypair::from_pem(&pem).context("failed to load keypair from PEM")
+    let keypair = Keypair::from_pem(&pem).context("failed to load keypair from PEM")?;
+    remember_identity_dir(
+        &keypair.did().to_string(),
+        path.parent().unwrap_or_else(|| Path::new(".")),
+    );
+    Ok(keypair)
 }
 
 /// Load keypair from an optional directory override, distinguishing missing default
@@ -222,6 +285,7 @@ async fn cmd_new_with_reader(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let replacing = path.exists();
     if path.exists() {
         if force {
             eprint!(
@@ -254,6 +318,26 @@ async fn cmd_new_with_reader(
 
     crate::secret_file::write(&path, pem.as_bytes())?;
 
+    if replacing {
+        // The keygraft sidecars belong to the DID this PEM just replaced. Left
+        // in place they make the next `bind` fail its DID check (and a pending
+        // rotation would point at the old identity's keys).
+        for sidecar in [
+            keygraft_store::current_path(&dir),
+            keygraft_store::next_path(&dir),
+            keygraft_store::pending_path(&dir),
+        ] {
+            match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to remove {}", sidecar.display()))
+                }
+            }
+        }
+    }
+
     let did = keypair.did();
     println!("✓ Generated new identity");
     println!("  DID:  {did}");
@@ -262,6 +346,316 @@ async fn cmd_new_with_reader(
     println!("  Your DID is your identity on the Twigpine network.");
     println!("  Keep your key file safe — it cannot be recovered if lost.");
 
+    Ok(())
+}
+
+fn keygraft_identity_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
+    identity_dir(dir)
+}
+
+/// Cross-process exclusion for keygraft state updates in one identity
+/// directory. Two `rotate` (or first-time `bind`) processes that both read the
+/// same state would each sign a competing record; the node accepts one and
+/// records the other as a fork, after which it rejects the DID for both PQ and
+/// Ed25519 authentication. Held from the first state read through publication
+/// and local finalization.
+///
+/// `std::fs::File::lock` is an exclusive advisory lock on every platform
+/// (flock on Unix, `LockFileEx` on Windows), so the guarantee does not depend
+/// on the host OS.
+struct KeygraftLock {
+    file: std::fs::File,
+}
+
+impl KeygraftLock {
+    fn acquire(dir: &Path) -> Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(dir.join("keygraft.lock"))
+            .with_context(|| format!("failed to open keygraft lock in {}", dir.display()))?;
+        // Blocking: the command has nothing else to do while another process
+        // finishes its update, and the critical section is short.
+        file.lock().context("failed to lock keygraft state")?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for KeygraftLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+async fn publish_keygraft_log(node: &str, did: &str, envelopes: &[String]) -> Result<()> {
+    let client = crate::http::NodeClient::new(node, None);
+    let body = serde_json::to_vec(envelopes)?;
+    anyhow::ensure!(
+        body.len() <= keygraft_store::MAX_PUBLISH_BYTES,
+        "keygraft identity log is {} bytes, over the node's 10 MiB publish limit; \
+         rotate or compact the log before publishing",
+        body.len()
+    );
+    let resp = client
+        .post("/api/v1/identity/keygraft", &body)
+        .await
+        .context("failed to publish keygraft identity log")?;
+    let status = resp.status();
+    // Bound the body before buffering it: a configured (or hostile) node can
+    // answer with far more than the short acknowledgment or error we need.
+    let text = crate::http::read_body_capped(resp, 8 * 1024).await.text;
+    if !status.is_success() {
+        let message = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|body| body["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| text.chars().take(200).collect());
+        anyhow::bail!(
+            "node rejected keygraft identity log ({status}): {}",
+            crate::http::sanitize_node_msg(&message)
+        );
+    }
+    // A 200 from a reverse proxy's default page is not publication. The node
+    // acknowledges with the DID it committed the log for; require it before the
+    // caller records the log as published and skips the POST next time.
+    let ack: serde_json::Value = serde_json::from_str(&text)
+        .context("node did not acknowledge the keygraft publish with JSON")?;
+    let acked = ack["did"].as_str().ok_or_else(|| {
+        anyhow::anyhow!("node acknowledgment for the keygraft publish has no DID")
+    })?;
+    anyhow::ensure!(
+        acked == did,
+        "node acknowledged the keygraft publish for {acked}, expected {did}"
+    );
+    Ok(())
+}
+
+async fn publish_current_with_node(
+    dir: &Path,
+    node: &str,
+    current: &mut CurrentKeygraft,
+    force: bool,
+) -> Result<()> {
+    if !force && current.published_records == current.envelopes.len() {
+        return Ok(());
+    }
+    publish_keygraft_log(node, &current.did, &current.envelopes).await?;
+    current.published_records = current.envelopes.len();
+    keygraft_store::store_current(dir, current)?;
+    Ok(())
+}
+
+fn load_bound_state(dir: &Path, expected_did: &str) -> Result<(CurrentKeygraft, NextKeygraft)> {
+    let current = keygraft_store::load_current(dir)?.ok_or_else(|| {
+        anyhow::anyhow!("no keygraft binding exists; run `twigpine identity bind`")
+    })?;
+    let next = keygraft_store::load_next(dir)?.ok_or_else(|| {
+        anyhow::anyhow!("keygraft pre-rotation key file is missing; restore keygraft-next.json")
+    })?;
+    keygraft_store::validate_current(&current)?;
+    keygraft_store::validate_next(&next)?;
+    anyhow::ensure!(
+        current.did == expected_did && next.did == expected_did,
+        "keygraft identity files belong to a different DID"
+    );
+    Ok((current, next))
+}
+
+async fn finalize_pending_rotation(
+    dir: &Path,
+    node: &str,
+    pending: &PendingRotation,
+) -> Result<()> {
+    publish_keygraft_log(node, &pending.did, &pending.current.envelopes).await?;
+    keygraft_store::store_next(dir, &pending.next)?;
+    let mut current = pending.current.clone();
+    current.published_records = current.envelopes.len();
+    keygraft_store::store_current(dir, &current)?;
+    keygraft_store::remove_pending(dir)?;
+    Ok(())
+}
+
+async fn cmd_bind(dir: Option<PathBuf>, node: String) -> Result<()> {
+    let keypair = load_keypair(dir.clone())?;
+    let dir = keygraft_identity_dir(dir)?;
+    crate::secret_file::create_dir(&dir)?;
+    let _lock = KeygraftLock::acquire(&dir)?;
+    let did = keypair.did().to_string();
+
+    if keygraft_store::load_pending(&dir)?.is_some() {
+        anyhow::bail!(
+            "a keygraft rotation is pending; run `twigpine identity rotate` to finish it"
+        );
+    }
+    if let Some(mut current) = keygraft_store::load_current(&dir)? {
+        keygraft_store::validate_current(&current)?;
+        anyhow::ensure!(
+            current.did == did,
+            "keygraft binding belongs to a different DID"
+        );
+        publish_current_with_node(&dir, &node, &mut current, true).await?;
+        println!("keygraft identity already bound: {did}");
+        return Ok(());
+    }
+
+    if keygraft_store::load_next(&dir)?.is_some() {
+        std::fs::remove_file(keygraft_store::next_path(&dir))
+            .context("failed to replace unpublished keygraft pre-rotation key file")?;
+    }
+
+    let root_seed = keypair.to_seed();
+    let current_keys = keygraft_store::KeyMaterial::for_root_ed25519(&root_seed[..])?;
+    let next = NextKeygraft::new(did.clone(), keygraft_store::KeyMaterial::generate()?);
+    let next_commitment = keygraft_store::next_commitment(&next)?;
+    let binding = keygraft_store::sign_record(
+        keygraft::crypto::SignatureType::Binding,
+        &did,
+        0,
+        None,
+        &current_keys,
+        Some(&next_commitment),
+    )?;
+    let mut current = CurrentKeygraft::new(did.clone(), current_keys, vec![binding]);
+
+    keygraft_store::store_next(&dir, &next)?;
+    keygraft_store::store_current(&dir, &current)?;
+    publish_current_with_node(&dir, &node, &mut current, false).await?;
+    println!("✓ keygraft identity bound");
+    println!("  DID:  {did}");
+    println!("  Log:  {}", keygraft_store::current_path(&dir).display());
+    Ok(())
+}
+
+async fn cmd_rotate(dir: Option<PathBuf>, node: String) -> Result<()> {
+    let keypair = load_keypair(dir.clone())?;
+    let dir = keygraft_identity_dir(dir)?;
+    let _lock = if dir.exists() {
+        Some(KeygraftLock::acquire(&dir)?)
+    } else {
+        None
+    };
+    let did = keypair.did().to_string();
+
+    if let Some(pending) = keygraft_store::load_pending(&dir)? {
+        anyhow::ensure!(
+            pending.did == did,
+            "keygraft pending rotation belongs to a different DID"
+        );
+        finalize_pending_rotation(&dir, &node, &pending).await?;
+        println!("✓ keygraft rotation completed");
+        return Ok(());
+    }
+
+    let (mut current, next) = load_bound_state(&dir, &did)?;
+    // `published_records` is a local watermark, not proof this node has the
+    // log: a restored backup can claim a fully published prefix that the node
+    // has since extended. Republish the prefix before signing another record;
+    // the node rejects it as shorter than its stored log instead of recording
+    // a competing record at the same sequence number.
+    publish_current_with_node(&dir, &node, &mut current, true).await?;
+    let last = keygraft_store::last_envelope(&current.envelopes)?;
+    if last.body.record_type == keygraft::crypto::SignatureType::Revocation {
+        anyhow::bail!("keygraft identity is revoked and cannot rotate");
+    }
+    let expected_next = last
+        .body
+        .next
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("latest keygraft record has no next commitment"))?;
+    anyhow::ensure!(
+        keygraft_store::next_commitment(&next)? == expected_next,
+        "keygraft-next.json does not match the published next commitment"
+    );
+
+    let replacement = NextKeygraft::new(did.clone(), keygraft_store::KeyMaterial::generate()?);
+    let replacement_commitment = keygraft_store::next_commitment(&replacement)?;
+    let rotation = keygraft_store::sign_record(
+        keygraft::crypto::SignatureType::Rotation,
+        &did,
+        last.body.seq + 1,
+        Some(last.record_id().as_str()),
+        &next.keys,
+        Some(&replacement_commitment),
+    )?;
+
+    let mut rotated = current.clone();
+    rotated.keys = next.keys.clone();
+    rotated.envelopes.push(rotation);
+    rotated.published_records = current.envelopes.len();
+    // The node accepts at most MAX_RECORDS. Keep one slot free for the
+    // revocation record: a rotation that fills the log would make the identity
+    // impossible to revoke.
+    anyhow::ensure!(
+        rotated.envelopes.len() < keygraft_store::MAX_RECORDS,
+        "keygraft log would reach {} records; the node accepts at most {} and one \
+         record must stay free for revocation",
+        rotated.envelopes.len(),
+        keygraft_store::MAX_RECORDS
+    );
+    let pending = PendingRotation::new(did.clone(), rotated, replacement);
+    keygraft_store::store_pending(&dir, &pending)?;
+    finalize_pending_rotation(&dir, &node, &pending).await?;
+    println!("✓ keygraft identity rotated");
+    println!("  DID:  {did}");
+    Ok(())
+}
+
+async fn cmd_revoke(dir: Option<PathBuf>, node: String) -> Result<()> {
+    let keypair = load_keypair(dir.clone())?;
+    let dir = keygraft_identity_dir(dir)?;
+    let _lock = if dir.exists() {
+        Some(KeygraftLock::acquire(&dir)?)
+    } else {
+        None
+    };
+    let did = keypair.did().to_string();
+    if keygraft_store::load_pending(&dir)?.is_some() {
+        anyhow::bail!(
+            "a keygraft rotation is pending; run `twigpine identity rotate` before revoking"
+        );
+    }
+    let mut current = keygraft_store::load_current(&dir)?.ok_or_else(|| {
+        anyhow::anyhow!("no keygraft binding exists; run `twigpine identity bind`")
+    })?;
+    // Revocation is signed with the current keys only. Requiring the
+    // pre-rotation key would block an operator from revoking an identity they
+    // can still authenticate (for example after losing keygraft-next.json).
+    keygraft_store::validate_current(&current)?;
+    anyhow::ensure!(
+        current.did == did,
+        "keygraft binding belongs to a different DID"
+    );
+    publish_current_with_node(&dir, &node, &mut current, false).await?;
+    let last = keygraft_store::last_envelope(&current.envelopes)?;
+    if last.body.record_type == keygraft::crypto::SignatureType::Revocation {
+        println!("keygraft identity already revoked: {did}");
+        return Ok(());
+    }
+    anyhow::ensure!(
+        current.envelopes.len() < keygraft_store::MAX_RECORDS,
+        "keygraft log already has {} records; the node accepts at most {} and \
+         cannot store a revocation",
+        current.envelopes.len(),
+        keygraft_store::MAX_RECORDS
+    );
+    let revocation = keygraft_store::sign_record(
+        keygraft::crypto::SignatureType::Revocation,
+        &did,
+        last.body.seq + 1,
+        Some(last.record_id().as_str()),
+        &current.keys,
+        None,
+    )?;
+    current.envelopes.push(revocation);
+    current.published_records = current.envelopes.len() - 1;
+    keygraft_store::store_current(&dir, &current)?;
+    publish_current_with_node(&dir, &node, &mut current, false).await?;
+    println!("✓ keygraft identity revoked");
+    println!("  DID:  {did}");
     Ok(())
 }
 
@@ -287,6 +681,70 @@ async fn cmd_sign(message: String, dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// A backup bundle: the identity PEM plus any keygraft state stored beside it.
+/// Restoring only the PEM would leave a PQ-bound identity silently signing
+/// Ed25519 (or rejected by a `--require-pq-auth` node) while the operator
+/// believes it is still bound.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IdentityBackup {
+    schema: String,
+    identity_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keygraft_current: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keygraft_next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keygraft_pending: Option<String>,
+}
+
+const BACKUP_SCHEMA: &str = "twigpine-identity-backup-v1";
+
+impl IdentityBackup {
+    fn has_keygraft_state(&self) -> bool {
+        self.keygraft_current.is_some()
+            || self.keygraft_next.is_some()
+            || self.keygraft_pending.is_some()
+    }
+}
+
+/// Parse a backup file: the current JSON bundle, or a bare PEM written by an
+/// older release. Old backups keep restoring.
+fn parse_backup(text: &str) -> Result<IdentityBackup> {
+    if text.trim_start().starts_with('{') {
+        let bundle: IdentityBackup =
+            serde_json::from_str(text).context("backup file is not a valid identity backup")?;
+        anyhow::ensure!(
+            bundle.schema == BACKUP_SCHEMA,
+            "backup file has an unsupported schema '{}'",
+            bundle.schema
+        );
+        Ok(bundle)
+    } else {
+        Ok(IdentityBackup {
+            schema: BACKUP_SCHEMA.to_owned(),
+            identity_pem: text.to_owned(),
+            keygraft_current: None,
+            keygraft_next: None,
+            keygraft_pending: None,
+        })
+    }
+}
+
+/// Read a keygraft sidecar if it exists, with the same size bound as the store.
+fn read_backup_component(path: &Path) -> Result<Option<String>> {
+    match crate::secret_file::read(path, keygraft_store::MAX_PUBLISH_BYTES as u64) {
+        Ok(text) => Ok(Some(text)),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 async fn cmd_backup(out: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
     let src = key_path_for(dir.as_deref())?;
 
@@ -306,12 +764,33 @@ async fn cmd_backup(out: Option<PathBuf>, dir: Option<PathBuf>) -> Result<()> {
             .join("identity.pem.bak")
     });
 
-    crate::secret_file::write(&dest, pem.as_bytes())?;
+    let base = src
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    // A rotation replaces current, next and pending in sequence. Hold the same
+    // lock the lifecycle commands take so the three reads capture one state
+    // rather than a mix that restore would accept but the next rotate rejects.
+    let _lock = KeygraftLock::acquire(&base)?;
+    let bundle = IdentityBackup {
+        schema: BACKUP_SCHEMA.to_owned(),
+        identity_pem: pem,
+        keygraft_current: read_backup_component(&keygraft_store::current_path(&base))?,
+        keygraft_next: read_backup_component(&keygraft_store::next_path(&base))?,
+        keygraft_pending: read_backup_component(&keygraft_store::pending_path(&base))?,
+    };
+    let has_keygraft = bundle.has_keygraft_state();
+    crate::secret_file::write(&dest, &serde_json::to_vec_pretty(&bundle)?)?;
 
     println!("✓ Identity backed up");
     println!("  DID:  {}", keypair.did());
     println!("  From: {}", src.display());
     println!("  To:   {}", dest.display());
+    if has_keygraft {
+        println!("  Keygraft: post-quantum identity state included");
+    } else {
+        println!("  Keygraft: none to include (identity is Ed25519-only)");
+    }
     println!();
     println!("  Store this file somewhere safe — a password manager, encrypted drive,");
     println!("  or offline backup. Anyone with this file controls your DID.");
@@ -328,8 +807,14 @@ async fn cmd_restore_with_reader(
     force: bool,
     reader: &mut impl std::io::BufRead,
 ) -> Result<()> {
-    let pem = fs::read_to_string(&src)
+    let text = fs::read_to_string(&src)
         .with_context(|| format!("could not read backup file {}", src.display()))?;
+    // A JSON bundle is authoritative: it was written by `identity backup`, so
+    // an omitted component means the identity had none. A bare PEM is a legacy
+    // backup that cannot describe keygraft state at all.
+    let versioned = text.trim_start().starts_with('{');
+    let bundle = parse_backup(&text)?;
+    let pem = bundle.identity_pem;
 
     // Verify it's a valid keypair before writing anything
     let keypair = Keypair::from_pem(&pem).context("backup file is not a valid identity PEM")?;
@@ -363,12 +848,120 @@ async fn cmd_restore_with_reader(
     crate::secret_file::create_dir(&base)
         .with_context(|| format!("failed to create directory {}", base.display()))?;
 
+    // Validate every bundled component with the store's own checks before
+    // touching the destination: a malformed sidecar must not be written and
+    // then reported as restored. The store's size bound applies first: a
+    // component over it parses but the next lifecycle read rejects it.
+    for (name, component) in [
+        ("current", bundle.keygraft_current.as_deref()),
+        ("next", bundle.keygraft_next.as_deref()),
+        ("pending", bundle.keygraft_pending.as_deref()),
+    ] {
+        if let Some(text) = component {
+            anyhow::ensure!(
+                text.len() <= keygraft_store::MAX_PUBLISH_BYTES,
+                "backup keygraft {name} state is {} bytes, over the node's 10 MiB publish limit",
+                text.len()
+            );
+        }
+    }
+    let restored_did = keypair.did().to_string();
+    let parsed_current = bundle
+        .keygraft_current
+        .as_deref()
+        .map(keygraft_store::parse_current)
+        .transpose()?;
+    let parsed_next = bundle
+        .keygraft_next
+        .as_deref()
+        .map(keygraft_store::parse_next)
+        .transpose()?;
+    let parsed_pending = bundle
+        .keygraft_pending
+        .as_deref()
+        .map(keygraft_store::parse_pending)
+        .transpose()?;
+    for did in [
+        parsed_current.as_ref().map(|c| c.did.as_str()),
+        parsed_next.as_ref().map(|n| n.did.as_str()),
+        parsed_pending.as_ref().map(|p| p.did.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        anyhow::ensure!(
+            did == restored_did,
+            "backup keygraft state belongs to {did}, but the backup PEM is {restored_did}"
+        );
+    }
+
+    let components = [
+        (keygraft_store::current_path(&base), bundle.keygraft_current),
+        (keygraft_store::next_path(&base), bundle.keygraft_next),
+        (keygraft_store::pending_path(&base), bundle.keygraft_pending),
+    ];
+    // Preflight: a destination that exists but is not a regular file (say a
+    // directory where keygraft-pq.json should be) would fail after the PEM was
+    // already replaced, leaving a new active DID while the command reports
+    // failure.
+    for (path, _) in &components {
+        if path.exists() && !path.is_file() {
+            anyhow::bail!(
+                "cannot restore keygraft state: {} exists and is not a regular file",
+                path.display()
+            );
+        }
+    }
+
     crate::secret_file::write(&dest, pem.as_bytes())?;
+
+    // Sidecars already on disk that belong to the restored DID are kept when
+    // a legacy PEM-only backup has no copy: the PEM cannot reconstruct them,
+    // and deleting them would force a re-bind that forks the node's log. A
+    // versioned bundle is authoritative, so an omitted sidecar is removed even
+    // when its DID matches: keeping an obsolete pending journal would publish a
+    // shorter log on the next rotate and block bind and revoke as well.
+    let existing_dids = [
+        keygraft_store::load_current(&base)
+            .ok()
+            .flatten()
+            .map(|c| c.did),
+        keygraft_store::load_next(&base)
+            .ok()
+            .flatten()
+            .map(|n| n.did),
+        keygraft_store::load_pending(&base)
+            .ok()
+            .flatten()
+            .map(|p| p.did),
+    ];
+    let mut restored_keygraft = false;
+    for (index, (path, contents)) in components.into_iter().enumerate() {
+        match contents {
+            Some(contents) => {
+                crate::secret_file::write_atomic(&path, contents.as_bytes())
+                    .with_context(|| format!("failed to restore {}", path.display()))?;
+                restored_keygraft = true;
+            }
+            None if !versioned
+                && existing_dids[index].as_deref() == Some(restored_did.as_str()) => {}
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to remove {}", path.display()))
+                }
+            },
+        }
+    }
 
     println!("✓ Identity restored");
     println!("  DID:  {}", keypair.did());
     println!("  From: {}", src.display());
     println!("  To:   {}", dest.display());
+    if restored_keygraft {
+        println!("  Keygraft: post-quantum identity state restored");
+    }
     Ok(())
 }
 
@@ -541,6 +1134,356 @@ mod tests {
         assert_eq!(orig.did(), restored.did());
     }
 
+    fn bind_keygraft_fixture(dir: &Path, published: bool) -> Keypair {
+        let kp = load_keypair_from_dir(Some(dir)).unwrap();
+        let keys = crate::keygraft_store::KeyMaterial::for_root_ed25519(&kp.to_seed()[..]).unwrap();
+        let next = crate::keygraft_store::NextKeygraft::new(
+            kp.did().to_string(),
+            crate::keygraft_store::KeyMaterial::generate().unwrap(),
+        );
+        let commitment = crate::keygraft_store::next_commitment(&next).unwrap();
+        let binding = crate::keygraft_store::sign_record(
+            keygraft::crypto::SignatureType::Binding,
+            &kp.did().to_string(),
+            0,
+            None,
+            &keys,
+            Some(&commitment),
+        )
+        .unwrap();
+        let mut current =
+            crate::keygraft_store::CurrentKeygraft::new(kp.did().to_string(), keys, vec![binding]);
+        current.published_records = usize::from(published);
+        crate::keygraft_store::store_next(dir, &next).unwrap();
+        crate::keygraft_store::store_current(dir, &current).unwrap();
+        kp
+    }
+
+    #[tokio::test]
+    async fn test_backup_restore_round_trips_keygraft_state() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let kp = bind_keygraft_fixture(src_dir.path(), true);
+
+        let backup_path = src_dir.path().join("identity.backup.json");
+        cmd_backup(
+            Some(backup_path.clone()),
+            Some(src_dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        // Restore on a host that never had the keygraft sidecars.
+        cmd_restore(backup_path, Some(dst_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+
+        let restored = load_keypair_from_dir(Some(dst_dir.path())).unwrap();
+        assert_eq!(kp.did(), restored.did());
+        let current = crate::keygraft_store::load_current(dst_dir.path())
+            .unwrap()
+            .expect("keygraft current state restored");
+        let next = crate::keygraft_store::load_next(dst_dir.path())
+            .unwrap()
+            .expect("keygraft next state restored");
+        crate::keygraft_store::validate_current(&current).unwrap();
+        crate::keygraft_store::validate_next(&next).unwrap();
+        assert_eq!(current.did, kp.did().to_string());
+        assert_eq!(next.did, kp.did().to_string());
+        // The PQ signing path requires a fully published binding for this DID.
+        assert_eq!(current.published_records, current.envelopes.len());
+    }
+
+    #[tokio::test]
+    async fn test_restore_legacy_pem_backup_removes_stale_keygraft_state() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let pem = std::fs::read_to_string(src_dir.path().join("identity.pem")).unwrap();
+        let legacy = src_dir.path().join("legacy.pem.bak");
+        std::fs::write(&legacy, pem).unwrap();
+
+        // Stale keygraft state from a different identity sits at the target.
+        cmd_new(Some(dst_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        bind_keygraft_fixture(dst_dir.path(), true);
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        cmd_restore_with_reader(
+            legacy,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap();
+
+        assert!(crate::keygraft_store::load_current(dst_dir.path())
+            .unwrap()
+            .is_none());
+        assert!(crate::keygraft_store::load_next(dst_dir.path())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_restore_legacy_pem_preserves_matching_keygraft_state() {
+        let dir = TempDir::new().unwrap();
+        cmd_new(Some(dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let kp = bind_keygraft_fixture(dir.path(), true);
+        let pem = std::fs::read_to_string(dir.path().join("identity.pem")).unwrap();
+        let legacy = dir.path().join("legacy.pem.bak");
+        std::fs::write(&legacy, pem).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        cmd_restore_with_reader(legacy, Some(dir.path().to_path_buf()), false, &mut input)
+            .await
+            .unwrap();
+
+        let current = crate::keygraft_store::load_current(dir.path())
+            .unwrap()
+            .expect("matching keygraft state kept");
+        assert_eq!(current.did, kp.did().to_string());
+        assert!(crate::keygraft_store::load_next(dir.path())
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_restore_versioned_bundle_drops_an_omitted_pending_journal() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let kp = bind_keygraft_fixture(src_dir.path(), true);
+        let backup_path = src_dir.path().join("identity.backup.json");
+        cmd_backup(
+            Some(backup_path.clone()),
+            Some(src_dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+
+        cmd_restore(
+            backup_path.clone(),
+            Some(dst_dir.path().to_path_buf()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // The destination holds an in-flight rotation the bundle does not.
+        let current = crate::keygraft_store::load_current(dst_dir.path())
+            .unwrap()
+            .unwrap();
+        let next = crate::keygraft_store::load_next(dst_dir.path())
+            .unwrap()
+            .unwrap();
+        let pending =
+            crate::keygraft_store::PendingRotation::new(kp.did().to_string(), current, next);
+        crate::keygraft_store::store_pending(dst_dir.path(), &pending).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        cmd_restore_with_reader(
+            backup_path,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap();
+
+        // A versioned bundle is authoritative: keeping the obsolete journal
+        // would publish a shorter log on the next rotate.
+        assert!(!crate::keygraft_store::pending_path(dst_dir.path()).exists());
+        assert!(crate::keygraft_store::load_current(dst_dir.path())
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_a_malformed_keygraft_component_before_writing() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        cmd_new(Some(dst_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let original_did = load_keypair_from_dir(Some(dst_dir.path())).unwrap().did();
+        let pem = std::fs::read_to_string(src_dir.path().join("identity.pem")).unwrap();
+        let bundle = IdentityBackup {
+            schema: BACKUP_SCHEMA.to_owned(),
+            identity_pem: pem,
+            keygraft_current: Some("{}".to_owned()),
+            keygraft_next: None,
+            keygraft_pending: None,
+        };
+        let backup = src_dir.path().join("bad.backup.json");
+        std::fs::write(&backup, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        let err = cmd_restore_with_reader(
+            backup,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("keygraft current state"));
+        // The destination PEM is untouched.
+        assert_eq!(
+            load_keypair_from_dir(Some(dst_dir.path())).unwrap().did(),
+            original_did
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_preflights_non_file_destinations() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        cmd_new(Some(dst_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let original_did = load_keypair_from_dir(Some(dst_dir.path())).unwrap().did();
+        // A directory where keygraft-pq.json should be: removal would fail
+        // after the PEM had already been replaced.
+        std::fs::create_dir(dst_dir.path().join("keygraft-pq.json")).unwrap();
+        let pem = std::fs::read_to_string(src_dir.path().join("identity.pem")).unwrap();
+        let legacy = src_dir.path().join("legacy.pem.bak");
+        std::fs::write(&legacy, pem).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        let err = cmd_restore_with_reader(
+            legacy,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not a regular file"));
+        assert_eq!(
+            load_keypair_from_dir(Some(dst_dir.path())).unwrap().did(),
+            original_did
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_an_oversized_keygraft_component_before_writing() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        cmd_new(Some(src_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        cmd_new(Some(dst_dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let original_did = load_keypair_from_dir(Some(dst_dir.path())).unwrap().did();
+        let pem = std::fs::read_to_string(src_dir.path().join("identity.pem")).unwrap();
+        bind_keygraft_fixture(src_dir.path(), true);
+        let mut current =
+            std::fs::read_to_string(crate::keygraft_store::current_path(src_dir.path())).unwrap();
+        // Whitespace padding still parses, but the component is over the
+        // store's bound and the next lifecycle read would reject it.
+        current.push_str(&" ".repeat(crate::keygraft_store::MAX_PUBLISH_BYTES + 1 - current.len()));
+        let bundle = IdentityBackup {
+            schema: BACKUP_SCHEMA.to_owned(),
+            identity_pem: pem,
+            keygraft_current: Some(current),
+            keygraft_next: None,
+            keygraft_pending: None,
+        };
+        let backup = src_dir.path().join("oversized.backup.json");
+        std::fs::write(&backup, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        let mut input = std::io::Cursor::new(b"y\n");
+        let err = cmd_restore_with_reader(
+            backup,
+            Some(dst_dir.path().to_path_buf()),
+            false,
+            &mut input,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("10 MiB"), "{err:#}");
+        // The destination PEM is untouched.
+        assert_eq!(
+            load_keypair_from_dir(Some(dst_dir.path())).unwrap().did(),
+            original_did
+        );
+    }
+
+    #[tokio::test]
+    async fn keygraft_revoke_does_not_require_the_next_key() {
+        let dir = TempDir::new().unwrap();
+        cmd_new(Some(dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let post = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(1)
+            .create_async()
+            .await;
+        bind_keygraft_fixture(dir.path(), true);
+        std::fs::remove_file(keygraft_store::next_path(dir.path())).unwrap();
+
+        cmd_revoke(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        post.assert_async().await;
+        let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        assert_eq!(current.envelopes.len(), 2);
+        assert_eq!(current.published_records, 2);
+    }
+
+    #[tokio::test]
+    async fn keygraft_bind_republishes_a_published_log_to_another_node() {
+        let dir = TempDir::new().unwrap();
+        cmd_new(Some(dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let post = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(1)
+            .create_async()
+            .await;
+        bind_keygraft_fixture(dir.path(), true);
+
+        cmd_bind(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        post.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_cmd_restore_invalid_pem_fails() {
         let dir = TempDir::new().unwrap();
@@ -626,6 +1569,111 @@ mod tests {
 
         let dst_kp = load_keypair_from_dir(Some(dst_dir.path())).unwrap();
         assert_eq!(original_did, dst_kp.did());
+    }
+
+    #[tokio::test]
+    async fn keygraft_bind_rotate_revoke_lifecycle_verifies() {
+        use keygraft::crypto::aws_lc::AwsLcBackend;
+        use keygraft::verify::{verify_log, VerifierConfig};
+
+        let dir = TempDir::new().unwrap();
+        cmd_new(Some(dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let post = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(4)
+            .create_async()
+            .await;
+
+        cmd_bind(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        cmd_rotate(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        cmd_revoke(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        post.assert_async().await;
+
+        let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        assert_eq!(current.envelopes.len(), 3);
+        assert_eq!(current.published_records, 3);
+        assert!(!keygraft_store::pending_path(dir.path()).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [
+                keygraft_store::current_path(dir.path()),
+                keygraft_store::next_path(dir.path()),
+            ] {
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+
+        let bytes: Vec<Vec<u8>> = current
+            .envelopes
+            .iter()
+            .map(|envelope| envelope.as_bytes().to_vec())
+            .collect();
+        let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+        let output = verify_log(
+            &refs,
+            &[],
+            None,
+            1_800_000_000,
+            &VerifierConfig::default(),
+            &AwsLcBackend,
+        )
+        .unwrap();
+        assert!(output.revoked());
+        assert_eq!(output.current_keys().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn keygraft_bind_reposts_an_unpublished_existing_binding() {
+        let dir = TempDir::new().unwrap();
+        cmd_new(Some(dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let post = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(2)
+            .create_async()
+            .await;
+
+        cmd_bind(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        let mut current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        current.published_records = 0;
+        keygraft_store::store_current(dir.path(), &current).unwrap();
+        cmd_bind(Some(dir.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        post.assert_async().await;
+
+        let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        assert_eq!(current.envelopes.len(), 1);
+        assert_eq!(current.published_records, 1);
     }
 }
 

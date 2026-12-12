@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use twigpine_core::http_sig::{
     may_refuse_authority_binding, refuses_authority_binding, sign_request, sign_request_for,
-    SignedHeaders,
+    sign_request_ml_dsa_65, sign_request_ml_dsa_65_for, SignedHeaders,
 };
 use twigpine_core::identity::Keypair;
 use twigpine_core::node_denial::NodeDenial;
@@ -274,9 +274,75 @@ pub struct NodeClient {
     signed_write: Option<reqwest::Client>,
     pub node_url: String,
     keypair: Option<Keypair>,
+    pq_secret: Option<Vec<u8>>,
     /// Whether signatures cover `@authority`. Cleared for the rest of this
     /// client's life the first time the node refuses the binding.
     bind_authority: AtomicBool,
+}
+
+/// Whether the node marks this route `PersistsSignedBody`: it stores the
+/// signed request as long-lived provenance, so a keygraft (post-quantum)
+/// signature is refused there until the historical provenance format exists.
+/// Such writes stay Ed25519. Mirrors the marker in the node's router: the
+/// status claim write and the model claim write.
+fn persists_signed_provenance(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["api", "v1", "repos", _, _, "models", "claims"]
+            | ["api", "v1", "repos", _, _, "statuses", _]
+    )
+}
+
+fn load_pq_secret_for_identity(did: &str) -> Option<Vec<u8>> {
+    let dir = crate::identity::remembered_identity_dir(did)
+        .or_else(|| crate::identity::identity_dir(None).ok())?;
+    // A pending rotation journal means `current` may be the retired
+    // pre-rotation key set: the node accepted the rotation but this CLI stopped
+    // before `store_current`. Signing with it only earns a rejection, so fall
+    // back to Ed25519 and tell the operator to finish the rotation.
+    match crate::keygraft_store::load_pending(&dir) {
+        Ok(Some(_)) => {
+            eprintln!(
+                "warning: a keygraft rotation is pending; run `twigpine identity rotate` \
+                 to finish it (using Ed25519 meanwhile)"
+            );
+            return None;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("warning: cannot read keygraft pending state: {err:#} (using Ed25519)");
+            return None;
+        }
+    }
+    let current = match crate::keygraft_store::load_current(&dir) {
+        Ok(Some(current)) => current,
+        Ok(None) => return None,
+        Err(err) => {
+            // An unreadable or malformed sidecar is not an unbound identity: a
+            // silent Ed25519 fallback would hide the loss of PQ authentication.
+            eprintln!("warning: cannot read keygraft identity state: {err:#} (using Ed25519)");
+            return None;
+        }
+    };
+    // Validate before deciding the binding is merely unpublished: an
+    // impossible publication count is invalid state, not a normal reason to
+    // stay on Ed25519, and must not fall back silently.
+    if let Err(err) = crate::keygraft_store::validate_current(&current) {
+        eprintln!("warning: keygraft identity state is invalid: {err:#} (using Ed25519)");
+        return None;
+    }
+    if current.did != did || current.published_records != current.envelopes.len() {
+        return None;
+    }
+    match current.keys.ml_dsa_65_secret_bytes() {
+        Ok(secret) => Some(secret),
+        Err(err) => {
+            eprintln!("warning: keygraft PQ secret is invalid: {err:#} (using Ed25519)");
+            None
+        }
+    }
 }
 
 impl NodeClient {
@@ -310,11 +376,15 @@ impl NodeClient {
             }
             builder.build().expect("failed to build HTTP client")
         };
+        let pq_secret = keypair
+            .as_ref()
+            .and_then(|keypair| load_pq_secret_for_identity(&keypair.did().to_string()));
         Self {
             inner: build_client(false),
             signed_write: keypair.as_ref().map(|_| build_client(true)),
             node_url,
             keypair,
+            pq_secret,
             bind_authority: AtomicBool::new(true),
         }
     }
@@ -532,8 +602,29 @@ impl NodeClient {
         body: &[u8],
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> reqwest::Result<reqwest::Response> {
+        // The node refuses a post-quantum signature on routes that persist the
+        // signed body as provenance, so those writes keep Ed25519 even when a
+        // published keygraft binding would otherwise upgrade them. Signed reads
+        // also keep Ed25519: a read may target a node that does not hold this
+        // DID's keygraft log (an independent node), where the PQ key is unknown
+        // but the classical DID key still authenticates.
+        let pq_secret = self
+            .pq_secret
+            .as_deref()
+            .filter(|_| method != "GET" && !persists_signed_provenance(path));
         if self.bind_authority.load(Ordering::Relaxed) {
-            if let Ok(signed) = sign_request_for(kp, method, path, body, &self.node_url) {
+            let bound = match pq_secret {
+                Some(secret) => sign_request_ml_dsa_65_for(
+                    &kp.did(),
+                    secret,
+                    method,
+                    path,
+                    body,
+                    &self.node_url,
+                ),
+                None => sign_request_for(kp, method, path, body, &self.node_url),
+            };
+            if let Ok(signed) = bound {
                 let resp = with_signature(build(), signed).send().await?;
                 match unless_authority_refused(resp).await? {
                     Some(resp) => return Ok(resp),
@@ -546,9 +637,12 @@ impl NodeClient {
                 }
             }
         }
-        with_signature(build(), sign_request(kp, method, path, body))
-            .send()
-            .await
+        let signed = match pq_secret {
+            Some(secret) => sign_request_ml_dsa_65(&kp.did(), secret, method, path, body)
+                .expect("ML-DSA-65 signing over a locally constructed signing string cannot fail"),
+            None => sign_request(kp, method, path, body),
+        };
+        with_signature(build(), signed).send().await
     }
 
     /// If `headers` describe an iCaptcha 403, build the solve config (binding the
@@ -1084,6 +1178,163 @@ mod tests {
         ]);
         let cfg = client.icaptcha_cfg(&headers).unwrap().unwrap();
         assert_eq!(cfg.level, icaptcha_client::DEFAULT_LEVEL);
+    }
+
+    fn keygraft_fixture(dir: &tempfile::TempDir, published: bool) -> Keypair {
+        let kp = Keypair::generate();
+        std::fs::write(
+            dir.path().join("identity.pem"),
+            kp.to_pem().unwrap().as_bytes(),
+        )
+        .unwrap();
+        let kp = crate::identity::load_keypair_from_dir(Some(dir.path())).unwrap();
+        let keys = crate::keygraft_store::KeyMaterial::for_root_ed25519(&kp.to_seed()[..]).unwrap();
+        let next = crate::keygraft_store::NextKeygraft::new(
+            kp.did().to_string(),
+            crate::keygraft_store::KeyMaterial::generate().unwrap(),
+        );
+        let commitment = crate::keygraft_store::next_commitment(&next).unwrap();
+        let binding = crate::keygraft_store::sign_record(
+            keygraft::crypto::SignatureType::Binding,
+            &kp.did().to_string(),
+            0,
+            None,
+            &keys,
+            Some(&commitment),
+        )
+        .unwrap();
+        let mut current =
+            crate::keygraft_store::CurrentKeygraft::new(kp.did().to_string(), keys, vec![binding]);
+        current.published_records = usize::from(published);
+        crate::keygraft_store::store_next(dir.path(), &next).unwrap();
+        crate::keygraft_store::store_current(dir.path(), &current).unwrap();
+        kp
+    }
+
+    #[tokio::test]
+    async fn published_keygraft_binding_signs_writes_with_ml_dsa_65() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = keygraft_fixture(&dir, true);
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/write")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ml-dsa-65""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(kp));
+        let resp = client.post("/write", b"{}").await.unwrap();
+        assert_eq!(resp.status(), 200);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn published_keygraft_binding_keeps_ed25519_on_persist_provenance_routes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = keygraft_fixture(&dir, true);
+        let mut server = Server::new_async().await;
+        let claims = server
+            .mock("POST", "/api/v1/repos/alice/myrepo/models/claims")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ed25519""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let other = server
+            .mock("POST", "/write")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ml-dsa-65""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(kp));
+        let resp = client
+            .post("/api/v1/repos/alice/myrepo/models/claims", b"{}")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let resp = client.post("/write", b"{}").await.unwrap();
+        assert_eq!(resp.status(), 200);
+        claims.assert_async().await;
+        other.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn published_keygraft_binding_keeps_ed25519_on_signed_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = keygraft_fixture(&dir, true);
+        let mut server = Server::new_async().await;
+        let read = server
+            .mock("GET", "/api/v1/repos/alice/myrepo/issues")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ed25519""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(kp));
+        let resp = client
+            .get_signed("/api/v1/repos/alice/myrepo/issues")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        read.assert_async().await;
+    }
+
+    #[test]
+    fn persist_provenance_routes_match_the_node_marker() {
+        assert!(persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/models/claims"
+        ));
+        assert!(persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/statuses/abc123"
+        ));
+        assert!(persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/models/claims?trace=1"
+        ));
+        assert!(!persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/models/blocks/abc"
+        ));
+        assert!(!persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/statuses"
+        ));
+        assert!(!persists_signed_provenance(
+            "/api/v1/repos/alice/myrepo/issues/1"
+        ));
+        assert!(!persists_signed_provenance("/write"));
+    }
+
+    #[tokio::test]
+    async fn unpublished_keygraft_binding_keeps_ed25519_signing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = keygraft_fixture(&dir, false);
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/write")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#"alg="ed25519""#.to_string()),
+            )
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = NodeClient::new(server.url(), Some(kp));
+        let resp = client.post("/write", b"{}").await.unwrap();
+        assert_eq!(resp.status(), 200);
+        mock.assert_async().await;
     }
 
     // ── send_once ───────────────────────────────────────────────────────
