@@ -18,6 +18,7 @@ pub mod identity;
 pub mod init;
 pub mod ipfs_cmd;
 pub mod issue;
+mod keygraft_store;
 pub mod mcp;
 pub mod mirror;
 pub mod model;
