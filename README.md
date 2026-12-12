@@ -187,6 +187,23 @@ twigpine identity new
 twigpine identity show
 ```
 
+Optionally bind it to a post-quantum keygraft log:
+
+```bash
+twigpine identity bind     # publish a keygraft log for this DID
+twigpine identity rotate   # rotate the keygraft key set
+twigpine identity revoke   # revoke the log (permanent)
+```
+
+`bind` publishes the log to the node selected by `--node` (or `TWIGPINE_NODE`,
+default `https://node.twigpine.com`). Once the binding is published, signed HTTP
+writes use ML-DSA-65, except on routes that persist signed provenance (model and
+status claims), which stay Ed25519. `rotate` advances the key set; if a rotation is
+interrupted, re-running `rotate` finishes it. `revoke` is final: a revoked log
+cannot rotate again. Keygraft state lives beside `identity.pem`
+(`keygraft-pq.json`, `keygraft-next.json`, `keygraft-pending.json`, mode `0600`),
+and `twigpine identity backup` / `restore` carry it together with the PEM.
+
 Register against your local node:
 
 ```bash
