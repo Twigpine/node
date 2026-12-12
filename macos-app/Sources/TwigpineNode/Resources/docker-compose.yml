@@ -50,6 +50,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_ENDPOINT_URL_S3: ${AWS_ENDPOINT_URL_S3:-}
       AWS_REGION: ${AWS_REGION:-auto}
+      TWIGPINE_S3_FORCE_PATH_STYLE: ${TWIGPINE_S3_FORCE_PATH_STYLE:-${GITLAWB_S3_FORCE_PATH_STYLE:-false}}
     restart: unless-stopped
 
 volumes:

@@ -534,7 +534,7 @@ Important node settings:
 | `AWS_REGION` | S3 archive startup fails if the AWS SDK cannot resolve a region. Use `auto` for Tigris or the bucket's region for AWS S3 or MinIO (for example, `us-east-1`). |
 | `TWIGPINE_S3_ENDPOINT` | Endpoint override for repo archives only. Leave empty to use `AWS_ENDPOINT_URL_S3`. The model blockstore uses AWS SDK settings. |
 | `TWIGPINE_S3_FORCE_PATH_STYLE` | Use path-style S3 addressing for repo archives only (`true`/`false`, required by MinIO and some S3-compatible providers). Default `false`. |
-| `TWIGPINE_STORAGE_FS_DIR` | Pre-existing directory for the `fs` (local/mounted filesystem) repo-archive backend. Must already exist at startup (point it at a pre-created directory inside the mounted volume so an unmounted volume fails closed instead of writing to local disk). |
+| `TWIGPINE_STORAGE_FS_DIR` | Existing directory for the `fs` repo-archive backend. For mounted storage, create a subdirectory inside the volume so startup fails if the mount is missing. Share the directory only if the filesystem enforces OS file locks across all nodes. If locks are host-local or unverified, use a single host. |
 | `TWIGPINE_TIGRIS_BUCKET` | Legacy alias for `TWIGPINE_S3_BUCKET`. |
 | `TWIGPINE_PINATA_JWT` | Optional Pinata/IPFS warm-storage pinning. |
 | `TWIGPINE_IRYS_URL` | Optional Irys/Arweave permanent anchoring. |

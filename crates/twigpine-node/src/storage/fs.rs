@@ -33,6 +33,9 @@
 //!   bounded wait deadline, so a timed-out or cancelled caller never hangs or
 //!   strands a blocking worker thread. Once acquired, the lock is held across
 //!   condition validation, `rename`/`unlink`, and directory fsyncs.
+//!   Share a root only if the mount enforces these locks across all nodes.
+//!   Host-local locks let two writers pass the same precondition before either
+//!   renames its file. If cross-host locking is uncertain, use a single host.
 //! - **Owner-only file permissions:** On Unix, staged archive files and lock
 //!   files are created exclusively with mode `0600` (and internal directories
 //!   with `0700`) so private or withheld repository archives are never
@@ -526,11 +529,20 @@ fn key_hash(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitPoint {
+    BeforeDispatch,
+    AfterDispatch,
+}
+
 /// Local filesystem [`BlobStore`] implementation.
 #[derive(Clone)]
 pub struct FsBlobStore {
     root: PathBuf,
     lock_timeout: Duration,
+    #[cfg(test)]
+    commit_hook: Arc<dyn Fn(CommitPoint) + Send + Sync>,
 }
 
 impl FsBlobStore {
@@ -587,6 +599,8 @@ impl FsBlobStore {
         Ok(Self {
             root,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            #[cfg(test)]
+            commit_hook: Arc::new(|_| {}),
         })
     }
 
@@ -730,6 +744,8 @@ impl BlobStore for FsBlobStore {
         let commit_gate = Arc::new(Mutex::new(false));
         let _abort_guard = AbortBeforeRename(Arc::clone(&commit_gate));
         let stage_owned = stage.cloned();
+        #[cfg(test)]
+        let commit_hook = self.commit_hook.clone();
 
         tokio::task::spawn_blocking(move || -> std::result::Result<UploadReceipt, UploadError> {
             let _lock = lock;
@@ -766,6 +782,8 @@ impl BlobStore for FsBlobStore {
             // Commit boundary: check whether the outer future already cancelled
             // while this blocking task was queued, and if not, mark
             // `PutDispatched` under the same mutex BEFORE calling `rename`.
+            #[cfg(test)]
+            commit_hook(CommitPoint::BeforeDispatch);
             {
                 let aborted = commit_gate.lock().expect("fs commit gate poisoned");
                 if *aborted {
@@ -780,6 +798,8 @@ impl BlobStore for FsBlobStore {
                 }
             }
 
+            #[cfg(test)]
+            commit_hook(CommitPoint::AfterDispatch);
             // Atomic single-file swap: metadata and body become visible together.
             // On network filesystems (e.g. NFS) a rename RPC can commit on the
             // server before a replay fails, so a rename error does NOT prove
@@ -961,8 +981,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.blob");
         let mut frame = encode_framed_blob(b"body", "etag".into(), None).unwrap();
+        let mut wrong_magic = frame.clone();
+        wrong_magic[0] ^= 1;
         frame.pop();
         for invalid in [
+            wrong_magic,
             b"plain-legacy-archive".to_vec(),
             b"TPBLOB01\xff\xff\xff\xff".to_vec(),
             b"TPBLOB01\0\0\0\x04{}".to_vec(),
@@ -1193,6 +1216,92 @@ mod tests {
             read_all(&store, upper_key).await.unwrap().unwrap(),
             Bytes::from_static(b"upper-body")
         );
+    }
+
+    async fn cancel_before_rename(at: CommitPoint) -> (PublishStage, Option<Bytes>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = FsBlobStore::new(dir.path()).unwrap();
+        let key = "repos/v1/alice/cancel.tar.zst";
+        // Pause outside the commit mutex so dropping the future can take it.
+        let (paused, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        store.commit_hook = Arc::new(move |point| {
+            if point == at {
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                paused.send(resume).unwrap();
+                let _ = wait.blocking_recv();
+            }
+        });
+        let stage = PublishStageCell::seeded(PublishStage::PreparingArchive);
+        let attempt = PublishAttemptId::from_owned("cancel");
+        let mut put = store.put_conditional(
+            key,
+            Bytes::from_static(b"payload"),
+            UploadPrecondition::IfAbsent,
+            &attempt,
+            Some(&stage),
+        );
+        let resume = tokio::select! {
+            signal = reached.recv() => signal.unwrap(),
+            result = &mut put => panic!("put completed before pause: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("commit pause timed out"),
+        };
+        drop(put);
+        let cancelled_at = stage.get();
+        assert!(!store.canonical_path_for(key).unwrap().try_exists().unwrap());
+        resume.send(()).unwrap();
+
+        // The read takes the same key lock, so the detached writer has finished.
+        let stored = read_all(&store, key).await.unwrap();
+        assert_eq!(stage.get(), cancelled_at);
+        assert!(std::fs::read_dir(dir.path().join(TMP_DIR_NAME))
+            .unwrap()
+            .next()
+            .is_none());
+        (cancelled_at, stored)
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_dispatch_prevents_rename() {
+        let (stage, stored) = cancel_before_rename(CommitPoint::BeforeDispatch).await;
+        assert_eq!(stage, PublishStage::PreparingArchive);
+        assert_eq!(stored, None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_before_cancellation_still_renames() {
+        let (stage, stored) = cancel_before_rename(CommitPoint::AfterDispatch).await;
+        assert_eq!(
+            stage,
+            PublishStage::PutDispatched {
+                attempt: PublishAttemptId::from_owned("cancel"),
+            }
+        );
+        assert_eq!(stored, Some(Bytes::from_static(b"payload")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_sync_failure_after_rename_is_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBlobStore::new(dir.path()).unwrap();
+        let key = "repos/v1/alice/put-sync.tar.zst";
+        let attempt = PublishAttemptId::new();
+        let err = {
+            let _fail = FailFsyncGuard::register(dir.path().to_path_buf());
+            store
+                .put_conditional(
+                    key,
+                    Bytes::from_static(b"payload"),
+                    UploadPrecondition::IfAbsent,
+                    &attempt,
+                    None,
+                )
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, UploadError::Ambiguous { attempt: id, .. } if id == attempt));
+        let meta = store.head(key).await.unwrap().unwrap();
+        assert_eq!(meta.attempt.as_deref(), Some(attempt.as_str()));
     }
 
     #[tokio::test]

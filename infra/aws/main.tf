@@ -322,6 +322,7 @@ locals {
     tigris_bucket         = var.tigris_bucket
     s3_endpoint_url       = var.s3_endpoint_url
     s3_region             = coalesce(var.s3_region, var.region)
+    s3_force_path_style   = var.s3_force_path_style
     ecr_registry          = local.ecr_registry
     compose_yaml          = local.compose_yaml
   })

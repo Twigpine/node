@@ -302,3 +302,9 @@ variable "s3_endpoint_url" {
   type        = string
   default     = ""
 }
+
+variable "s3_force_path_style" {
+  description = "Use path-style S3 addressing for repository archives (for example, with MinIO)."
+  type        = bool
+  default     = false
+}
