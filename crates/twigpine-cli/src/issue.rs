@@ -210,6 +210,18 @@ async fn cmd_create(
     Ok(())
 }
 
+/// Keep only the fields `issue list` renders. A page can carry megabytes of
+/// body text and the walk holds every page in memory, so retaining the full
+/// issue objects would multiply the memory cost for data nothing prints.
+fn display_row(issue: &Value) -> Value {
+    json!({
+        "id": issue["id"].clone(),
+        "title": issue["title"].clone(),
+        "status": issue["status"].clone(),
+        "created_at": issue["created_at"].clone(),
+    })
+}
+
 async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()> {
     let (owner, name) = resolve_owner_repo_pair(&repo, dir.as_deref())?;
 
@@ -228,7 +240,13 @@ async fn cmd_list(repo: String, node: String, dir: Option<PathBuf>) -> Result<()
 
             let resp = crate::http::read_json(client.get_authed(&path).await?, "issues").await?;
 
-            issues.extend(resp["issues"].as_array().cloned().unwrap_or_default());
+            // A page without an `issues` array is not an empty page: treating
+            // it as one would silently truncate the listing at that point.
+            // An explicit empty array stays a valid last page.
+            let page = resp["issues"]
+                .as_array()
+                .context("issue list response is missing the 'issues' array")?;
+            issues.extend(page.iter().map(display_row));
 
             match crate::http::decode_next_cursor(&resp)? {
                 Some(next) => {
@@ -684,6 +702,54 @@ mod tests {
             err.to_string().contains("invalid issue pagination cursor"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cmd_list_missing_issues_array_is_a_command_error() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_issue_page(
+            &mut server,
+            "limit=200",
+            r#"{"issues":[{"id":"a","title":"one","status":"open"}],"next_cursor":"c1"}"#,
+        )
+        .await;
+        let second =
+            mock_issue_page(&mut server, "limit=200&after=c1", r#"{"next_cursor":null}"#).await;
+
+        let err = cmd_list(
+            "myrepo".to_string(),
+            server.url(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a continuation page without an issues array must not read as empty");
+        assert!(
+            err.to_string().contains("'issues' array"),
+            "unexpected error: {err:#}"
+        );
+
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[test]
+    fn display_row_drops_fields_the_list_does_not_print() {
+        let row = display_row(&json!({
+            "id": "a",
+            "title": "one",
+            "status": "open",
+            "created_at": "2026-01-01T00:00:00Z",
+            "body": "x".repeat(1024),
+            "signed_payload": { "signature": "sig" },
+        }));
+        assert_eq!(row["id"], "a");
+        assert_eq!(row["title"], "one");
+        assert_eq!(row["status"], "open");
+        assert_eq!(row["created_at"], "2026-01-01T00:00:00Z");
+        assert!(row.get("body").is_none());
+        assert!(row.get("signed_payload").is_none());
     }
 
     #[tokio::test]

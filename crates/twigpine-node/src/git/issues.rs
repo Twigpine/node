@@ -528,11 +528,11 @@ pub fn list_issues_page(
     )?;
 
     let mut stdout = output.as_slice();
-    let mut issues = Vec::with_capacity(page_refs.len());
+    let mut read_issues = Vec::with_capacity(page_refs.len());
 
     for (ref_name, object) in page_refs {
         match read_batch_record(&object, &mut stdout)? {
-            Some(content) => issues.push(content),
+            Some(content) => read_issues.push((ref_name, content)),
             None => {
                 check_deadline()?;
                 if ref_name_resolves_bounded(git_bin, repo_path, &ref_name, deadline)? {
@@ -547,7 +547,89 @@ pub fn list_issues_page(
         "unexpected extra git cat-file --batch output"
     );
 
-    Ok((issues, next_cursor))
+    Ok(cap_encoded_page(
+        read_issues,
+        next_cursor,
+        PAGE_RESPONSE_BUDGET,
+    ))
+}
+
+/// Ceiling for the encoded issue page, below the API's 8 MiB JSON body limit.
+const PAGE_RESPONSE_BUDGET: usize = 7 * 1024 * 1024;
+
+/// Envelope of the response around its issue elements
+/// (`{"issues":[...],"next_cursor":...}`), with slack for the cursor string.
+const PAGE_RESPONSE_ENVELOPE: usize = 64;
+
+/// Cap the page by the size it will have on the wire, not by its blob bytes.
+///
+/// The raw budget above counts blob bytes, but the response is the parsed and
+/// re-serialized issues: lossy UTF-8 replacement turns one invalid byte into a
+/// 3-byte U+FFFD and escape normalization can change the rest. A page that fits
+/// the raw budget can therefore still exceed the client's 8 MiB body cap and
+/// fail every request, leaving the cursor unreachable.
+///
+/// Keeps issues in order while the encoded total stays inside `budget`. An
+/// issue that cannot fit on its own is skipped with a warning and the cursor
+/// advances past it (the same policy as the raw oversize path); an issue that
+/// no longer fits after earlier ones ends the page, with the cursor naming the
+/// last included issue so nothing unread is skipped.
+fn cap_encoded_page(
+    entries: Vec<(String, String)>,
+    next_cursor: Option<String>,
+    budget: usize,
+) -> (Vec<String>, Option<String>) {
+    let mut used = PAGE_RESPONSE_ENVELOPE + next_cursor.as_ref().map_or(0, String::len);
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut cursor = next_cursor;
+    let mut last_kept: Option<String> = None;
+    let mut last_skipped: Option<String> = None;
+
+    for (id, raw) in entries {
+        // Measure exactly what the API will serialize: it parses each blob and
+        // re-encodes the value, dropping unparseable blobs entirely.
+        let encoded = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|value| serde_json::to_string(&value).ok())
+            .map_or(0, |json| json.len());
+
+        if used.saturating_add(encoded).saturating_add(1) <= budget {
+            used += encoded + 1;
+            last_kept = Some(id);
+            last_skipped = None;
+            kept.push(raw);
+        } else if PAGE_RESPONSE_ENVELOPE
+            .saturating_add(encoded)
+            .saturating_add(1)
+            > budget
+        {
+            // Too large for a page of its own: skip it and move the cursor
+            // past it, as the raw oversize path does, or it would wedge every
+            // page it appears on.
+            tracing::warn!(
+                issue = %id,
+                "skipping an issue whose encoded form exceeds the page response budget"
+            );
+            last_skipped = Some(id);
+        } else if kept.is_empty() {
+            // It would fit on an empty page; only the cursor estimate tipped
+            // it over. Include it rather than lose it: the envelope slack
+            // covers the cursor.
+            used = used.saturating_add(encoded).saturating_add(1);
+            last_kept = Some(id);
+            kept.push(raw);
+        } else {
+            // Stop before this issue and point the cursor at the last one
+            // actually included, so the next page starts exactly here.
+            return (kept, last_kept);
+        }
+    }
+
+    if last_skipped.is_some() {
+        // The final issue was skipped: let the client move past it.
+        cursor = last_skipped;
+    }
+    (kept, cursor)
 }
 
 pub(crate) fn is_valid_issue_id(id: &str) -> bool {
@@ -1415,5 +1497,69 @@ mod tests {
             Some("a\nb\u{fffd}\n".to_owned())
         );
         assert!(stdout.is_empty());
+    }
+
+    fn encoded_len(raw: &str) -> usize {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        serde_json::to_string(&value).unwrap().len()
+    }
+
+    #[test]
+    fn cap_encoded_page_keeps_issues_within_the_budget() {
+        let entries = vec![
+            ("a".to_string(), r#"{"id":"a"}"#.to_string()),
+            ("b".to_string(), r#"{"id":"b"}"#.to_string()),
+        ];
+
+        let (kept, cursor) = cap_encoded_page(entries, None, 1024);
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn cap_encoded_page_stops_before_an_issue_that_no_longer_fits() {
+        let entries: Vec<(String, String)> = ["a", "b", "c"]
+            .iter()
+            .map(|id| (id.to_string(), format!(r#"{{"id":"{id}"}}"#)))
+            .collect();
+        let fits_two = PAGE_RESPONSE_ENVELOPE
+            + 1 // the cursor string below
+            + entries[..2].iter().map(|(_, raw)| encoded_len(raw) + 1).sum::<usize>();
+
+        let (kept, cursor) = cap_encoded_page(entries, Some("z".to_string()), fits_two);
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(cursor.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn cap_encoded_page_skips_a_solo_oversize_issue_and_cursors_past_it() {
+        let small = r#"{"id":"a"}"#.to_string();
+        let huge = format!(r#"{{"id":"b","body":"{}"}}"#, "x".repeat(4096));
+        let budget = PAGE_RESPONSE_ENVELOPE + encoded_len(&small) + 1;
+
+        let (kept, cursor) = cap_encoded_page(
+            vec![("a".to_string(), small), ("b".to_string(), huge)],
+            None,
+            budget,
+        );
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(cursor.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn cap_encoded_page_measures_the_reserialized_issue_not_the_blob() {
+        // `1e9` is 3 bytes of blob but `1000000000.0` once parsed and encoded,
+        // so a budget that fits the raw text must still reject the response form.
+        let raw = r#"{"id":"a","n":1e9}"#.to_string();
+        assert!(encoded_len(&raw) > raw.len());
+        let budget = PAGE_RESPONSE_ENVELOPE + raw.len();
+
+        let (kept, cursor) = cap_encoded_page(vec![("a".to_string(), raw)], None, budget);
+
+        assert!(kept.is_empty());
+        assert_eq!(cursor.as_deref(), Some("a"));
     }
 }

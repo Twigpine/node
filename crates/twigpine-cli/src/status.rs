@@ -148,13 +148,19 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                     }
                 };
 
-                if let Some(page_issues) = body["issues"].as_array() {
-                    for issue in page_issues {
-                        if issue["status"].as_str() == Some("open") {
-                            open_count += 1;
-                            if open_issues.len() < 3 {
-                                open_issues.push(issue.clone());
-                            }
+                // A page without an `issues` array is not an empty page: counting
+                // it as one would print a short open count as if it were exact.
+                // An explicit empty array stays a valid last page.
+                let Some(page_issues) = body["issues"].as_array() else {
+                    println!("  issues    unavailable (invalid issue page)");
+                    complete = false;
+                    break;
+                };
+                for issue in page_issues {
+                    if issue["status"].as_str() == Some("open") {
+                        open_count += 1;
+                        if open_issues.len() < 3 {
+                            open_issues.push(issue.clone());
                         }
                     }
                 }
