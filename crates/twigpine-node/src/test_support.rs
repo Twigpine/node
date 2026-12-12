@@ -26585,6 +26585,7 @@ mod tests {
                         .send(crate::p2p::SwarmStatus {
                             connected_peers: 1,
                             gossipsub_mesh_peers: 1,
+                            gossipsub_keygraft_mesh_peers: 1,
                             gossipsub_all_peers: 2,
                             listen_addrs: vec!["/ip4/127.0.0.1/udp/9000/quic-v1".into()],
                             pending_did_lookups: 7,

@@ -42,6 +42,29 @@ mod did_records;
 // Kept from before the rename on purpose: see docs/LEGACY-NAMES.md.
 pub const REF_UPDATES_TOPIC: &str = "gitlawb/ref-updates/v1";
 
+/// Topic for self-certifying keygraft identity logs.
+///
+/// New wires use the Twigpine name; only the pre-existing ref-update topic keeps
+/// the legacy `gitlawb` spelling for compatibility.
+pub const KEYGRAFT_LOGS_TOPIC: &str = "twigpine/keygraft-logs/v1";
+
+/// Outer gossip message cap for a keygraft log record. The HTTP input cap is
+/// 10 MiB; the gossip form wraps the same envelope array in a DID-bearing
+/// object, so it carries a small bounded allowance for that wrapper. Both
+/// transports still enforce the same 1024-record and 96 KiB envelope limits.
+pub(crate) const MAX_KEYGRAFT_GOSSIP_BYTES: usize = 10 * 1024 * 1024 + 2048;
+
+/// Transport frame allowance for one maximum-size keygraft gossip payload.
+/// libp2p applies the inbound topic cap to the protobuf-encoded message rather
+/// than only `data`, and the prost frame itself is decoded before the topic is
+/// known. One KiB covers that transport overhead without relaxing the payload
+/// cap enforced by [`ingest_keygraft_log`].
+const MAX_KEYGRAFT_GOSSIP_FRAME_BYTES: usize = MAX_KEYGRAFT_GOSSIP_BYTES + 1024;
+
+/// DID labels in keygraft gossip carry no independent authority, but bounding
+/// them keeps a malformed record small before the first envelope is parsed.
+const MAX_KEYGRAFT_DID_BYTES: usize = 256;
+
 /// Pre-parse budget, keyed on the mesh peer that HANDED us the message: 2000
 /// events per 60 seconds.
 ///
@@ -52,7 +75,7 @@ pub const REF_UPDATES_TOPIC: &str = "gitlawb/ref-updates/v1";
 /// is a bound on raw CPU before anything is parsed or verified, so it is sized
 /// to be well clear of any legitimate burst. Gossipsub re-shares mesh-wide, so
 /// one edge carries the traffic of every author routed through it; 2000 per
-/// minute is roughly 33 parse-plus-Ed25519-verify per second, a fraction of a
+/// minute is roughly 33 parse-plus-signature-verify per second, a fraction of a
 /// core, while still bounding what a single edge can cost.
 const GOSSIP_SOURCE_MAX_EVENTS: usize = 2000;
 /// Post-auth budget, keyed on the authenticated `node_did`: 500 events per 60
@@ -335,6 +358,21 @@ const IDENTIFY_ADDRESS_WINDOW: Duration = Duration::from_secs(60);
 const IDENTIFY_ADDRESS_TTL: Duration = Duration::from_secs(30 * 60);
 const IDENTIFY_ADDRESS_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// A complete keygraft identity log replicated over gossipsub.
+///
+/// This record carries no transport signature: the keygraft chain is itself the
+/// authentication and fork evidence. `did` is only a consistency check and a
+/// convenient routing label.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeygraftLogRecord {
+    /// Root DID the log binds. This is routing metadata; acceptance still comes
+    /// from the signed keygraft chain itself, not from the peer that forwarded it.
+    pub did: String,
+    /// Canonical keygraft envelope strings, complete from the binding record.
+    pub envelopes: Vec<String>,
+}
+
 /// A ref-update event published to Gossipsub when a push lands.
 ///
 /// The signing bytes are this struct serialized with `sig` set to None (see
@@ -460,6 +498,19 @@ fn ref_update_publish_args(
 ) -> serde_json::Result<(gossipsub::IdentTopic, Vec<u8>)> {
     let bytes = signed_publish_bytes(keypair, event)?;
     Ok((gossipsub::IdentTopic::new(REF_UPDATES_TOPIC), bytes))
+}
+
+/// Exactly the pair the swarm loop hands `gossipsub.publish` for one verified
+/// keygraft log. Extracted for the same reason as `ref_update_publish_args`:
+/// the select arm itself is not unit-testable, so the topic and wire bytes must
+/// be pinned below the arm.
+fn keygraft_log_publish_args(
+    record: &KeygraftLogRecord,
+) -> serde_json::Result<(gossipsub::IdentTopic, Vec<u8>)> {
+    Ok((
+        gossipsub::IdentTopic::new(KEYGRAFT_LOGS_TOPIC),
+        serde_json::to_vec(record)?,
+    ))
 }
 
 /// Resolve the public key behind a claimed `node_did`, refusing anything that
@@ -1150,6 +1201,197 @@ thread_local! {
     static PEER_EXISTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What the ingest path decided about one inbound keygraft log record.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeygraftIngestOutcome {
+    /// The log verified and its transaction committed. `new_records` is zero for
+    /// a valid duplicate and positive when this node learned new key material.
+    Accepted { new_records: usize },
+    /// A valid rival branch was first-seen evidence of a fork. The fork marker
+    /// is durable, but the branch itself must not be replicated by this node.
+    Fork,
+    /// Malformed, oversize, mismatched, or cryptographically invalid input.
+    Rejected(String),
+    /// Database work failed before a committed acceptance decision, so nothing
+    /// may be treated as replicated.
+    WriteFailed(String),
+    /// The forwarding peer exhausted the shared pre-parse ingest budget.
+    SourceRateLimited,
+}
+
+fn hash_message_part(hasher: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest as _;
+
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// A message id for the parts of a keygraft log that carry identity meaning.
+///
+/// Keygraft canonicalizes and signs each record body, but the envelope wrapper
+/// around that body is still JSON and may carry insignificant whitespace or a
+/// different signature-entry order. Hashing the raw gossip bytes would treat
+/// each of those spellings as a new message, letting one valid log bypass the
+/// duplicate cache by rewriting bytes that do not change the chain. The wire
+/// record is parsed here and the stable facts are hashed instead: the DID, the
+/// ordered record ids, and each record's signature entries sorted into one
+/// order. Malformed input falls back to the raw-byte id; it is rejected rather
+/// than forwarded either way.
+fn keygraft_semantic_message_id(data: &[u8]) -> Option<gossipsub::MessageId> {
+    use sha2::Digest as _;
+
+    // A spelling that is itself outside the ingest bounds must keep the
+    // raw-byte fallback. Otherwise an oversized or otherwise invalid spelling
+    // could enter the duplicate cache under the id a valid spelling needs.
+    if data.len() > MAX_KEYGRAFT_GOSSIP_BYTES {
+        return None;
+    }
+    let record: KeygraftLogRecord = serde_json::from_slice(data).ok()?;
+    if record.did.len() > MAX_KEYGRAFT_DID_BYTES
+        || record.envelopes.is_empty()
+        || record.envelopes.len() > keygraft::verify::MAX_LOG_RECORDS
+        || record
+            .envelopes
+            .iter()
+            .any(|envelope| envelope.len() > keygraft::record::MAX_ENVELOPE_BYTES)
+    {
+        return None;
+    }
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"twigpine/keygraft-log-message-id/v1");
+    hash_message_part(&mut hasher, record.did.as_bytes());
+    hasher.update((record.envelopes.len() as u64).to_be_bytes());
+    for envelope_bytes in &record.envelopes {
+        let envelope = keygraft::record::Envelope::parse(envelope_bytes.as_bytes()).ok()?;
+        hash_message_part(&mut hasher, envelope.record_id().as_str().as_bytes());
+        let mut sigs = envelope
+            .sigs
+            .iter()
+            .map(|sig| (sig.key.as_str(), sig.sig.as_str()))
+            .collect::<Vec<_>>();
+        sigs.sort_unstable();
+        hasher.update((sigs.len() as u64).to_be_bytes());
+        for (key, sig) in sigs {
+            hash_message_part(&mut hasher, key.as_bytes());
+            hash_message_part(&mut hasher, sig.as_bytes());
+        }
+    }
+    Some(gossipsub::MessageId::from(hasher.finalize().to_vec()))
+}
+
+/// Transport propagation decision for a validated keygraft gossip message.
+///
+/// Every cryptographically valid log may forward, including one this node
+/// already knows: gossipsub's own duplicate cache is the deduplication layer,
+/// while using local database novelty here would starve topologies where this
+/// node is the only path between two peers. Forks, local write failures, and
+/// rate-limit sheds are ignored rather than rejected so an honest forwarder is
+/// not penalized for a message whose failure is local or non-malicious.
+/// Invalid input is the only rejection.
+fn keygraft_message_acceptance(outcome: &KeygraftIngestOutcome) -> gossipsub::MessageAcceptance {
+    match outcome {
+        KeygraftIngestOutcome::Accepted { .. } => gossipsub::MessageAcceptance::Accept,
+        KeygraftIngestOutcome::Rejected(_) => gossipsub::MessageAcceptance::Reject,
+        KeygraftIngestOutcome::Fork
+        | KeygraftIngestOutcome::WriteFailed(_)
+        | KeygraftIngestOutcome::SourceRateLimited => gossipsub::MessageAcceptance::Ignore,
+    }
+}
+
+/// Transport propagation decision for a validated ref-update gossip message.
+fn ref_update_message_acceptance(outcome: &IngestOutcome) -> gossipsub::MessageAcceptance {
+    match outcome {
+        IngestOutcome::Accepted | IngestOutcome::UnsignedAdmitted => {
+            gossipsub::MessageAcceptance::Accept
+        }
+        IngestOutcome::Rejected(_) | IngestOutcome::StaleTimestamp(_) => {
+            gossipsub::MessageAcceptance::Reject
+        }
+        IngestOutcome::WriteFailed(_)
+        | IngestOutcome::SourceRateLimited
+        | IngestOutcome::AuthorRateLimited(_)
+        | IngestOutcome::UnsignedSourceRateLimited(_)
+        | IngestOutcome::Replayed => gossipsub::MessageAcceptance::Ignore,
+    }
+}
+
+/// Handle one inbound keygraft identity log record.
+///
+/// The payload is self-certifying rather than transport-signed: its authority
+/// comes from the keygraft chain, and this function deliberately runs the same
+/// verifier and first-seen transaction as the HTTP publish endpoint. A fork is
+/// evidence and is remembered, but it is not a replication candidate.
+pub(crate) async fn ingest_keygraft_log(
+    db: &Db,
+    limiters: &IngestLimiters,
+    data: &[u8],
+    propagation_source: &PeerId,
+) -> KeygraftIngestOutcome {
+    // Charge the forwarding peer before parse and before the comparatively
+    // expensive ML-DSA verification. There is no author signature outside the
+    // log to key a tighter bucket on; keygraft's own signatures can only be
+    // known after the work this bound protects.
+    if !limiters.source.check(&propagation_source.to_string()).await {
+        return KeygraftIngestOutcome::SourceRateLimited;
+    }
+    if data.len() > MAX_KEYGRAFT_GOSSIP_BYTES {
+        return KeygraftIngestOutcome::Rejected(format!(
+            "keygraft gossip record exceeds {} bytes",
+            MAX_KEYGRAFT_GOSSIP_BYTES
+        ));
+    }
+    let record: KeygraftLogRecord = match serde_json::from_slice(data) {
+        Ok(record) => record,
+        Err(err) => {
+            return KeygraftIngestOutcome::Rejected(format!(
+                "keygraft gossip record is not valid JSON: {err}"
+            ))
+        }
+    };
+    if record.did.len() > MAX_KEYGRAFT_DID_BYTES {
+        return KeygraftIngestOutcome::Rejected("keygraft gossip DID exceeds 256 bytes".to_owned());
+    }
+    if record.envelopes.is_empty() || record.envelopes.len() > keygraft::verify::MAX_LOG_RECORDS {
+        return KeygraftIngestOutcome::Rejected(
+            "keygraft gossip log is empty or exceeds 1024 records".to_owned(),
+        );
+    }
+    if record
+        .envelopes
+        .iter()
+        .any(|envelope| envelope.len() > keygraft::record::MAX_ENVELOPE_BYTES)
+    {
+        return KeygraftIngestOutcome::Rejected(
+            "keygraft gossip envelope exceeds 96 KiB".to_owned(),
+        );
+    }
+    let first = match keygraft::record::Envelope::parse(record.envelopes[0].as_bytes()) {
+        Ok(first) => first,
+        Err(err) => return KeygraftIngestOutcome::Rejected(err.message().to_owned()),
+    };
+    if first.body.did != record.did {
+        return KeygraftIngestOutcome::Rejected(
+            "keygraft gossip DID does not match the binding record".to_owned(),
+        );
+    }
+
+    match crate::keygraft_log::accept_log(db, &record.envelopes).await {
+        Ok(accepted) => KeygraftIngestOutcome::Accepted {
+            new_records: accepted.new_records,
+        },
+        Err(crate::keygraft_log::KeygraftAcceptError::Fork(_)) => KeygraftIngestOutcome::Fork,
+        Err(crate::keygraft_log::KeygraftAcceptError::BadLog(err)) => {
+            KeygraftIngestOutcome::Rejected(format!("{}: {}", err.code().as_str(), err.message()))
+        }
+        Err(crate::keygraft_log::KeygraftAcceptError::ShortLog) => KeygraftIngestOutcome::Rejected(
+            "submitted log is shorter than the stored log".to_owned(),
+        ),
+        Err(crate::keygraft_log::KeygraftAcceptError::Internal(action, err)) => {
+            KeygraftIngestOutcome::WriteFailed(format!("{action}: {err}"))
+        }
+    }
+}
+
 /// Handle one inbound gossip ref-update: authenticate it, then write it.
 ///
 /// The swarm loop and the tests share this one path, so a guard cannot hold in
@@ -1599,6 +1841,7 @@ pub struct DidRecord {
 pub struct SwarmStatus {
     pub connected_peers: usize,
     pub gossipsub_mesh_peers: usize,
+    pub gossipsub_keygraft_mesh_peers: usize,
     pub gossipsub_all_peers: usize,
     pub listen_addrs: Vec<String>,
     pub pending_did_lookups: usize,
@@ -1609,6 +1852,8 @@ pub struct SwarmStatus {
 pub enum P2pCommand {
     /// Publish a ref-update event to Gossipsub
     PublishRefUpdate(RefUpdateEvent),
+    /// Publish a verified keygraft identity log to Gossipsub
+    PublishKeygraftLog(KeygraftLogRecord),
     /// Publish caller-supplied bytes to the ref-updates topic verbatim.
     ///
     /// Test-only seam. The production path signs and serializes the event
@@ -1646,8 +1891,29 @@ pub struct P2pHandle {
 }
 
 impl P2pHandle {
+    /// Build an isolated handle and the receiver its commands land on, without
+    /// starting a swarm. API tests use this to observe what a handler asked the
+    /// P2P layer to replicate.
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, mpsc::Receiver<P2pCommand>) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            Self {
+                tx,
+                local_peer_id: PeerId::random(),
+                did_permits: Arc::new(Semaphore::new(MAX_INFLIGHT_DID_LOOKUPS)),
+                did_negative: Arc::new(DidNegativeCache::default()),
+            },
+            rx,
+        )
+    }
+
     pub async fn publish_ref_update(&self, event: RefUpdateEvent) {
         let _ = self.tx.send(P2pCommand::PublishRefUpdate(event)).await;
+    }
+
+    pub async fn publish_keygraft_log(&self, record: KeygraftLogRecord) {
+        let _ = self.tx.send(P2pCommand::PublishKeygraftLog(record)).await;
     }
 
     /// Test-only: publish raw bytes to the ref-updates topic. See
@@ -4213,6 +4479,43 @@ fn read_p2p_keypair(key_path: &Path) -> Result<identity::Keypair> {
     read_p2p_keypair_from(file, key_path)
 }
 
+/// Build the gossipsub configuration in one testable place.
+///
+/// Keygraft logs reuse the HTTP outer cap rather than the 64 KiB gossipsub
+/// default: one maximum-size keygraft envelope is already larger than that
+/// default before the record wrapper or any rotations are counted. The frame
+/// cap itself is global because prost decodes the frame before the topic is
+/// known, so the ref-update topic needs its own explicit cap to keep the old
+/// budget.
+fn build_gossipsub_config() -> gossipsub::Config {
+    let keygraft_topic_hash = gossipsub::IdentTopic::new(KEYGRAFT_LOGS_TOPIC).hash();
+    gossipsub::ConfigBuilder::default()
+        .heartbeat_interval(Duration::from_secs(10))
+        .validation_mode(gossipsub::ValidationMode::Permissive)
+        // Hold every inbound message in the memcache until application ingest
+        // judges it. That is what makes "do not replicate invalid keygraft
+        // branches" a transport property rather than only a database outcome.
+        .validate_messages()
+        .max_transmit_size(MAX_KEYGRAFT_GOSSIP_FRAME_BYTES)
+        .max_transmit_size_for_topic(MAX_KEYGRAFT_GOSSIP_FRAME_BYTES, keygraft_topic_hash.clone())
+        .max_transmit_size_for_topic(
+            64 * 1024,
+            gossipsub::IdentTopic::new(REF_UPDATES_TOPIC).hash(),
+        )
+        .message_id_fn(move |msg: &gossipsub::Message| {
+            if msg.topic == keygraft_topic_hash {
+                if let Some(id) = keygraft_semantic_message_id(&msg.data) {
+                    return id;
+                }
+            }
+            let mut h = DefaultHasher::new();
+            msg.data.hash(&mut h);
+            gossipsub::MessageId::from(h.finish().to_string())
+        })
+        .build()
+        .expect("gossipsub config")
+}
+
 /// Start the libp2p swarm. Returns a handle for sending commands and the
 /// listening multiaddrs. Runs the event loop as a background tokio task
 /// that exits cleanly when `shutdown_rx` flips to `true`.
@@ -4261,16 +4564,8 @@ pub async fn start(
     let mut kademlia = kad::Behaviour::with_config(local_peer_id, kad_store, kad_config);
     kademlia.set_mode(Some(kad::Mode::Server));
 
-    let gossipsub_config = gossipsub::ConfigBuilder::default()
-        .heartbeat_interval(Duration::from_secs(10))
-        .validation_mode(gossipsub::ValidationMode::Permissive)
-        .message_id_fn(|msg: &gossipsub::Message| {
-            let mut h = DefaultHasher::new();
-            msg.data.hash(&mut h);
-            gossipsub::MessageId::from(h.finish().to_string())
-        })
-        .build()
-        .expect("gossipsub config");
+    let gossipsub_config = build_gossipsub_config();
+
     let gossipsub = gossipsub::Behaviour::new(
         gossipsub::MessageAuthenticity::Signed(local_key.clone()),
         gossipsub_config,
@@ -4303,9 +4598,12 @@ pub async fn start(
         libp2p_swarm::Config::with_tokio_executor(),
     );
 
-    // Subscribe to the ref-updates topic
+    // Subscribe to both replication topics.
     let topic = gossipsub::IdentTopic::new(REF_UPDATES_TOPIC);
     swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
+    let keygraft_topic = gossipsub::IdentTopic::new(KEYGRAFT_LOGS_TOPIC);
+    swarm.behaviour_mut().gossipsub.subscribe(&keygraft_topic)?;
+    let keygraft_topic_hash = keygraft_topic.hash();
 
     // Listen on both IPv4 (local/mDNS + any IPv4 dials) and IPv6 (required
     // for Fly's 6PN inter-app network — <app>.internal DNS only returns AAAA
@@ -4387,8 +4685,63 @@ pub async fn start(
                             info!(addr = %address, "p2p listening");
                         }
                         SwarmEvent::Behaviour(TwigpineBehaviourEvent::Gossipsub(
-                            gossipsub::Event::Message { propagation_source, message, .. }
+                            gossipsub::Event::Message {
+                                propagation_source,
+                                message_id,
+                                message,
+                                ..
+                            }
                         )) => {
+                            if message.topic == keygraft_topic_hash {
+                                let outcome = ingest_keygraft_log(
+                                    &db,
+                                    &ingest_limiters,
+                                    &message.data,
+                                    &propagation_source,
+                                )
+                                .await;
+                                let acceptance = keygraft_message_acceptance(&outcome);
+                                swarm
+                                    .behaviour_mut()
+                                    .gossipsub
+                                    .report_message_validation_result(
+                                        &message_id,
+                                        &propagation_source,
+                                        acceptance,
+                                    );
+                                match outcome {
+                                    KeygraftIngestOutcome::Accepted { new_records } => {
+                                        if new_records > 0 {
+                                            info!(
+                                                from = %propagation_source,
+                                                new_records,
+                                                "keygraft log accepted via gossipsub"
+                                            );
+                                        }
+                                    }
+                                    KeygraftIngestOutcome::Fork => warn!(
+                                        from = %propagation_source,
+                                        "keygraft gossip supplied a rival branch; fork recorded and branch not replicated"
+                                    ),
+                                    KeygraftIngestOutcome::Rejected(reason) => warn!(
+                                        from = %propagation_source,
+                                        reason = %sanitize_for_log(&reason),
+                                        "dropped keygraft gossip record"
+                                    ),
+                                    KeygraftIngestOutcome::WriteFailed(reason) => warn!(
+                                        from = %propagation_source,
+                                        reason = %sanitize_for_log(&reason),
+                                        "verified keygraft gossip record but a write failed"
+                                    ),
+                                    KeygraftIngestOutcome::SourceRateLimited => warn!(
+                                        from = %propagation_source,
+                                        limit = GOSSIP_SOURCE_MAX_EVENTS,
+                                        window_secs = GOSSIP_INGEST_WINDOW.as_secs(),
+                                        "dropped keygraft gossip record: forwarding peer over the pre-parse ingest budget"
+                                    ),
+                                }
+                                continue;
+                            }
                             let outcome = ingest_ref_update(
                                 &db,
                                 &ingest_limiters,
@@ -4404,6 +4757,15 @@ pub async fn start(
                             // read, and without an accepted count the shed
                             // reasons have no denominator to be a rate of.
                             crate::metrics::record_gossip_ingest(outcome.metric_label());
+                            let acceptance = ref_update_message_acceptance(&outcome);
+                            swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .report_message_validation_result(
+                                    &message_id,
+                                    &propagation_source,
+                                    acceptance,
+                                );
                             match outcome {
                                 IngestOutcome::Accepted => {}
                                 IngestOutcome::UnsignedAdmitted => {}
@@ -4582,6 +4944,17 @@ pub async fn start(
                                 Err(e) => warn!(err = %e, "failed to sign ref-update; not publishing"),
                             }
                         }
+                        P2pCommand::PublishKeygraftLog(record) => {
+                            match keygraft_log_publish_args(&record) {
+                                Ok((topic, bytes)) => {
+                                    match swarm.behaviour_mut().gossipsub.publish(topic, bytes) {
+                                        Ok(id) => info!(msg_id = %id, did = %record.did, records = record.envelopes.len(), "published keygraft log"),
+                                        Err(e) => warn!(err = %e, "failed to publish keygraft log"),
+                                    }
+                                }
+                                Err(e) => warn!(err = %e, "failed to encode keygraft log; not publishing"),
+                            }
+                        }
                         #[cfg(test)]
                         P2pCommand::PublishRawRefUpdate(bytes) => {
                             let topic = gossipsub::IdentTopic::new(REF_UPDATES_TOPIC);
@@ -4634,6 +5007,11 @@ pub async fn start(
                             let status = SwarmStatus {
                                 connected_peers: swarm.connected_peers().count(),
                                 gossipsub_mesh_peers: swarm.behaviour().gossipsub.mesh_peers(&topic_hash).count(),
+                                gossipsub_keygraft_mesh_peers: swarm
+                                    .behaviour()
+                                    .gossipsub
+                                    .mesh_peers(&keygraft_topic_hash)
+                                    .count(),
                                 gossipsub_all_peers: swarm.behaviour().gossipsub.all_peers().count(),
                                 listen_addrs: swarm.listeners().map(|a| a.to_string()).collect(),
                                 pending_did_lookups: pending_get_did.len(),
@@ -12577,5 +12955,991 @@ mod tests {
             released,
             "the terminal event must clear pending and free the permit"
         );
+    }
+
+    // keygraft gossip ingest tests
+
+    struct KeygraftGossipFixture {
+        did: String,
+        binding: String,
+        rotation: String,
+        rival_binding: String,
+    }
+
+    fn keygraft_gossip_fixture() -> KeygraftGossipFixture {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use keygraft::crypto::aws_lc::AwsLcBackend;
+        use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
+        use keygraft::keys::{Commitment, PublicKey, RootDid};
+        use keygraft::record::{key_list_json, Envelope};
+        use keygraft::registry::Algorithm;
+
+        struct KeyMaterial {
+            public: PublicKey,
+            secret: Vec<u8>,
+        }
+
+        fn keypair(backend: &AwsLcBackend, algorithm: Algorithm) -> KeyMaterial {
+            let generated = backend.generate_keypair(algorithm).unwrap();
+            KeyMaterial {
+                public: PublicKey::from_bytes(algorithm, generated.public_key).unwrap(),
+                secret: generated.secret_key,
+            }
+        }
+
+        fn sign_record(
+            record_type: SignatureType,
+            did: &str,
+            seq: u64,
+            prev: Option<&str>,
+            created: u64,
+            keys: &[&KeyMaterial],
+            next_keys: Option<&[&KeyMaterial]>,
+        ) -> String {
+            let backend = AwsLcBackend;
+            let type_name = match record_type {
+                SignatureType::Binding => "binding",
+                SignatureType::Rotation => "rotation",
+                SignatureType::Revocation => "revocation",
+                SignatureType::Receipt => unreachable!("tests do not sign receipt records"),
+            };
+            let key_names = keys
+                .iter()
+                .map(|key| key.public.multibase().to_owned())
+                .collect::<Vec<_>>();
+            let next = next_keys.map(|keys| {
+                let names = keys
+                    .iter()
+                    .map(|key| key.public.multibase().to_owned())
+                    .collect::<Vec<_>>();
+                Commitment::from_data(&key_list_json(&names))
+                    .encoded()
+                    .to_owned()
+            });
+            let mut body = serde_json::Map::new();
+            body.insert("created".to_owned(), serde_json::json!(created));
+            body.insert("did".to_owned(), serde_json::json!(did));
+            body.insert("keys".to_owned(), serde_json::json!(key_names));
+            if let Some(next) = next {
+                body.insert("next".to_owned(), serde_json::json!(next));
+            }
+            body.insert("prev".to_owned(), serde_json::json!(prev));
+            body.insert("seq".to_owned(), serde_json::json!(seq));
+            body.insert("type".to_owned(), serde_json::json!(type_name));
+            body.insert("v".to_owned(), serde_json::json!(0u64));
+            let body = serde_json::Value::Object(body).to_string();
+            let message = signing_bytes(record_type, body.as_bytes());
+            let sigs = keys
+                .iter()
+                .map(|key| {
+                    let sig = backend
+                        .sign(key.public.algorithm(), &key.secret, &message)
+                        .unwrap();
+                    format!(
+                        r#"{{"key":"{}","sig":"{}"}}"#,
+                        key.public.multibase(),
+                        URL_SAFE_NO_PAD.encode(sig)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"body":{body},"sigs":[{sigs}]}}"#)
+        }
+
+        let backend = AwsLcBackend;
+        let ed = keypair(&backend, Algorithm::Ed25519);
+        let pq = keypair(&backend, Algorithm::MlDsa65);
+        let next_ed = keypair(&backend, Algorithm::Ed25519);
+        let next_pq = keypair(&backend, Algorithm::MlDsa65);
+        let third_ed = keypair(&backend, Algorithm::Ed25519);
+        let third_pq = keypair(&backend, Algorithm::MlDsa65);
+        let rival_pq = keypair(&backend, Algorithm::MlDsa65);
+        let root = RootDid::from_key(&ed.public).unwrap();
+        let did = root.as_str().to_owned();
+        let binding = sign_record(
+            SignatureType::Binding,
+            &did,
+            0,
+            None,
+            1_700_000_000,
+            &[&ed, &pq],
+            Some(&[&next_ed, &next_pq]),
+        );
+        let binding_id = Envelope::parse(binding.as_bytes())
+            .unwrap()
+            .record_id()
+            .as_str()
+            .to_owned();
+        let rotation = sign_record(
+            SignatureType::Rotation,
+            &did,
+            1,
+            Some(&binding_id),
+            1_700_000_100,
+            &[&next_ed, &next_pq],
+            Some(&[&third_ed, &third_pq]),
+        );
+        let rival_binding = sign_record(
+            SignatureType::Binding,
+            &did,
+            0,
+            None,
+            1_700_000_001,
+            &[&ed, &rival_pq],
+            Some(&[&third_ed, &third_pq]),
+        );
+        KeygraftGossipFixture {
+            did,
+            binding,
+            rotation,
+            rival_binding,
+        }
+    }
+
+    fn keygraft_gossip_bytes(did: &str, envelopes: Vec<String>) -> Vec<u8> {
+        serde_json::to_vec(&KeygraftLogRecord {
+            did: did.to_owned(),
+            envelopes,
+        })
+        .unwrap()
+    }
+
+    struct AdditionalKeygraftDb {
+        name: String,
+        pool: PgPool,
+        db: Arc<Db>,
+    }
+
+    /// Create an independent migrated database for a multi-node gossip test.
+    /// Sharing one test database would make the middle and leaf nodes write the
+    /// same rows, so it could never distinguish direct ingest from forwarded
+    /// ingest. The generated name is hex-only and length-bounded before it is
+    /// interpolated as an identifier.
+    async fn additional_keygraft_db(admin: &PgPool, label: &str) -> AdditionalKeygraftDb {
+        let name = format!("kgp2p_{label}_{}", uuid::Uuid::new_v4().simple());
+        assert!(
+            name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "generated test database name must be a safe Postgres identifier"
+        );
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(admin)
+            .await
+            .expect("create additional keygraft gossip test database");
+        let options = (*admin.connect_options()).clone().database(&name);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .expect("connect additional keygraft gossip test database");
+        let db = Arc::new(Db::for_testing(pool.clone()));
+        db.run_migrations()
+            .await
+            .expect("migrate additional keygraft gossip test database");
+        AdditionalKeygraftDb { name, pool, db }
+    }
+
+    async fn drop_additional_keygraft_db(admin: &PgPool, extra: AdditionalKeygraftDb) {
+        extra.pool.close().await;
+        sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+            extra.name
+        ))
+        .execute(admin)
+        .await
+        .expect("drop additional keygraft gossip test database");
+    }
+
+    async fn dialable_ipv4_addr(handle: &P2pHandle) -> Multiaddr {
+        let mut addr = None;
+        for _ in 0..100 {
+            if let Some(status) = handle.status().await {
+                if let Some(found) = status.listen_addrs.iter().find(|a| a.contains("/ip4/")) {
+                    addr = Some(found.replace("/ip4/0.0.0.0/", "/ip4/127.0.0.1/"));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        addr.expect("the swarm must be listening")
+            .parse()
+            .expect("the listen addr must parse")
+    }
+
+    async fn assert_no_keygraft_state(pool: &PgPool, context: &str) {
+        assert_eq!(
+            count(pool, "keygraft_logs").await,
+            0,
+            "{context}: a rejected record must write no keygraft log rows"
+        );
+        assert_eq!(
+            count(pool, "keygraft_fork_state").await,
+            0,
+            "{context}: a rejected record must write no fork state"
+        );
+    }
+
+    #[test]
+    fn gossipsub_config_validates_and_admits_the_keygraft_wire_budget() {
+        let config = build_gossipsub_config();
+        let keygraft_topic = gossipsub::IdentTopic::new(KEYGRAFT_LOGS_TOPIC).hash();
+        let ref_topic = gossipsub::IdentTopic::new(REF_UPDATES_TOPIC).hash();
+
+        assert!(config.validate_messages());
+        assert_eq!(
+            config.max_transmit_size(),
+            MAX_KEYGRAFT_GOSSIP_FRAME_BYTES,
+            "the prost frame is decoded before the topic is known, so the global frame cap must admit the largest permitted topic"
+        );
+        assert_eq!(
+            config.max_transmit_size_for_topic(&keygraft_topic),
+            MAX_KEYGRAFT_GOSSIP_FRAME_BYTES,
+            "the keygraft topic must carry the complete-log budget plus its wire and protobuf wrappers"
+        );
+        assert_eq!(
+            config.max_transmit_size_for_topic(&ref_topic),
+            65536,
+            "the unrelated ref-update transport budget stays at the gossipsub default"
+        );
+    }
+
+    #[test]
+    fn keygraft_message_id_ignores_wire_spelling_malleability() {
+        let fixture = keygraft_gossip_fixture();
+        let canonical = keygraft_gossip_bytes(&fixture.did, vec![fixture.binding.clone()]);
+        let canonical_id = keygraft_semantic_message_id(&canonical).unwrap();
+
+        let padded_envelope = format!("{{{}{}", " ".repeat(64), &fixture.binding[1..]);
+        let padded = keygraft_gossip_bytes(&fixture.did, vec![padded_envelope]);
+        assert_eq!(
+            keygraft_semantic_message_id(&padded),
+            Some(canonical_id.clone())
+        );
+
+        let parsed = keygraft::record::Envelope::parse(fixture.binding.as_bytes()).unwrap();
+        let mut reversed_sigs = parsed.sigs.clone();
+        reversed_sigs.reverse();
+        let reordered_envelope =
+            keygraft::record::build_envelope(&parsed.body.canonical_bytes, &reversed_sigs).unwrap();
+        let reordered = keygraft_gossip_bytes(
+            &fixture.did,
+            vec![String::from_utf8(reordered_envelope).unwrap()],
+        );
+        assert_eq!(
+            keygraft_semantic_message_id(&reordered),
+            Some(canonical_id.clone())
+        );
+
+        let reordered_outer = format!(
+            "{{\"envelopes\":[{}],\"did\":{}}}",
+            serde_json::to_string(&fixture.binding).unwrap(),
+            serde_json::to_string(&fixture.did).unwrap()
+        );
+        assert_eq!(
+            keygraft_semantic_message_id(reordered_outer.as_bytes()),
+            Some(canonical_id)
+        );
+
+        let rival = keygraft_gossip_bytes(&fixture.did, vec![fixture.rival_binding]);
+        assert_ne!(
+            keygraft_semantic_message_id(&rival),
+            keygraft_semantic_message_id(&canonical)
+        );
+        assert!(keygraft_semantic_message_id(b"not json").is_none());
+
+        let oversized = format!(
+            "{{\"did\":{},\"envelopes\":[{}]{}}}",
+            serde_json::to_string(&fixture.did).unwrap(),
+            serde_json::to_string(&fixture.binding).unwrap(),
+            " ".repeat(MAX_KEYGRAFT_GOSSIP_BYTES)
+        );
+        assert!(oversized.len() > MAX_KEYGRAFT_GOSSIP_BYTES);
+        assert!(keygraft_semantic_message_id(oversized.as_bytes()).is_none());
+
+        let config = build_gossipsub_config();
+        let topic = gossipsub::IdentTopic::new(KEYGRAFT_LOGS_TOPIC).hash();
+        let message = |data: Vec<u8>| gossipsub::Message {
+            source: None,
+            data,
+            sequence_number: None,
+            topic: topic.clone(),
+        };
+        assert_eq!(
+            config.message_id(&message(canonical.clone())),
+            config.message_id(&message(padded)),
+            "the configured transport id must use the semantic keygraft fingerprint"
+        );
+    }
+
+    #[test]
+    fn keygraft_publish_args_use_the_keygraft_topic_and_wire_record() {
+        let record = KeygraftLogRecord {
+            did: "did:key:z6MkpTHR8VNsBxYAAKWut5MGe5N1pS3sMavB7V49Tb5d8BjH".into(),
+            envelopes: vec!["envelope".into()],
+        };
+        let (topic, bytes) = keygraft_log_publish_args(&record).unwrap();
+        assert_eq!(
+            topic.hash(),
+            gossipsub::IdentTopic::new(KEYGRAFT_LOGS_TOPIC).hash()
+        );
+        let decoded: KeygraftLogRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.did, record.did);
+        assert_eq!(decoded.envelopes, record.envelopes);
+    }
+
+    #[test]
+    fn keygraft_validation_acceptance_never_forwards_forks_or_invalid_records() {
+        assert_eq!(
+            keygraft_message_acceptance(&KeygraftIngestOutcome::Accepted { new_records: 1 }),
+            gossipsub::MessageAcceptance::Accept
+        );
+        assert_eq!(
+            keygraft_message_acceptance(&KeygraftIngestOutcome::Accepted { new_records: 0 }),
+            gossipsub::MessageAcceptance::Accept,
+            "a valid duplicate still forwards; gossipsub's duplicate cache handles deduplication"
+        );
+        assert_eq!(
+            keygraft_message_acceptance(&KeygraftIngestOutcome::Fork),
+            gossipsub::MessageAcceptance::Ignore,
+            "a rival branch is fork evidence and must not be re-broadcast"
+        );
+        assert_eq!(
+            keygraft_message_acceptance(&KeygraftIngestOutcome::Rejected("bad".into())),
+            gossipsub::MessageAcceptance::Reject
+        );
+        for outcome in [
+            KeygraftIngestOutcome::WriteFailed("db".into()),
+            KeygraftIngestOutcome::SourceRateLimited,
+        ] {
+            assert_eq!(
+                keygraft_message_acceptance(&outcome),
+                gossipsub::MessageAcceptance::Ignore
+            );
+        }
+    }
+
+    #[test]
+    fn ref_update_validation_acceptance_matches_ingest_outcome() {
+        for outcome in [IngestOutcome::Accepted, IngestOutcome::UnsignedAdmitted] {
+            assert_eq!(
+                ref_update_message_acceptance(&outcome),
+                gossipsub::MessageAcceptance::Accept
+            );
+        }
+        for outcome in [
+            IngestOutcome::Rejected("bad".into()),
+            IngestOutcome::StaleTimestamp("stale".into()),
+        ] {
+            assert_eq!(
+                ref_update_message_acceptance(&outcome),
+                gossipsub::MessageAcceptance::Reject
+            );
+        }
+        for outcome in [
+            IngestOutcome::WriteFailed("db".into()),
+            IngestOutcome::SourceRateLimited,
+            IngestOutcome::AuthorRateLimited("author".into()),
+            IngestOutcome::UnsignedSourceRateLimited("source".into()),
+            IngestOutcome::Replayed,
+        ] {
+            assert_eq!(
+                ref_update_message_acceptance(&outcome),
+                gossipsub::MessageAcceptance::Ignore
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_valid_log_is_verified_and_persisted(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let bytes = keygraft_gossip_bytes(
+            &fixture.did,
+            vec![fixture.binding.clone(), fixture.rotation.clone()],
+        );
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert_eq!(outcome, KeygraftIngestOutcome::Accepted { new_records: 2 });
+        let rows = db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].envelope_json, fixture.binding);
+        assert_eq!(rows[1].envelope_json, fixture.rotation);
+        assert!(!db.keygraft_is_forked(&fixture.did).await.unwrap());
+
+        let duplicate =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+        assert_eq!(
+            duplicate,
+            KeygraftIngestOutcome::Accepted { new_records: 0 },
+            "a valid duplicate is not replication-worthy new state"
+        );
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_rival_binding_marks_fork_without_persisting_branch(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let first = keygraft_gossip_bytes(&fixture.did, vec![fixture.binding.clone()]);
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &first, &PeerId::random()).await;
+        assert_eq!(outcome, KeygraftIngestOutcome::Accepted { new_records: 1 });
+
+        let rival = keygraft_gossip_bytes(&fixture.did, vec![fixture.rival_binding]);
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &rival, &PeerId::random()).await;
+
+        assert_eq!(outcome, KeygraftIngestOutcome::Fork);
+        assert!(db.keygraft_is_forked(&fixture.did).await.unwrap());
+        let rows = db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the rival branch is fork evidence, not replicated log state"
+        );
+        assert_eq!(rows[0].envelope_json, fixture.binding);
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_short_rival_still_marks_fork_without_replacing_state(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let canonical = keygraft_gossip_bytes(
+            &fixture.did,
+            vec![fixture.binding.clone(), fixture.rotation.clone()],
+        );
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &canonical, &PeerId::random()).await;
+        assert_eq!(outcome, KeygraftIngestOutcome::Accepted { new_records: 2 });
+
+        let rival = keygraft_gossip_bytes(&fixture.did, vec![fixture.rival_binding]);
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &rival, &PeerId::random()).await;
+
+        assert_eq!(
+            outcome,
+            KeygraftIngestOutcome::Fork,
+            "a shorter rival branch is still seq-0 fork evidence"
+        );
+        assert!(db.keygraft_is_forked(&fixture.did).await.unwrap());
+        let rows = db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].envelope_json, fixture.binding);
+        assert_eq!(rows[1].envelope_json, fixture.rotation);
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_invalid_rival_is_rejected_without_marking_fork(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let first = keygraft_gossip_bytes(&fixture.did, vec![fixture.binding.clone()]);
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &first, &PeerId::random()).await;
+        assert_eq!(outcome, KeygraftIngestOutcome::Accepted { new_records: 1 });
+
+        let mut corrupted = fixture.rival_binding.into_bytes();
+        let index = corrupted.len() - 10;
+        corrupted[index] = if corrupted[index] == b'A' { b'B' } else { b'A' };
+        let corrupted = String::from_utf8(corrupted).unwrap();
+        let rival = keygraft_gossip_bytes(&fixture.did, vec![corrupted]);
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &rival, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("KG_BAD_SIG")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(
+            !db.keygraft_is_forked(&fixture.did).await.unwrap(),
+            "an invalid rival must not be accepted as fork evidence"
+        );
+        let rows = db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].envelope_json, fixture.binding);
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_invalid_signature_is_rejected_without_state(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let mut corrupted = fixture.binding.into_bytes();
+        let index = corrupted.len() - 10;
+        corrupted[index] = if corrupted[index] == b'A' { b'B' } else { b'A' };
+        let corrupted = String::from_utf8(corrupted).unwrap();
+        let bytes = keygraft_gossip_bytes(&fixture.did, vec![corrupted]);
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("KG_BAD_SIG")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "invalid signature").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_rate_limit_runs_before_parse_per_source(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let limiters = IngestLimiters::new();
+        let throttled = PeerId::random();
+        let other = PeerId::random();
+        let valid = keygraft_gossip_bytes(&fixture.did, vec![fixture.binding.clone()]);
+
+        for i in 0..GOSSIP_SOURCE_MAX_EVENTS {
+            let outcome = ingest_keygraft_log(&db, &limiters, b"not json at all", &throttled).await;
+            assert!(
+                matches!(outcome, KeygraftIngestOutcome::Rejected(_)),
+                "flood message {i} is inside the budget, so it is admitted and then dropped as malformed, got {outcome:?}"
+            );
+        }
+
+        let outcome = ingest_keygraft_log(&db, &limiters, &valid, &throttled).await;
+        assert_eq!(
+            outcome,
+            KeygraftIngestOutcome::SourceRateLimited,
+            "malformed keygraft traffic must spend the forwarding peer's pre-parse budget"
+        );
+        assert_eq!(
+            count(&pool, "keygraft_logs").await,
+            0,
+            "the rate-limited valid log must not be ingested"
+        );
+
+        let outcome = ingest_keygraft_log(&db, &limiters, &valid, &other).await;
+        assert_eq!(
+            outcome,
+            KeygraftIngestOutcome::Accepted { new_records: 1 },
+            "one noisy forwarding peer must not spend another peer's keygraft budget"
+        );
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_outer_size_bound_is_rejected_before_parse(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let bytes = vec![b'x'; MAX_KEYGRAFT_GOSSIP_BYTES + 1];
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("bytes")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "outer size bound").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_count_bound_is_rejected_before_verification(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let did = "did:key:z6MkpTHR8VNsBxYAAKWut5MGe5N1pS3sMavB7V49Tb5d8BjH";
+
+        for envelopes in [
+            Vec::new(),
+            vec!["x".to_owned(); keygraft::verify::MAX_LOG_RECORDS + 1],
+        ] {
+            let bytes = keygraft_gossip_bytes(did, envelopes);
+            let outcome =
+                ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+            assert!(
+                matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("1024 records")),
+                "unexpected outcome: {outcome:?}"
+            );
+        }
+        assert_no_keygraft_state(&pool, "out-of-count log").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_did_length_bound_is_rejected_without_state(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let bytes = keygraft_gossip_bytes(&"d".repeat(257), vec![fixture.binding]);
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("256 bytes")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "did length bound").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_unparseable_envelope_is_rejected_without_state(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let did = "did:key:z6MkpTHR8VNsBxYAAKWut5MGe5N1pS3sMavB7V49Tb5d8BjH";
+        let bytes = keygraft_gossip_bytes(did, vec!["not a keygraft envelope".to_owned()]);
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(_)),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "unparseable envelope").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_did_mismatch_is_rejected_without_state(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let wrong_did = "did:key:z6MkpTHR8VNsBxYAAKWut5MGe5N1pS3sMavB7V49Tb5d8BjH";
+        assert_ne!(wrong_did, fixture.did);
+        let bytes = keygraft_gossip_bytes(wrong_did, vec![fixture.binding]);
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("does not match")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "did mismatch").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_unknown_field_is_rejected_without_state(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&keygraft_gossip_bytes(&fixture.did, vec![fixture.binding]))
+                .unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".to_owned(), serde_json::json!(true));
+        let bytes = serde_json::to_vec(&value).unwrap();
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(_)),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "unknown field").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_oversize_record_is_rejected_without_state(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let oversized = "x".repeat(keygraft::record::MAX_ENVELOPE_BYTES + 1);
+        let did = "did:key:z6MkpTHR8VNsBxYAAKWut5MGe5N1pS3sMavB7V49Tb5d8BjH";
+        let bytes = keygraft_gossip_bytes(did, vec![oversized]);
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::Rejected(ref reason) if reason.contains("96 KiB")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert_no_keygraft_state(&pool, "oversize record").await;
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_database_failure_is_writefailed_not_accepted(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let bytes = keygraft_gossip_bytes(&fixture.did, vec![fixture.binding]);
+        pool.close().await;
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert!(
+            matches!(outcome, KeygraftIngestOutcome::WriteFailed(_)),
+            "unexpected outcome: {outcome:?}"
+        );
+    }
+
+    /// Multi-hop transport proof for the fork rule. The sender and leaf are
+    /// only connected through the middle node. A valid duplicate of the
+    /// middle's canonical log must forward to the leaf; the rival branch that
+    /// follows must stop at the middle. Independent databases are what make
+    /// those two observations distinct rather than shared-row artifacts.
+    #[sqlx::test]
+    async fn live_mesh_keygraft_valid_log_forwards_but_rival_branch_stops(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let sender_db = Arc::new(ingest_db(&pool).await);
+        let middle_extra = additional_keygraft_db(&pool, "middle").await;
+        let leaf_extra = additional_keygraft_db(&pool, "leaf").await;
+
+        crate::keygraft_log::accept_log(
+            middle_extra.db.as_ref(),
+            std::slice::from_ref(&fixture.binding),
+        )
+        .await
+        .expect("the middle node must start with the canonical first-seen log");
+
+        let (sender_shutdown_tx, sender_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (middle_shutdown_tx, middle_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (leaf_shutdown_tx, leaf_shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let middle = start(
+            identity::Keypair::generate_ed25519(),
+            0,
+            vec![],
+            middle_extra.db.clone(),
+            false,
+            middle_shutdown_rx,
+            Arc::new(Keypair::generate()),
+            true,
+        )
+        .await
+        .expect("the middle swarm must start");
+        let middle_addr = dialable_ipv4_addr(&middle).await;
+
+        let sender = start(
+            identity::Keypair::generate_ed25519(),
+            0,
+            vec![middle_addr.clone()],
+            sender_db,
+            false,
+            sender_shutdown_rx,
+            Arc::new(Keypair::generate()),
+            true,
+        )
+        .await
+        .expect("the sender swarm must start");
+        let leaf = start(
+            identity::Keypair::generate_ed25519(),
+            0,
+            vec![middle_addr],
+            leaf_extra.db.clone(),
+            false,
+            leaf_shutdown_rx,
+            Arc::new(Keypair::generate()),
+            true,
+        )
+        .await
+        .expect("the leaf swarm must start");
+
+        // Wait for real keygraft-topic mesh membership before publishing. The
+        // message id is content-derived, so publishing before the middle has
+        // grafted the leaf could be deduplicated on every retry and prove
+        // nothing about forwarding.
+        let mut mesh_ready = false;
+        for _ in 0..350 {
+            let middle_mesh = middle
+                .status()
+                .await
+                .map(|status| status.gossipsub_keygraft_mesh_peers)
+                .unwrap_or(0);
+            let sender_mesh = sender
+                .status()
+                .await
+                .map(|status| status.gossipsub_keygraft_mesh_peers)
+                .unwrap_or(0);
+            let leaf_mesh = leaf
+                .status()
+                .await
+                .map(|status| status.gossipsub_keygraft_mesh_peers)
+                .unwrap_or(0);
+            if middle_mesh >= 2 && sender_mesh >= 1 && leaf_mesh >= 1 {
+                mesh_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let canonical = KeygraftLogRecord {
+            did: fixture.did.clone(),
+            envelopes: vec![fixture.binding.clone()],
+        };
+        let rival = KeygraftLogRecord {
+            did: fixture.did.clone(),
+            envelopes: vec![fixture.rival_binding.clone()],
+        };
+        let mut canonical_reached_leaf = false;
+        let mut middle_marked_fork = false;
+        if mesh_ready {
+            for _ in 0..100 {
+                sender.publish_keygraft_log(canonical.clone()).await;
+                if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM keygraft_logs WHERE did = $1")
+                    .bind(&fixture.did)
+                    .fetch_one(&leaf_extra.pool)
+                    .await
+                    .unwrap_or(0)
+                    == 1
+                {
+                    canonical_reached_leaf = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            if canonical_reached_leaf {
+                sender.publish_keygraft_log(rival).await;
+                for _ in 0..50 {
+                    if middle_extra
+                        .db
+                        .keygraft_is_forked(&fixture.did)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        middle_marked_fork = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                // The positive control above has already shown this warm mesh
+                // can move a keygraft message through the middle. Five seconds
+                // is several event-loop and database rounds on that same path.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        let leaf_marked_fork = leaf_extra
+            .db
+            .keygraft_is_forked(&fixture.did)
+            .await
+            .unwrap_or(false);
+        let leaf_rows =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM keygraft_logs WHERE did = $1")
+                .bind(&fixture.did)
+                .fetch_one(&leaf_extra.pool)
+                .await
+                .unwrap_or(0);
+
+        let _ = sender_shutdown_tx.send(true);
+        let _ = middle_shutdown_tx.send(true);
+        let _ = leaf_shutdown_tx.send(true);
+        drop_additional_keygraft_db(&pool, middle_extra).await;
+        drop_additional_keygraft_db(&pool, leaf_extra).await;
+
+        assert!(
+            mesh_ready,
+            "the three-node keygraft gossip mesh never formed"
+        );
+        assert!(
+            canonical_reached_leaf,
+            "a valid duplicate accepted by the middle must forward to the leaf"
+        );
+        assert!(
+            middle_marked_fork,
+            "the rival branch must mark the middle node's fork state"
+        );
+        assert_eq!(
+            leaf_rows, 1,
+            "the leaf must retain only the canonical record"
+        );
+        assert!(
+            !leaf_marked_fork,
+            "the rival branch must not be re-broadcast to the leaf"
+        );
+    }
+
+    /// Drive the real transport seam the ingest-only tests cannot see: the
+    /// command arm must serialize to the keygraft topic, the receiver must be
+    /// subscribed to that topic, validated delivery must run the shared accept
+    /// path, and the resulting rows must land in Postgres.
+    #[sqlx::test]
+    async fn live_mesh_keygraft_log_is_verified_and_persisted(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = std::sync::Arc::new(ingest_db(&pool).await);
+
+        let (_shutdown_a_tx, shutdown_a_rx) = tokio::sync::watch::channel(false);
+        let (_shutdown_b_tx, shutdown_b_rx) = tokio::sync::watch::channel(false);
+
+        let receiver = start(
+            identity::Keypair::generate_ed25519(),
+            0,
+            vec![],
+            db.clone(),
+            false,
+            shutdown_b_rx,
+            Arc::new(Keypair::generate()),
+            true,
+        )
+        .await
+        .expect("the receiver swarm must start");
+
+        let mut receiver_addr = None;
+        for _ in 0..100 {
+            if let Some(status) = receiver.status().await {
+                if let Some(addr) = status.listen_addrs.iter().find(|a| a.contains("/ip4/")) {
+                    receiver_addr = Some(addr.replace("/ip4/0.0.0.0/", "/ip4/127.0.0.1/"));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let receiver_addr: Multiaddr = receiver_addr
+            .expect("the receiver must be listening")
+            .parse()
+            .expect("the listen addr must parse");
+
+        let publisher = start(
+            identity::Keypair::generate_ed25519(),
+            0,
+            vec![receiver_addr],
+            db,
+            false,
+            shutdown_a_rx,
+            Arc::new(Keypair::generate()),
+            true,
+        )
+        .await
+        .expect("the publisher swarm must start");
+
+        let mut mesh_formed = false;
+        for _ in 0..300 {
+            if publisher
+                .status()
+                .await
+                .map(|status| status.gossipsub_all_peers)
+                .unwrap_or(0)
+                >= 1
+            {
+                mesh_formed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            mesh_formed,
+            "the publisher never learned the receiver's subscription"
+        );
+
+        // Pad only the unsigned outer JSON whitespace. The signed body remains
+        // canonical and the envelope remains below keygraft's 96 KiB cap, but
+        // the gossip frame crosses the 64 KiB gossipsub default. That makes
+        // this delivery prove the topic-specific large-frame configuration
+        // instead of passing on a small fixture alone.
+        let padded_binding = format!("{{{}{}", " ".repeat(60_000), &fixture.binding[1..]);
+        assert!(
+            padded_binding.len() < keygraft::record::MAX_ENVELOPE_BYTES,
+            "the padded test envelope must remain valid keygraft input"
+        );
+        let record = KeygraftLogRecord {
+            did: fixture.did.clone(),
+            envelopes: vec![padded_binding.clone()],
+        };
+        assert!(
+            serde_json::to_vec(&record).unwrap().len() > 64 * 1024,
+            "the live fixture must cross the gossipsub default frame cap"
+        );
+        let mut replicated = false;
+        for _ in 0..150 {
+            publisher.publish_keygraft_log(record.clone()).await;
+            if count(&pool, "keygraft_logs").await == 1 {
+                replicated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        assert!(
+            replicated,
+            "a valid keygraft log must cross the live gossip topic and persist"
+        );
+        let db = crate::db::Db::for_testing(pool.clone());
+        let rows = db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].envelope_json, padded_binding);
     }
 }
