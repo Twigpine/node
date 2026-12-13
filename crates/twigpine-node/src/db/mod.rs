@@ -5332,8 +5332,10 @@ impl Db {
         Ok(ids.into_iter().collect())
     }
 
-    /// Whether a repo row is quarantined (admitted as a mirror but withheld from
-    /// serve/clone and listings pending operator review).
+    /// Whether a repo is withheld from reads and listings by admission quarantine
+    /// or a mirror visibility block. Clearing admission quarantine via
+    /// [`Self::set_repo_quarantine`] does not clear the visibility block; only a
+    /// verified origin-signed probe confirming public visibility lifts it.
     pub async fn is_repo_quarantined(&self, repo_id: &str) -> Result<bool> {
         let row = sqlx::query("SELECT read_quarantined FROM repos WHERE id = $1")
             .bind(repo_id)
@@ -5372,8 +5374,11 @@ impl Db {
         Ok(affected)
     }
 
-    /// Repo ids currently quarantined, for operator review. Allowed dead outside
-    /// tests until the operator endpoint lands.
+    /// Repo IDs effectively withheld from reads by admission quarantine or a
+    /// mirror visibility block. [`Self::set_repo_quarantine`] clears only admission
+    /// quarantine; a visibility block requires a verified origin-signed probe
+    /// confirming public visibility. Allowed dead outside tests until the operator
+    /// endpoint lands.
     #[cfg_attr(not(test), allow(dead_code))]
     pub async fn list_quarantined_repo_ids(&self) -> Result<Vec<String>> {
         let rows = sqlx::query("SELECT id FROM repos WHERE read_quarantined ORDER BY id")
@@ -20829,7 +20834,7 @@ mod ref_update_gate_repo_tests {
     /// A corpus covering every survivor rule the dedup applies: canonical and
     /// mirror pairs, a private canonical with a public mirror twin, bare and full
     /// did:key owners, two owners sharing one name, a mirror with no twin, and
-    /// quarantined mirrors (one sharing a name with an active repo).
+    /// mirrors withheld by admission quarantine or origin visibility.
     async fn seed(db: &Db) {
         for r in [
             repo(
@@ -20881,13 +20886,20 @@ mod ref_update_gate_repo_tests {
         db.upsert_mirror_repo("z6MkQuar", "jail", "/srv/q2", None, true)
             .await
             .unwrap();
+        db.upsert_mirror_repo_with_origin_id(
+            "z6MkBlocked/widget",
+            "/srv/q3",
+            None,
+            false,
+            Some("did:key:z6MkOrigin"),
+            true,
+        )
+        .await
+        .unwrap();
     }
 
     async fn all_quarantined(db: &Db) -> Vec<RepoRecord> {
-        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM repos WHERE quarantined = TRUE")
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
+        let ids = db.list_quarantined_repo_ids().await.unwrap();
         let mut out = Vec::new();
         for id in ids {
             out.push(db.get_repo_by_id(&id).await.unwrap().unwrap());
@@ -20958,7 +20970,14 @@ mod ref_update_gate_repo_tests {
             .await
             .unwrap();
         assert_eq!(widget.active.len(), 2, "two owners share the name");
-        assert_eq!(widget.quarantined.len(), 1);
+        assert_eq!(
+            widget
+                .quarantined
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["z6MkBlocked/widget", "z6MkQuar/widget"])
+        );
         assert!(widget.active.iter().all(|r| r.id != "z6MkQuar/widget"));
     }
 
