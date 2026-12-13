@@ -9,7 +9,6 @@ use twigpine_core::identity::Keypair;
 use twigpine_core::ref_anchor::{self, RefCertificate};
 
 use crate::db::{normalize_owner_key, RecordAnchorInput, RepoRecord, SignedAnchorJob};
-use crate::ipfs_pin::PolicyFence;
 use crate::state::AppState;
 
 const ATTEMPTS: u32 = 3;
@@ -101,15 +100,19 @@ pub(crate) async fn run_worker(state: AppState) {
 
 pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchorJob) -> Result<()> {
     let url = http_url(&state.config.bundler_url)?;
-    let fence = PolicyFence::capture(&state.db, &job.repo_id).await;
-    let Some(repo) = public_anchor_repo(state, &job.repo_id).await? else {
-        return state
-            .db
-            .set_signed_anchor_status(&job.id, "pending", "skipped", "repo not fully public")
-            .await;
-    };
-    let Some(fence) = fence else {
-        return Ok(());
+    let epoch = match state.db.repo_policy_epoch(&job.repo_id).await {
+        Ok(epoch) => epoch,
+        Err(_) => {
+            return state
+                .db
+                .set_signed_anchor_status(
+                    &job.id,
+                    "pending",
+                    "pending",
+                    "could not read repo policy epoch",
+                )
+                .await;
+        }
     };
     let cert = match ref_anchor::verify(&job.item_bytes, &job.item_id, &state.node_did) {
         Ok(cert) if cert.repo_id == job.repo_id => cert,
@@ -121,17 +124,38 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
         }
     };
 
-    // Persist uncertainty before the first POST so a crash cannot replay it.
+    // Persist uncertainty before POST so a crash cannot replay the item.
     if !state.db.claim_signed_anchor(&job.id).await? {
         return Ok(());
     }
     for attempt in 0..ATTEMPTS {
-        if public_anchor_repo(state, &job.repo_id).await?.is_none() || !fence.is_current().await {
-            return state
-                .db
-                .set_signed_anchor_status(&job.id, "uncertain", "skipped", "repo policy changed")
-                .await;
-        }
+        let repo = match upload_policy(state, &job.repo_id, epoch).await {
+            Ok(Some(repo)) => repo,
+            Ok(None) => {
+                return state
+                    .db
+                    .set_signed_anchor_status(
+                        &job.id,
+                        "uncertain",
+                        "skipped",
+                        "repo policy changed or not fully public",
+                    )
+                    .await;
+            }
+            Err(_) => {
+                // The only path back here is a failed connection, so no POST
+                // has reached the bundler and it is safe to release the claim.
+                return state
+                    .db
+                    .set_signed_anchor_status(
+                        &job.id,
+                        "uncertain",
+                        "pending",
+                        "could not recheck repo policy",
+                    )
+                    .await;
+            }
+        };
         let result = client
             .post(url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -205,27 +229,57 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
             state.config.arweave_gateway.trim_end_matches('/'),
             job.item_id
         );
-        state
-            .db
-            .record_signed_anchor(
-                &RecordAnchorInput {
-                    repo: &slug(&repo),
-                    owner_did: &repo.owner_did,
-                    ref_name: &cert.ref_name,
-                    old_sha: &cert.old_sha,
-                    new_sha: &cert.new_sha,
-                    cid: None,
-                    irys_tx_id: &job.item_id,
-                    arweave_url: &arweave_url,
-                    node_did: &cert.node_did,
-                },
-                job,
-                &receipt,
-            )
-            .await?;
-        return Ok(());
+        let slug = slug(&repo);
+        let input = RecordAnchorInput {
+            repo: &slug,
+            owner_did: &repo.owner_did,
+            ref_name: &cert.ref_name,
+            old_sha: &cert.old_sha,
+            new_sha: &cert.new_sha,
+            cid: None,
+            irys_tx_id: &job.item_id,
+            arweave_url: &arweave_url,
+            node_did: &cert.node_did,
+        };
+        return record_receipt(state, &input, job, &receipt).await;
     }
     unreachable!("the final attempt always records an outcome")
+}
+
+async fn record_receipt(
+    state: &AppState,
+    input: &RecordAnchorInput<'_>,
+    job: &SignedAnchorJob,
+    receipt: &Value,
+) -> Result<()> {
+    for attempt in 0..ATTEMPTS {
+        match state.db.record_signed_anchor(input, job, receipt).await {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt + 1 < ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+            }
+            Err(error) => {
+                state
+                    .db
+                    .set_signed_anchor_status(
+                        &job.id,
+                        "uncertain",
+                        "uncertain",
+                        "could not record bundler receipt",
+                    )
+                    .await?;
+                return Err(error.context("record bundler receipt without re-uploading"));
+            }
+        }
+    }
+    unreachable!("the final attempt always records a result")
+}
+
+async fn upload_policy(state: &AppState, repo_id: &str, epoch: i64) -> Result<Option<RepoRecord>> {
+    let Some(repo) = public_anchor_repo(state, repo_id).await? else {
+        return Ok(None);
+    };
+    Ok((state.db.repo_policy_epoch(repo_id).await? == epoch).then_some(repo))
 }
 
 async fn read_receipt(mut response: reqwest::Response, item_id: &str) -> Result<Value> {

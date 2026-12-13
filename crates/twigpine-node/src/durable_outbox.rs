@@ -1334,90 +1334,100 @@ async fn run_effect_bundle(
         .as_ref()
         .and_then(|proof| proof.push_evidence.as_ref())
         .map(twigpine_core::push_evidence::PushEvidence::disclosures);
-    let anchor_repo = if state.config.bundler_url.is_empty() {
-        None
-    } else {
-        crate::arweave_v2::public_anchor_repo(state, &req.repo_id).await?
-    };
     for (child, update) in accepted_children.iter().zip(&landed) {
-        let pusher_evidence = disclose
-            .as_ref()
-            .map(|disclose| {
-                disclose(update).ok_or_else(|| {
-                    anyhow::anyhow!("accepted ref is missing from the verified push evidence")
-                })
-            })
-            .transpose()?;
-        let cert_id = crate::db::ref_cert_id_for(&req.id, child.ordinal);
-        // Freshness is landing order, not intent order: `applied_at` is
-        // stamped once, when the row is accepted (outcome commit or
-        // reconcile promotion — both run after git serialized the
-        // landing), while `created_at` predates the per-repo lease, so two
-        // intents inserted A,B can land B,A and A's later landing must win
-        // the greater-`issued_at` upsert rule. `applied_at` is stable per
-        // row (never rewritten), so a stale replay re-issues its original
-        // stamp and still cannot regress a newer certificate.
-        let issued_at = child
-            .applied_at
-            .clone()
-            .unwrap_or_else(|| child.created_at.clone());
-        let cert = cert::sign_ref_certificate(
-            state,
-            &req.repo_id,
-            &child.ref_name,
-            &child.old_sha,
-            &child.new_sha,
-            &req.pusher_did,
-            &cert_id,
-            Some(issued_at),
-            pusher_evidence,
-        )?;
-        if let Err(e) = state.db.insert_ref_certificate(&cert).await {
-            tracing::warn!(
-                err = %e,
-                request_id = %request_id,
-                ref_name = %child.ref_name,
-                "apply_request_effects: cert insert failed; child left for drain retry"
-            );
-            first_error.get_or_insert_with(|| format!("cert {}: {e}", child.ref_name));
-            continue;
-        }
+        let write_artifacts = async {
+            use anyhow::Context;
 
-        let anchor_id = crate::db::anchor_job_id_for_occurrence(
-            &req.id,
-            child.ordinal,
-            &req.repo_id,
-            &child.ref_name,
-            &child.old_sha,
-            &child.new_sha,
-        );
-        let job = crate::db::AnchorJob {
-            id: anchor_id,
-            repo_id: req.repo_id.clone(),
-            ref_name: child.ref_name.clone(),
-            old_sha: child.old_sha.clone(),
-            new_sha: child.new_sha.clone(),
-            pusher_did: req.pusher_did.clone(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            claimed_at: None,
-            request_id: Some(req.id.clone()),
-            request_ordinal: Some(child.ordinal),
+            let pusher_evidence = disclose
+                .as_ref()
+                .map(|disclose| {
+                    disclose(update).ok_or_else(|| {
+                        anyhow::anyhow!("accepted ref is missing from the verified push evidence")
+                    })
+                })
+                .transpose()
+                .context("disclose pusher evidence")?;
+            let cert_id = crate::db::ref_cert_id_for(&req.id, child.ordinal);
+            // Freshness is landing order, not intent order: `applied_at` is
+            // stamped once, when the row is accepted (outcome commit or
+            // reconcile promotion — both run after git serialized the
+            // landing), while `created_at` predates the per-repo lease, so two
+            // intents inserted A,B can land B,A and A's later landing must win
+            // the greater-`issued_at` upsert rule. `applied_at` is stable per
+            // row (never rewritten), so a stale replay re-issues its original
+            // stamp and still cannot regress a newer certificate.
+            let issued_at = child
+                .applied_at
+                .clone()
+                .unwrap_or_else(|| child.created_at.clone());
+            let cert = cert::sign_ref_certificate(
+                state,
+                &req.repo_id,
+                &child.ref_name,
+                &child.old_sha,
+                &child.new_sha,
+                &req.pusher_did,
+                &cert_id,
+                Some(issued_at),
+                pusher_evidence,
+            )
+            .context("sign ref certificate")?;
+            state
+                .db
+                .insert_ref_certificate(&cert)
+                .await
+                .context("insert ref certificate")?;
+
+            let anchor_id = crate::db::anchor_job_id_for_occurrence(
+                &req.id,
+                child.ordinal,
+                &req.repo_id,
+                &child.ref_name,
+                &child.old_sha,
+                &child.new_sha,
+            );
+            let job = crate::db::AnchorJob {
+                id: anchor_id,
+                repo_id: req.repo_id.clone(),
+                ref_name: child.ref_name.clone(),
+                old_sha: child.old_sha.clone(),
+                new_sha: child.new_sha.clone(),
+                pusher_did: req.pusher_did.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                claimed_at: None,
+                request_id: Some(req.id.clone()),
+                request_ordinal: Some(child.ordinal),
+            };
+            let anchor_repo = if state.config.bundler_url.is_empty() {
+                None
+            } else {
+                crate::arweave_v2::public_anchor_repo(state, &req.repo_id)
+                    .await
+                    .context("read ref anchor eligibility")?
+            };
+            let item = anchor_repo
+                .as_ref()
+                .map(|repo| crate::arweave_v2::sign_anchor(repo, &cert, &state.node_keypair))
+                .transpose()
+                .context("sign ref anchor")?;
+            let item = item
+                .as_ref()
+                .map(|(id, bytes)| (id.as_str(), bytes.as_slice(), cert.node_did.as_str()));
+            state
+                .db
+                .insert_anchor_job_idempotent(&job, item)
+                .await
+                .context("insert anchor job")?;
+            Ok::<(), anyhow::Error>(())
         };
-        let item = anchor_repo
-            .as_ref()
-            .map(|repo| crate::arweave_v2::sign_anchor(repo, &cert, &state.node_keypair))
-            .transpose()?;
-        let item = item
-            .as_ref()
-            .map(|(id, bytes)| (id.as_str(), bytes.as_slice(), cert.node_did.as_str()));
-        if let Err(e) = state.db.insert_anchor_job_idempotent(&job, item).await {
+        if let Err(e) = write_artifacts.await {
             tracing::warn!(
                 err = %e,
                 request_id = %request_id,
                 ref_name = %child.ref_name,
-                "apply_request_effects: anchor insert failed; child left for drain retry"
+                "apply_request_effects: ref artifact failed; child left for drain retry"
             );
-            first_error.get_or_insert_with(|| format!("anchor {}: {e}", child.ref_name));
+            first_error.get_or_insert_with(|| format!("{}: {e:#}", child.ref_name));
             continue;
         }
         // Landing history is the durable guard distinguishing two
@@ -2252,6 +2262,250 @@ mod drain_tests {
             .await
             .unwrap();
         assert_eq!(status, "uncertain");
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_policy_read_failures_stay_pending(pool: sqlx::PgPool) {
+        let mut bundler = mockito::Server::new_async().await;
+        let mock = bundler.mock("POST", "/").expect(0).create_async().await;
+        let (state, job) = stage_signed_anchor(pool.clone(), bundler.url()).await;
+        let client = crate::arweave_v2::upload_client().unwrap();
+        for (break_query, restore_query, expected_error) in [
+            (
+                "ALTER TABLE repos RENAME COLUMN policy_epoch TO unavailable_epoch",
+                "ALTER TABLE repos RENAME COLUMN unavailable_epoch TO policy_epoch",
+                "could not read repo policy epoch",
+            ),
+            (
+                "ALTER TABLE visibility_rules RENAME TO unavailable_rules",
+                "ALTER TABLE unavailable_rules RENAME TO visibility_rules",
+                "could not recheck repo policy",
+            ),
+        ] {
+            sqlx::query(break_query).execute(&pool).await.unwrap();
+            crate::arweave_v2::upload(&state, &client, &job)
+                .await
+                .unwrap();
+            let current: (String, String, Option<String>) = sqlx::query_as(
+                "SELECT status, last_error, claimed_at FROM anchor_jobs WHERE id = $1",
+            )
+            .bind(&job.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(current, ("pending".into(), expected_error.into(), None));
+            sqlx::query(restore_query).execute(&pool).await.unwrap();
+        }
+        let receipt = serde_json::json!({"id": job.item_id});
+        mock.assert_async().await;
+        mock.remove_async().await;
+        let accepted = bundler
+            .mock("POST", "/")
+            .with_body(receipt.to_string())
+            .create_async()
+            .await;
+        crate::arweave_v2::upload(&state, &client, &job)
+            .await
+            .unwrap();
+        accepted.assert_async().await;
+        let current: (String, Option<String>) =
+            sqlx::query_as("SELECT status, last_error FROM anchor_jobs WHERE id = $1")
+                .bind(&job.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(current, ("accepted".into(), None));
+    }
+
+    async fn stage_signed_anchor(
+        pool: sqlx::PgPool,
+        bundler_url: String,
+    ) -> (AppState, crate::db::SignedAnchorJob) {
+        let state =
+            crate::test_support::test_state_with(pool, |cfg| cfg.bundler_url = bundler_url).await;
+        let row = make_row(
+            "anchor-test",
+            "refs/heads/main",
+            &"a".repeat(40),
+            &"b".repeat(40),
+        );
+        stage_request_with_children(
+            &state.db,
+            &row.request_id,
+            &row.repo_id,
+            Some(row.ordinal),
+            std::slice::from_ref(&row),
+            parsed_report_ok(&[(&row.ref_name, true)]),
+        )
+        .await;
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Done
+        ));
+        let mut jobs = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        (state, jobs.pop().unwrap())
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_retries_local_receipt_recording_without_reposting(pool: sqlx::PgPool) {
+        let mut bundler = mockito::Server::new_async().await;
+        let (state, job) = stage_signed_anchor(pool.clone(), bundler.url()).await;
+        sqlx::raw_sql(
+            "CREATE SEQUENCE anchor_index_attempts;
+             CREATE FUNCTION fail_first_anchor_index_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('anchor_index_attempts') = 1 THEN
+                     RAISE EXCEPTION 'transient index write failure';
+                 END IF;
+                 RETURN NEW;
+             END;
+             $$;
+             CREATE TRIGGER fail_first_anchor_index_insert BEFORE INSERT ON arweave_anchors
+             FOR EACH ROW EXECUTE FUNCTION fail_first_anchor_index_insert();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let receipt = serde_json::json!({"id": job.item_id, "timestamp": 12});
+        let upload = bundler
+            .mock("POST", "/")
+            .with_body(receipt.to_string())
+            .create_async()
+            .await;
+        let client = crate::arweave_v2::upload_client().unwrap();
+        crate::arweave_v2::upload(&state, &client, &job)
+            .await
+            .unwrap();
+        upload.assert_async().await;
+        let stored: (String, serde_json::Value) =
+            sqlx::query_as("SELECT status, receipt FROM anchor_jobs WHERE id = $1")
+                .bind(&job.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, ("accepted".into(), receipt));
+        let indexed: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM arweave_anchors WHERE irys_tx_id = $1")
+                .bind(&job.item_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(indexed, 1);
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_for_removed_repo_retains_receipt_off_index(pool: sqlx::PgPool) {
+        let (state, job) =
+            stage_signed_anchor(pool.clone(), "https://bundler.example".into()).await;
+        let repo = state
+            .db
+            .get_repo_by_id(&job.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.db.claim_signed_anchor(&job.id).await.unwrap());
+        sqlx::query("DELETE FROM repos WHERE id = $1")
+            .bind(&job.repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let receipt = serde_json::json!({"id": job.item_id});
+        state
+            .db
+            .record_signed_anchor(
+                &crate::db::RecordAnchorInput {
+                    repo: &format!(
+                        "{}/{}",
+                        crate::db::normalize_owner_key(&repo.owner_did),
+                        repo.name
+                    ),
+                    owner_did: &repo.owner_did,
+                    ref_name: "refs/heads/main",
+                    old_sha: &"a".repeat(40),
+                    new_sha: &"b".repeat(40),
+                    cid: None,
+                    irys_tx_id: &job.item_id,
+                    arweave_url: "https://gateway.example/item",
+                    node_did: &state.node_did.to_string(),
+                },
+                &job,
+                &receipt,
+            )
+            .await
+            .unwrap();
+        let stored: (String, serde_json::Value, Option<String>) =
+            sqlx::query_as("SELECT status, receipt, last_error FROM anchor_jobs WHERE id = $1")
+                .bind(&job.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            (
+                "uploaded_off_index".into(),
+                receipt,
+                Some("repo no longer exists".into())
+            )
+        );
+        let indexed: i64 = sqlx::query_scalar("SELECT count(*) FROM arweave_anchors")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(indexed, 0);
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_failure_does_not_abort_other_refs(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state_with(pool, |cfg| {
+            cfg.bundler_url = "https://bundler.example".into();
+        })
+        .await;
+        let repo = "anchor-partial";
+        let first = make_row(repo, "refs/heads/first", &"a".repeat(40), &"b".repeat(40));
+        let oversized = "b".repeat(twigpine_core::ref_anchor::MAX_ITEM_BYTES);
+        let mut second = make_row(repo, "refs/heads/second", &oversized, &"c".repeat(40));
+        second.ordinal = 1;
+        let mut third = make_row(repo, "refs/heads/third", &"c".repeat(40), &"d".repeat(40));
+        third.ordinal = 2;
+        let request_id = first.request_id.clone();
+        let children = [first, second, third];
+        let report = parsed_report_ok(
+            &children
+                .each_ref()
+                .map(|child| (child.ref_name.as_str(), true)),
+        );
+        stage_request_with_children(&state.db, &request_id, repo, Some(0), &children, report).await;
+
+        let outcome = apply_request_effects(&state, &request_id).await.unwrap();
+        assert!(matches!(
+            outcome,
+            EffectsOutcome::Retry { last_error } if last_error.contains("sign ref anchor")
+        ));
+        let jobs = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        let refs: std::collections::BTreeSet<_> = jobs
+            .into_iter()
+            .map(|job| {
+                twigpine_core::ref_anchor::verify(&job.item_bytes, &job.item_id, &state.node_did)
+                    .unwrap()
+                    .ref_name
+            })
+            .collect();
+        assert_eq!(
+            refs,
+            ["refs/heads/first".into(), "refs/heads/third".into()].into()
+        );
     }
 
     #[sqlx::test]

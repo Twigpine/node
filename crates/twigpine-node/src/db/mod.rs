@@ -8754,7 +8754,7 @@ impl Db {
 
     pub(crate) async fn claim_signed_anchor(&self, id: &str) -> Result<bool> {
         Ok(sqlx::query(
-            "UPDATE anchor_jobs SET status = 'uncertain', claimed_at = $2
+            "UPDATE anchor_jobs SET status = 'uncertain', claimed_at = $2, last_error = NULL
              WHERE id = $1 AND status = 'pending'",
         )
         .bind(id)
@@ -8773,7 +8773,10 @@ impl Db {
         error: &str,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE anchor_jobs SET status = $3, last_error = $4 WHERE id = $1 AND status = $2",
+            "UPDATE anchor_jobs
+             SET status = $3, last_error = $4,
+                 claimed_at = CASE WHEN $3 = 'pending' THEN NULL ELSE claimed_at END
+             WHERE id = $1 AND status = $2",
         )
         .bind(id)
         .bind(expected_status)
@@ -11786,17 +11789,27 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         lock_repo_slug(&mut tx, &slug).await?;
         if let Some((job, receipt)) = signed {
-            sqlx::query("UPDATE anchor_jobs SET status = 'accepted', receipt = $2 WHERE id = $1")
-                .bind(&job.id)
-                .bind(sqlx::types::Json(receipt))
-                .execute(&mut *tx)
-                .await?;
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repos WHERE id = $1)")
                     .bind(&job.repo_id)
                     .fetch_one(&mut *tx)
                     .await?;
-            if !exists {
+            let (status, last_error) = if exists {
+                ("accepted", None)
+            } else {
+                ("uploaded_off_index", Some("repo no longer exists"))
+            };
+            let updated = sqlx::query(
+                "UPDATE anchor_jobs SET status = $3, receipt = $2, last_error = $4
+                 WHERE id = $1 AND status = 'uncertain'",
+            )
+            .bind(&job.id)
+            .bind(sqlx::types::Json(receipt))
+            .bind(status)
+            .bind(last_error)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 0 || !exists {
                 tx.commit().await?;
                 return Ok(());
             }

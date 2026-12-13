@@ -403,7 +403,12 @@ verify Arweave settlement, pusher authorization, continuity or the served head.
 An item can be accepted by the bundler before the gateway indexes it. The
 node stores the original receipt in `anchor_jobs.receipt`, not as proof of
 settlement. It retries connection failures up to three total attempts, but
-does not resend after a lost or unverifiable response. Inspect `item_id`,
+does not resend after a lost or unverifiable response. Jobs that cannot read
+repo policy stay pending with a diagnostic. If a valid receipt cannot be
+saved, the worker retries the local write without uploading again. After
+those attempts are exhausted, the job remains uncertain.
+An `uploaded_off_index` job retains its receipt but has no index entry because
+its repo disappeared during the upload. Inspect `item_id`,
 `status` and `last_error` in `anchor_jobs` for gaps. For `uncertain` jobs, use
 the stored item ID to verify independently once the gateway indexes it. A
 gateway miss does not prove the upload failed.
