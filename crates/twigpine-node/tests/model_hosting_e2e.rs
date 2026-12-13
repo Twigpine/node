@@ -35,6 +35,8 @@ use twigpine_core::model::reconstruction::{
 use twigpine_node::models::durability::durability_pass;
 use twigpine_node::test_harness::{spawn_node_with_args, TestNode};
 
+type ArweaveUploads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 // ── fake providers ─────────────────────────────────────────────────────────
 
 /// One store serving three provider roles: Kubo (`POST /api/v0/add`,
@@ -45,7 +47,7 @@ use twigpine_node::test_harness::{spawn_node_with_args, TestNode};
 #[derive(Clone, Default)]
 struct Providers {
     ipfs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    arweave: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    arweave: ArweaveUploads,
 }
 
 fn cid_of(bytes: &[u8]) -> String {
