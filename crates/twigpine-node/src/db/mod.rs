@@ -8825,18 +8825,31 @@ impl Db {
         .await?)
     }
 
-    pub(crate) async fn claim_signed_anchor(&self, id: &str, epoch: i64) -> Result<bool> {
-        Ok(sqlx::query(
+    pub(crate) async fn claim_signed_anchor(&self, id: &str, epoch: i64) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
             "UPDATE anchor_jobs SET status = 'uncertain', claimed_at = $2, last_error = NULL
              WHERE id = $1 AND status = 'pending'
                AND EXISTS (
                    SELECT 1 FROM repos
                    WHERE repos.id = anchor_jobs.repo_id AND repos.policy_epoch = $3
-               )",
+               )
+             RETURNING claimed_at",
         )
         .bind(id)
         .bind(Utc::now().to_rfc3339())
         .bind(epoch)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn release_unsent_anchor(&self, id: &str, claimed_at: &str) -> Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE anchor_jobs
+             SET status = 'pending', claimed_at = NULL, last_error = 'could not connect to bundler'
+             WHERE id = $1 AND status = 'uncertain' AND claimed_at = $2",
+        )
+        .bind(id)
+        .bind(claimed_at)
         .execute(&self.pool)
         .await?
         .rows_affected()

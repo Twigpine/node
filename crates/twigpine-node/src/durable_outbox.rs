@@ -2329,6 +2329,81 @@ mod drain_tests {
         assert_eq!(current, ("accepted".into(), None));
     }
 
+    #[sqlx::test]
+    async fn signed_anchor_retries_release_after_connection_failure(pool: sqlx::PgPool) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let (state, job) = stage_signed_anchor(pool.clone(), url).await;
+        sqlx::raw_sql(
+            "CREATE SEQUENCE anchor_release_attempts;
+             CREATE FUNCTION fail_first_anchor_release() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('anchor_release_attempts') = 1 THEN
+                     RAISE EXCEPTION 'transient claim release failure';
+                 END IF;
+                 RETURN NEW;
+             END;
+             $$;
+             CREATE TRIGGER fail_first_anchor_release BEFORE UPDATE ON anchor_jobs
+             FOR EACH ROW WHEN (OLD.status = 'uncertain' AND NEW.status = 'pending')
+             EXECUTE FUNCTION fail_first_anchor_release();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let outcome = crate::arweave_v2::upload(&state, &client, &job).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM anchor_jobs WHERE id = $1")
+            .bind(&job.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "failed");
+        outcome.unwrap();
+        let release_attempts: i64 =
+            sqlx::query_scalar("SELECT last_value FROM anchor_release_attempts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(release_attempts, 3);
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_stale_release_does_not_reset_new_claim(pool: sqlx::PgPool) {
+        let (state, job) = stage_signed_anchor(pool, "https://bundler.example".into()).await;
+        let epoch = state.db.repo_policy_epoch(&job.repo_id).await.unwrap();
+        let first = state
+            .db
+            .claim_signed_anchor(&job.id, epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state
+            .db
+            .release_unsent_anchor(&job.id, &first)
+            .await
+            .unwrap());
+        let second = state
+            .db
+            .claim_signed_anchor(&job.id, epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!state
+            .db
+            .release_unsent_anchor(&job.id, &first)
+            .await
+            .unwrap());
+        let current: (String, String) =
+            sqlx::query_as("SELECT status, claimed_at FROM anchor_jobs WHERE id = $1")
+                .bind(&job.id)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(current, ("uncertain".into(), second));
+    }
+
     async fn stage_signed_anchor(
         pool: sqlx::PgPool,
         bundler_url: String,
@@ -2423,7 +2498,12 @@ mod drain_tests {
             .unwrap()
             .unwrap();
         let epoch = state.db.repo_policy_epoch(&job.repo_id).await.unwrap();
-        assert!(state.db.claim_signed_anchor(&job.id, epoch).await.unwrap());
+        assert!(state
+            .db
+            .claim_signed_anchor(&job.id, epoch)
+            .await
+            .unwrap()
+            .is_some());
         sqlx::query("DELETE FROM repos WHERE id = $1")
             .bind(&job.repo_id)
             .execute(&pool)

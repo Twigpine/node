@@ -1,5 +1,6 @@
 //! Durable upload of signed ref anchors.
 
+use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -151,9 +152,9 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
             }
         };
         // Check the epoch as part of the claim, then POST without another policy read.
-        if !state.db.claim_signed_anchor(&job.id, epoch).await? {
+        let Some(claimed_at) = state.db.claim_signed_anchor(&job.id, epoch).await? else {
             return Ok(());
-        }
+        };
         let result = client
             .post(url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -164,15 +165,12 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
             // Connect errors occur before the HTTP request is dispatched. A
             // timeout or error receiving its response is not absence evidence.
             Err(error) if error.is_connect() && attempt + 1 < ATTEMPTS => {
-                state
-                    .db
-                    .set_signed_anchor_status(
-                        &job.id,
-                        "uncertain",
-                        "pending",
-                        "could not connect to bundler",
-                    )
-                    .await?;
+                let released = retry_local(|| state.db.release_unsent_anchor(&job.id, &claimed_at))
+                    .await
+                    .context("release unsent ref anchor claim")?;
+                if !released {
+                    return Ok(());
+                }
                 tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
                 continue;
             }
@@ -259,27 +257,32 @@ async fn record_receipt(
     job: &SignedAnchorJob,
     receipt: &Value,
 ) -> Result<()> {
-    for attempt in 0..ATTEMPTS {
-        match state.db.record_signed_anchor(input, job, receipt).await {
-            Ok(()) => return Ok(()),
-            Err(_) if attempt + 1 < ATTEMPTS => {
-                tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
-            }
-            Err(error) => {
-                state
-                    .db
-                    .set_signed_anchor_status(
-                        &job.id,
-                        "uncertain",
-                        "uncertain",
-                        "could not record bundler receipt",
-                    )
-                    .await?;
-                return Err(error.context("record bundler receipt without re-uploading"));
-            }
-        }
+    if let Err(error) = retry_local(|| state.db.record_signed_anchor(input, job, receipt)).await {
+        state
+            .db
+            .set_signed_anchor_status(
+                &job.id,
+                "uncertain",
+                "uncertain",
+                "could not record bundler receipt",
+            )
+            .await?;
+        return Err(error.context("record bundler receipt without re-uploading"));
     }
-    unreachable!("the final attempt always records a result")
+    Ok(())
+}
+
+async fn retry_local<T, F>(mut operation: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    for attempt in 0..ATTEMPTS - 1 {
+        if let Ok(value) = operation().await {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+    }
+    operation().await
 }
 
 async fn upload_policy(state: &AppState, repo_id: &str, epoch: i64) -> Result<Option<RepoRecord>> {
