@@ -763,9 +763,10 @@ pub struct Config {
     /// `max_concurrent_git_ops` (reads), so a flood of anonymous reads cannot shed an
     /// authenticated push at admission (#174). The anon-reachable receive-pack
     /// `info/refs` advertisement runs in a SEPARATE pool of the same size (derived
-    /// from this knob), disjoint from this one, so an advertisement flood cannot
-    /// occupy a POST's slot either (#174). Beyond this a push sheds a clean 503 +
-    /// Retry-After.
+    /// from this knob), disjoint from this one. A quarter of advertisement capacity
+    /// (rounded down, at least one when the size is two or more) is reserved for
+    /// signed repository owners. At size one the single advert slot stays shared.
+    /// Beyond capacity a request sheds a clean 503 + Retry-After.
     ///
     /// Default: 32. Must be between 1 and 1_048_576 (the ceiling keeps the value
     /// under tokio's `Semaphore` permit limit so an oversized value is a clean CLI
@@ -788,19 +789,19 @@ pub struct Config {
     )]
     pub max_concurrent_git_pushes: usize,
 
-    /// Maximum number of pushes that may be PARKED on one repo's in-process write lease
-    /// at once. Same-repo pushes are serialized (block-and-wait), and a parked push has
+    /// Maximum number of waiters that may be PARKED on one repo's in-process write lease,
+    /// and maximum number of parked pushes from one source across all repos.
+    /// Same-repo pushes are serialized (block-and-wait), and a parked push has
     /// already had its entire pack buffered by axum, so an unbounded queue on a contended
     /// repo is unbounded buffered memory held for up to `git_service_timeout_secs * 2 +
     /// 60` (1260s at defaults). Past this cap the newest push sheds a clean 503 +
     /// Retry-After instead of joining the queue.
     ///
     /// The trade: raising it lets more same-repo pushes wait their turn (fewer 503s for a
-    /// hot repo, more memory pinned by waiters); lowering it sheds sooner. Only pushes to
-    /// the SAME repo count, and only ones parked right now, so the cap can never deny a
-    /// push to a different repo. The holder is deliberately not counted: a holder whose
-    /// cleanup never ran would otherwise pin a slot forever and wedge the repo, which is
-    /// the failure the `steal_after` reclaim exists to survive.
+    /// hot repo, more memory pinned by waiters); lowering it sheds sooner. A source is
+    /// a resolved IPv4 address or IPv6 /64, so clients sharing a NAT or an untrusted proxy
+    /// also share its waiter budget. Uncontended repos do not spend this budget and
+    /// parked pushes do not spend write admission permits. Lease holders are not counted.
     ///
     /// Default: 8, a quarter of the default `max_concurrent_git_pushes` (32). Raising the
     /// push pool does not raise this; set it explicitly. Must be between 1 and 1_048_576.
@@ -830,7 +831,7 @@ pub struct Config {
     /// Maximum concurrent read operations (`upload-pack` and the upload-pack
     /// `info/refs` advertisement) a single caller may hold at once, so one caller
     /// cannot monopolize the `max_concurrent_git_ops` read pool (#174). Callers are
-    /// keyed on the RESOLVED SOURCE IP, never the DID — a signature does not move a
+    /// keyed on the resolved IPv4 address or IPv6 /64, never the DID. A signature does not move a
     /// caller off this cap, so an authenticated client cannot mint DIDs to escape it.
     /// IMPORTANT: the source-IP key is only as granular as the verified
     /// `TWIGPINE_TRUSTED_PROXY` plus `TWIGPINE_TRUSTED_PROXY_CIDRS` pair.
