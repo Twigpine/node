@@ -533,7 +533,10 @@ fn load_or_create_recovery_keys(
         did.to_owned(),
         keygraft_store::KeyMaterial::generate()?,
     );
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         crate::secret_file::create_dir(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
@@ -1839,6 +1842,71 @@ mod tests {
         .unwrap();
         assert!(output.revoked());
         assert_eq!(output.current_keys().len(), 2);
+    }
+
+    #[test]
+    fn recovery_key_creation_accepts_a_bare_relative_path() {
+        let path = PathBuf::from(format!(
+            "keygraft-recovery-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let did = Keypair::generate().did().to_string();
+        let result = load_or_create_recovery_keys(&path, &did);
+        let cleanup = std::fs::remove_file(&path);
+        let recovery = result.unwrap();
+        cleanup.unwrap();
+        assert_eq!(recovery.did, did);
+    }
+
+    #[tokio::test]
+    async fn keygraft_rotate_with_recovery_keys_replaces_the_commitment() {
+        let dir = TempDir::new().unwrap();
+        cmd_new(Some(dir.path().to_path_buf()), false)
+            .await
+            .unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let publish = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(3)
+            .create_async()
+            .await;
+        let recovery_path = dir.path().join("offline").join("recovery.json");
+
+        cmd_bind(Some(dir.path().to_path_buf()), server.url(), None)
+            .await
+            .unwrap();
+        cmd_rotate(
+            Some(dir.path().to_path_buf()),
+            server.url(),
+            Some(recovery_path.clone()),
+        )
+        .await
+        .unwrap();
+        publish.assert_async().await;
+
+        assert!(recovery_path.exists());
+        let recovery = keygraft_store::load_recovery_file(&recovery_path).unwrap();
+        let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        let binding = keygraft::record::Envelope::parse(current.envelopes[0].as_bytes()).unwrap();
+        let rotation = keygraft::record::Envelope::parse(current.envelopes[1].as_bytes()).unwrap();
+        assert_eq!(binding.body.version, 0);
+        assert_eq!(binding.body.recovery, None);
+        assert_eq!(rotation.body.version, 1);
+        assert_eq!(
+            rotation.body.recovery.as_deref(),
+            Some(
+                keygraft_store::recovery_commitment(&recovery)
+                    .unwrap()
+                    .as_str()
+            )
+        );
     }
 
     #[tokio::test]
