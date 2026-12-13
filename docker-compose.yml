@@ -66,11 +66,24 @@ services:
       TWIGPINE_OPERATOR_PRIVATE_KEY: ${TWIGPINE_OPERATOR_PRIVATE_KEY:-${GITLAWB_OPERATOR_PRIVATE_KEY:-}}
       TWIGPINE_OPERATOR_STRICT_MODE: ${TWIGPINE_OPERATOR_STRICT_MODE:-${GITLAWB_OPERATOR_STRICT_MODE:-false}}
       TWIGPINE_HEARTBEAT_INTERVAL_HOURS: ${TWIGPINE_HEARTBEAT_INTERVAL_HOURS:-${GITLAWB_HEARTBEAT_INTERVAL_HOURS:-20}}
-      # Optional shared storage (leave unset to use local disk only)
+      # Optional durable repo-archive storage (leave unset for local-only disk)
+      TWIGPINE_STORAGE_BACKEND: ${TWIGPINE_STORAGE_BACKEND:-${GITLAWB_STORAGE_BACKEND:-}}
+      TWIGPINE_S3_BUCKET: ${TWIGPINE_S3_BUCKET:-${GITLAWB_S3_BUCKET:-}}
+      TWIGPINE_S3_ENDPOINT: ${TWIGPINE_S3_ENDPOINT:-${GITLAWB_S3_ENDPOINT:-}}
+      TWIGPINE_S3_FORCE_PATH_STYLE: ${TWIGPINE_S3_FORCE_PATH_STYLE:-${GITLAWB_S3_FORCE_PATH_STYLE:-false}}
+      # For fs storage in Compose, pre-create a directory inside a mounted
+      # volume (e.g. /data/archives under gitlawb-data above, or a dedicated
+      # volume mount) and point TWIGPINE_STORAGE_FS_DIR at it; startup fails
+      # closed if the directory does not exist.
+      TWIGPINE_STORAGE_FS_DIR: ${TWIGPINE_STORAGE_FS_DIR:-${GITLAWB_STORAGE_FS_DIR:-}}
       TWIGPINE_TIGRIS_BUCKET: ${TWIGPINE_TIGRIS_BUCKET:-${GITLAWB_TIGRIS_BUCKET:-}}
+      TWIGPINE_MAX_TIGRIS_ARCHIVE_BYTES: ${TWIGPINE_MAX_TIGRIS_ARCHIVE_BYTES:-${GITLAWB_MAX_TIGRIS_ARCHIVE_BYTES:-2147483648}}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_ENDPOINT_URL_S3: ${AWS_ENDPOINT_URL_S3:-}
+      # Pass through AWS_REGION only when set on the host so the SDK's region
+      # provider chain still applies when left unset.
+      AWS_REGION:
     restart: unless-stopped
 
 volumes:

@@ -1431,7 +1431,7 @@ mod merge_rollback_tests {
         state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
             disk.path().to_path_buf(),
             crate::git::repo_store::build_lock_pool(&pool, 2, std::time::Duration::from_secs(1)),
-            crate::git::tigris::TigrisClient::for_testing_with_endpoint("test-bucket", &endpoint),
+            crate::storage::archive::RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint),
         );
 
         let res = merge_pr(

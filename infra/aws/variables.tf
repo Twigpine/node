@@ -291,8 +291,20 @@ variable "s3_secret_access_key" {
   sensitive   = true
 }
 
+variable "s3_region" {
+  description = "S3 bucket region (defaults to the deployment region). Use auto for Tigris."
+  type        = string
+  default     = ""
+}
+
 variable "s3_endpoint_url" {
   description = "Custom S3 endpoint URL (optional, AWS_ENDPOINT_URL_S3)"
   type        = string
   default     = ""
+}
+
+variable "s3_force_path_style" {
+  description = "Use path-style S3 addressing for repository archives (for example, with MinIO)."
+  type        = bool
+  default     = false
 }

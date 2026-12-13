@@ -2,10 +2,10 @@
 
 How a gitlawb node's **optional post-push pinning tiers** work. This documents
 the behavior implemented in `crates/twigpine-node/src/ipfs_pin.rs` and
-`crates/twigpine-node/src/pinata.rs`; it does not change any behavior. Primary
-git storage for clone/fetch lives in bare repos under `TWIGPINE_REPOS_DIR`
-(with optional `TWIGPINE_TIGRIS_BUCKET` backing), covered in the README
-Configuration table.
+`crates/twigpine-node/src/pinata.rs`; it does not change any behavior. Primary git storage for clone/fetch lives in bare repos under `TWIGPINE_REPOS_DIR`
+(with optional pluggable archive storage via `TWIGPINE_STORAGE_BACKEND` /
+`TWIGPINE_S3_BUCKET` / `TWIGPINE_STORAGE_FS_DIR` or legacy
+`TWIGPINE_TIGRIS_BUCKET`), covered in the README Configuration table.
 
 ## Two-tier model
 
