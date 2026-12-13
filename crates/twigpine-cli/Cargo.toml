@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 twigpine-core = { path = "../twigpine-core", features = ["redirect", "keygraft"] }
 icaptcha-client = { path = "../icaptcha-client" }
-keygraft = "0.1.0"
+keygraft = "0.2.0"
 base64 = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -207,6 +207,7 @@ mod tests {
             SignatureType::Binding => "binding",
             SignatureType::Rotation => "rotation",
             SignatureType::Revocation => "revocation",
+            SignatureType::Recovery => "recovery",
             SignatureType::Receipt => unreachable!("tests do not sign receipt records"),
         };
         let key_names = keys

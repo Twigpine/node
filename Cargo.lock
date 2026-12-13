@@ -4277,9 +4277,9 @@ dependencies = [
 
 [[package]]
 name = "keygraft"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "799bcf4b289d90ff2841ad27038a520381a5d74f99a07b7aed15b83b9ccb646b"
+checksum = "d17e781f405e2d6727ee7ec9f10a7fd7e2cbd0841b9d9a79b0e0cae4fbd0b962"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -5330,9 +5330,9 @@ dependencies = [
 
 [[package]]
 name = "pqpolicy"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40463ad76eee72f4bba4976479ae271c177de71a8adac0a1f110e6e4f856e32"
+checksum = "067770396ef2d1f0124964279b5cc7c7302cfa54d1d16c95a79bca59aeab34af"
 dependencies = [
  "serde",
 ]
