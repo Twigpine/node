@@ -1361,8 +1361,8 @@ fn replica_registration_path(owner: &str, repo: &str) -> String {
 /// re-registering on every successful sync is safe and self-healing.
 ///
 /// Skipped when we have no public URL to advertise. Failures are logged and
-/// never affect the sync result. Reuses the worker's shared `client` (30s
-/// timeout) with a tighter per-request timeout.
+/// never affect the sync result. Reuses the worker's shared `client` with
+/// a 10s timeout per attempt, including any legacy resend.
 async fn register_replica_with_origin(
     client: &reqwest::Client,
     keypair: &Keypair,
@@ -1386,17 +1386,14 @@ async fn register_replica_with_origin(
         }
     };
 
-    let signed = twigpine_core::http_sig::sign_request(keypair, "PUT", &path, &body_bytes);
-    match client
-        .put(format!("{origin_url}{path}"))
-        .header("Content-Type", "application/json")
-        .header("Content-Digest", signed.content_digest)
-        .header("Signature-Input", signed.signature_input)
-        .header("Signature", signed.signature)
-        .body(body_bytes)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
+    match crate::peer_http::send_signed_json(
+        client
+            .put(format!("{origin_url}{path}"))
+            .timeout(Duration::from_secs(10)),
+        keypair,
+        body_bytes,
+    )
+    .await
     {
         Ok(r) if r.status().is_success() => {
             info!(owner, repo, origin = %origin_url, "registered as replica with origin");
@@ -3011,6 +3008,75 @@ mod tests {
             replica_registration_path("z6MkOwner", "my-repo"),
             "/api/v1/repos/z6MkOwner/my-repo/replicas"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_authority_binds_replica_registration() {
+        let mut server = mockito::Server::new_async().await;
+        let registration = server
+            .mock("PUT", "/api/v1/repos/owner/repo/replicas")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#""@authority""#.to_owned()),
+            )
+            .with_status(201)
+            .create_async()
+            .await;
+        register_replica_with_origin(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            Some("https://mirror.example"),
+            &server.url(),
+            "owner",
+            "repo",
+        )
+        .await;
+        registration.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn peer_authority_replica_resend_gets_a_fresh_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (finished, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/api/v1/repos/owner/repo/replicas",
+            axum::routing::put(move |headers: axum::http::HeaderMap| {
+                let finished = finished.clone();
+                async move {
+                    let bound = headers["signature-input"]
+                        .to_str()
+                        .unwrap()
+                        .contains("\"@authority\"");
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    finished.send(bound).unwrap();
+                    if bound {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            r#"{"error":"signing_string_error","message":"missing component '@authority'"}"#,
+                        )
+                    } else {
+                        (axum::http::StatusCode::CREATED, "")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        register_replica_with_origin(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            Some("https://mirror.example"),
+            &format!("http://{addr}"),
+            "owner",
+            "repo",
+        )
+        .await;
+
+        server.abort();
+        assert_eq!(attempts.try_recv(), Ok(true), "bound refusal completed");
+        assert_eq!(attempts.try_recv(), Ok(false), "legacy resend completed");
+        assert!(attempts.try_recv().is_err());
     }
 
     #[tokio::test]
