@@ -162,8 +162,8 @@ mod tests {
     use base64::Engine;
     use keygraft::crypto::aws_lc::AwsLcBackend;
     use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
-    use keygraft::keys::{Commitment, PublicKey, RootDid};
-    use keygraft::record::{key_list_json, Envelope};
+    use keygraft::keys::{PublicKey, RootDid};
+    use keygraft::record::{build_envelope, build_record_body_with_version, Envelope, SigEntry};
     use keygraft::registry::Algorithm;
     use tower::ServiceExt;
 
@@ -193,6 +193,16 @@ mod tests {
         }
     }
 
+    fn key_commitment(keys: &[&KeyMaterial]) -> String {
+        let names = keys
+            .iter()
+            .map(|key| key.public.multibase().to_owned())
+            .collect::<Vec<_>>();
+        keygraft::record::commitment_for_keys(&names)
+            .encoded()
+            .to_owned()
+    }
+
     fn sign_record(
         record_type: SignatureType,
         did: &str,
@@ -202,55 +212,64 @@ mod tests {
         keys: &[&KeyMaterial],
         next_keys: Option<&[&KeyMaterial]>,
     ) -> String {
+        sign_record_with_version(
+            record_type,
+            did,
+            seq,
+            prev,
+            created,
+            keys,
+            next_keys,
+            None,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_record_with_version(
+        record_type: SignatureType,
+        did: &str,
+        seq: u64,
+        prev: Option<&str>,
+        created: u64,
+        keys: &[&KeyMaterial],
+        next_keys: Option<&[&KeyMaterial]>,
+        recovery_keys: Option<&[&KeyMaterial]>,
+        version: u64,
+    ) -> String {
         let backend = AwsLcBackend;
-        let type_name = match record_type {
-            SignatureType::Binding => "binding",
-            SignatureType::Rotation => "rotation",
-            SignatureType::Revocation => "revocation",
-            SignatureType::Recovery => "recovery",
-            SignatureType::Receipt => unreachable!("tests do not sign receipt records"),
-        };
         let key_names = keys
             .iter()
             .map(|key| key.public.multibase().to_owned())
             .collect::<Vec<_>>();
-        let next = next_keys.map(|keys| {
-            let names = keys
-                .iter()
-                .map(|key| key.public.multibase().to_owned())
-                .collect::<Vec<_>>();
-            Commitment::from_data(&key_list_json(&names))
-                .encoded()
-                .to_owned()
-        });
-        let mut body = serde_json::Map::new();
-        body.insert("created".to_owned(), serde_json::json!(created));
-        body.insert("did".to_owned(), serde_json::json!(did));
-        body.insert("keys".to_owned(), serde_json::json!(key_names));
-        if let Some(next) = next {
-            body.insert("next".to_owned(), serde_json::json!(next));
-        }
-        body.insert("prev".to_owned(), serde_json::json!(prev));
-        body.insert("seq".to_owned(), serde_json::json!(seq));
-        body.insert("type".to_owned(), serde_json::json!(type_name));
-        body.insert("v".to_owned(), serde_json::json!(0u64));
-        let body = serde_json::Value::Object(body).to_string();
-        let message = signing_bytes(record_type, body.as_bytes());
+        let next = next_keys.map(key_commitment);
+        let recovery = recovery_keys.map(key_commitment);
+        let body = build_record_body_with_version(
+            record_type,
+            did,
+            seq,
+            prev,
+            created,
+            &key_names,
+            next.as_deref(),
+            recovery.as_deref(),
+            version,
+        );
+        let message = signing_bytes(record_type, &body);
         let sigs = keys
             .iter()
             .map(|key| {
                 let sig = backend
                     .sign(key.public.algorithm(), &key.secret, &message)
                     .unwrap();
-                format!(
-                    r#"{{"key":"{}","sig":"{}"}}"#,
-                    key.public.multibase(),
-                    URL_SAFE_NO_PAD.encode(sig)
-                )
+                SigEntry {
+                    key: key.public.multibase().to_owned(),
+                    sig: URL_SAFE_NO_PAD.encode(sig),
+                }
             })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(r#"{{"body":{body},"sigs":[{sigs}]}}"#)
+            .collect::<Vec<_>>();
+        let bytes = build_envelope(&body, &sigs).unwrap();
+        String::from_utf8(bytes).unwrap()
     }
 
     pub(super) fn fixture() -> IdentityFixture {
@@ -316,6 +335,64 @@ mod tests {
             ed_secret: ed.secret,
             pq_secret: pq.secret,
             next_pq_secret: next_pq.secret,
+        }
+    }
+
+    pub(super) struct RecoveryFixture {
+        pub(super) did: String,
+        pub(super) binding: String,
+        pub(super) recovery: String,
+        pub(super) pq_secret: Vec<u8>,
+        pub(super) recovery_pq_secret: Vec<u8>,
+    }
+
+    pub(super) fn recovery_fixture() -> RecoveryFixture {
+        let backend = AwsLcBackend;
+        let ed = keypair(&backend, Algorithm::Ed25519);
+        let pq = keypair(&backend, Algorithm::MlDsa65);
+        let next_ed = keypair(&backend, Algorithm::Ed25519);
+        let next_pq = keypair(&backend, Algorithm::MlDsa65);
+        let recovery_ed = keypair(&backend, Algorithm::Ed25519);
+        let recovery_pq = keypair(&backend, Algorithm::MlDsa65);
+        let replacement_ed = keypair(&backend, Algorithm::Ed25519);
+        let replacement_pq = keypair(&backend, Algorithm::MlDsa65);
+        let root = RootDid::from_key(&ed.public).unwrap();
+        let did = root.as_str().to_owned();
+
+        let binding = sign_record_with_version(
+            SignatureType::Binding,
+            &did,
+            0,
+            None,
+            1_700_000_000,
+            &[&ed, &pq],
+            Some(&[&next_ed, &next_pq]),
+            Some(&[&recovery_ed, &recovery_pq]),
+            1,
+        );
+        let binding_id = Envelope::parse(binding.as_bytes())
+            .unwrap()
+            .record_id()
+            .as_str()
+            .to_owned();
+        let recovery = sign_record_with_version(
+            SignatureType::Recovery,
+            &did,
+            1,
+            Some(&binding_id),
+            1_700_000_100,
+            &[&recovery_ed, &recovery_pq],
+            Some(&[&replacement_ed, &replacement_pq]),
+            None,
+            1,
+        );
+
+        RecoveryFixture {
+            did,
+            binding,
+            recovery,
+            pq_secret: pq.secret,
+            recovery_pq_secret: recovery_pq.secret,
         }
     }
 
@@ -454,7 +531,7 @@ mod tests {
 
     #[sqlx::test]
     async fn accepted_post_enqueues_verified_log_for_gossip(pool: sqlx::PgPool) {
-        let fixture = fixture();
+        let fixture = recovery_fixture();
         let mut state = crate::test_support::test_state(pool).await;
         let (p2p, mut commands) = crate::p2p::P2pHandle::test_channel();
         let p2p = std::sync::Arc::new(p2p);
@@ -469,7 +546,7 @@ mod tests {
             )
             .with_state(state);
 
-        let envelopes = vec![fixture.binding.clone(), fixture.rotation.clone()];
+        let envelopes = vec![fixture.binding.clone(), fixture.recovery.clone()];
         let response = app
             .clone()
             .oneshot(post_log(envelopes.iter().map(String::as_str).collect()))
@@ -490,7 +567,7 @@ mod tests {
         }
 
         let response = app
-            .oneshot(post_log(vec![&fixture.binding, &fixture.rotation]))
+            .oneshot(post_log(vec![&fixture.binding, &fixture.recovery]))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -562,7 +639,7 @@ mod auth_integration_tests {
     };
     use twigpine_core::identity::Keypair;
 
-    use super::tests::{fixture, post_log};
+    use super::tests::{fixture, post_log, recovery_fixture};
     use crate::auth::{self, SignatureBodyLimit};
 
     async fn write_ok() -> impl IntoResponse {
@@ -695,6 +772,49 @@ mod auth_integration_tests {
 
         let response = app
             .oneshot(signed_write(&fixture.did, &fixture.next_pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn recovery_record_rotates_authentication_to_the_recovery_key(pool: sqlx::PgPool) {
+        let fixture = recovery_fixture();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding, &fixture.recovery]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let rows = state.db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].envelope_json, fixture.recovery);
+
+        let response = app
+            .clone()
+            .oneshot(signed_write(&fixture.did, &fixture.pq_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .oneshot(signed_write(&fixture.did, &fixture.recovery_pq_secret))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
