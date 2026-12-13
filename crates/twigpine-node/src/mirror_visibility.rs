@@ -176,7 +176,7 @@ mod tests {
 
     #[sqlx::test]
     async fn mirror_visibility_preserves_last_verified_policy_without_ref_updates(pool: PgPool) {
-        let state = crate::test_support::test_state(pool.clone()).await;
+        let state = crate::test_support::test_state(pool).await;
         let db = &state.db;
         let signer = Keypair::generate();
         let did = signer.did().to_string();
@@ -214,19 +214,22 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let host = "mirror-origin.example.com";
+        let url = format!("http://{host}:{}", addr.port());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        sqlx::query("INSERT INTO peers (did, http_url, announced_at) VALUES ($1, $2, '')")
-            .bind(&did)
-            .bind(&url)
-            .execute(&pool)
+        db.upsert_peer(&did, &url, crate::db::PeerWriteAuthority::Proven(&did))
             .await
             .unwrap();
         db.upsert_mirror_repo_with_origin("zOwner", "hello", "/cached", None, false, Some(&did))
             .await
             .unwrap();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(host, addr)
+            .build()
+            .unwrap();
         for (response, blocked) in [
             (0, false),
             (1, false),
