@@ -408,7 +408,7 @@ fn decode_secret(encoded: &str, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn now_unix() -> Result<u64> {
+pub(crate) fn now_unix() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?

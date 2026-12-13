@@ -70,7 +70,10 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -133,6 +136,16 @@ pub(crate) fn write_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         f.write_all(contents)?;
+        // Durability matters more here than in an ordinary create: these are
+        // the only copies of identity and recovery keys, and a crash after the
+        // command reports success must not lose them. Sync the file data, then
+        // the parent directory so the new directory entry survives too.
+        f.sync_all()?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     {

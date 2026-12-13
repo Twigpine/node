@@ -204,6 +204,26 @@ re-running `rotate` finishes it. Keygraft state lives beside `identity.pem`
 (`keygraft-pq.json`, `keygraft-next.json`, `keygraft-pending.json`, mode `0600`),
 and `twigpine identity backup` / `restore` carry it together with the PEM.
 
+`bind` and `rotate` accept `--recovery-keys <PATH>`, which creates (or
+replaces) an offline recovery key file and commits it into the log. Store that
+file somewhere separate from the machine; it is the only way back in if both
+`identity.pem` and the keygraft state are lost. Recovery needs nothing but the
+file and a node that holds the log: the chain is fetched from the node,
+verified locally, and extended with a recovery record signed by the offline
+keys.
+
+```bash
+twigpine identity bind --recovery-keys ~/safe/keygraft-recovery.json
+twigpine identity recover --recovery-keys ~/safe/keygraft-recovery.json
+```
+
+After a recovery, rotate with `--recovery-keys` again to install a fresh
+offline key, since the log no longer commits one. If a rotation fails in a way
+re-running `rotate` cannot finish (the node durably rejects the record),
+`twigpine identity rotate --abandon` discards the pending rotation, but only
+after proving against the node's published log that the record was never
+committed.
+
 Revocation is an end-of-life operation, not a setup step: it is permanent and a
 revoked log cannot rotate again.
 

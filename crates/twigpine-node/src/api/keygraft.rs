@@ -623,6 +623,91 @@ mod tests {
         let response = app.oneshot(get_log(&fixture.did)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
+
+    /// A recovery record only rotates control when its key set matches the
+    /// recovery commitment the previous record published. Two forgeries must
+    /// both fail with KG_BAD_COMMITMENT and persist nothing: keys the attacker
+    /// minted for the attempt, and the identity's own operational keys, which
+    /// are legitimate but are not the offline recovery keys.
+    #[sqlx::test]
+    async fn forged_and_self_signed_recovery_are_rejected_without_persisting_state(
+        pool: sqlx::PgPool,
+    ) {
+        let backend = AwsLcBackend;
+        let ed = keypair(&backend, Algorithm::Ed25519);
+        let pq = keypair(&backend, Algorithm::MlDsa65);
+        let next_ed = keypair(&backend, Algorithm::Ed25519);
+        let next_pq = keypair(&backend, Algorithm::MlDsa65);
+        let recovery_ed = keypair(&backend, Algorithm::Ed25519);
+        let recovery_pq = keypair(&backend, Algorithm::MlDsa65);
+        let attacker_ed = keypair(&backend, Algorithm::Ed25519);
+        let attacker_pq = keypair(&backend, Algorithm::MlDsa65);
+        let replacement_ed = keypair(&backend, Algorithm::Ed25519);
+        let replacement_pq = keypair(&backend, Algorithm::MlDsa65);
+        let root = RootDid::from_key(&ed.public).unwrap();
+        let did = root.as_str().to_owned();
+
+        let binding = sign_record_with_version(
+            SignatureType::Binding,
+            &did,
+            0,
+            None,
+            1_700_000_000,
+            &[&ed, &pq],
+            Some(&[&next_ed, &next_pq]),
+            Some(&[&recovery_ed, &recovery_pq]),
+            1,
+        );
+        let binding_id = Envelope::parse(binding.as_bytes())
+            .unwrap()
+            .record_id()
+            .as_str()
+            .to_owned();
+        let forged = sign_record_with_version(
+            SignatureType::Recovery,
+            &did,
+            1,
+            Some(&binding_id),
+            1_700_000_100,
+            &[&attacker_ed, &attacker_pq],
+            Some(&[&replacement_ed, &replacement_pq]),
+            None,
+            1,
+        );
+        let self_signed = sign_record_with_version(
+            SignatureType::Recovery,
+            &did,
+            1,
+            Some(&binding_id),
+            1_700_000_100,
+            &[&ed, &pq],
+            Some(&[&replacement_ed, &replacement_pq]),
+            None,
+            1,
+        );
+
+        let app = crate::test_support::app(pool).await;
+        for (label, record) in [("forged", forged), ("self-signed", self_signed)] {
+            let response = app
+                .clone()
+                .oneshot(post_log(vec![&binding, &record]))
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{label}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error_code"], "KG_BAD_COMMITMENT", "{label}");
+        }
+
+        let response = app.oneshot(get_log(&did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
 
 #[cfg(test)]
