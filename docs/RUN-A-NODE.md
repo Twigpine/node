@@ -97,6 +97,20 @@ Optional:
 - `TWIGPINE_HEARTBEAT_INTERVAL_HOURS=20` — how often to post heartbeats (must be < 24)
 - `TWIGPINE_RECONCILIATION_SWEEP=true` — enable the hourly durability sweep that re-pins/backstops missing objects (default `true`; disabled when no IPFS/Pinata backend is configured). Public pin repair runs against any configured backend. Encrypted recovery repair requires local IPFS (`TWIGPINE_IPFS_API`); Pinata-only nodes reconcile public pins only. Set `=false` to disable.
 
+### Reuse an identity key without `p2p`
+
+On Unix, before reusing an existing identity key with a build that omits
+`p2p`, check that the account running the node owns both the key file and its
+dedicated directory. Use mode `0700` for the directory and `0600` for the key.
+The default key path is `~/.twigpine/identity.pem`; `TWIGPINE_KEY` can point
+to a different file.
+
+Without `p2p`, startup skips the libp2p key initialization that can tighten a
+directory shared by the two keys. Loading an existing identity key does not
+change its permissions or those of its directory. If the key is in a shared
+system directory, move it to a dedicated private directory and update
+`TWIGPINE_KEY` rather than changing permissions on the shared directory.
+
 ### Reverse proxy client-IP keying
 
 Per-IP brakes key on the socket peer unless you configure both halves of a verified proxy boundary:

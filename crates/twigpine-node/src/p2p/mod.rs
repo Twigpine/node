@@ -9898,9 +9898,9 @@ mod tests {
     /// mesh-wide censorship, converted from a loud resource attack. So a
     /// saturated guard must admit the event, write it, and say so through the
     /// counter.
-    #[cfg(feature = "metrics")]
     #[sqlx::test]
     async fn a_saturated_guard_admits_the_event_and_counts_the_degradation(pool: PgPool) {
+        #[cfg(feature = "metrics")]
         crate::metrics::init("0.0.0-test", "did:key:test");
         pin_ingest_now(freshness_now());
 
@@ -9924,6 +9924,7 @@ mod tests {
         sign_ref_update(&keypair, &mut event).unwrap();
 
         let _serial = SATURATION_COUNTER_LOCK.lock().await;
+        #[cfg(feature = "metrics")]
         let before = crate::metrics::replay_guard_saturated_count_for_test();
         let outcome = ingest_ref_update(
             &db,
@@ -9950,6 +9951,7 @@ mod tests {
         // one increment is attributable to this ingest. A lower bound would
         // stay green if the fail-open branch counted twice, or if some future
         // path incremented on a non-saturating call.
+        #[cfg(feature = "metrics")]
         assert_eq!(
             crate::metrics::replay_guard_saturated_count_for_test(),
             before + 1,
