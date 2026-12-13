@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use twigpine_cli::{
     agent, bounty, cert, changelog, clone, doctor, identity, init, ipfs_cmd, issue, mcp, mirror,
     model, name, node, peer, pr, profile, protect, quickstart, register, repo, star, status, sync,
-    task, ucan_cmd, visibility, webhook, whoami,
+    task, ucan_cmd, verify, visibility, webhook, whoami,
 };
 
 #[derive(Parser)]
@@ -49,6 +49,9 @@ enum Commands {
 
     /// Inspect signed ref-update certificates
     Cert(cert::CertArgs),
+
+    /// Verify a known Arweave ref anchor against a trusted node DID
+    Verify(verify::VerifyArgs),
 
     /// IPFS pin management — list pinned CIDs and retrieve objects by CID
     Ipfs(ipfs_cmd::IpfsArgs),
@@ -193,6 +196,7 @@ async fn run() -> Result<()> {
         Commands::Pr(args) => pr::run(args).await,
         Commands::Peer(args) => peer::run(args).await,
         Commands::Cert(args) => cert::run(args).await,
+        Commands::Verify(args) => verify::run(args).await,
         Commands::Ipfs(args) => ipfs_cmd::run(args).await,
         Commands::Node(args) => node::run(args).await,
         Commands::Webhook(args) => webhook::run(args).await,

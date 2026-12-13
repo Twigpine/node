@@ -1334,6 +1334,11 @@ async fn run_effect_bundle(
         .as_ref()
         .and_then(|proof| proof.push_evidence.as_ref())
         .map(twigpine_core::push_evidence::PushEvidence::disclosures);
+    let anchor_repo = if state.config.bundler_url.is_empty() {
+        None
+    } else {
+        crate::arweave_v2::public_anchor_repo(state, &req.repo_id).await?
+    };
     for (child, update) in accepted_children.iter().zip(&landed) {
         let pusher_evidence = disclose
             .as_ref()
@@ -1356,7 +1361,7 @@ async fn run_effect_bundle(
             .applied_at
             .clone()
             .unwrap_or_else(|| child.created_at.clone());
-        if let Err(e) = cert::issue_ref_certificate_with_issued_at(
+        let cert = cert::sign_ref_certificate(
             state,
             &req.repo_id,
             &child.ref_name,
@@ -1366,9 +1371,8 @@ async fn run_effect_bundle(
             &cert_id,
             Some(issued_at),
             pusher_evidence,
-        )
-        .await
-        {
+        )?;
+        if let Err(e) = state.db.insert_ref_certificate(&cert).await {
             tracing::warn!(
                 err = %e,
                 request_id = %request_id,
@@ -1399,7 +1403,14 @@ async fn run_effect_bundle(
             request_id: Some(req.id.clone()),
             request_ordinal: Some(child.ordinal),
         };
-        if let Err(e) = state.db.insert_anchor_job_idempotent(&job).await {
+        let item = anchor_repo
+            .as_ref()
+            .map(|repo| crate::arweave_v2::sign_anchor(repo, &cert, &state.node_keypair))
+            .transpose()?;
+        let item = item
+            .as_ref()
+            .map(|(id, bytes)| (id.as_str(), bytes.as_slice(), cert.node_did.as_str()));
+        if let Err(e) = state.db.insert_anchor_job_idempotent(&job, item).await {
             tracing::warn!(
                 err = %e,
                 request_id = %request_id,
@@ -2146,6 +2157,97 @@ mod drain_tests {
             .unwrap();
         assert_eq!(n2, 0, "a second drain pass has nothing to do");
         assert_eq!(examined2, 0, "no requests to examine on a second pass");
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_jobs_keep_each_transition_and_do_not_replay_an_uncertain_upload(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::arweave_v2::{upload, upload_client};
+        use twigpine_core::ref_anchor;
+
+        let mut state = crate::test_support::test_state(pool).await;
+        let mut bundler = mockito::Server::new_async().await;
+        let config = std::sync::Arc::make_mut(&mut state.config);
+        config.bundler_url = format!(
+            "http://localhost:{}/tx/solana",
+            bundler.socket_address().port()
+        );
+        let issuer = state.node_did.to_string();
+
+        let repo_id = "anchor-transitions";
+        let ref_name = "refs/heads/main";
+        let first = make_row(repo_id, ref_name, &"a".repeat(40), &"b".repeat(40));
+        let mut second = make_row(repo_id, ref_name, &"b".repeat(40), &"c".repeat(40));
+        second.request_id = "req-2".into();
+        for row in [&first, &second] {
+            stage_request_with_children(
+                &state.db,
+                &row.request_id,
+                repo_id,
+                Some(row.ordinal),
+                std::slice::from_ref(row),
+                parsed_report_ok(&[(ref_name, true)]),
+            )
+            .await;
+            assert_eq!(
+                drain_receive_pack_requests(state.clone(), 100)
+                    .await
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+        let jobs = state.db.pending_signed_anchors(&issuer).await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        for (job, row) in jobs.iter().zip([first, second]) {
+            let cert = ref_anchor::verify(&job.item_bytes, &job.item_id, &state.node_did).unwrap();
+            assert_eq!(cert.old_sha, row.old_sha);
+            assert_eq!(cert.new_sha, row.new_sha);
+            assert_eq!(cert.pusher_did, row.pusher_did);
+        }
+        let accepted = serde_json::json!({
+            "id": jobs[0].item_id, "timestamp": 12, "deadlineHeight": 34, "signature": "receipt"
+        });
+        let ok = bundler
+            .mock("POST", "/tx/solana")
+            .match_header("content-type", "application/octet-stream")
+            .match_body(jobs[0].item_bytes.clone())
+            .with_body(accepted.to_string())
+            .create_async()
+            .await;
+        let mismatch = bundler
+            .mock("POST", "/tx/solana")
+            .match_body(jobs[1].item_bytes.clone())
+            .with_body(accepted.to_string())
+            .create_async()
+            .await;
+        let client = upload_client().unwrap();
+        for job in &jobs {
+            upload(&state, &client, job).await.unwrap();
+            upload(&state, &client, job).await.unwrap();
+        }
+        ok.assert_async().await;
+        mismatch.assert_async().await;
+        assert!(state
+            .db
+            .pending_signed_anchors(&issuer)
+            .await
+            .unwrap()
+            .is_empty());
+        let stored: (String, serde_json::Value) =
+            sqlx::query_as("SELECT status, receipt FROM anchor_jobs WHERE id = $1")
+                .bind(&jobs[0].id)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, ("accepted".to_owned(), accepted));
+        let status: String = sqlx::query_scalar("SELECT status FROM anchor_jobs WHERE id = $1")
+            .bind(&jobs[1].id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "uncertain");
     }
 
     /// Unpack-false guard: an `outcomes_committed` row with

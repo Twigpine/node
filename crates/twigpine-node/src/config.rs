@@ -290,10 +290,18 @@ pub struct Config {
     )]
     pub reconciliation_sweep: bool,
 
-    /// Irys URL for Arweave permanent anchoring.
+    /// Irys URL for model-release and encrypted-manifest anchoring.
     /// Leave empty to disable. Use https://devnet.irys.xyz for free devnet.
     #[arg(long, env = "TWIGPINE_IRYS_URL", default_value = "")]
     pub irys_url: String,
+
+    /// Full ANS-104 ref-anchor upload endpoint. Empty disables ref anchoring.
+    #[arg(long, env = "TWIGPINE_BUNDLER_URL", default_value = "")]
+    pub bundler_url: String,
+
+    /// Gateway used for ref-anchor links.
+    #[arg(long, env = "TWIGPINE_ARWEAVE_GATEWAY", default_value = twigpine_core::ref_anchor::DEFAULT_GATEWAY)]
+    pub arweave_gateway: String,
 
     /// Base L2 DID registry contract address (0x...)
     #[arg(long, env = "TWIGPINE_CONTRACT_DID_REGISTRY", default_value = "")]
