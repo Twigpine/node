@@ -27,6 +27,7 @@ mod metrics;
 pub mod models;
 mod operator;
 mod p2p;
+mod peer_http;
 mod pinata;
 mod pinning;
 mod rate_limit;
@@ -57,8 +58,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
-
-use twigpine_core::http_sig::sign_request;
 
 use config::Config;
 use db::Db;
@@ -1768,20 +1767,16 @@ async fn gossip_task(
                 continue;
             }
         };
-        let signed = sign_request(state.node_keypair.as_ref(), "POST", path, &body_bytes);
         // Per-request timeout inside the loop; do not let one hung peer
         // block others. The request itself is a normal tokio future so
         // it's cancel-safe on shutdown.
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client
-                .post(&announce_url)
-                .header("Content-Type", "application/json")
-                .header("Content-Digest", signed.content_digest)
-                .header("Signature-Input", signed.signature_input)
-                .header("Signature", signed.signature)
-                .body(body_bytes)
-                .send(),
+            peer_http::send_signed_json(
+                client.post(&announce_url),
+                state.node_keypair.as_ref(),
+                body_bytes,
+            ),
         )
         .await
         {
@@ -2251,6 +2246,36 @@ mod gossip_ssrf_tests {
     // Lets tests that use a loopback mock exercise the round itself.
     fn permit_all(_: std::net::IpAddr) -> bool {
         true
+    }
+
+    #[sqlx::test]
+    async fn peer_authority_binds_bootstrap_announce(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let announce = server
+            .mock("POST", "/api/v1/peers/announce")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#""@authority""#.to_owned()),
+            )
+            .with_status(200)
+            .with_body(r#"{"node_did":"did:key:zPeer","node_url":"https://peer.example"}"#)
+            .create_async()
+            .await;
+        let mut state = crate::test_support::test_state(pool).await;
+        state.http_client = Arc::new(reqwest::Client::new());
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(super::gossip_task(state, vec![server.url()], receiver));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !announce.matched_async().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .ok();
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        announce.assert_async().await;
     }
 
     #[test]

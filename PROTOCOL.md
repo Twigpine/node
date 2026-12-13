@@ -61,6 +61,10 @@ with **today**. Anything the node does not ship yet is explicitly marked
   and when a node refuses the binding before running the request (that 400,
   `401 invalid_signature`, or `500 signature_authority_unconfigured`) they
   send the request once more without it and stop covering it for that node.
+  Nodes also bind outbound HTTP peer announces, sync notifications, and
+  replica registrations. They try a fresh unbound signature once on
+  `400 signing_string_error` naming `@authority` or
+  `500 signature_authority_unconfigured`, not on `401 invalid_signature`.
 - **`@path` value:** the node binds `@path` to the path *and* query string of
   the request, not to the path-only value RFC 9421 defines for `@path`. A
   second implementation must sign the request exactly as it goes on the

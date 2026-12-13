@@ -1386,26 +1386,27 @@ async fn register_replica_with_origin(
         }
     };
 
-    let signed = twigpine_core::http_sig::sign_request(keypair, "PUT", &path, &body_bytes);
-    match client
-        .put(format!("{origin_url}{path}"))
-        .header("Content-Type", "application/json")
-        .header("Content-Digest", signed.content_digest)
-        .header("Signature-Input", signed.signature_input)
-        .header("Signature", signed.signature)
-        .body(body_bytes)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::peer_http::send_signed_json(
+            client.put(format!("{origin_url}{path}")),
+            keypair,
+            body_bytes,
+        ),
+    )
+    .await;
+    match result {
+        Ok(Ok(r)) if r.status().is_success() => {
             info!(owner, repo, origin = %origin_url, "registered as replica with origin");
         }
-        Ok(r) => {
+        Ok(Ok(r)) => {
             warn!(owner, repo, origin = %origin_url, status = %r.status(), "replica registration rejected by origin");
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!(owner, repo, origin = %origin_url, err = %e, "replica registration request failed");
+        }
+        Err(e) => {
+            warn!(owner, repo, origin = %origin_url, err = %e, "replica registration timed out");
         }
     }
 }
@@ -3011,6 +3012,30 @@ mod tests {
             replica_registration_path("z6MkOwner", "my-repo"),
             "/api/v1/repos/z6MkOwner/my-repo/replicas"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_authority_binds_replica_registration() {
+        let mut server = mockito::Server::new_async().await;
+        let registration = server
+            .mock("PUT", "/api/v1/repos/owner/repo/replicas")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#""@authority""#.to_owned()),
+            )
+            .with_status(201)
+            .create_async()
+            .await;
+        register_replica_with_origin(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            Some("https://mirror.example"),
+            &server.url(),
+            "owner",
+            "repo",
+        )
+        .await;
+        registration.assert_async().await;
     }
 
     #[tokio::test]

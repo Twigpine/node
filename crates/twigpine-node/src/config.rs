@@ -148,8 +148,7 @@ pub struct Config {
 
     /// Refuse, on every signed route, a signature that does not cover
     /// `@authority`. Keep false until every client and every peer node signs
-    /// it: peer announce and notify from a node that does not are refused too,
-    /// and no node release signs it yet.
+    /// it: older binaries send unbound signatures, including for peer writes.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY",
