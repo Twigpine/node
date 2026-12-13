@@ -537,6 +537,13 @@ pub struct Config {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub rate_limit_window_secs: u64,
+
+    /// Minimum age in seconds of an active local registration for repo create
+    /// and fork. Unset uses 86400 in iCaptcha enforce mode and 0 otherwise.
+    /// Set 0 to disable the registration requirement.
+    #[arg(long, env = "TWIGPINE_REPO_CREATION_MIN_AGE_SECS")]
+    pub repo_creation_min_age_secs: Option<u32>,
+
     /// Maximum wall-clock time a single served git operation (upload-pack /
     /// receive-pack through `run_git_service`) may run before it is aborted and
     /// its process group torn down, in seconds. Bounds a git that neither

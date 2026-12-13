@@ -274,6 +274,10 @@ impl VerifiedProof {
 pub struct ProofGuard(Option<VerifiedProof>);
 
 impl ProofGuard {
+    pub(crate) fn is_verified(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Spend the proof's `jti` (single-use) and return the verified proof so the
     /// caller can persist it. A replay is rejected. Returns `None` when there is
     /// nothing to consume (off/shadow/inert).
