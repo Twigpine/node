@@ -1361,8 +1361,8 @@ fn replica_registration_path(owner: &str, repo: &str) -> String {
 /// re-registering on every successful sync is safe and self-healing.
 ///
 /// Skipped when we have no public URL to advertise. Failures are logged and
-/// never affect the sync result. Reuses the worker's shared `client` (30s
-/// timeout) with a tighter per-request timeout.
+/// never affect the sync result. Reuses the worker's shared `client` with
+/// a 10s timeout per attempt, including any legacy resend.
 async fn register_replica_with_origin(
     client: &reqwest::Client,
     keypair: &Keypair,
@@ -1386,27 +1386,23 @@ async fn register_replica_with_origin(
         }
     };
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        crate::peer_http::send_signed_json(
-            client.put(format!("{origin_url}{path}")),
-            keypair,
-            body_bytes,
-        ),
+    match crate::peer_http::send_signed_json(
+        client
+            .put(format!("{origin_url}{path}"))
+            .timeout(Duration::from_secs(10)),
+        keypair,
+        body_bytes,
     )
-    .await;
-    match result {
-        Ok(Ok(r)) if r.status().is_success() => {
+    .await
+    {
+        Ok(r) if r.status().is_success() => {
             info!(owner, repo, origin = %origin_url, "registered as replica with origin");
         }
-        Ok(Ok(r)) => {
+        Ok(r) => {
             warn!(owner, repo, origin = %origin_url, status = %r.status(), "replica registration rejected by origin");
         }
-        Ok(Err(e)) => {
-            warn!(owner, repo, origin = %origin_url, err = %e, "replica registration request failed");
-        }
         Err(e) => {
-            warn!(owner, repo, origin = %origin_url, err = %e, "replica registration timed out");
+            warn!(owner, repo, origin = %origin_url, err = %e, "replica registration request failed");
         }
     }
 }
@@ -3036,6 +3032,51 @@ mod tests {
         )
         .await;
         registration.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn peer_authority_replica_resend_gets_a_fresh_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (finished, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/api/v1/repos/owner/repo/replicas",
+            axum::routing::put(move |headers: axum::http::HeaderMap| {
+                let finished = finished.clone();
+                async move {
+                    let bound = headers["signature-input"]
+                        .to_str()
+                        .unwrap()
+                        .contains("\"@authority\"");
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    finished.send(bound).unwrap();
+                    if bound {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            r#"{"error":"signing_string_error","message":"missing component '@authority'"}"#,
+                        )
+                    } else {
+                        (axum::http::StatusCode::CREATED, "")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        register_replica_with_origin(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            Some("https://mirror.example"),
+            &format!("http://{addr}"),
+            "owner",
+            "repo",
+        )
+        .await;
+
+        server.abort();
+        assert_eq!(attempts.try_recv(), Ok(true), "bound refusal completed");
+        assert_eq!(attempts.try_recv(), Ok(false), "legacy resend completed");
+        assert!(attempts.try_recv().is_err());
     }
 
     #[tokio::test]

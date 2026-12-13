@@ -13,6 +13,7 @@ const REFUSAL_BODY_LIMIT: usize = 8 * 1024;
 /// authority support or configuration rejects the write before dispatch. Only
 /// on those refusals, resend once with a fresh, unbound signature.
 ///
+/// Each send gets the request builder's timeout or the client's default.
 /// A refusal body may be consumed. Callers only read bodies on success.
 pub(crate) async fn send_signed_json(
     builder: RequestBuilder,

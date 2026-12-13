@@ -1767,20 +1767,16 @@ async fn gossip_task(
                 continue;
             }
         };
-        // Per-request timeout inside the loop; do not let one hung peer
-        // block others. The request itself is a normal tokio future so
-        // it's cancel-safe on shutdown.
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            peer_http::send_signed_json(
-                client.post(&announce_url),
-                state.node_keypair.as_ref(),
-                body_bytes,
-            ),
+        match peer_http::send_signed_json(
+            client
+                .post(&announce_url)
+                .timeout(std::time::Duration::from_secs(5)),
+            state.node_keypair.as_ref(),
+            body_bytes,
         )
         .await
         {
-            Ok(Ok(resp)) => match classify_announce_response(resp.status(), resp.headers()) {
+            Ok(resp) => match classify_announce_response(resp.status(), resp.headers()) {
                 AnnounceOutcome::Accepted => {
                     if let Ok(json) = resp.json::<serde_json::Value>().await {
                         // Add them back to our peer list
@@ -1833,10 +1829,9 @@ async fn gossip_task(
                     );
                 }
             },
-            Ok(Err(e)) => {
+            Err(e) => {
                 tracing::warn!(url = %announce_url, err = %e, "failed to announce to bootstrap peer")
             }
-            Err(_) => tracing::warn!(url = %announce_url, "bootstrap peer announce timed out (5s)"),
         }
     }
 
