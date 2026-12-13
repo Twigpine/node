@@ -381,6 +381,40 @@ fn validate_repo_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+async fn require_established_repo_creator(
+    state: &AppState,
+    did: &str,
+    proof: &crate::icaptcha::ProofGuard,
+) -> Result<()> {
+    const ENFORCE_DEFAULT_AGE_SECS: u32 = 24 * 60 * 60;
+    let default_age_secs = if proof.is_verified() {
+        ENFORCE_DEFAULT_AGE_SECS
+    } else {
+        0
+    };
+    let min_age_secs = state
+        .config
+        .repo_creation_min_age_secs
+        .unwrap_or(default_age_secs);
+    if min_age_secs == 0 {
+        return Ok(());
+    }
+
+    let cutoff = Utc::now() - chrono::Duration::seconds(i64::from(min_age_secs));
+    if state.db.get_agent(did).await?.is_some_and(|agent| {
+        agent.status == "active"
+            && chrono::DateTime::parse_from_rfc3339(&agent.registered_at)
+                .is_ok_and(|registered_at| registered_at <= cutoff)
+    }) {
+        return Ok(());
+    }
+
+    Err(AppError::Forbidden(format!(
+        "Creating or forking a repository requires an active registration on this node \
+         at least {min_age_secs} seconds old. Register your signing identity on this node first."
+    )))
+}
+
 /// POST /api/v1/repos
 /// Create a new repository. Requires HTTP Signature auth.
 pub async fn create_repo(
@@ -394,6 +428,7 @@ pub async fn create_repo(
     // spent once the request is admissible, just before the first write — so a
     // rejected request (bad name, already exists) never burns a valid proof.
     let proof = crate::icaptcha::verify_request(&headers, &auth.0)?;
+    require_established_repo_creator(&state, &auth.0, &proof).await?;
 
     validate_repo_name(&req.name)?;
 
@@ -6182,6 +6217,8 @@ pub async fn fork_repo(
         );
         return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
     }
+
+    require_established_repo_creator(&state, &auth.0, &proof).await?;
 
     let fork_name = req.name.unwrap_or_else(|| source.name.clone());
     let forker_did = auth.0;
@@ -21110,6 +21147,91 @@ exit 0
         )
         .await
         .map(|r| r.into_response())
+    }
+
+    #[sqlx::test]
+    async fn repo_creation_requires_an_established_registration(pool: sqlx::PgPool) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let repos_dir = tempfile::TempDir::new().unwrap();
+        let repo_store = crate::git::repo_store::RepoStore::for_testing(
+            repos_dir.path().to_path_buf(),
+            pool.clone(),
+        );
+        let mut state = fork_test_state(repos_dir.path(), repo_store, pool.clone()).await;
+        std::sync::Arc::make_mut(&mut state.config).repo_creation_min_age_secs = Some(86_400);
+        let router = crate::server::build_router(state.clone());
+        let key = Keypair::generate();
+        let did = key.did();
+        let fork_path = format!("/api/v1/repos/{FORK_SRC_OWNER}/{FORK_SRC_NAME}/fork");
+        let endpoints = [
+            ("/api/v1/repos", "new-repo"),
+            (fork_path.as_str(), "new-fork"),
+        ];
+        let submit = |path: &str, name: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({"name": name})).unwrap();
+            let sig = twigpine_core::http_sig::sign_request(&key, "POST", path, &body);
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .header("content-digest", sig.content_digest)
+                .header("signature-input", sig.signature_input)
+                .header("signature", sig.signature)
+                .body(Body::from(body))
+                .unwrap();
+            router.clone().oneshot(request)
+        };
+
+        for (path, name) in endpoints {
+            assert_eq!(
+                submit(path, name).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{path}: unregistered"
+            );
+        }
+        state.db.register_agent(did.as_str(), &[]).await.unwrap();
+        state
+            .db
+            .update_trust_score(did.as_str(), 1.0)
+            .await
+            .unwrap();
+        for (path, name) in endpoints {
+            assert_eq!(
+                submit(path, name).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{path}: a new registration cannot buy its way in with a high activity score"
+            );
+            assert!(state
+                .db
+                .get_repo(did.as_str(), name)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!store::repo_disk_path(repos_dir.path(), did.as_str(), name).exists());
+        }
+        sqlx::query("UPDATE agents SET registered_at = $2 WHERE did = $1")
+            .bind(did.as_str())
+            .bind((Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (path, name) in endpoints {
+            assert_eq!(
+                submit(path, name).await.unwrap().status(),
+                StatusCode::CREATED,
+                "{path}: established registration"
+            );
+        }
+        state.db.revoke_agent(did.as_str()).await.unwrap();
+        state.db.register_agent(did.as_str(), &[]).await.unwrap();
+        for (path, _) in endpoints {
+            assert_eq!(
+                submit(path, "after-revocation").await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{path}: revoked registrations stay ineligible after re-registration"
+            );
+        }
     }
 
     // R2: fork must take the SAME per-owner/name advisory lock on its TARGET
