@@ -6843,7 +6843,7 @@ mod tests {
     /// SDK default), so the dead connection fails the request on the first try
     /// and `sweep_restores_tigris_cache_miss_and_skips_missing` failed with
     /// "repo acquire failed" on a loaded runner.
-    #[cfg(feature = "s3")]
+    #[cfg(all(feature = "s3", feature = "ipfs"))]
     async fn s3_respond(
         sock: &mut tokio::net::TcpStream,
         status: &str,
@@ -6866,7 +6866,7 @@ mod tests {
     /// Request signing is ignored: the SDK signs, the fake never
     /// verifies. Routing is by path suffix so both virtual-hosted and
     /// path-style addressing work.
-    #[cfg(feature = "s3")]
+    #[cfg(all(feature = "s3", feature = "ipfs"))]
     async fn fake_s3_endpoint(
         store: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     ) -> String {
