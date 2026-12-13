@@ -13,7 +13,7 @@
 //! that reaches the degraded server proves the outcome is observable without
 //! Postgres. That is what makes the port-zero no-I/O guarantee testable at all.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "p2p"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;

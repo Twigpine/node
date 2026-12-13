@@ -3793,7 +3793,9 @@ pub(crate) fn advisory_lock_key(owner_slug: &str, repo_name: &str) -> i64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(feature = "s3")]
     use crate::git::publish::ATTEMPT_METADATA_KEY;
+    #[cfg(feature = "s3")]
     use std::collections::HashMap;
 
     #[test]
@@ -4465,6 +4467,7 @@ pub(crate) mod tests {
     /// await → at cancellation `self.conn == None` → `Drop` skips → the local
     /// connection returns to the pool with the session lock still held → the
     /// checker's `pg_try_advisory_lock` returns false). GREEN after the reorder.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn write_guard_release_cancelled_mid_unlock_frees_the_lock(pool: sqlx::PgPool) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4773,6 +4776,7 @@ pub(crate) mod tests {
     ///
     /// Load-bearing: RED before the fix (the connection goes back to the pool, so the
     /// size never drops and this times out), GREEN after.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn write_guard_drop_with_failing_unlock_does_not_return_the_connection(
         pool: sqlx::PgPool,
@@ -5642,6 +5646,7 @@ pub(crate) mod tests {
     /// A Tigris client aimed at a closed port, so every call fails at the
     /// transport layer promptly and `exists()` returns `Err` rather than
     /// `Ok(false)`.
+    #[cfg(feature = "s3")]
     #[cfg(test)]
     fn unreachable_tigris() -> RepoArchive {
         RepoArchive::for_testing_s3_endpoint("test-bucket", "http://127.0.0.1:1")
@@ -5650,6 +5655,7 @@ pub(crate) mod tests {
     /// The under-lock sibling of the above. `acquire_write` already refuses on
     /// this condition; this proves the `RefreshFailure::Unknown` arm end to end
     /// against a real failing HEAD rather than by reading the code.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn acquire_write_refuses_when_the_head_check_fails(pool: PgPool) {
         let opts = (*pool.connect_options()).clone();
@@ -5682,6 +5688,7 @@ pub(crate) mod tests {
     /// serve, so a HEAD that cannot be answered must refuse retryably. Folding
     /// the error into "not stored" handed out a path that does not exist, which
     /// the read endpoints rendered as a missing or empty repo.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn acquire_refuses_a_cold_miss_when_the_head_check_fails(pool: PgPool) {
         let opts = (*pool.connect_options()).clone();
@@ -5706,6 +5713,7 @@ pub(crate) mod tests {
     /// #300: a HEAD that finds the archive followed by a download that fails is
     /// the same storage outage, so the cold read refuses with the same typed,
     /// retryable error instead of an untyped 500.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn acquire_refuses_a_cold_miss_when_the_download_fails(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -5749,6 +5757,7 @@ pub(crate) mod tests {
     /// #300, the other half: a HEAD that answers "not stored" is a definite
     /// absence, not a storage failure, so the cold read still hands out the
     /// (absent) path rather than refusing.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn acquire_hands_out_the_absent_path_on_a_cold_miss_when_nothing_is_stored(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -5777,6 +5786,7 @@ pub(crate) mod tests {
     /// `RepoUnavailable` (retryable 503), matching the HEAD arm and the
     /// `acquire_fresh` sibling, not a bare anyhow error that the handler layer
     /// maps to a permanent 500.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn acquire_write_refuses_when_the_download_fails_and_no_local_copy_exists(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -5833,6 +5843,7 @@ pub(crate) mod tests {
     /// only establishes the stored generation, not that the cached tree matches
     /// it, so writing against stale-local + new commits can overwrite a newer
     /// archive when the GET fails transiently.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn acquire_write_refuses_when_the_download_fails_with_a_local_copy(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -5918,6 +5929,7 @@ pub(crate) mod tests {
     /// and assert the snapshot path is a fresh temp dir distinct from the live
     /// path, that the live path was never created, and that the snapshot reads
     /// the same content.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn read_snapshot_is_non_mutating(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -6025,6 +6037,7 @@ pub(crate) mod tests {
     /// at that cap. It must stay typed out of `read_snapshot`: wrapping it in
     /// `RepoUnavailable` would make push advertisement answer a retryable 503
     /// for a download that cannot succeed on retry.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn read_snapshot_preserves_archive_too_large_as_non_retryable(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -6102,6 +6115,7 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn write_and_cold_acquire_preserve_archive_too_large_as_non_retryable(pool: PgPool) {
         use axum::http::{Method, StatusCode};
@@ -6240,6 +6254,7 @@ pub(crate) mod tests {
     /// #487: concurrent cold reads of one repo must share a single archive
     /// download. Without single-flight every caller runs its own GET, buffers the
     /// whole archive and unpacks it, so N anonymous readers cost N archives.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn concurrent_cold_acquires_share_one_download(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -6324,6 +6339,7 @@ pub(crate) mod tests {
 
     /// How one GET of the cold-download mock answers.
     #[derive(Clone)]
+    #[cfg(feature = "s3")]
     enum ColdGet {
         /// The whole archive after `delay`.
         Whole(Duration),
@@ -6336,6 +6352,7 @@ pub(crate) mod tests {
     /// An object-store mock for cold reads. GET number `i` answers per
     /// `gets[i]` (the last plan repeats). Every HEAD answers 200, or 404 once
     /// `hold_heads` is released when one is given. Counts both.
+    #[cfg(feature = "s3")]
     struct ColdMock {
         endpoint: String,
         heads: Arc<std::sync::atomic::AtomicUsize>,
@@ -6343,6 +6360,7 @@ pub(crate) mod tests {
         server: tokio::task::JoinHandle<()>,
     }
 
+    #[cfg(feature = "s3")]
     impl ColdMock {
         async fn start(
             gets: Vec<ColdGet>,
@@ -6438,12 +6456,14 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "s3")]
     impl Drop for ColdMock {
         fn drop(&mut self) {
             self.server.abort();
         }
     }
 
+    #[cfg(feature = "s3")]
     async fn cold_store(pool: &PgPool, repos: &Path, client: RepoArchive) -> Arc<RepoStore> {
         let opts = (*pool.connect_options()).clone();
         Arc::new(RepoStore::for_testing_with_tigris(
@@ -6453,6 +6473,7 @@ pub(crate) mod tests {
         ))
     }
 
+    #[cfg(feature = "s3")]
     async fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
         for _ in 0..300 {
             if cond() {
@@ -6463,11 +6484,13 @@ pub(crate) mod tests {
         false
     }
 
+    #[cfg(feature = "s3")]
     const COLD_OWNER: &str = "did:key:z6MkColdPathAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     /// A leader cancelled while its GET body is still arriving releases the
     /// repo: the next caller downloads on its own and gets the tree, and
     /// nothing is left behind.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_leader_cancelled_mid_get_hands_the_repo_to_the_next_caller(pool: PgPool) {
         let mock = ColdMock::start(
@@ -6514,6 +6537,7 @@ pub(crate) mod tests {
     /// A leader cancelled while its extraction runs keeps the repo until that
     /// extraction returns: a second caller does not start a second download
     /// beside it, and gets the tree the first extraction installs.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_leader_cancelled_mid_extract_keeps_the_repo_until_the_extract_returns(pool: PgPool) {
         let mock = ColdMock::start(vec![ColdGet::Whole(Duration::ZERO)], None).await;
@@ -6618,6 +6642,7 @@ pub(crate) mod tests {
     /// Issue #583: an in-flight cache-miss download in `RepoStore::acquire`
     /// must not publish a live tree on disk if a concurrent purge deletes the
     /// archive (or replaces its generation) before publish.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn cold_acquire_fences_publish_against_concurrent_archive_purge(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -6739,6 +6764,7 @@ pub(crate) mod tests {
 
     /// A failed download is the failing caller's alone: a caller waiting behind
     /// it downloads for itself and succeeds.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_failed_leader_does_not_fail_the_waiting_caller(pool: PgPool) {
         let mock = ColdMock::start(vec![ColdGet::Fail, ColdGet::Whole(Duration::ZERO)], None).await;
@@ -6768,6 +6794,7 @@ pub(crate) mod tests {
     /// A leader with no timeout of its own whose GET stalls gives the repo up
     /// after the stall bound, and reports an error rather than an absent repo;
     /// a bounded caller behind it still gets the tree within its budget.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_stalled_leader_releases_the_repo_after_the_stall_bound(pool: PgPool) {
         let mock = ColdMock::start(
@@ -6810,6 +6837,7 @@ pub(crate) mod tests {
 
     /// A name with no stored archive never creates lock state, even while its
     /// existence check is still in flight.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn absent_names_create_no_cold_lock_state(pool: PgPool) {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
@@ -6846,6 +6874,7 @@ pub(crate) mod tests {
     }
 
     /// Cold reads of two different repos run side by side.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn cold_reads_of_different_repos_do_not_serialize(pool: PgPool) {
         let mock = ColdMock::start(vec![ColdGet::Whole(Duration::from_millis(400))], None).await;
@@ -6873,6 +6902,7 @@ pub(crate) mod tests {
     /// A tree left by an abandoned write (a marker naming no attempt) is
     /// discarded and replaced by one shared download, and every caller is
     /// served.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_abandoned_write_tree_is_replaced_by_one_shared_download(pool: PgPool) {
         let mock = ColdMock::start(vec![ColdGet::Whole(Duration::from_millis(300))], None).await;
@@ -6907,6 +6937,7 @@ pub(crate) mod tests {
     /// after 200ms, so a parked PUT reliably exceeds the bound. One lock-pool
     /// connection on purpose: with a single slot the backend pid is a direct
     /// observable for whether `release` pooled its session or closed it.
+    #[cfg(feature = "s3")]
     async fn timed_out_upload_store(
         mock: &S3Mock,
         opts: &sqlx::postgres::PgConnectOptions,
@@ -6940,6 +6971,7 @@ pub(crate) mod tests {
     /// closed forces the next checkout onto a fresh backend, while a confirmed
     /// unlock returns the same one. So an equal pid is the proof that the unlock
     /// ran, returned true, and the connection was pooled rather than torn down.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn timed_out_release_upload_unlocks_on_its_own_session(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -6987,6 +7019,7 @@ pub(crate) mod tests {
     /// promptly. Useful as a property, but it is NOT what pins the removal of
     /// the skip-unlock branch, because the lock frees within milliseconds under
     /// either shape (the session closes as soon as `release` returns).
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn successor_is_admitted_promptly_after_a_timed_out_release(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -7089,6 +7122,7 @@ pub(crate) mod tests {
     /// on its own is not something a test can depend on. Replaying what arrived
     /// models the real S3 arm we care about (body fully transmitted, commit
     /// decided later) with no timing in it.
+    #[cfg(feature = "s3")]
     #[derive(Clone, Debug)]
     pub(crate) struct CapturedPut {
         key: String,
@@ -7099,6 +7133,7 @@ pub(crate) mod tests {
     }
 
     /// One stored object.
+    #[cfg(feature = "s3")]
     #[derive(Clone, Debug)]
     pub(crate) struct MockObject {
         body: Vec<u8>,
@@ -7112,6 +7147,7 @@ pub(crate) mod tests {
     /// One PUT as the mock judged it, for tests that assert on attempt counts.
     /// `status` is `None` while a PUT is parked: it arrived and was logged, but
     /// no precondition has been evaluated for it yet.
+    #[cfg(feature = "s3")]
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct PutAttempt {
         if_match: Option<String>,
@@ -7119,6 +7155,7 @@ pub(crate) mod tests {
         status: Option<u16>,
     }
 
+    #[cfg(feature = "s3")]
     #[derive(Default)]
     pub(crate) struct MockState {
         /// Keyed by request path. A single-slot store was enough while every test
@@ -7155,6 +7192,7 @@ pub(crate) mod tests {
     ///
     /// The fence tests downstream are only worth anything if a precondition can
     /// actually fail here, so this helper carries its own semantics tests below.
+    #[cfg(feature = "s3")]
     pub(crate) struct S3Mock {
         endpoint: String,
         state: Arc<std::sync::Mutex<MockState>>,
@@ -7165,6 +7203,7 @@ pub(crate) mod tests {
     /// S3 quotes ETags. Compare unquoted so a value that round-tripped through
     /// the SDK (which surfaces `e_tag()` with the quotes intact) matches what
     /// the mock minted.
+    #[cfg(feature = "s3")]
     fn unquote_etag(raw: &str) -> &str {
         raw.trim().trim_matches('"')
     }
@@ -7173,6 +7212,7 @@ pub(crate) mod tests {
     /// one cannot drift apart. Returns the status, and on success the fresh
     /// ETag. Preconditions are read against the state passed in, which is
     /// always the state as of the CALL, never as of capture.
+    #[cfg(feature = "s3")]
     fn evaluate_put(
         st: &mut MockState,
         key: &str,
@@ -7224,6 +7264,7 @@ pub(crate) mod tests {
         (200, Some(etag))
     }
 
+    #[cfg(feature = "s3")]
     impl S3Mock {
         pub(crate) async fn start() -> Self {
             use axum::response::IntoResponse;
@@ -7549,6 +7590,7 @@ pub(crate) mod tests {
     /// An SDK client aimed at the mock. Built here rather than through
     /// `TigrisClient` because these tests exercise raw conditional PUTs, which
     /// the storage client does not expose.
+    #[cfg(feature = "s3")]
     fn mock_s3_client(endpoint: &str) -> aws_sdk_s3::Client {
         use aws_sdk_s3::config::{retry::RetryConfig, Credentials, Region};
 
@@ -7564,6 +7606,7 @@ pub(crate) mod tests {
 
     /// PUT through the SDK, returning either the fresh ETag or the HTTP status
     /// the mock refused with.
+    #[cfg(feature = "s3")]
     async fn mock_put(
         client: &aws_sdk_s3::Client,
         body: &[u8],
@@ -7575,6 +7618,7 @@ pub(crate) mod tests {
 
     /// The same, stamped with an attempt id, so a test can seed an object that
     /// belongs to a NAMED attempt (its own, or a foreign one).
+    #[cfg(feature = "s3")]
     async fn mock_put_as(
         client: &aws_sdk_s3::Client,
         body: &[u8],
@@ -7610,6 +7654,7 @@ pub(crate) mod tests {
 
     /// HEAD through the SDK, reported the way `TigrisClient::exists` reports it:
     /// `Ok(false)` for a not-found, `Ok(true)` for a hit whose ETag is present.
+    #[cfg(feature = "s3")]
     async fn mock_head(client: &aws_sdk_s3::Client) -> Result<bool, String> {
         match client
             .head_object()
@@ -7628,6 +7673,7 @@ pub(crate) mod tests {
     }
 
     /// 1. A stale If-Match must be refused, and the refusal must not write.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_refuses_a_wrong_if_match_and_leaves_the_object_unchanged() {
         let mock = S3Mock::start().await;
@@ -7656,6 +7702,7 @@ pub(crate) mod tests {
     }
 
     /// 2. The matching If-Match is the write that must go through.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_accepts_a_matching_if_match_and_rotates_the_etag() {
         let mock = S3Mock::start().await;
@@ -7687,6 +7734,7 @@ pub(crate) mod tests {
 
     /// 3. If-None-Match `*` is the create-only fence, so an existing object
     /// must refuse it.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_refuses_if_none_match_star_against_an_existing_object() {
         let mock = S3Mock::start().await;
@@ -7709,6 +7757,7 @@ pub(crate) mod tests {
 
     /// 4. The same fence must ADMIT the first writer, or the fresh-repo path
     /// could never publish.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_accepts_if_none_match_star_against_an_empty_store() {
         let mock = S3Mock::start().await;
@@ -7740,6 +7789,7 @@ pub(crate) mod tests {
 
     /// 5. Identical bytes must still produce a new ETag. Without this, an
     /// If-Match fence would pass on a generation it never observed.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_mints_a_distinct_etag_per_successful_put() {
         let mock = S3Mock::start().await;
@@ -7762,6 +7812,7 @@ pub(crate) mod tests {
     /// 6. The whole point of capture-and-replay: the commit is judged when it
     /// is replayed, not when the bytes arrived. A capture that was valid on
     /// arrival must lose to a write that landed in between.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_judges_a_replayed_put_against_the_state_at_replay_time() {
         let mock = S3Mock::start().await;
@@ -7839,6 +7890,7 @@ pub(crate) mod tests {
 
     /// A tiny directory for `upload` to compress. What is inside does not
     /// matter to a precondition test, only that a PUT carrying a body happens.
+    #[cfg(feature = "s3")]
     fn payload_dir(marker: &str) -> TempDir {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("HEAD"), marker.as_bytes()).unwrap();
@@ -7848,6 +7900,7 @@ pub(crate) mod tests {
     /// A router that answers every request with one fixed status. This is NOT a
     /// second semantics mock: it exists only to pin how a status the real mock
     /// never produces (409, 404, 500) is classified.
+    #[cfg(feature = "s3")]
     async fn start_fixed_status_stub(status: u16) -> (String, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new().route(
             "/{*key}",
@@ -7867,6 +7920,7 @@ pub(crate) mod tests {
     /// succeed AND must actually have travelled as an If-Match header. The
     /// store-level tests deliberately assert behavior rather than headers, so
     /// if this assertion is not here, nothing pins the wire format.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_if_match_with_the_current_etag_publishes_and_sends_the_header() {
         let mock = S3Mock::start().await;
@@ -7902,6 +7956,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_if_match_with_a_stale_etag_is_precondition_lost() {
         let mock = S3Mock::start().await;
@@ -7933,6 +7988,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_if_absent_into_an_empty_store_publishes() {
         let mock = S3Mock::start().await;
@@ -7952,6 +8008,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_if_absent_over_an_existing_object_is_precondition_lost() {
         let mock = S3Mock::start().await;
@@ -7978,6 +8035,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_unconditional_overwrites_regardless() {
         let mock = S3Mock::start().await;
@@ -8012,6 +8070,7 @@ pub(crate) mod tests {
     /// Tigris answers a create-only conflict with 409 rather than 412, so that
     /// status has to classify as a lost precondition too, but ONLY when the
     /// request was create-only.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_classifies_409_under_if_absent_as_precondition_lost() {
         let (endpoint, server) = start_fixed_status_stub(409).await;
@@ -8038,6 +8097,7 @@ pub(crate) mod tests {
     /// would make `RepoWriteGuard::release` log-and-succeed instead of taking the
     /// supersede retry, acknowledging a write that was definitively not
     /// published.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_classifies_an_unparsable_409_as_precondition_lost() {
         let app = axum::Router::new().route(
@@ -8069,6 +8129,7 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_classifies_an_unparsable_412_as_precondition_lost() {
         let app = axum::Router::new().route(
@@ -8108,6 +8169,7 @@ pub(crate) mod tests {
     /// an orphan (a failed `create_repo` left bytes under the key, or another
     /// writer got there first). Without the propagation, the fork reports success
     /// and every other node fetches the unrelated archive.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn release_after_write_refuses_when_the_key_already_exists() {
         let mock = S3Mock::start().await;
@@ -8161,6 +8223,7 @@ pub(crate) mod tests {
     /// It must land as `NotPublished` rather than `Ambiguous`: a 4xx is an answer
     /// the server gave BEFORE storing anything, so it does prove the write did
     /// not commit, which is what licenses a caller to compensate.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_classifies_404_as_a_definite_non_publication() {
         let (endpoint, server) = start_fixed_status_stub(404).await;
@@ -8193,6 +8256,7 @@ pub(crate) mod tests {
     /// then fail while producing the response. Classifying that as a definite
     /// failure is what let guarded writes invalidate their cache and fork
     /// creation drop its only local clone for a write that had landed.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_classifies_500_as_ambiguous_not_definite_failure() {
         let (endpoint, server) = start_fixed_status_stub(500).await;
@@ -8221,6 +8285,7 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn head_etag_reports_the_current_etag_and_none_when_absent() {
         let mock = S3Mock::start().await;
@@ -8254,6 +8319,7 @@ pub(crate) mod tests {
     /// A store whose acquire-side refresh and release-side publish both land on
     /// `mock`. The transfer bound is generous on purpose: these tests are about
     /// the fence arms, and a short bound would let the timeout arm answer first.
+    #[cfg(feature = "s3")]
     async fn fenced_store(
         mock: &S3Mock,
         opts: &sqlx::postgres::PgConnectOptions,
@@ -8272,24 +8338,28 @@ pub(crate) mod tests {
 
     /// A client aimed at the same key the store under test publishes to, so a
     /// test can seed the archive or land an interfering publish of its own.
+    #[cfg(feature = "s3")]
     pub(crate) fn mock_tigris(mock: &S3Mock) -> RepoArchive {
         RepoArchive::for_testing_s3_endpoint("test-bucket", mock.endpoint())
     }
 
     /// The slug `local_path` derives from a DID, needed because a test seeds
     /// and reads the archive key directly.
+    #[cfg(feature = "s3")]
     pub(crate) fn owner_slug_of(owner_did: &str) -> String {
         owner_did.replace([':', '/'], "_")
     }
 
     /// A bare-repo-shaped directory carrying `marker`, so a test can tell whose
     /// tree is stored without comparing compressed bytes.
+    #[cfg(feature = "s3")]
     pub(crate) fn marked_repo(path: &Path, marker: &str) {
         seed_bare_repo(path);
         std::fs::write(path.join("MARKER"), marker).unwrap();
     }
 
     /// The marker inside whatever archive is currently stored under the key.
+    #[cfg(feature = "s3")]
     pub(crate) async fn stored_marker(mock: &S3Mock, owner_slug: &str, repo_name: &str) -> String {
         let out = TempDir::new().unwrap();
         let validated = super::validated_repo_disk_path(out.path(), "did:key:stored", "stored")
@@ -8342,6 +8412,7 @@ pub(crate) mod tests {
     }
 
     /// Captured warn lines naming `repo_name`, joined back into one string.
+    #[cfg(feature = "s3")]
     fn warn_lines_for(repo_name: &str) -> String {
         let raw = log_sink().lock().unwrap().clone();
         String::from_utf8_lossy(&raw)
@@ -8359,6 +8430,7 @@ pub(crate) mod tests {
     /// green, or it is a second copy of the fix rather than a guard against it;
     /// the header itself is pinned by
     /// `upload_if_match_with_the_current_etag_publishes_and_sends_the_header`.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn uncontended_write_publishes_the_writers_tree(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -8402,6 +8474,7 @@ pub(crate) mod tests {
     /// The first write to an empty bucket, the absent-at-acquire path. Nothing
     /// is stored when the lock is taken, so the publish is the one that creates
     /// the key, and the writer's tree is what lands.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn first_write_to_an_empty_bucket_publishes_the_writers_tree(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -8439,6 +8512,7 @@ pub(crate) mod tests {
     /// The retry is sound because the loss is DEFINITE and this writer still
     /// holds the lock: what landed underneath was published without it, so this
     /// tree supersedes it.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_lost_fence_republishes_once_and_the_writers_tree_wins(pool: PgPool) {
         let _sink = log_sink();
@@ -8510,6 +8584,7 @@ pub(crate) mod tests {
     /// gone. That is fault injection at the only point where it can be
     /// deterministic; the mock's PUT gate cannot do it, because a parked PUT is
     /// captured rather than evaluated and answers 200.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_second_consecutive_loss_refuses_and_never_attempts_a_third(pool: PgPool) {
         let _sink = log_sink();
@@ -8593,6 +8668,7 @@ pub(crate) mod tests {
     /// the post-release effects rather than merely being written above them. A
     /// `?` placed after the bump would leave the status assertion green and
     /// this one red.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fenced_publish_renders_as_503_and_skips_the_post_release_effects(pool: PgPool) {
         use tower::ServiceExt;
@@ -8697,6 +8773,7 @@ pub(crate) mod tests {
     /// actually runs the release past its budget instead of making the test sit
     /// out `fenced_store`'s 30s. The acquire-side refresh shares the bound,
     /// which is fine here: it moves a few KiB against an in-process mock.
+    #[cfg(feature = "s3")]
     async fn fenced_store_with_bound(
         mock: &S3Mock,
         opts: &sqlx::postgres::PgConnectOptions,
@@ -8716,6 +8793,7 @@ pub(crate) mod tests {
 
     /// The statuses of every logged PUT attempt, which is what the
     /// abandoned-writer tests assert their attempt counts on.
+    #[cfg(feature = "s3")]
     fn attempt_statuses(mock: &S3Mock) -> Vec<Option<u16>> {
         mock.put_attempts().iter().map(|a| a.status).collect()
     }
@@ -8736,6 +8814,7 @@ pub(crate) mod tests {
     /// not a timing test: a parked handler whose client has gone away is
     /// cancelled with the connection, so a test that waited for it to resume on
     /// its own would be waiting on nothing.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_abandoned_writers_late_put_loses_to_the_successor(pool: PgPool) {
         let _sink = log_sink();
@@ -8855,6 +8934,7 @@ pub(crate) mod tests {
     /// The create-only arm of the same race, and the one whose real-world
     /// failure mode is SILENT: an ignored If-None-Match just returns 200, so a
     /// publish that should have been fenced lands with no error anywhere.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_abandoned_writers_late_create_only_put_loses_to_the_successor(pool: PgPool) {
         let _sink = log_sink();
@@ -8939,6 +9019,7 @@ pub(crate) mod tests {
     /// It must therefore stay green when the carried precondition is forced
     /// back to `Unconditional`: it asserts an outcome the fence does not
     /// change, which is the whole reason it can attribute the others' red.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_abandoned_put_still_on_the_current_generation_lands(pool: PgPool) {
         let _sink = log_sink();
@@ -8995,6 +9076,7 @@ pub(crate) mod tests {
     /// is vacuous: a HEAD that never echoes what the PUT stamped would make
     /// `attempt_landed` answer `false` unconditionally and the fix would look
     /// like it worked by doing nothing.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn mock_round_trips_the_attempt_metadata_a_put_stamped() {
         let mock = S3Mock::start().await;
@@ -9052,6 +9134,7 @@ pub(crate) mod tests {
     /// up. The outcome must be ambiguous, and it must be RECONCILABLE: the
     /// attempt id travelled with the bytes, so the client can ask the store what
     /// it holds.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn a_put_that_commits_and_loses_its_response_is_ambiguous_and_reconcilable() {
         let mock = S3Mock::start().await;
@@ -9106,6 +9189,7 @@ pub(crate) mod tests {
     /// request and then drops the socket without answering at all. There is no
     /// HTTP status to classify on, so the SdkError variant is all there is — and
     /// only a construction failure proves the request never left.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn a_closed_response_with_no_http_status_is_ambiguous() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9146,6 +9230,7 @@ pub(crate) mod tests {
     /// publishing between the ownership HEAD and the DELETE is the exact race a
     /// "look it up again first" guard leaves open, and `roll_generation_after_
     /// next_heads` is the seam that sits in that window deterministically.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn a_generation_that_moves_between_the_head_and_the_delete_is_not_deleted() {
         let mock = S3Mock::start().await;
@@ -9182,6 +9267,7 @@ pub(crate) mod tests {
 
     /// The must-do direction: an attempt's OWN orphan is still cleanable, or a
     /// failed fork would tombstone its name forever.
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn an_attempts_own_object_is_deleted_and_a_foreign_one_is_not() {
         let mock = S3Mock::start().await;
@@ -9240,6 +9326,7 @@ pub(crate) mod tests {
     /// P2 FINDING 4, the fork path. `release_after_write` is fork creation's
     /// publish, and a lost response there must reach the handler as ambiguous so
     /// it can recover the committed attempt instead of dropping its clone.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn fork_publish_that_loses_its_response_stays_recoverable(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -9284,6 +9371,7 @@ pub(crate) mod tests {
     /// under that name, and only afterwards did the recovery resume its cleanup.
     /// Before the attempt guard, that cleanup deleted the successor's archive and
     /// directory after the successor had already answered 201.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn fork_recovery_resuming_after_a_successor_deletes_neither_object_nor_path(
         pool: PgPool,
@@ -9347,6 +9435,7 @@ pub(crate) mod tests {
     /// The must-do direction of the same guard: an attempt that still owns both
     /// resources must be able to clean up after itself, or a failed fork leaves
     /// an orphan that fences its own name.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn fork_compensation_removes_what_this_attempt_still_owns(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -9386,6 +9475,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn lazy_backfill_waits_for_the_writer_before_archiving(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -9423,6 +9513,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn lazy_backfill_holds_the_lock_only_through_archive_capture(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -9481,6 +9572,7 @@ pub(crate) mod tests {
     /// A store whose Tigris compression parks on `gate`, so a publish can be
     /// stalled at `PublishStage::PreparingArchive` — the window in which no
     /// request has been constructed, let alone sent.
+    #[cfg(feature = "s3")]
     async fn compression_gated_store(
         mock: &S3Mock,
         opts: &sqlx::postgres::PgConnectOptions,
@@ -9504,6 +9596,7 @@ pub(crate) mod tests {
     /// The observable is the mock's PUT log: zero attempts. That is what
     /// distinguishes this from the parked-PUT tests above, where exactly one
     /// request arrived.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_bound_that_expires_before_dispatch_is_a_definite_failure(pool: PgPool) {
         let _sink = log_sink();
@@ -9564,6 +9657,7 @@ pub(crate) mod tests {
     ///
     /// Deleting the tree is deliberately not the fix and is asserted against: the
     /// PUT may have landed, and this can be the only local copy of it.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_unresolved_publish_quarantines_the_tree_and_a_later_read_refuses(pool: PgPool) {
         let _sink = log_sink();
@@ -9623,6 +9717,7 @@ pub(crate) mod tests {
     /// The release valve, and what keeps the quarantine from being a permanent
     /// outage: once the abandoned PUT actually commits, the stored object carries
     /// THIS attempt's id, reconciliation says so, and the read is served.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_quarantined_tree_is_served_once_the_store_confirms_the_attempt(pool: PgPool) {
         let _sink = log_sink();
@@ -9679,6 +9774,7 @@ pub(crate) mod tests {
     /// or every read after every push would refuse. It asserts an outcome the
     /// quarantine does not change, which is what lets the two tests above
     /// attribute their red.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_confirmed_publish_leaves_the_tree_readable(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -9718,6 +9814,7 @@ pub(crate) mod tests {
     /// The correct outcome is a retryable refusal with the tree kept and
     /// quarantined, and — because the attempt id travelled with the bytes — a
     /// later read that RECONCILES and is served.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_guarded_write_whose_response_is_lost_is_not_compensated(pool: PgPool) {
         let _sink = log_sink();
@@ -9775,6 +9872,7 @@ pub(crate) mod tests {
     /// A write that follows an unresolved one heals the path: the under-lock
     /// refresh replaces the tree with the stored generation, so the quarantine it
     /// inherited is answered rather than carried forever.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn the_next_write_clears_an_inherited_quarantine(pool: PgPool) {
         let _sink = log_sink();
@@ -9828,6 +9926,7 @@ pub(crate) mod tests {
     /// that is already on disk and already in object storage — so the fork's own
     /// create-only PUT is the first and only PUT the handler makes, and a
     /// one-shot response-loss flag can be aimed at it.
+    #[cfg(feature = "s3")]
     async fn fork_state(
         mock: &S3Mock,
         pool: &PgPool,
@@ -9881,6 +9980,7 @@ pub(crate) mod tests {
         state
     }
 
+    #[cfg(feature = "s3")]
     async fn do_fork(
         state: &crate::state::AppState,
         source_owner: &str,
@@ -9914,6 +10014,7 @@ pub(crate) mod tests {
     /// operator cleaned up. The attempt id stamped into the object is what turns
     /// "did my request succeed" (undecidable) into "are the published bytes mine"
     /// (decidable), so the committed attempt is RECOVERED.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fork_whose_publish_lost_its_response_is_recovered_not_fenced(pool: PgPool) {
         let _sink = log_sink();
@@ -9973,6 +10074,7 @@ pub(crate) mod tests {
     /// Nothing may be destroyed on this path either — the request could still be
     /// in flight — so the answer is a retryable refusal with the only local clone
     /// left in place, not a deletion.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fork_whose_publish_is_unresolved_keeps_its_clone_and_refuses_retryably(
         pool: PgPool,
@@ -10021,6 +10123,7 @@ pub(crate) mod tests {
 
     /// THE CONTROL. An ordinary fork must still work end to end, or the two
     /// assertions above would pass on a handler that simply never forks.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_ordinary_fork_publishes_and_commits(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -10047,6 +10150,7 @@ pub(crate) mod tests {
     /// HEAD answered, including when it answered "nothing stored" and therefore
     /// swapped no tree at all. Only an event that REPLACES the live tree with a
     /// confirmed generation may lift the marker.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_create_only_refresh_does_not_lift_a_quarantine_it_did_not_answer(pool: PgPool) {
         let _sink = log_sink();
@@ -10102,6 +10206,7 @@ pub(crate) mod tests {
     /// an invalidation's `remove_dir_all` and its clear, or a swap that removed
     /// the live tree and then failed to rename). The cache-miss download
     /// installs a CONFIRMED archive at that path, so it must clear the marker.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_quarantine_marker_with_no_tree_does_not_fence_the_downloaded_archive(pool: PgPool) {
         let _sink = log_sink();
@@ -10151,6 +10256,7 @@ pub(crate) mod tests {
     /// U1 / review open question 2. `init` installs a tree nothing has ever
     /// published from, so a marker left by a deleted predecessor at the same
     /// path describes nothing and must not fence the new repo.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn init_clears_a_predecessors_quarantine(pool: PgPool) {
         let _sink = log_sink();
@@ -10177,6 +10283,7 @@ pub(crate) mod tests {
     /// U2 / gap B. `acquire` reconciles the quarantine; `read_snapshot`'s
     /// live-path fallback does not, so the same unconfirmed tree one reader
     /// refuses the other hands out.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn read_snapshot_refuses_a_quarantined_tree_when_nothing_is_stored(pool: PgPool) {
         let _sink = log_sink();
@@ -10263,6 +10370,7 @@ pub(crate) mod tests {
     /// A state whose store publishes to `mock`, plus a PUBLIC repo row whose
     /// bare tree lives on local disk and is NOT in object storage, so a parked
     /// write can leave it quarantined with nothing stored to confirm it.
+    #[cfg(feature = "s3")]
     async fn quarantined_advert_state(
         mock: &S3Mock,
         pool: &PgPool,
@@ -10299,6 +10407,7 @@ pub(crate) mod tests {
         state
     }
 
+    #[cfg(feature = "s3")]
     async fn advertise_receive_pack(
         state: &crate::state::AppState,
         owner: &str,
@@ -10323,6 +10432,7 @@ pub(crate) mod tests {
     /// U2 / gap B at the handler. The receive-pack advertisement reads through
     /// `read_snapshot`, so an unconfirmed tree is advertised to a pushing client
     /// as the base its push will be built on.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn info_refs_for_receive_pack_refuses_a_quarantined_tree_with_503(pool: PgPool) {
         let _sink = log_sink();
@@ -10370,6 +10480,7 @@ pub(crate) mod tests {
     /// U3 / gap A. `release`'s unknowable arm quarantines; the guard's own
     /// `Drop` does not, so a handler cancelled with its PUT on the wire leaves
     /// exactly the same state unmarked and servable.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_write_guard_dropped_with_its_put_in_flight_quarantines_the_tree(pool: PgPool) {
         let _sink = log_sink();
@@ -10430,6 +10541,7 @@ pub(crate) mod tests {
     /// U3 / gap A, the definite half. A cancellation inside the compression
     /// window dispatched nothing at all, so the abandoned refs must not be what
     /// the next read serves.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_write_guard_dropped_during_compression_leaves_reads_served_from_the_store(
         pool: PgPool,
@@ -10516,6 +10628,7 @@ pub(crate) mod tests {
     /// U3 / gap A, the same cancellation on a repo with nothing stored. There
     /// is no confirmed generation to fall back to, so fence rather than
     /// deleting or publishing the only copy.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_write_guard_dropped_during_compression_with_nothing_stored_preserves_the_only_copy(
         pool: PgPool,
@@ -10626,6 +10739,7 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn quarantined_readers_leave_a_guarded_live_tree_untouched(pool: PgPool) {
         let mock = S3Mock::start().await;
@@ -10687,6 +10801,7 @@ pub(crate) mod tests {
     /// already applied to the live tree and the guard is dropped by the reaper
     /// before `release` is ever entered, so no stage past `Idle` is reached and
     /// nothing records that the tree was written.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_write_guard_dropped_at_idle_after_handing_out_its_path_quarantines_the_tree(
         pool: PgPool,
@@ -10744,6 +10859,7 @@ pub(crate) mod tests {
     /// THE CONTROL for the arm above. Every production writer obtains the tree
     /// through `path()`, so a guard that never handed it out cannot have been
     /// written through and has nothing to settle.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_write_guard_dropped_at_idle_without_handing_out_its_path_leaves_no_marker(
         pool: PgPool,
@@ -10771,6 +10887,7 @@ pub(crate) mod tests {
     /// THE CONTROL that pins the settlement to the ABANDONED path only. A
     /// release that ended in a definite refusal already deleted the tree and
     /// cleared the marker; the guard's Drop must not then write one back.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_definite_refusal_leaves_no_marker_beside_the_deleted_tree(pool: PgPool) {
         let _sink = log_sink();
@@ -10823,6 +10940,7 @@ pub(crate) mod tests {
     /// would write a marker beside nothing, and every later `acquire` on that
     /// path would take the refuse/reconcile branch for a write that definitively
     /// did not publish.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_cancel_in_the_unlock_gap_after_a_definite_refusal_leaves_no_marker(pool: PgPool) {
         let _sink = log_sink();
@@ -10895,6 +11013,7 @@ pub(crate) mod tests {
     /// marker on disk at reaper exit and reopen the window U3 closed. The shared
     /// arm alone does not answer this: it is still armed at this point, so
     /// whichever of the two dropped first would win the race.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_guard_that_handed_off_its_settlement_does_not_settle_when_it_drops(pool: PgPool) {
         let _sink = log_sink();
@@ -10936,6 +11055,7 @@ pub(crate) mod tests {
     /// U4 / gap E. The whole withholding contract rests on one `fs::write`. A
     /// full disk or a read-only mount fails it, and the tree is then served as
     /// an ordinary read.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn an_unwritable_quarantine_marker_still_refuses_reads(pool: PgPool) {
         let _sink = log_sink();
@@ -10983,6 +11103,7 @@ pub(crate) mod tests {
     /// THE CONTROL for the two media. A marker that reaches disk has to replace
     /// the in-memory shadow an earlier failed write left, or clearing the file
     /// leaves the shadow refusing forever.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_marker_that_reaches_disk_replaces_its_in_memory_shadow(pool: PgPool) {
         let _sink = log_sink();
@@ -11158,6 +11279,7 @@ pub(crate) mod tests {
 
     /// Seed a FOREIGN archive under the fork's key, so the fork's create-only
     /// PUT is refused and the handler has to reconcile.
+    #[cfg(feature = "s3")]
     async fn seed_foreign_fork_archive(mock: &S3Mock, forker: &str, fork_name: &str) {
         let foreign = TempDir::new().unwrap();
         marked_repo(foreign.path(), "someone-else");
@@ -11177,6 +11299,7 @@ pub(crate) mod tests {
     /// U6 / gap G. A reconciliation HEAD that FAILS is collapsed into "the
     /// archive is not ours" and answered with a permanent name conflict, so a
     /// storage blip burns the fork name.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fork_whose_reconciliation_head_fails_after_a_lost_precondition_is_refused_retryably(
         pool: PgPool,
@@ -11222,6 +11345,7 @@ pub(crate) mod tests {
 
     /// THE CONTROL. A reconciliation that ANSWERS, and answers "not ours", is a
     /// real name conflict and stays a permanent refusal.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fork_whose_precondition_is_lost_to_a_foreign_archive_is_refused_as_exists(
         pool: PgPool,
@@ -11254,6 +11378,7 @@ pub(crate) mod tests {
     /// The repo is seeded so archive preparation succeeds: without it a
     /// publish that wrongly started would still fail before any PUT and read
     /// as `UploadFailed`, which is the outcome the expired case asserts.
+    #[cfg(feature = "s3")]
     async fn release_with_lock_hold_deadline(
         pool: &sqlx::PgPool,
         repo_name: &str,
@@ -11326,6 +11451,7 @@ pub(crate) mod tests {
 
     /// What `release` left at the live path, read before the fixture's temp
     /// dir is dropped.
+    #[cfg(feature = "s3")]
     struct TreeAfterRelease {
         on_disk: bool,
         quarantined_without_attempt: bool,
@@ -11346,6 +11472,7 @@ pub(crate) mod tests {
     /// every PUT, so without the `hold_bounded` deadline the publish would
     /// succeed (`Released`) and the counter would move. The sibling test
     /// below proves that same fixture does publish when the deadline is live.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn release_after_lock_hold_deadline_starts_no_publish(pool: sqlx::PgPool) {
         // Already past: the publish's budget must clamp to zero.
@@ -11380,6 +11507,7 @@ pub(crate) mod tests {
     /// Control for the test above: the same fixture with a live lock-hold
     /// deadline publishes. Without it, a fixture that could never publish
     /// would make the expired case pass for the wrong reason.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn release_before_lock_hold_deadline_publishes(pool: sqlx::PgPool) {
         let (outcome, puts, _tree) = release_with_lock_hold_deadline(
@@ -11408,6 +11536,7 @@ pub(crate) mod tests {
     /// under-lock refresh. The release-side refusal a stamped deadline would
     /// deal a completed write is pinned by
     /// `release_after_lock_hold_deadline_starts_no_publish`.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn write_without_hold_deadline_publishes_after_the_hold_expires(pool: PgPool) {
         let mock = S3Mock::start().await;

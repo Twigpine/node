@@ -9,8 +9,7 @@
 //!
 //! Add a node to the canonical list via PR to `bootstrap-peers.json`.
 
-use std::str::FromStr;
-
+#[cfg(feature = "p2p")]
 use libp2p_core::Multiaddr;
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -29,12 +28,14 @@ struct BootstrapList {
 
 #[derive(Debug, Deserialize)]
 struct BootstrapPeer {
+    #[cfg(feature = "p2p")]
     name: String,
     #[allow(dead_code)]
     operator: Option<String>,
     #[allow(dead_code)]
     did: Option<String>,
     http_url: Option<String>,
+    #[cfg(feature = "p2p")]
     p2p_multiaddr: Option<String>,
     #[allow(dead_code)]
     added: Option<String>,
@@ -72,7 +73,7 @@ fn parse_seed_list(json: &str) -> Result<BootstrapList, String> {
 fn merge_into_vecs(
     list: BootstrapList,
     http_peers: &mut Vec<String>,
-    p2p_bootstrap: &mut Vec<String>,
+    #[cfg(feature = "p2p")] p2p_bootstrap: &mut Vec<String>,
 ) -> MergeCounts {
     let mut counts = MergeCounts::default();
 
@@ -86,8 +87,9 @@ fn merge_into_vecs(
             counts.http += 1;
         }
 
+        #[cfg(feature = "p2p")]
         if let Some(addr_str) = peer.p2p_multiaddr.as_ref().filter(|s| !s.is_empty()) {
-            match Multiaddr::from_str(addr_str) {
+            match addr_str.parse::<Multiaddr>() {
                 Ok(_) => {
                     if !p2p_bootstrap.contains(addr_str) {
                         p2p_bootstrap.push(addr_str.clone());
@@ -127,7 +129,12 @@ pub fn merge_seeds(config: &mut Config) {
         }
     };
 
-    let counts = merge_into_vecs(list, &mut config.bootstrap_peers, &mut config.p2p_bootstrap);
+    let counts = merge_into_vecs(
+        list,
+        &mut config.bootstrap_peers,
+        #[cfg(feature = "p2p")]
+        &mut config.p2p_bootstrap,
+    );
 
     if counts.http > 0 || counts.p2p > 0 {
         info!(
@@ -138,7 +145,7 @@ pub fn merge_seeds(config: &mut Config) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "p2p"))]
 mod tests {
     use super::*;
 

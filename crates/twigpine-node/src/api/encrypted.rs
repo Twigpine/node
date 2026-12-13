@@ -288,6 +288,7 @@ mod tests {
             .to_vec()
     }
 
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn serve_returns_the_envelope_bytes(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -310,6 +311,7 @@ mod tests {
 
     /// Over the ceiling is a server-side failure, opaque to the caller: no
     /// envelope bytes and no trace of where the node's Kubo lives.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn serve_refuses_an_oversized_envelope_opaquely(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -372,6 +374,7 @@ mod tests {
 
     /// One client IP holds one serve at a time, and the slot is held for as long
     /// as its response body is unread; another IP is still served.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn serve_caps_one_source_while_its_body_is_unread(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -406,6 +409,7 @@ mod tests {
 
     /// The global slot outlives the handler: an unread body still counts, and
     /// dropping it frees the slot.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn serve_counts_an_unread_body_against_the_global_pool(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -441,6 +445,7 @@ mod tests {
     /// A serve shed because the global pool is full is retried by clients, so
     /// it must hand its brake slot back rather than letting one withheld blob
     /// spend the whole allowance without serving bytes.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn a_global_shed_does_not_spend_the_brake(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -473,6 +478,7 @@ mod tests {
 
     /// A per-source shed is a retryable refusal too: it must not debit the
     /// source's request brake while its first response is still unread.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn a_per_source_shed_does_not_spend_the_brake(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -669,6 +675,7 @@ mod tests {
 
     /// A real RFC-9421 GET signature still passes the optional signature layer
     /// and reaches the serve handler.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn signed_get_reaches_the_serve_handler(pool: sqlx::PgPool) {
         use twigpine_core::http_sig::sign_request;
@@ -700,6 +707,7 @@ mod tests {
     }
 
     /// The serve route has its own per-IP brake.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn serve_route_brakes_a_repeating_client(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -724,6 +732,7 @@ mod tests {
 
     /// The brake stays on its one route: a client it has stopped can still
     /// fetch, and `/ipfs/{cid}` traffic does not spend this route's allowance.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn serve_route_brake_is_its_own_bucket(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;

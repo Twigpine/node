@@ -20,6 +20,7 @@ use futures::stream::BoxStream;
 use thiserror::Error;
 
 pub mod fs;
+#[cfg(feature = "s3")]
 pub mod s3;
 
 /// A content address: exactly 64 lowercase hex characters, the sha256 of the
@@ -161,8 +162,13 @@ pub async fn build(config: &crate::config::Config) -> anyhow::Result<Option<Arc<
         return Ok(None);
     }
     if !config.blockstore_s3_bucket.is_empty() {
-        let store = s3::S3BlockStore::new(&config.blockstore_s3_bucket).await?;
-        return Ok(Some(Arc::new(store)));
+        #[cfg(not(feature = "s3"))]
+        anyhow::bail!("TWIGPINE_BLOCKSTORE_S3_BUCKET requires the Cargo feature `s3`");
+        #[cfg(feature = "s3")]
+        {
+            let store = s3::S3BlockStore::new(&config.blockstore_s3_bucket).await?;
+            return Ok(Some(Arc::new(store)));
+        }
     }
     let store = fs::FsBlockStore::new(config.blockstore_dir.clone())?;
     Ok(Some(Arc::new(store)))

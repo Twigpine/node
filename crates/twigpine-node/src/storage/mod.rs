@@ -2,7 +2,7 @@
 //!
 //! Bare git repos are persisted to a pluggable object store behind the
 //! [`BlobStore`] trait. Backends:
-//!   - [`s3::S3BlobStore`] — S3-compatible object storage that enforces
+//!   - `s3::S3BlobStore` — S3-compatible object storage that enforces
 //!     conditional `PutObject` (`If-Match`, `If-None-Match: *`) and conditional
 //!     `DeleteObject` (`If-Match`) (e.g., AWS S3, or Tigris / S3-compatible
 //!     endpoints verified with the live conditional-operations probe). Selected
@@ -35,6 +35,7 @@ use crate::git::publish::{
 
 pub mod archive;
 pub mod fs;
+#[cfg(feature = "s3")]
 pub mod s3;
 
 /// Metadata about a stored object.
@@ -137,6 +138,7 @@ pub trait BlobStore: Send + Sync {
 pub async fn build(config: &Config) -> Result<Option<Arc<dyn BlobStore>>> {
     build_with_sdk(
         config,
+        #[cfg(feature = "s3")]
         aws_config::load_defaults(aws_config::BehaviorVersion::latest()),
     )
     .await
@@ -145,7 +147,7 @@ pub async fn build(config: &Config) -> Result<Option<Arc<dyn BlobStore>>> {
 // Resolve AWS settings only if selection reaches the S3 backend.
 async fn build_with_sdk(
     config: &Config,
-    sdk: impl std::future::Future<Output = aws_config::SdkConfig>,
+    #[cfg(feature = "s3")] sdk: impl std::future::Future<Output = aws_config::SdkConfig>,
 ) -> Result<Option<Arc<dyn BlobStore>>> {
     let bucket = if !config.s3_bucket.is_empty() {
         config.s3_bucket.clone()
@@ -165,6 +167,9 @@ async fn build_with_sdk(
     };
 
     match backend.as_str() {
+        #[cfg(not(feature = "s3"))]
+        "s3" => anyhow::bail!("S3 repository storage requires the Cargo feature `s3`"),
+        #[cfg(feature = "s3")]
         "s3" => {
             if bucket.is_empty() {
                 anyhow::bail!(
@@ -315,6 +320,7 @@ mod tests {
         assert!(build(&cfg).await.is_err());
     }
 
+    #[cfg(feature = "s3")]
     #[tokio::test]
     async fn s3_selection_routes_requests_to_the_configured_bucket() {
         use aws_sdk_s3::config::{Credentials, Region, SharedCredentialsProvider};

@@ -656,6 +656,7 @@ mod tests {
     /// reader removal"): `encrypt_and_pin` re-checks the policy fence before
     /// each blob, so a `remove_visibility_rule` landing while the first seal is
     /// in flight aborts before a later blob is pinned to a stale recipient set.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn encrypt_and_pin_stops_sealing_when_reader_removed_mid_batch(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -788,6 +789,7 @@ mod tests {
     /// A withheld blob too large to be served back is not sealed at all, so no
     /// public envelope exists that the serve would refuse; a small blob in the
     /// same pass still seals.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn encrypt_and_pin_skips_a_blob_over_the_served_ceiling(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -961,6 +963,7 @@ mod tests {
 
     /// Local TCP endpoint that answers `{ "Hash": "QmMock" }` after an optional
     /// per-request delay, so a seal can be made to straddle a policy mutation.
+    #[cfg(feature = "ipfs")]
     async fn delaying_cid_endpoint(delays: Vec<Duration>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

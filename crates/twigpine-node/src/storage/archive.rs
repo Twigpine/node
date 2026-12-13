@@ -80,6 +80,7 @@ impl BlockingGate {
         }
     }
 
+    #[cfg(feature = "s3")]
     pub(crate) async fn wait_until_entered(&self) {
         self.entered.notified().await;
     }
@@ -134,7 +135,7 @@ impl RepoArchive {
     }
 
     /// Build a test `RepoArchive` pointed at a mock S3 endpoint.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     pub fn for_testing_s3_endpoint(bucket: &str, endpoint: &str) -> Self {
         Self::new(
             Arc::new(super::s3::S3BlobStore::for_testing_with_endpoint(
@@ -949,7 +950,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "s3"))]
 mod download_spool_tests {
     use super::*;
 

@@ -1387,6 +1387,7 @@ mod lock_pool_shed_tests {
 
     /// A refused under-lock refresh on a non-push mutation must map to
     /// `repo_unavailable`, not expose the storage error as a 500 git_error.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn create_issue_unavailable_sheds_repo_unavailable_not_500(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -1710,6 +1711,7 @@ mod lock_pool_shed_tests {
 
     /// A refused publish must roll back the local issue ref so a retry does not
     /// mint a second id for the same logical filing attempt.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn create_issue_rolls_back_local_ref_when_publish_refuses(pool: PgPool) {
         use axum::response::IntoResponse;
@@ -1782,6 +1784,7 @@ mod lock_pool_shed_tests {
     /// ref write, so the stamped deadline is what bounds its refresh and
     /// publish. Under a zero-length operator timeout the create must refuse,
     /// and no issue ref may be left on disk.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn create_issue_keeps_the_lock_hold_deadline(pool: PgPool) {
         use crate::git::repo_store::tests as rs_tests;
@@ -2427,6 +2430,7 @@ exec git "$@"
     /// rewritten back to the pre-close JSON on the guard's remaining hold
     /// budget, returning 500 and releasing the tree clean rather than
     /// quarantining it.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn failed_close_restores_the_issue_when_hold_budget_remains(pool: PgPool) {
@@ -2484,6 +2488,7 @@ exec git "$@"
     /// #282: when the hold budget is spent by the time the failed close would
     /// be restored, no fresh git timeout is started: the guard is dropped
     /// unreleased and the tree is quarantined.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn failed_close_quarantines_when_the_hold_is_spent_before_the_restore(pool: PgPool) {
@@ -2657,6 +2662,7 @@ exec git "$@"
     /// pre-stores the closed blob so the mutation's `hash-object -w` needs no
     /// write either. Without the contrivance the compensator runs against a
     /// path that is already gone and there is nothing to assert on.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     #[cfg(unix)]
     async fn close_via_prefix_restores_the_full_ref_when_publish_refuses(pool: PgPool) {

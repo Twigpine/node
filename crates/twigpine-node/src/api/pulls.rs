@@ -1357,6 +1357,7 @@ mod merge_rollback_tests {
 
     /// A definite publish refusal must discard the landed local tree and
     /// leave the PR open.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn merge_pr_discards_local_merge_when_publish_refuses(pool: PgPool) {
         // No remote archive yet, and both conditional PUTs are refused.
@@ -1457,6 +1458,7 @@ mod merge_rollback_tests {
     /// without one (`acquire_write_without_hold_deadline`). A merge that lands
     /// under a zero-length operator timeout still publishes; a stamped
     /// deadline would rewind the completed merge and 5xx the caller.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn merge_pr_without_hold_deadline_publishes(pool: PgPool) {
         use crate::git::repo_store::tests as rs_tests;

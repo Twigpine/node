@@ -4,7 +4,7 @@ use anyhow::Result;
 use tracing::info;
 use twigpine_core::identity::Keypair;
 
-use crate::{config::Config, p2p};
+use crate::{config::Config, key_files};
 
 pub(crate) fn load_or_create_keypair(config: &Config) -> Result<Keypair> {
     load_or_create_keypair_at(&config.resolved_key_path())
@@ -13,7 +13,7 @@ pub(crate) fn load_or_create_keypair(config: &Config) -> Result<Keypair> {
 /// The node identity key's load-or-create, taken by path so the storage
 /// contract can be tested without building a whole `Config`.
 fn load_or_create_keypair_at(key_path: &std::path::Path) -> Result<Keypair> {
-    if p2p::path_denotes_a_directory(key_path, None)
+    if key_files::path_denotes_a_directory(key_path, None)
         || key_path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -27,7 +27,7 @@ fn load_or_create_keypair_at(key_path: &std::path::Path) -> Result<Keypair> {
     }
 
     #[cfg(unix)]
-    if let Some(pem) = p2p::load_identity_pem_if_present(key_path)? {
+    if let Some(pem) = key_files::load_identity_pem_if_present(key_path)? {
         let kp = Keypair::from_pem(&pem).map_err(|e| anyhow::anyhow!("invalid PEM key: {e}"))?;
         info!(target: "twigpine_node", path = %key_path.display(), "loaded existing identity");
         return Ok(kp);
@@ -55,7 +55,7 @@ fn load_or_create_keypair_at(key_path: &std::path::Path) -> Result<Keypair> {
     // under a restrictive one it could not be opened at all, which failed
     // the whole node here, before the listener binds.
     #[cfg(unix)]
-    p2p::create_pinned_dir_and_publish(key_path, pem.as_bytes())?;
+    key_files::create_pinned_dir_and_publish(key_path, pem.as_bytes())?;
 
     #[cfg(not(unix))]
     {
@@ -416,9 +416,9 @@ mod identity_key_storage_tests {
                 let key = three.join("identity.pem");
                 // Armed on this thread only, and disarmed before the
                 // assertions so a later boot in this process is unaffected.
-                p2p::FAIL_KEY_WRITE.with(|f| f.set(true));
+                key_files::FAIL_KEY_WRITE.with(|f| f.set(true));
                 let result = load_or_create_keypair_at(&key);
-                p2p::FAIL_KEY_WRITE.with(|f| f.set(false));
+                key_files::FAIL_KEY_WRITE.with(|f| f.set(false));
                 let Err(err) = result else {
                     panic!("an injected key-write failure must not report a created identity")
                 };
@@ -448,7 +448,7 @@ mod identity_key_storage_tests {
                 // A concurrent process wins the mkdir with a group-writable
                 // mode. The loser adopts nothing it did not create, so its
                 // rollback must leave the winner's directory alone.
-                p2p::pin::RACE_CREATE_MODE.with(|c| c.set(Some(IDENTITY_LOOSE_MODE)));
+                key_files::pin::RACE_CREATE_MODE.with(|c| c.set(Some(IDENTITY_LOOSE_MODE)));
                 let result = load_or_create_keypair_at(&key);
                 let Err(err) = result else {
                     panic!("a race-won group-writable intermediate must be refused")
@@ -511,9 +511,9 @@ mod identity_key_storage_tests {
                 // The key is published and only the scratch removal fails, so
                 // the leaf this invocation created is no longer empty when the
                 // rollback reaches it. `AT_REMOVEDIR` must refuse it.
-                p2p::FAIL_SCRATCH_UNLINK.with(|f| f.set(true));
+                key_files::FAIL_SCRATCH_UNLINK.with(|f| f.set(true));
                 let result = load_or_create_keypair_at(&key);
-                p2p::FAIL_SCRATCH_UNLINK.with(|f| f.set(false));
+                key_files::FAIL_SCRATCH_UNLINK.with(|f| f.set(false));
                 let Err(err) = result else {
                     panic!("an injected scratch-unlink failure must not report success")
                 };
@@ -598,10 +598,10 @@ mod identity_key_storage_tests {
                 // has written, and its rollback reaches the still-empty
                 // directory the other is holding open.
                 if role == "fail-write" {
-                    p2p::FAIL_KEY_WRITE.with(|f| f.set(true));
+                    key_files::FAIL_KEY_WRITE.with(|f| f.set(true));
                 }
                 let result = load_or_create_keypair_at(&key);
-                p2p::FAIL_KEY_WRITE.with(|f| f.set(false));
+                key_files::FAIL_KEY_WRITE.with(|f| f.set(false));
 
                 match result {
                     Ok(kp) => {
@@ -1959,7 +1959,7 @@ mod identity_key_storage_tests {
         let root_adjacent = Path::new("/identity.pem");
 
         assert!(
-            !p2p::path_denotes_a_directory(root_adjacent, None),
+            !key_files::path_denotes_a_directory(root_adjacent, None),
             "the lexical gate in load_or_create_keypair_at must admit /identity.pem"
         );
         assert!(
@@ -1969,18 +1969,18 @@ mod identity_key_storage_tests {
             "/identity.pem walks back out through no `..`"
         );
         assert_eq!(
-            p2p::key_parent(root_adjacent),
+            key_files::key_parent(root_adjacent),
             Path::new("/"),
             "the lexical parent of /identity.pem is the filesystem root"
         );
         assert!(
-            p2p::identity_parent_is_already_nominated(root_adjacent),
+            key_files::identity_parent_is_already_nominated(root_adjacent),
             "root-adjacent identity path must take the already-nominated branch, not the named-parent branch that fails with 'names no final directory component'"
         );
 
         for nominated in ["identity.pem", "./identity.pem"] {
             assert!(
-                p2p::identity_parent_is_already_nominated(Path::new(nominated)),
+                key_files::identity_parent_is_already_nominated(Path::new(nominated)),
                 "{nominated} publishes into the working directory, which is already nominated"
             );
         }
@@ -1991,7 +1991,7 @@ mod identity_key_storage_tests {
             "/identity/identity.pem",
         ] {
             assert!(
-                !p2p::identity_parent_is_already_nominated(Path::new(named)),
+                !key_files::identity_parent_is_already_nominated(Path::new(named)),
                 "{named} names a parent component this process may create"
             );
         }

@@ -151,6 +151,13 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: cargo clippy (reduced node features)
+        run: |
+          cargo clippy --locked -p twigpine-node --all-targets --no-default-features -- -D warnings
+          for feature in chain s3 ipfs p2p metrics test-harness; do
+            cargo clippy --locked -p twigpine-node --all-targets --no-default-features --features "$feature" -- -D warnings
+          done
+
   unused-deps:
     name: unused dependencies
     needs: changes

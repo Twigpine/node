@@ -107,6 +107,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         db,
         node_did,
         node_keypair: Arc::new(keypair),
+        #[cfg(feature = "p2p")]
         p2p: None,
         http_client: Arc::new(reqwest::Client::new()),
         ref_update_tx: ref_tx,
@@ -226,6 +227,7 @@ pub(crate) fn signed_request_as(did: &str, method: Method, uri: &str, body: Body
 ///
 /// Comment lines are stripped so that a doc comment naming the very call a guard
 /// searches for cannot stand in for the call itself.
+#[cfg(test)]
 pub(crate) fn scrape_source_region(
     src: &str,
     start: Option<&str>,
@@ -358,6 +360,7 @@ mod scrape_source_region_tests {
 /// test pass for the wrong reason.) The accepted sockets are parked in the
 /// spawned task, which dies with the test's runtime, so the peer never sees a
 /// close mid-test.
+#[cfg(all(test, any(feature = "ipfs", feature = "s3")))]
 pub(crate) async fn silent_http_endpoint() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -444,7 +447,7 @@ pub(crate) fn pending_child(
 /// failure. Run the script until that stops, which also proves later execs
 /// succeed: nothing reopens the file for writing. The line inserted after the
 /// shebang makes that settle exec exit at once without running the body.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -4452,6 +4455,7 @@ mod tests {
     /// lock-pool session past the hold, and the tree whose ref could not be
     /// removed must be quarantined so a later reader reconciles it with the
     /// stored generation instead of serving or publishing the unacknowledged issue.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn create_issue_failed_cleanup_is_bounded_by_the_hold_deadline(pool: PgPool) {
         use crate::git::repo_store::tests as rs_tests;
@@ -6296,6 +6300,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn receive_pack_advertisement_returns_retryable_503_on_storage_head_failure(
         pool: PgPool,
@@ -8571,6 +8576,7 @@ mod tests {
     /// pin-path source fixes it. The second push hits the already-pinned skip branch,
     /// so this proves the skip-branch source insert fires (and does NOT re-pin: /add
     /// expect(0)). RED before U1 (anon 404); GREEN after.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_multi_source_serves_from_later_public_pinner(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -8686,6 +8692,7 @@ mod tests {
     /// every repo through the real gate and finds the buried PUBLIC copy → 200.
     /// MUTATION (RED): remove the `at_cap` fallback edge in `get_by_cid` and the buried
     /// public object 404s forever.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_buried_public_source_still_serves_via_scan_fallback(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -8919,6 +8926,7 @@ mod tests {
     /// Pin `oid` from `repo_id` through the real ipfs_pin path with a mock Kubo that
     /// must NOT be called (the object is already pinned, so this drives the
     /// skip-branch `record_pin_source` and nothing else).
+    #[cfg(feature = "ipfs")]
     async fn repin_via_skip_branch(
         state: &AppState,
         bare: &std::path::Path,
@@ -8954,6 +8962,7 @@ mod tests {
     /// gate called it COMPLETE and 404'd an object the public repo would happily
     /// serve. With the durable marker the bounded scan fallback still runs and the
     /// public copy serves. RED before the marker (404); GREEN after (200).
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_incomplete_source_set_falls_back_to_scan(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -9085,6 +9094,7 @@ mod tests {
     /// denial forever. Drop the clear and both halves go red (marker still true, preload
     /// 1). A public second source would make the preload half vacuous, because the
     /// provenance path serves and returns before the gate is ever evaluated.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_marker_clears_on_a_later_successful_record(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -9238,6 +9248,7 @@ mod tests {
     /// recorded: the public copy stops being scanned for and 404s again. The assertion
     /// is the SERVE outcome, not the column, so it still bites if the resolver ever
     /// stops consulting the marker. RED before the rows_affected gate (404); GREEN after.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_noop_record_must_not_clear_the_marker(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -9325,6 +9336,7 @@ mod tests {
     /// would be caused by the clear and by nothing else in the fixture. The window this
     /// covers is exactly `1 <= sources < MAX_PIN_SOURCES`: an empty set always scans, and
     /// at cap the insert is a no-op so the marker survives regardless.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_third_repo_record_keeps_the_marker_and_still_serves_an_unrecorded_holder(
         pool: PgPool,
@@ -9437,6 +9449,7 @@ mod tests {
     /// U3 scenario 4 (#173): the marker tracks the record's OUTCOME, not the attempt.
     /// An exhausted retry sets it; a first-attempt success never does. Without the
     /// second arm the first could be satisfied by marking unconditionally.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_sources_incomplete_marks_only_exhausted_records(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -10101,6 +10114,7 @@ mod tests {
     /// so it must run NO repair read and its (legacy-shaped) key must be left exactly as
     /// stored, even though the row would be a repair candidate on the skip branch. Moving
     /// the call out of the `Ok(true)` arm reads bytes here and trips the counter.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pinata_upload_path_never_runs_the_legacy_repair(pool: PgPool) {
         let state = test_state(pool.clone()).await;
@@ -10168,6 +10182,7 @@ mod tests {
     /// With the set marked incomplete and the object living only in a repo the caller
     /// may not read, the scan gates every repo through the same per-caller gate, so the
     /// caller is still denied and no bytes leak.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_marked_incomplete_still_denies_unauthorized_caller(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -10751,6 +10766,7 @@ mod tests {
     /// as the pin's provenance. Drives the real pin path against a mocked IPFS `/add`
     /// endpoint (so `pin_git_object` succeeds) and asserts `provenance_for_oid` returns
     /// the repo — closing the gap between the push handler's threading and the DB write.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_records_provenance(pool: PgPool) {
         let state = test_state(pool).await;
@@ -10812,6 +10828,7 @@ mod tests {
     /// direction (a successful record IS returned) is already covered by
     /// `pin_new_objects_records_provenance` directly above, so the two together cover
     /// both sides without new harness machinery.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_omits_objects_whose_db_record_failed(pool: PgPool) {
         let state = test_state(pool.clone()).await;
@@ -11048,6 +11065,7 @@ mod tests {
     /// it again. The already-pinned skip path must backfill rather than leave the
     /// object stuck on the O(repos) scan fallback — and it must NOT re-pin the bytes
     /// (no IPFS `/add` call, the object is already on IPFS).
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_backfills_legacy_null_provenance(pool: PgPool) {
         let state = test_state(pool).await;
@@ -11141,6 +11159,7 @@ mod tests {
     /// after repair. RED before the skip-branch repair lands (the raw key 404s post
     /// pin). Also asserts the repair leaves `pinata_cid` NULL (scenario 3) and that
     /// the retired provider CID still refuses to serve (scenario 6, integrity).
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_legacy_provider_cid_repaired_on_repush(pool: PgPool) {
         use twigpine_core::identity::Keypair;
@@ -11298,6 +11317,7 @@ mod tests {
     /// covers the small-object equivalence: a small legacy object Kubo pins under the
     /// raw key (raw-leaves) is already CIDv1/raw and needs no repair. The read counter
     /// is the both-ways guard: removing the codec gate reads the raw row and trips it.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_repair_codec_gate_skips_raw_row(pool: PgPool) {
         let state = test_state(pool).await;
@@ -11357,6 +11377,7 @@ mod tests {
     /// #173 R8 (U7): a legacy row whose object bytes are gone stays withheld — the
     /// repair never destructively rewrites it, so the row is preserved for a future
     /// re-push or the deferred one-shot sweep.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn ipfs_cid_repair_unrepairable_row_stays_withheld(pool: PgPool) {
         let state = test_state(pool.clone()).await;
@@ -24653,6 +24674,7 @@ mod tests {
     /// PERFORMED (what is pinned, what is sealed, whether the key is released), not
     /// on control flow. The drain re-reads repo state FRESH, so a rule tightened
     /// between the coalesced push and its drain must be honored, fail closed.
+    #[cfg(feature = "ipfs")]
     mod u3_requeue {
         use super::*;
         use crate::db::VisibilityMode;
@@ -26363,6 +26385,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "p2p")]
     fn controlled_p2p(
         state: &mut AppState,
         cap: usize,
@@ -26385,6 +26408,7 @@ mod tests {
         req
     }
 
+    #[cfg(feature = "p2p")]
     async fn seed_resolve_peer(pool: &PgPool, did: &str, url: &str) {
         sqlx::query(
             "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
@@ -26398,6 +26422,7 @@ mod tests {
         .expect("seed resolve peer");
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn resolve_returns_503_with_retry_after_when_lookup_capacity_is_exhausted(pool: PgPool) {
         let mut state = test_state(pool).await;
@@ -26418,6 +26443,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn resolve_local_peer_hit_does_not_touch_the_dht(pool: PgPool) {
         let mut state = test_state(pool.clone()).await;
@@ -26459,6 +26485,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn resolve_dht_hit_returns_the_kademlia_dht_body(pool: PgPool) {
         let mut state = test_state(pool).await;
@@ -26504,6 +26531,7 @@ mod tests {
         answerer.await.unwrap();
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn resolve_dht_hit_with_non_public_http_url_returns_a_miss(pool: PgPool) {
         let mut state = test_state(pool).await;
@@ -26541,6 +26569,7 @@ mod tests {
         answerer.await.unwrap();
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn resolve_dht_miss_with_p2p_enabled_returns_the_existing_not_found_body(pool: PgPool) {
         let mut state = test_state(pool).await;
@@ -26576,6 +26605,7 @@ mod tests {
         answerer.await.unwrap();
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn p2p_info_exposes_pending_did_lookups(pool: PgPool) {
         let mut state = test_state(pool).await;

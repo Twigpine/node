@@ -1530,13 +1530,16 @@ mod db_tests {
 
     // ── Tigris-authoritative purge (P1b) ───────────────────────────────────
 
+    #[cfg(feature = "s3")]
     use crate::git::repo_store::tests as rs_tests;
+    #[cfg(feature = "s3")]
     use crate::storage::archive::{RepoArchive, UploadPrecondition};
 
     /// A RepoStore backed by the conditional-semantics S3 mock, so the purge
     /// tool's authoritative recheck can be driven without a live bucket; the
     /// mock's fault injection (failed HEAD, generation roll between HEAD and
     /// DELETE) exercises the fail-closed and archive-delete-failure paths.
+    #[cfg(feature = "s3")]
     fn store_backed(
         repos_dir: &Path,
         pool: &PgPool,
@@ -1551,6 +1554,7 @@ mod db_tests {
 
     /// Publish `owner_did/repo_name` into the mock so the purge's recheck sees
     /// a real archive: an empty bare repo, or one carrying a single commit.
+    #[cfg(feature = "s3")]
     async fn seed_archive(
         mock: &rs_tests::S3Mock,
         owner_did: &str,
@@ -1578,6 +1582,7 @@ mod db_tests {
     // another machine) must NOT be purged on the stale-local view. Load-bearing:
     // RED on the Tigris-blind purge (deletes it), GREEN once the recheck
     // consults the object store.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_skips_repo_with_remote_refs_when_local_empty(pool: PgPool) {
         let db = db(&pool).await;
@@ -1614,6 +1619,7 @@ mod db_tests {
     // else the archive can be re-downloaded into a later same-name repo.
     // Load-bearing: RED on the Tigris-blind purge (archive survives), GREEN once
     // the delete wires the archive removal.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_deletes_archive_on_successful_delete(pool: PgPool) {
         let db = db(&pool).await;
@@ -1650,6 +1656,7 @@ mod db_tests {
     // never delete on an unverified view. Load-bearing: RED on the Tigris-blind
     // purge (deletes), GREEN once the recheck consults (and fails closed on) the
     // store.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_fails_closed_when_store_unreachable(pool: PgPool) {
         let db = db(&pool).await;
@@ -1679,6 +1686,7 @@ mod db_tests {
 
     // An archive-delete failure after the row+dir are removed is counted
     // separately, never folded into a clean success.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_archive_delete_failure_counted_separately(pool: PgPool) {
         let db = db(&pool).await;
@@ -1724,6 +1732,7 @@ mod db_tests {
     // with an EMPTY archive is reached, refreshed under the lock, and deleted
     // (row + dir + archive). Pre-U4 a missing-local row was never a candidate
     // (treated non-empty, skipped) -> RED; admitting it remote-unverified -> GREEN.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_deletes_remote_only_empty_archive(pool: PgPool) {
         let db = db(&pool).await;
@@ -1762,6 +1771,7 @@ mod db_tests {
 
     // AE4/R4: a remote-only archive that turns out to HAVE refs is refreshed under
     // the lock and then skipped — never deleted on the missing-local view.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_skips_remote_only_archive_with_refs(pool: PgPool) {
         let db = db(&pool).await;
@@ -1796,6 +1806,7 @@ mod db_tests {
     // directory. Load-bearing: on base, local_refs_on_disk returns None for a
     // non-bare path, the candidate is promoted, refresh wipes the dir and the row
     // is deleted (RED). After the fix, Some(1) keeps it out entirely (GREEN).
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_does_not_overwrite_non_repo_dir_at_target(pool: PgPool) {
         let db = db(&pool).await;
@@ -1842,6 +1853,7 @@ mod db_tests {
 
     // AE5/R5: no local copy AND no archive — the candidate is admitted (a store is
     // configured) but the under-lock recheck finds nothing and fails closed.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn purge_skips_remote_unverified_with_no_archive(pool: PgPool) {
         let db = db(&pool).await;

@@ -68,6 +68,7 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
     // taught the node new records. A duplicate publication is valid but carries
     // no replication value, while broadcasting before commit would advertise
     // state this node does not actually anchor.
+    #[cfg(feature = "p2p")]
     if accepted.new_records > 0 {
         if let Some(p2p) = &state.p2p {
             p2p.publish_keygraft_log(crate::p2p::KeygraftLogRecord {
@@ -167,6 +168,7 @@ mod tests {
     use keygraft::registry::Algorithm;
     use tower::ServiceExt;
 
+    #[cfg(feature = "p2p")]
     use super::*;
 
     struct KeyMaterial {
@@ -451,6 +453,7 @@ mod tests {
         assert_eq!(error["error_code"], "KG_FORK");
     }
 
+    #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn accepted_post_enqueues_verified_log_for_gossip(pool: sqlx::PgPool) {
         let fixture = fixture();

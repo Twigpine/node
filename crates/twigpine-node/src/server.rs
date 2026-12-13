@@ -1143,13 +1143,20 @@ async fn ready(State(state): State<AppState>) -> axum::response::Response {
 }
 
 async fn node_info(State(state): State<AppState>) -> Json<serde_json::Value> {
+    #[cfg(feature = "p2p")]
     let p2p_peer_id = state.p2p.as_ref().map(|h| h.local_peer_id.to_string());
+    #[cfg(not(feature = "p2p"))]
+    let p2p_peer_id: Option<String> = None;
+    #[cfg(feature = "p2p")]
+    let protocols = ["git-smart-http", "mcp", "libp2p"];
+    #[cfg(not(feature = "p2p"))]
+    let protocols = ["git-smart-http", "mcp"];
     let mut body = json!({
         "name": "twigpine-node",
         "version": env!("CARGO_PKG_VERSION"),
         "did": state.node_did.to_string(),
         "network": "alpha",
-        "protocols": ["git-smart-http", "mcp", "libp2p"],
+        "protocols": protocols,
         "auth": "http-signature-rfc9421",
         "identity": "ed25519",
         "p2p_peer_id": p2p_peer_id,
@@ -1218,6 +1225,7 @@ async fn contracts_info(State(state): State<AppState>) -> Json<serde_json::Value
     }))
 }
 
+#[cfg(feature = "p2p")]
 async fn p2p_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     match &state.p2p {
         Some(h) => {
@@ -1235,6 +1243,11 @@ async fn p2p_info(State(state): State<AppState>) -> Json<serde_json::Value> {
         }
         None => Json(json!({ "enabled": false })),
     }
+}
+
+#[cfg(not(feature = "p2p"))]
+async fn p2p_info() -> Json<serde_json::Value> {
+    Json(json!({ "enabled": false }))
 }
 
 #[cfg(test)]

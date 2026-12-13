@@ -13,6 +13,7 @@ use crate::db::{Db, KeygraftLogRow};
 
 pub(crate) struct AcceptedKeygraftLog {
     pub(crate) did: String,
+    #[cfg(feature = "p2p")]
     pub(crate) new_records: usize,
     pub(crate) output: VerifyOutput,
 }
@@ -134,6 +135,7 @@ pub(crate) async fn accept_log(
         return Err(KeygraftAcceptError::ShortLog);
     }
 
+    #[cfg(feature = "p2p")]
     let new_records = new_rows.len();
     write
         .insert_rows(&did, &new_rows)
@@ -146,6 +148,7 @@ pub(crate) async fn accept_log(
 
     Ok(AcceptedKeygraftLog {
         did,
+        #[cfg(feature = "p2p")]
         new_records,
         output,
     })

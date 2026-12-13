@@ -5,6 +5,7 @@ use twigpine_core::identity::Keypair;
 use crate::config::Config;
 use crate::db::Db;
 use crate::git::repo_store::RepoStore;
+#[cfg(feature = "p2p")]
 use crate::p2p::P2pHandle;
 use crate::rate_limit::RateLimiter;
 
@@ -103,6 +104,7 @@ pub struct AppState {
     pub node_did: Did,
     pub node_keypair: Arc<Keypair>,
     /// libp2p handle — None if p2p is disabled (p2p_port = 0)
+    #[cfg(feature = "p2p")]
     pub p2p: Option<Arc<P2pHandle>>,
     /// Shared HTTP client for outbound webhook deliveries
     pub http_client: Arc<reqwest::Client>,

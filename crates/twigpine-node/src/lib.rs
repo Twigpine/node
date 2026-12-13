@@ -22,10 +22,17 @@ mod graphql;
 mod icaptcha;
 mod identity_key;
 mod ipfs_pin;
+mod key_files;
 mod keygraft_log;
+#[cfg(feature = "metrics")]
+mod metrics;
+#[cfg(not(feature = "metrics"))]
+#[path = "metrics_disabled.rs"]
 mod metrics;
 pub mod models;
+#[cfg(feature = "chain")]
 mod operator;
+#[cfg(feature = "p2p")]
 mod p2p;
 mod pinata;
 mod pinning;
@@ -56,7 +63,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+#[cfg(feature = "p2p")]
+use tracing::error;
+use tracing::{info, warn};
 
 use twigpine_core::http_sig::sign_request;
 
@@ -144,6 +153,7 @@ pub async fn run() -> Result<()> {
     // Admin subcommands run out-of-band and exit, never starting the node. The
     // no-subcommand path below is the unchanged daemon startup.
     if let Some(command) = config.command.clone() {
+        config.validate_features().map_err(anyhow::Error::msg)?;
         return run_admin_command(command, &config).await;
     }
 
@@ -215,6 +225,7 @@ pub async fn run() -> Result<()> {
     // Metrics must stay observable during a database outage — the degraded
     // window is exactly when dashboards need data — so this listener starts
     // before the DB connects.
+    #[cfg(feature = "metrics")]
     let metrics_handle = if !config.metrics_addr.is_empty() {
         match spawn_metrics_server(&config.metrics_addr, shutdown_tx.subscribe()).await {
             Ok(handle) => {
@@ -252,8 +263,9 @@ pub async fn run() -> Result<()> {
     // `connect_db_with_retry` retries indefinitely and never falls through.
     // Moving only the load would have left the disabled arm stranded, so the
     // whole gate moves and just `p2p::start` stays behind the database.
+    #[cfg(feature = "p2p")]
     let p2p_local_key = if config.p2p_port > 0 {
-        match p2p::load_or_create_p2p_keypair(&config.resolved_p2p_key_path()) {
+        match key_files::load_or_create_p2p_keypair(&config.resolved_p2p_key_path()) {
             Ok(local_key) => {
                 metrics::set_p2p_key_load_failed(false);
                 Some(local_key)
@@ -353,6 +365,7 @@ pub async fn run() -> Result<()> {
 
     // The identity was resolved before the database connect; this is only the
     // swarm start, which genuinely needs the database handle.
+    #[cfg(feature = "p2p")]
     let p2p_handle = match p2p_local_key {
         Some(local_key) => {
             let bootstrap_addrs = config
@@ -562,6 +575,7 @@ pub async fn run() -> Result<()> {
         node_did: node_did.clone(),
         node_keypair: keypair,
         task_cursor_key,
+        #[cfg(feature = "p2p")]
         p2p: p2p_handle,
         http_client,
         ref_update_tx,
@@ -694,7 +708,7 @@ pub async fn run() -> Result<()> {
             200_000,
         ),
         resolve_rate_limiter: rate_limit::RateLimiter::new_bounded(
-            crate::p2p::did_lookups::RESOLVE_RATE_LIMIT_PER_HOUR,
+            api::resolve::RESOLVE_RATE_LIMIT_PER_HOUR,
             std::time::Duration::from_secs(3600),
             200_000,
         ),
@@ -733,6 +747,7 @@ pub async fn run() -> Result<()> {
 
     // Periodic peer-count poll for the metrics gauge. If p2p is disabled
     // we still set the gauge to 0 so dashboards don't show "no data".
+    #[cfg(all(feature = "metrics", feature = "p2p"))]
     {
         let p2p_for_metrics = state.p2p.clone();
         let mut shutdown_rx = state.subscribe_shutdown();
@@ -810,6 +825,7 @@ pub async fn run() -> Result<()> {
     );
 
     // Publish our DID record to the Kademlia DHT shortly after startup
+    #[cfg(feature = "p2p")]
     if let Some(p2p) = &state.p2p {
         let record_did = node_did.to_string();
         let record_url = config.public_url.clone().unwrap_or_default();
@@ -897,6 +913,7 @@ pub async fn run() -> Result<()> {
     }
 
     // On-chain operator setup: verify stake + spawn heartbeat loop
+    #[cfg(feature = "chain")]
     if !state.config.contract_node_staking.is_empty()
         && !state.config.operator_private_key.is_empty()
     {
@@ -1019,6 +1036,7 @@ pub async fn run() -> Result<()> {
     // requests. Tear the rest of the system down.
     info!("HTTP server stopped, beginning process shutdown");
     drain_pr_merges(&state.pr_merge_tasks, grace).await;
+    #[cfg(feature = "metrics")]
     if let Some(h) = metrics_handle {
         h.abort();
     }
@@ -1617,6 +1635,7 @@ async fn degraded_unavailable(State(state): State<DegradedState>) -> impl IntoRe
 /// This is deliberately separate from the main router so the metrics port
 /// can be firewalled differently from the API port — bind to localhost
 /// or a private interface only.
+#[cfg(feature = "metrics")]
 async fn spawn_metrics_server(
     addr: &str,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1666,6 +1685,7 @@ async fn spawn_metrics_server(
     Ok(handle)
 }
 
+#[cfg(feature = "chain")]
 fn build_operator_client(
     config: &config::Config,
     node_did: &str,

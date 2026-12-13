@@ -55,6 +55,7 @@ pub async fn pin_model_object(
 
 /// The shared v3 multipart upload. `name` is the pin name Pinata records;
 /// the returned `data.cid` is the provider CID.
+#[cfg(feature = "ipfs")]
 async fn upload(
     client: &reqwest::Client,
     upload_url: &str,
@@ -98,6 +99,17 @@ async fn upload(
 
     tracing::debug!(name = %name, %cid, "pinned object to Pinata");
     Ok(cid)
+}
+
+#[cfg(not(feature = "ipfs"))]
+async fn upload(
+    _client: &reqwest::Client,
+    _upload_url: &str,
+    _jwt: &str,
+    _name: &str,
+    _data: &[u8],
+) -> Result<String> {
+    anyhow::bail!("TWIGPINE_PINATA_JWT requires the Cargo feature `ipfs`");
 }
 
 /// Pin any of the given candidate git objects that haven't yet been sent to
@@ -699,7 +711,7 @@ async fn pin_batch(
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 mod tests {
     use super::*;
     use std::time::Duration;

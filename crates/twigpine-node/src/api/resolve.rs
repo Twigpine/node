@@ -9,10 +9,17 @@
 use axum::extract::{Path, State};
 use axum::Json;
 
+#[cfg(feature = "p2p")]
 use crate::api::peers::is_public_http_url;
-use crate::error::{AppError, Result};
+#[cfg(feature = "p2p")]
+use crate::error::AppError;
+use crate::error::Result;
+#[cfg(feature = "p2p")]
 use crate::p2p::did_lookups::DidLookup;
+
 use crate::state::AppState;
+
+pub(crate) const RESOLVE_RATE_LIMIT_PER_HOUR: usize = 600;
 
 /// GET /api/v1/resolve/{did}
 ///
@@ -34,6 +41,7 @@ pub async fn resolve_did(
     }
 
     // 2. Fall back to Kademlia DHT lookup
+    #[cfg(feature = "p2p")]
     if let Some(p2p) = &state.p2p {
         match p2p.get_did(did.clone()).await {
             DidLookup::Found(record) if is_public_http_url(&record.http_url) => {

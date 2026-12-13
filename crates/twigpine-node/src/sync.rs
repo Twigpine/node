@@ -3460,6 +3460,7 @@ mod tests {
     /// A peer can advertise any CID. The replicate loop reads each envelope
     /// through the ceiling, so an over-cap one is dropped before it is re-pinned
     /// and the next blob still replicates.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn replicate_skips_an_envelope_over_the_ceiling(pool: PgPool) {
         let state = crate::test_support::test_state(pool).await;

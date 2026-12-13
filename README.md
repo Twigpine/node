@@ -606,6 +606,25 @@ Requires Rust 1.91+.
 cargo build --release -p twigpine-node -p twigpine-cli -p git-remote-twigpine
 ```
 
+The node builds with all five integrations by default. To build just the node without them:
+
+```bash
+cargo build --locked --release -p twigpine-node --no-default-features
+```
+
+Add back any combination with `--features`, for example `--features s3,metrics`.
+
+| Feature | What it enables |
+| --- | --- |
+| `chain` | On-chain operator staking checks and heartbeats |
+| `s3` | S3-compatible repository archives and model block storage |
+| `ipfs` | Kubo and Pinata provider traffic; the local `/ipfs/{cid}` resolver stays available without it |
+| `p2p` | libp2p gossip, Kademlia DID resolution, and DNS transport; HTTP peers and sync stay available without it |
+| `metrics` | Prometheus instrumentation and the optional metrics listener |
+
+When an integration is omitted, settings that enable it are rejected at startup. A build without
+`p2p` defaults its P2P port to `0`. Filesystem storage and PostgreSQL are unaffected.
+
 Run tests:
 
 ```bash
