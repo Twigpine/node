@@ -114,6 +114,12 @@ Outbound requests to URLs other people choose (peer announce and ping, bootstrap
 
 The sync worker writes the same hardening into each peer mirror's own git config, so a later lazy fetch of a promisor mirror (for example a read of an object the peer withheld) stays pinned to the last checked addresses with proxy, redirect, credential and bundle channels off. If the peer legitimately moves to new addresses, that lazy fetch fails until the next sync refresh writes a fresh pin.
 
+### Peer mirror visibility
+
+When an upgraded mirror verifies that its recorded origin no longer serves a repo publicly or now has withheld paths, the mirror stops serving the whole repo. A later signed confirmation that the repo is fully public lifts that hold, but does not override local quarantine. Checks run during sync and in the background, including without a ref update or with auto-sync disabled. Larger mirror sets take more than one sweep tick to check.
+
+Both nodes must support signed visibility checks. Older origins, outages, and unsigned errors leave the mirror's last serving state unchanged. The hold does not erase disk copies or recall previously shared objects, pins, or clones.
+
 ### Public URL and signature binding
 
 A client can bind a request signature to the authority it is calling by covering `@authority`, the lowercase host and non-default port of the URL it dialed (HTTP defaults to port 80, HTTPS to 443). The node checks that value against its configured authorities, never against the request's `Host` header. A node refuses a signature whose signed authority is not in its accepted set. Nodes sharing an accepted authority can still replay signatures across nodes, even if they sit under different path prefixes.

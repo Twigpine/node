@@ -24,6 +24,7 @@ mod identity_key;
 mod ipfs_pin;
 mod keygraft_log;
 mod metrics;
+mod mirror_visibility;
 pub mod models;
 mod operator;
 mod p2p;
@@ -846,6 +847,7 @@ pub async fn run() -> Result<()> {
         });
     }
 
+    mirror_visibility::start(state.db.clone(), state.subscribe_shutdown());
     // Start multi-node sync worker if auto_sync is enabled
     if config.auto_sync {
         sync::start(state.clone(), state.subscribe_shutdown());
