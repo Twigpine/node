@@ -3337,6 +3337,16 @@ const MIGRATIONS: &[Migration] = &[
             )"#,
         ],
     },
+    Migration {
+        version: 59,
+        name: "mirror_visibility",
+        stmts: &[
+            "ALTER TABLE repos ADD COLUMN IF NOT EXISTS mirror_visibility_blocked BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE repos ADD COLUMN IF NOT EXISTS mirror_visibility_checked_at TIMESTAMPTZ",
+            "ALTER TABLE repos ADD COLUMN IF NOT EXISTS read_quarantined BOOLEAN GENERATED ALWAYS AS (quarantined OR mirror_visibility_blocked) STORED",
+            "CREATE INDEX IF NOT EXISTS idx_repos_mirror_visibility_targets ON repos (id) WHERE origin_node_did IS NOT NULL",
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -3676,7 +3686,7 @@ async fn lock_repo_slug(conn: &mut sqlx::PgConnection, slug: &str) -> Result<()>
 /// must lock this normalized form, not the verbatim input, or a full-DID caller would
 /// hash a different key than the purge and slip past the serialization. A string with
 /// no `/` is returned as-is; the purge never locks such a key, so it is inert.
-fn normalize_repo_slug(repo: &str) -> String {
+pub(crate) fn normalize_repo_slug(repo: &str) -> String {
     match repo.split_once('/') {
         Some((owner, name)) => format!("{}/{}", normalize_owner_key(owner), name),
         None => repo.to_string(),
@@ -4058,6 +4068,7 @@ impl Db {
             machine_id,
             quarantined,
             origin_node_did,
+            false,
         )
         .await
     }
@@ -4069,6 +4080,7 @@ impl Db {
         machine_id: Option<&str>,
         quarantined: bool,
         origin_node_did: Option<&str>,
+        mirror_visibility_blocked: bool,
     ) -> Result<()> {
         let Some((owner_did, name)) = mirror_id.split_once('/') else {
             anyhow::bail!("mirror repo id must use owner/name form");
@@ -4098,8 +4110,9 @@ impl Db {
         // once, and an operator's later release must not be silently reverted.
         sqlx::query(
             "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
-                                created_at, updated_at, disk_path, machine_id, quarantined, origin_node_did)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                created_at, updated_at, disk_path, machine_id, quarantined, origin_node_did,
+                                mirror_visibility_blocked)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET updated_at = $8, disk_path = $9, machine_id = $10,
                 origin_node_did = COALESCE(repos.origin_node_did, EXCLUDED.origin_node_did)",
         )
@@ -4115,6 +4128,7 @@ impl Db {
         .bind(machine_id)
         .bind(quarantined)
         .bind(origin_node_did)
+        .bind(mirror_visibility_blocked)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -4156,8 +4170,11 @@ impl Db {
     where
         E: sqlx::PgExecutor<'e>,
     {
-        let canonical =
-            canonical_repo_sql(&format!("{REPO_RECORD_COLUMNS}, quarantined"), "$1", "$2");
+        let canonical = canonical_repo_sql(
+            &format!("{REPO_RECORD_COLUMNS}, read_quarantined"),
+            "$1",
+            "$2",
+        );
         // Filter quarantine after LIMIT: removing rows earlier could let a mirror win.
         let sql = format!(
             "SELECT repo.*, (
@@ -4165,7 +4182,7 @@ impl Db {
                 FROM visibility_rules AS rule WHERE rule.repo_id = repo.id
              ) AS rules
              FROM ({canonical}) AS repo
-             WHERE NOT repo.quarantined"
+             WHERE NOT repo.read_quarantined"
         );
         let row = sqlx::query(&sql)
             .bind(normalize_owner_key(owner_did))
@@ -4294,7 +4311,7 @@ impl Db {
         };
         let rows = sqlx::query(
             "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id, quarantined
+                    created_at, updated_at, disk_path, forked_from, machine_id, read_quarantined
              FROM repos
              WHERE $1::text IS NULL OR (created_at, id) > ($1::text, $2::text)
              ORDER BY created_at ASC, id ASC
@@ -4309,7 +4326,7 @@ impl Db {
         Ok(rows
             .into_iter()
             .map(|r| {
-                let quarantined: bool = r.get("quarantined");
+                let quarantined: bool = r.get("read_quarantined");
                 let created_at_key: String = r.get("created_at");
                 ScanRepoRow {
                     quarantined,
@@ -4328,7 +4345,7 @@ impl Db {
              FROM repos r
              LEFT JOIN (SELECT repo_id, COUNT(*) AS cnt FROM repo_stars GROUP BY repo_id) s
                ON s.repo_id = r.id
-             WHERE r.quarantined = FALSE
+             WHERE NOT r.read_quarantined
              ORDER BY r.updated_at DESC",
         )
         .fetch_all(&self.pool)
@@ -4379,7 +4396,7 @@ impl Db {
                  -- does. Callers bind the already-normalized key ($1).
                  -- Quarantined mirrors (admitted but unvalidated by the iCaptcha
                  -- propagation gate) are withheld from every listing surface.
-                 WHERE quarantined = FALSE AND ($1::text IS NULL OR ({key}) = $1)
+                 WHERE NOT read_quarantined AND ($1::text IS NULL OR ({key}) = $1)
                  ORDER BY {key}, name,
                      -- mirror rows carry a slash-form id (\"{{owner_short}}/{{name}}\"),
                      -- written only by upsert_mirror_repo; canonical ids are UUIDs.
@@ -4409,7 +4426,7 @@ impl Db {
                      repos.machine_id
                  FROM requested_groups rg
                  JOIN repos ON ({key}) = rg.owner_key AND repos.name = rg.name
-                 WHERE repos.quarantined = FALSE
+                 WHERE NOT repos.read_quarantined
              ),
              deduped AS (
                  SELECT DISTINCT ON ({key}, name)
@@ -4451,7 +4468,7 @@ impl Db {
                  CROSS JOIN LATERAL (
                      SELECT repos.*
                      FROM repos
-                     WHERE repos.name = gate_names.name AND repos.quarantined = FALSE
+                     WHERE repos.name = gate_names.name AND NOT repos.read_quarantined
                      -- Optimization fence, not a row offset: without it Postgres
                      -- flattens a full-page name set into one hash join over a
                      -- sequential repos scan. The per-name LATERAL probes are
@@ -4488,7 +4505,7 @@ impl Db {
              CROSS JOIN LATERAL (
                  SELECT repos.*
                  FROM repos
-                 WHERE repos.name = gate_names.name AND repos.quarantined = TRUE
+                 WHERE repos.name = gate_names.name AND repos.read_quarantined
                  -- Same optimization fence as the active half.
                  OFFSET 0
              ) quarantined_matches",
@@ -4795,7 +4812,7 @@ impl Db {
         // canonical read policy can be preserved on surviving mirror siblings.
         // Absent row -> nothing to delete; commit the empty tx and report 0.
         let row: Option<(String, String, bool, bool)> = sqlx::query_as(
-            "SELECT owner_did, name, is_public, quarantined FROM repos WHERE id = $1",
+            "SELECT owner_did, name, is_public, read_quarantined FROM repos WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -5287,7 +5304,7 @@ impl Db {
             return Ok(std::collections::HashSet::new());
         }
         let ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM repos WHERE id = ANY($1) AND quarantined = TRUE")
+            sqlx::query_scalar("SELECT id FROM repos WHERE id = ANY($1) AND read_quarantined")
                 .bind(repo_ids)
                 .fetch_all(&self.pool)
                 .await?;
@@ -5297,12 +5314,12 @@ impl Db {
     /// Whether a repo row is quarantined (admitted as a mirror but withheld from
     /// serve/clone and listings pending operator review).
     pub async fn is_repo_quarantined(&self, repo_id: &str) -> Result<bool> {
-        let row = sqlx::query("SELECT quarantined FROM repos WHERE id = $1")
+        let row = sqlx::query("SELECT read_quarantined FROM repos WHERE id = $1")
             .bind(repo_id)
             .fetch_optional(&self.pool)
             .await?;
         Ok(row
-            .map(|r| r.get::<bool, _>("quarantined"))
+            .map(|r| r.get::<bool, _>("read_quarantined"))
             .unwrap_or(false))
     }
 
@@ -5338,7 +5355,7 @@ impl Db {
     /// tests until the operator endpoint lands.
     #[cfg_attr(not(test), allow(dead_code))]
     pub async fn list_quarantined_repo_ids(&self) -> Result<Vec<String>> {
-        let rows = sqlx::query("SELECT id FROM repos WHERE quarantined = TRUE ORDER BY id")
+        let rows = sqlx::query("SELECT id FROM repos WHERE read_quarantined ORDER BY id")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.into_iter().map(|r| r.get::<String, _>("id")).collect())
@@ -5596,6 +5613,15 @@ pub(crate) struct MirrorOriginRow {
     pub(crate) disk_path: String,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct MirrorVisibilityTarget {
+    pub(crate) id: String,
+    pub(crate) created_at: String,
+    pub(crate) origin_node_did: String,
+    pub(crate) http_url: String,
+    pub(crate) requested_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MirrorOriginState {
     NoMirror,
@@ -5605,6 +5631,48 @@ pub(crate) enum MirrorOriginState {
 }
 
 impl Db {
+    pub(crate) async fn mirror_visibility_targets(
+        &self,
+        id: &str,
+        exact: bool,
+        limit: i64,
+    ) -> Result<Vec<MirrorVisibilityTarget>> {
+        let id_predicate = if exact { "r.id = $1" } else { "r.id > $1" };
+        Ok(sqlx::query_as(&format!(
+            "SELECT r.id, r.created_at, r.origin_node_did, p.http_url,
+                    statement_timestamp() AS requested_at
+             FROM repos r JOIN peers p ON p.did = r.origin_node_did
+             WHERE {id_predicate} AND r.origin_node_did IS NOT NULL AND strpos(r.id, '/') > 0
+             ORDER BY r.id LIMIT $2"
+        ))
+        .bind(id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn record_mirror_visibility(
+        &self,
+        target: &MirrorVisibilityTarget,
+        blocked: bool,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE repos
+             SET mirror_visibility_blocked = $1, mirror_visibility_checked_at = $2,
+                 policy_epoch = policy_epoch + (mirror_visibility_blocked <> $1)::int
+             WHERE id = $3 AND origin_node_did = $4 AND created_at = $5
+               AND (mirror_visibility_checked_at IS NULL OR mirror_visibility_checked_at < $2)",
+        )
+        .bind(blocked)
+        .bind(target.requested_at)
+        .bind(&target.id)
+        .bind(&target.origin_node_did)
+        .bind(&target.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn mirror_origin_state(&self, mirror_id: &str) -> Result<MirrorOriginState> {
         let canonical_id = normalize_repo_slug(mirror_id);
         let legacy_id = canonical_id.split_once('/').and_then(|(owner, name)| {
@@ -10627,16 +10695,16 @@ impl Db {
     pub async fn list_readable_pinned_cids(&self, caller: &str) -> Result<Vec<PinnedCidRecord>> {
         let source_owner = owner_key_case_sql("src.owner_did");
         let canonical = canonical_repo_sql(
-            "id, owner_did, is_public, quarantined",
+            "id, owner_did, is_public, read_quarantined",
             &format!("({source_owner})"),
             "src.name",
         );
         let sql = format!(
             "WITH readable AS (
                  SELECT src.id FROM repos src
-                 JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+                 JOIN LATERAL ({canonical}) d ON NOT d.read_quarantined
                  {root_join}
-                 WHERE NOT src.quarantined AND {root_read}
+                 WHERE NOT src.read_quarantined AND {root_read}
              )
              SELECT p.sha256_hex, p.cid, p.pinned_at, p.pinata_cid, p.local_ipfs_provenance
              FROM pinned_cids p
@@ -11701,7 +11769,7 @@ impl Db {
         let anchor_owner = owner_key_case_sql("a.owner_did");
         let slug_owner = owner_key_case_sql("split_part(a.repo, '/', 1)");
         let canonical = canonical_repo_sql(
-            "id, owner_did, is_public, quarantined",
+            "id, owner_did, is_public, read_quarantined",
             &format!("({anchor_owner})"),
             "substr(a.repo, strpos(a.repo, '/') + 1)",
         );
@@ -11709,7 +11777,7 @@ impl Db {
             "SELECT a.id, a.repo, a.owner_did, a.ref_name, a.old_sha, a.new_sha, a.cid,
                     a.irys_tx_id, a.arweave_url, a.node_did, a.anchored_at
              FROM arweave_anchors a
-             JOIN LATERAL ({canonical}) d ON NOT d.quarantined
+             JOIN LATERAL ({canonical}) d ON NOT d.read_quarantined
              {root_join}
              WHERE ($1::text IS NULL OR ({repo_key}) = $1)
                AND strpos(a.repo, '/') > 0 AND ({slug_owner}) = ({anchor_owner})
@@ -13288,7 +13356,7 @@ impl Db {
                      FROM (
                          SELECT id, is_public FROM repos
                          WHERE ({repo_owner}) = br.owner_key AND name = br.repo_name
-                           AND quarantined = FALSE
+                           AND NOT read_quarantined
                          ORDER BY CASE WHEN position('/' in id) > 0 THEN 1 ELSE 0 END,
                              created_at ASC, id ASC
                          LIMIT 1
@@ -13768,6 +13836,10 @@ mod migration_tests {
         (
             58,
             "bb69a7c292af69f32a0f6226a12a7158c9dd00b80d70b2ecd35a73a96261ae86",
+        ),
+        (
+            59,
+            "8098a26873a8ab348ac4631600e0c43e31b0cf89bf972f0dc62cedf2ffafe4c0",
         ),
     ];
 
