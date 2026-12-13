@@ -583,10 +583,10 @@ async fn cmd_bind(
         if let Some(path) = recovery_keys.as_deref() {
             let recovery = load_recovery_for_did(path, &did)?;
             let commitment = keygraft_store::recovery_commitment(&recovery)?;
-            let binding = keygraft::record::Envelope::parse(current.envelopes[0].as_bytes())?;
+            let latest = keygraft_store::last_envelope(&current.envelopes)?;
             anyhow::ensure!(
-                binding.body.recovery.as_deref() == Some(commitment.as_str()),
-                "existing keygraft binding does not use this recovery key file"
+                latest.body.recovery.as_deref() == Some(commitment.as_str()),
+                "latest keygraft record does not use this recovery key file"
             );
         }
         publish_current_with_node(&dir, &node, &mut current, true).await?;
@@ -1874,7 +1874,7 @@ mod tests {
             .mock("POST", "/api/v1/identity/keygraft")
             .with_status(200)
             .with_body(format!(r#"{{"did":"{did}"}}"#))
-            .expect(3)
+            .expect(4)
             .create_async()
             .await;
         let recovery_path = dir.path().join("offline").join("recovery.json");
@@ -1883,6 +1883,13 @@ mod tests {
             .await
             .unwrap();
         cmd_rotate(
+            Some(dir.path().to_path_buf()),
+            server.url(),
+            Some(recovery_path.clone()),
+        )
+        .await
+        .unwrap();
+        cmd_bind(
             Some(dir.path().to_path_buf()),
             server.url(),
             Some(recovery_path.clone()),
