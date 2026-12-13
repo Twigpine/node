@@ -1012,6 +1012,13 @@ struct LeaseSlot {
     waiters: usize,
 }
 
+#[derive(Debug)]
+pub(crate) enum RepoWriteLeaseShed {
+    Busy,
+    RepoWaiterCap,
+    SourceWaiterCap,
+}
+
 impl RepoWriteLeases {
     /// `max_waiters` caps live waiters per repo, and parked pushes per source.
     pub fn new(max_waiters: usize) -> Self {
@@ -1050,7 +1057,9 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: std::time::Duration,
     ) -> Option<RepoWriteLease> {
-        self.acquire_inner(repo_id, Some(steal_after), None).await
+        self.acquire_inner(repo_id, Some(steal_after), None)
+            .await
+            .ok()
     }
 
     /// Apply the source budget only when this push would park on a contended repo.
@@ -1059,14 +1068,14 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: std::time::Duration,
         source: &str,
-    ) -> Option<RepoWriteLease> {
+    ) -> Result<RepoWriteLease, RepoWriteLeaseShed> {
         self.acquire_inner(repo_id, Some(steal_after), Some(source))
             .await
     }
 
     /// Take the same lease without parking or stealing.
     pub(crate) async fn try_acquire(&self, repo_id: &str) -> Option<RepoWriteLease> {
-        self.acquire_inner(repo_id, None, None).await
+        self.acquire_inner(repo_id, None, None).await.ok()
     }
 
     async fn acquire_inner(
@@ -1074,7 +1083,7 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: Option<std::time::Duration>,
         push_source: Option<&str>,
-    ) -> Option<RepoWriteLease> {
+    ) -> Result<RepoWriteLease, RepoWriteLeaseShed> {
         // Take the entry refcount BEFORE the await, so the entry cannot be GC'd out from
         // under a waiter (a fresh entry for a new acquirer would split serialization).
         let sem = {
@@ -1106,7 +1115,7 @@ impl RepoWriteLeases {
         let permit = match Arc::clone(&sem).try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
-                let steal_after = steal_after?;
+                let steal_after = steal_after.ok_or(RepoWriteLeaseShed::Busy)?;
                 let source_slot = if let Some(source) = push_source {
                     match self.push_waiters_per_source.try_acquire(source) {
                         Some(slot) => Some(slot),
@@ -1115,7 +1124,7 @@ impl RepoWriteLeases {
                                 repo = %repo_id, source,
                                 "push source write-lease waiter cap reached"
                             );
-                            return None;
+                            return Err(RepoWriteLeaseShed::SourceWaiterCap);
                         }
                     }
                 } else {
@@ -1135,7 +1144,7 @@ impl RepoWriteLeases {
                             "repo write-lease waiter cap reached; shedding this acquirer"
                         );
                         drop(reservation);
-                        return None;
+                        return Err(RepoWriteLeaseShed::RepoWaiterCap);
                     }
                 };
                 let parked =
@@ -1166,7 +1175,7 @@ impl RepoWriteLeases {
         // Transfer the ref from the reservation to the guard: forget the reservation (so
         // it does NOT decrement) and let the guard own the single decrement on its Drop.
         std::mem::forget(reservation);
-        Some(RepoWriteLease(Arc::new(LeaseGuardInner {
+        Ok(RepoWriteLease(Arc::new(LeaseGuardInner {
             repos: Arc::clone(&self.repos),
             repo_id: repo_id.to_string(),
             _permit: permit,

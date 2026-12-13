@@ -97,9 +97,9 @@ Optional:
 - `TWIGPINE_HEARTBEAT_INTERVAL_HOURS=20` — how often to post heartbeats (must be < 24)
 - `TWIGPINE_RECONCILIATION_SWEEP=true` — enable the hourly durability sweep that re-pins/backstops missing objects (default `true`; disabled when no IPFS/Pinata backend is configured). Public pin repair runs against any configured backend. Encrypted recovery repair requires local IPFS (`TWIGPINE_IPFS_API`); Pinata-only nodes reconcile public pins only. Set `=false` to disable.
 
-### Reverse proxy client-IP keying
+### Source limits by IPv4 host or native IPv6 /64
 
-Per-IP brakes key on the socket peer unless you configure both halves of a verified proxy boundary:
+Source limits use the socket peer unless you configure both halves of a verified proxy boundary:
 
 ```bash
 TWIGPINE_TRUSTED_PROXY=x-forwarded-for

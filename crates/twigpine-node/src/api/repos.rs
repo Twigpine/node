@@ -24,7 +24,7 @@ use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack};
 use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
-use crate::state::AppState;
+use crate::state::{AppState, RepoWriteLeaseShed};
 use crate::visibility::{visibility_check, withheld_globs, Decision};
 
 /// The sha1 all-zeros object id, the create/delete sentinel in test ref updates.
@@ -3638,22 +3638,31 @@ pub async fn git_receive_pack(
         .acquire_for_push(&repo_key, lease_steal_after, &caller_key)
         .await
     {
-        Some(l) => l,
-        None => {
+        Ok(lease) => lease,
+        Err(shed) => {
+            let (reason, message) = match shed {
+                RepoWriteLeaseShed::SourceWaiterCap => (
+                    "source write-lease waiter cap reached",
+                    "too many pushes waiting from this source, retry shortly",
+                ),
+                RepoWriteLeaseShed::RepoWaiterCap | RepoWriteLeaseShed::Busy => (
+                    "repo write-lease waiter cap reached",
+                    "repo is busy with another push, retry shortly",
+                ),
+            };
             tracing::warn!(
                 repo = %name,
+                reason,
                 "write-lease waiter cap reached; shedding with 503"
             );
             if let Err(e) = state
                 .db
-                .refuse_receive_pack_before_git(&request_id, "repo write-lease waiter cap reached")
+                .refuse_receive_pack_before_git(&request_id, reason)
                 .await
             {
                 tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
             }
-            return Err(AppError::Overloaded(
-                "repo is busy with another push, retry shortly".into(),
-            ));
+            return Err(AppError::Overloaded(message.into()));
         }
     };
 
@@ -17409,6 +17418,10 @@ mod tests {
              park queue instead of shedding, holding its fully buffered pack for up to \
              steal_after (1260s at defaults); got {c:?}"
         );
+        assert!(matches!(
+            &c,
+            Err(AppError::Overloaded(message)) if message == "repo is busy with another push, retry shortly"
+        ));
         let resp = c.unwrap_err().into_response();
         assert_eq!(
             resp.status(),
@@ -17483,6 +17496,24 @@ mod tests {
             .await
             .expect("a source at its waiter cap must shed rather than park on another repo");
         assert!(matches!(shed, Err(AppError::Overloaded(_))), "{shed:?}");
+        let repo = state.db.get_repo(owner, "two").await.unwrap().unwrap();
+        let (status, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, last_error FROM receive_pack_requests WHERE repo_id = $1",
+        )
+        .bind(repo.id)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, crate::db::request_state::REJECTED_AT_GIT);
+        assert_eq!(
+            last_error.as_deref(),
+            Some("source write-lease waiter cap reached")
+        );
+        assert!(matches!(
+            &shed,
+            Err(AppError::Overloaded(message))
+                if message == "too many pushes waiting from this source, retry shortly"
+        ));
         assert_eq!(state.repo_write_leases.waiters_for(&two), 0);
         let free = tokio::time::timeout(F1_BACKSTOP, push("free", source))
             .await

@@ -872,8 +872,8 @@ pub struct Config {
 
     /// Maximum concurrent `/ipfs/{cid}` walk requests a single source may hold at
     /// once, so one source cannot monopolize `max_concurrent_ipfs_walks` (#174).
-    /// Callers are keyed on the RESOLVED SOURCE IP (`client_key` and the verified
-    /// trusted-proxy configuration), never the DID: `/ipfs` accepts any `did:key` via
+    /// Callers share a budget per resolved IPv4 host (including mapped IPv6) or native
+    /// IPv6 /64 after proxy verification. The DID is not the key: `/ipfs` accepts any `did:key` via
     /// `optional_signature` with no admission step, so keying on the DID would let one
     /// host mint disposable DIDs to multiply its budget. A request with no verifiable
     /// socket peer shares the reserved unknown-peer bucket under this sub-cap. Over-cap sheds a
