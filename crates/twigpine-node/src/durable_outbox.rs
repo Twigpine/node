@@ -2270,6 +2270,19 @@ mod drain_tests {
         let mock = bundler.mock("POST", "/").expect(0).create_async().await;
         let (state, job) = stage_signed_anchor(pool.clone(), bundler.url()).await;
         let client = crate::arweave_v2::upload_client().unwrap();
+        sqlx::raw_sql(
+            "CREATE FUNCTION fail_anchor_claim_release() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'transient claim release failure';
+             END;
+             $$;
+             CREATE TRIGGER fail_anchor_claim_release BEFORE UPDATE ON anchor_jobs
+             FOR EACH ROW WHEN (OLD.status = 'uncertain' AND NEW.status = 'pending')
+             EXECUTE FUNCTION fail_anchor_claim_release();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         for (break_query, restore_query, expected_error) in [
             (
                 "ALTER TABLE repos RENAME COLUMN policy_epoch TO unavailable_epoch",
@@ -2283,17 +2296,16 @@ mod drain_tests {
             ),
         ] {
             sqlx::query(break_query).execute(&pool).await.unwrap();
-            crate::arweave_v2::upload(&state, &client, &job)
-                .await
-                .unwrap();
+            let outcome = crate::arweave_v2::upload(&state, &client, &job).await;
             let current: (String, String, Option<String>) = sqlx::query_as(
-                "SELECT status, last_error, claimed_at FROM anchor_jobs WHERE id = $1",
+                "SELECT status, COALESCE(last_error, ''), claimed_at FROM anchor_jobs WHERE id = $1",
             )
             .bind(&job.id)
             .fetch_one(&pool)
             .await
             .unwrap();
             assert_eq!(current, ("pending".into(), expected_error.into(), None));
+            outcome.unwrap();
             sqlx::query(restore_query).execute(&pool).await.unwrap();
         }
         let receipt = serde_json::json!({"id": job.item_id});
@@ -2410,7 +2422,8 @@ mod drain_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(state.db.claim_signed_anchor(&job.id).await.unwrap());
+        let epoch = state.db.repo_policy_epoch(&job.repo_id).await.unwrap();
+        assert!(state.db.claim_signed_anchor(&job.id, epoch).await.unwrap());
         sqlx::query("DELETE FROM repos WHERE id = $1")
             .bind(&job.repo_id)
             .execute(&pool)

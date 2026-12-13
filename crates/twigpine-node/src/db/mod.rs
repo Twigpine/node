@@ -8825,13 +8825,18 @@ impl Db {
         .await?)
     }
 
-    pub(crate) async fn claim_signed_anchor(&self, id: &str) -> Result<bool> {
+    pub(crate) async fn claim_signed_anchor(&self, id: &str, epoch: i64) -> Result<bool> {
         Ok(sqlx::query(
             "UPDATE anchor_jobs SET status = 'uncertain', claimed_at = $2, last_error = NULL
-             WHERE id = $1 AND status = 'pending'",
+             WHERE id = $1 AND status = 'pending'
+               AND EXISTS (
+                   SELECT 1 FROM repos
+                   WHERE repos.id = anchor_jobs.repo_id AND repos.policy_epoch = $3
+               )",
         )
         .bind(id)
         .bind(Utc::now().to_rfc3339())
+        .bind(epoch)
         .execute(&self.pool)
         .await?
         .rows_affected()

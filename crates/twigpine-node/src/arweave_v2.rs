@@ -124,10 +124,6 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
         }
     };
 
-    // Persist uncertainty before POST so a crash cannot replay the item.
-    if !state.db.claim_signed_anchor(&job.id).await? {
-        return Ok(());
-    }
     for attempt in 0..ATTEMPTS {
         let repo = match upload_policy(state, &job.repo_id, epoch).await {
             Ok(Some(repo)) => repo,
@@ -136,26 +132,28 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
                     .db
                     .set_signed_anchor_status(
                         &job.id,
-                        "uncertain",
+                        "pending",
                         "skipped",
                         "repo policy changed or not fully public",
                     )
                     .await;
             }
             Err(_) => {
-                // The only path back here is a failed connection, so no POST
-                // has reached the bundler and it is safe to release the claim.
                 return state
                     .db
                     .set_signed_anchor_status(
                         &job.id,
-                        "uncertain",
+                        "pending",
                         "pending",
                         "could not recheck repo policy",
                     )
                     .await;
             }
         };
+        // Check the epoch as part of the claim, then POST without another policy read.
+        if !state.db.claim_signed_anchor(&job.id, epoch).await? {
+            return Ok(());
+        }
         let result = client
             .post(url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -166,6 +164,15 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
             // Connect errors occur before the HTTP request is dispatched. A
             // timeout or error receiving its response is not absence evidence.
             Err(error) if error.is_connect() && attempt + 1 < ATTEMPTS => {
+                state
+                    .db
+                    .set_signed_anchor_status(
+                        &job.id,
+                        "uncertain",
+                        "pending",
+                        "could not connect to bundler",
+                    )
+                    .await?;
                 tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
                 continue;
             }
