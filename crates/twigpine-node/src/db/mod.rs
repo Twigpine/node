@@ -849,13 +849,8 @@ pub fn repo_push_event_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["repo_push_event", request_id, &ordinal.to_string()])
 }
 
-/// Deterministic id for a ref certificate row. Derived from
-/// `(request_id, ordinal)` for the same idempotency reason as
-/// `push_event_id_for`. The certificate's `id` column is the primary
-/// key; the unique index on `(repo_id, ref_name)` still applies, so
-/// the recovery path must additionally check for an existing cert
-/// before inserting to avoid the upsert replacing a live-path cert.
-#[allow(dead_code)] // wired by the handler refactor in the next slice
+/// Certificate history key for one accepted ref in a receive-pack request.
+/// Live handling and recovery use the same key.
 pub fn ref_cert_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["ref_cert", request_id, &ordinal.to_string()])
 }
@@ -3339,6 +3334,32 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 59,
+        name: "ref_certificate_history",
+        stmts: &[
+            r#"CREATE TABLE IF NOT EXISTS ref_certificate_history (
+                id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                ref_name TEXT NOT NULL,
+                old_sha TEXT NOT NULL,
+                new_sha TEXT NOT NULL,
+                pusher_did TEXT NOT NULL,
+                node_did TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                issued_at TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                pusher_evidence JSONB
+            )"#,
+            "CREATE INDEX IF NOT EXISTS idx_ref_cert_history_repo_page ON ref_certificate_history(repo_id, issued_at DESC, id DESC)",
+            r#"INSERT INTO ref_certificate_history
+               (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence)
+               SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
+               FROM ref_certificates AS cert
+               WHERE EXISTS (SELECT 1 FROM repos WHERE repos.id = cert.repo_id)
+               ON CONFLICT (id) DO NOTHING"#,
+        ],
+    },
+    Migration {
+        version: 60,
         name: "mirror_visibility",
         stmts: &[
             "ALTER TABLE repos ADD COLUMN IF NOT EXISTS mirror_visibility_blocked BOOLEAN NOT NULL DEFAULT FALSE",
@@ -7155,16 +7176,18 @@ impl Db {
 // ── Ref Certificates ──────────────────────────────────────────────────────────
 
 impl Db {
-    /// Insert a ref certificate, or update it if a row for `(repo_id, ref_name)`
-    /// already exists.  The update only applies when the incoming row is newer
-    /// (compared by `issued_at`, which assumes a monotonic wall clock), so a
-    /// late-landing older cert cannot regress a ref's persisted state.  Returns
-    /// the full row as it now exists in the database (the original row on a
-    /// rejected upsert; the passed row on insert).
-    #[allow(dead_code)] // legacy live-path entry; PR 3 owns the deprecation decision
+    /// Keep the occurrence receipt and update the latest-per-ref projection
+    /// atomically. Replaying an occurrence never changes its history entry.
+    /// Returns the row in the latest-per-ref projection.
     pub async fn insert_ref_certificate(&self, cert: &RefCertificate) -> Result<RefCertificate> {
         let row = sqlx::query(
-            "INSERT INTO ref_certificates
+            "WITH retained AS (
+                INSERT INTO ref_certificate_history
+                (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (id) DO NOTHING
+             )
+             INSERT INTO ref_certificates
              (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (repo_id, ref_name) DO UPDATE SET
@@ -9296,6 +9319,31 @@ impl Db {
         Ok(rows.into_iter().map(row_to_cert).collect())
     }
 
+    pub async fn list_ref_certificate_history(
+        &self,
+        repo_id: &str,
+        before: Option<&RefCertificate>,
+        limit: i64,
+    ) -> Result<Vec<RefCertificate>> {
+        let seek = if before.is_some() {
+            " AND (issued_at, id) < ($3, $4)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
+             FROM ref_certificate_history
+             WHERE repo_id = $1{seek}
+             ORDER BY issued_at DESC, id DESC LIMIT $2",
+        );
+        let mut query = sqlx::query(&sql).bind(repo_id).bind(limit.max(1));
+        if let Some(cert) = before {
+            query = query.bind(&cert.issued_at).bind(&cert.id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(row_to_cert).collect())
+    }
+
     /// Look up ref certificates whose id starts with the given prefix.
     /// Used by the CLI for short-ID resolution where the caller does not know
     /// the full UUID.  Bounded by `limit` for safety — the caller should pass a
@@ -9326,7 +9374,8 @@ impl Db {
 
         let rows = sqlx::query(
             "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
-             FROM ref_certificates WHERE repo_id = $1 AND id LIKE $2 ESCAPE '!' ORDER BY issued_at DESC LIMIT $3",
+             FROM ref_certificate_history WHERE repo_id = $1 AND id LIKE $2 ESCAPE '!'
+             ORDER BY issued_at DESC, id DESC LIMIT $3",
         )
         .bind(repo_id)
         .bind(&pattern)
@@ -9339,7 +9388,7 @@ impl Db {
     pub async fn get_ref_certificate(&self, id: &str) -> Result<Option<RefCertificate>> {
         let row = sqlx::query(
             "SELECT id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at, version, pusher_evidence
-             FROM ref_certificates WHERE id = $1",
+             FROM ref_certificate_history WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -13839,7 +13888,11 @@ mod migration_tests {
         ),
         (
             59,
-            "8098a26873a8ab348ac4631600e0c43e31b0cf89bf972f0dc62cedf2ffafe4c0",
+            "d794fd08ef83e9e519fc6eab19b5ac9a68cdc63dc9a1e6c51b8ade50812b6b66",
+        ),
+        (
+            60,
+            "370ff3f25a40e64f5f4e2285e36acd0f0c38742a22d28ec68825d6a06723fe32",
         ),
     ];
 
@@ -22623,6 +22676,41 @@ mod ref_certificate_tests {
         }
 
         repo_id
+    }
+
+    #[sqlx::test]
+    async fn ref_certificate_history_backfills_and_purges_with_repo(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        let repo_id = seed_prefix_certs(&db).await;
+        sqlx::query("DROP TABLE ref_certificate_history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 59")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        db.run_migrations().await.unwrap();
+        let latest = db.list_ref_certificates(&repo_id, 10).await.unwrap();
+        let history = db
+            .list_ref_certificate_history(&repo_id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), PREFIX_CERT_IDS.len());
+        for (retained, original) in history.iter().zip(latest.iter()) {
+            assert_eq!(retained.id, original.id);
+            assert_eq!(retained.signature, original.signature);
+            assert_eq!(retained.issued_at, original.issued_at);
+            assert_eq!(retained.version, original.version);
+        }
+
+        db.delete_repo_by_id(&repo_id).await.unwrap();
+        assert!(db
+            .list_ref_certificate_history(&repo_id, None, 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[sqlx::test]

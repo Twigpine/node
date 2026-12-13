@@ -190,6 +190,38 @@ and native Git push-cert bodies without this header remain node-only.
 `twigpine cert show --verify --expect-node <did> --expect-pusher <did>`
 requires both proofs.
 
+### Ref certificate history
+
+`GET /api/v1/repos/{owner}/{repo}/certs` returns accepted ref transitions
+from this node's database, one certificate per ref per push. History is
+readable anonymously on public repos and follows the repo read policy
+elsewhere. Receipts remain until repo deletion, including after a ref is
+deleted or force-pushed. On upgrade the node copies the latest receipt
+still stored for each ref; previously overwritten receipts aren't rebuilt.
+
+Responses contain `certificates`, `count` (the size of this page), and
+`next_before`. Results are ordered by `issued_at` then certificate ID,
+both descending. Pass a non-null `next_before` as `before` to get the next
+page. A null cursor means there are no more retained receipts in the
+listing. `limit` defaults to 50 and is capped at 200. The short-ID
+`prefix` lookup remains capped at 200 and doesn't accept `before`.
+`GET /api/v1/repos/{owner}/{repo}/certs/{id}` returns a retained receipt by ID.
+
+For commit coverage, verify the receipt against an independently trusted
+node DID. For a **pusher-authorized** transition also verify its detached
+evidence against the expected pusher DID. On a complete local clone, the
+transition covers commits reachable from the new tip but not from the old tip
+(`git --no-replace-objects rev-list <old_sha>..<new_sha>` for commit tips).
+For a creation (zero old OID), use everything reachable from the new tip. A deletion
+(zero new OID) or a non-commit target adds no commits. Peel tags to
+commits where applicable. A force-push uses the same set difference.
+
+The node doesn't run an ancestry walk for this API. A commit outside an
+evaluated range isn't covered by that receipt. A missing receipt, missing
+Git objects, or an incomplete history scan leaves coverage unknown.
+Neither case establishes that a commit is unsigned. This is evidence of a
+push, not a signature on the Git commit or its author.
+
 ## 6. Signed encrypted-blob recovery manifests
 
 Encrypted-blob recovery uses a permanent index that maps git object ids to the
