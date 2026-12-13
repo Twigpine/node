@@ -224,9 +224,13 @@ twigpine identity rotate --recovery-keys ~/safe/keygraft-recovery-next.json
 After recovery, use `rotate --recovery-keys` with a fresh path to install
 new offline keys, since the log no longer commits the old ones. If a rotation
 fails in a way re-running `rotate` cannot finish (the node durably rejects the
-record), `twigpine identity rotate --abandon` discards the pending rotation,
-but only after proving against the node's published log that the record was
-never committed.
+record), `twigpine identity rotate --abandon` discards the pending rotation
+only if the selected node still serves the exact pre-rotation log. This
+checks one node at one moment; it cannot prove that another node didn't
+commit the rotation or that the selected node isn't behind. Use the same
+node you attempted to publish to, and don't abandon if another node may have
+accepted the rotation or a publish could still be in flight. If unsure,
+keep the pending journal and retry `rotate`; it holds the replacement keys.
 
 Both `recover` and `rotate --abandon` require HTTPS for remote node URLs.
 As with publishing, `TWIGPINE_ALLOW_INSECURE_HTTP=1` allows plaintext on a

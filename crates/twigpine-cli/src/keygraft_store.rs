@@ -45,6 +45,13 @@ pub(crate) struct CurrentKeygraft {
     pub published_records: usize,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CachedKeygraftLog {
+    schema: String,
+    pub did: String,
+    pub envelopes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct NextKeygraft {
     schema: String,
@@ -170,6 +177,10 @@ pub(crate) fn pending_path(dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn load_current(dir: &Path) -> Result<Option<CurrentKeygraft>> {
+    load_json(&current_path(dir), CURRENT_SCHEMA)
+}
+
+pub(crate) fn load_cached_log(dir: &Path) -> Result<Option<CachedKeygraftLog>> {
     load_json(&current_path(dir), CURRENT_SCHEMA)
 }
 
@@ -455,6 +466,12 @@ trait HasSchema {
 }
 
 impl HasSchema for CurrentKeygraft {
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+impl HasSchema for CachedKeygraftLog {
     fn schema(&self) -> &str {
         &self.schema
     }

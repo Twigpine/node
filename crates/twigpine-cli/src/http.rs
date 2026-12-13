@@ -208,12 +208,13 @@ fn ensure_signing_transport(node_base: &str, allow_insecure: bool) -> Result<()>
 /// records the log as published and can destroy local recovery state on the
 /// strength of it. Over plaintext, anyone on the path can impersonate the
 /// node, ack the publish, and drop the body.
-pub(crate) fn ensure_keygraft_publish_transport(node_base: &str) -> Result<()> {
-    if insecure_http_allowed() || !is_insecure_remote(node_base) {
-        return Ok(());
+pub(crate) fn keygraft_publish_base(node_base: &str) -> Result<String> {
+    let base = parse_keygraft_base(node_base)?;
+    if insecure_http_allowed() || !is_insecure_remote(&base) {
+        return Ok(base);
     }
     anyhow::bail!(
-        "refusing to publish the keygraft identity log to {node_base} over plaintext http.\n\
+        "refusing to publish the keygraft identity log to a remote node over plaintext http.\n\
          The acknowledgment is what marks the log as published locally, and anyone on the \
          path can forge it.\n\
          Use https://, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 to accept the risk \
@@ -222,16 +223,29 @@ pub(crate) fn ensure_keygraft_publish_transport(node_base: &str) -> Result<()> {
 }
 
 /// A signed chain can still be truncated to a valid prefix in transit.
-pub(crate) fn ensure_keygraft_chain_fetch_transport(node_base: &str) -> Result<()> {
-    if insecure_http_allowed() || !is_insecure_remote(node_base) {
-        return Ok(());
+pub(crate) fn keygraft_chain_fetch_base(node_base: &str) -> Result<String> {
+    let base = parse_keygraft_base(node_base)?;
+    if insecure_http_allowed() || !is_insecure_remote(&base) {
+        return Ok(base);
     }
     anyhow::bail!(
-        "refusing to fetch the keygraft identity log from {node_base} over plaintext http.\n\
+        "refusing to fetch the keygraft identity log from a remote node over plaintext http.\n\
          Anyone on the path can truncate the log to a valid but stale chain.\n\
          Use https://, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 to accept the risk \
          (for a trusted private network only)."
     )
+}
+
+fn parse_keygraft_base(node_base: &str) -> Result<String> {
+    let url = reqwest::Url::parse(node_base.trim()).context("invalid keygraft node base URL")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid keygraft node base URL: expected an HTTP(S) URL with a host and no query or fragment"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Parse a `TWIGPINE_ALLOW_INSECURE_HTTP` value. Only `1` or `true`

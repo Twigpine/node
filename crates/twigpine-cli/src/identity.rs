@@ -82,7 +82,7 @@ pub enum IdentityCmd {
         /// Offline recovery key file for this identity
         #[arg(long, value_name = "PATH")]
         recovery_keys: Option<PathBuf>,
-        /// Discard a pending rotation the node never committed
+        /// Discard a pending rotation if the selected node still serves its base
         #[arg(long)]
         abandon: bool,
     },
@@ -404,6 +404,8 @@ struct KeygraftLock {
     file: std::fs::File,
 }
 
+const KEYGRAFT_LOCK_FILE: &str = "keygraft.lock";
+
 impl KeygraftLock {
     fn acquire(dir: &Path) -> Result<Self> {
         let mut options = std::fs::OpenOptions::new();
@@ -414,7 +416,7 @@ impl KeygraftLock {
             options.mode(0o600);
         }
         let file = options
-            .open(dir.join("keygraft.lock"))
+            .open(dir.join(KEYGRAFT_LOCK_FILE))
             .with_context(|| format!("failed to open keygraft lock in {}", dir.display()))?;
         // Blocking: the command has nothing else to do while another process
         // finishes its update, and the critical section is short.
@@ -430,8 +432,7 @@ impl Drop for KeygraftLock {
 }
 
 async fn publish_keygraft_log(node: &str, did: &str, envelopes: &[String]) -> Result<()> {
-    crate::http::ensure_keygraft_publish_transport(node)?;
-    let client = crate::http::NodeClient::new(node, None);
+    let client = crate::http::NodeClient::new(crate::http::keygraft_publish_base(node)?, None);
     let body = serde_json::to_vec(envelopes)?;
     anyhow::ensure!(
         body.len() <= keygraft_store::MAX_PUBLISH_BYTES,
@@ -527,6 +528,69 @@ fn load_recovery_for_did(path: &Path, did: &str) -> Result<keygraft_store::Recov
     Ok(recovery)
 }
 
+fn resolve_path_for_comparison(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    for ancestor in absolute.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(mut resolved) => {
+                for component in missing.into_iter().rev() {
+                    match component {
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        std::path::Component::Normal(name) => resolved.push(name),
+                        _ => {}
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(component) = ancestor.components().next_back() {
+                    missing.push(component);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(absolute)
+}
+
+fn reject_recovery_state_alias(path: &Path, dir: &Path, key_path: &Path) -> Result<()> {
+    let resolved = resolve_path_for_comparison(path)?;
+    for state_path in [
+        keygraft_store::current_path(dir),
+        keygraft_store::next_path(dir),
+        keygraft_store::pending_path(dir),
+        dir.join(KEYGRAFT_LOCK_FILE),
+        dir.join(twigpine_core::identity_path::KEY_FILE_NAME),
+        key_path.to_path_buf(),
+    ] {
+        let state = resolve_path_for_comparison(&state_path)?;
+        let same_path = resolved == state
+            || (cfg!(any(windows, target_os = "macos"))
+                && resolved.parent() == state.parent()
+                && resolved
+                    .file_name()
+                    .zip(state.file_name())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)));
+        #[cfg(unix)]
+        let same_path = same_path || {
+            use std::os::unix::fs::MetadataExt;
+            match (fs::metadata(path), fs::metadata(&state_path)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        };
+        anyhow::ensure!(
+            !same_path,
+            "--recovery-keys path must not alias the identity state file {}",
+            state_path.display()
+        );
+    }
+    Ok(())
+}
+
 fn load_or_create_recovery_keys(
     path: &Path,
     did: &str,
@@ -545,7 +609,7 @@ fn load_or_create_recovery_keys(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        crate::secret_file::create_dir(parent)
+        crate::secret_file::create_durable_dir(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     keygraft_store::store_new_recovery_file(path, &recovery)?;
@@ -573,8 +637,12 @@ async fn cmd_bind(
     node: String,
     recovery_keys: Option<PathBuf>,
 ) -> Result<()> {
+    let key_path = key_path_for(dir.as_deref())?;
     let keypair = load_keypair(dir.clone())?;
     let dir = keygraft_identity_dir(dir)?;
+    if let Some(path) = recovery_keys.as_deref() {
+        reject_recovery_state_alias(path, &dir, &key_path)?;
+    }
     crate::secret_file::create_dir(&dir)?;
     let _lock = KeygraftLock::acquire(&dir)?;
     let did = keypair.did().to_string();
@@ -646,7 +714,7 @@ async fn cmd_bind(
     Ok(())
 }
 
-/// Discard a pending rotation after proving the node never committed it.
+/// Check that the selected node still serves the pending rotation's exact base.
 ///
 /// Abandoning a rotation the network accepted would strand local state behind
 /// the node's tip, and the next rotation would sign a competing record at the
@@ -655,6 +723,7 @@ async fn cmd_bind(
 /// record (or a competitor) was committed and the only safe way forward is to
 /// finish or investigate, never to discard.
 async fn abandon_pending_rotation(node: &str, pending: &PendingRotation) -> Result<()> {
+    keygraft_store::validate_pending(pending).context("invalid keygraft pending journal")?;
     let envelopes = fetch_keygraft_log(node, &pending.did).await?;
     verify_chain(&envelopes).context("node keygraft log failed local verification")?;
     let base_len = pending.current.envelopes.len() - 1;
@@ -690,6 +759,9 @@ async fn cmd_rotate(
         None
     };
     let dir = keygraft_identity_dir(dir)?;
+    if let Some(path) = recovery_keys.as_deref() {
+        reject_recovery_state_alias(path, &dir, &key_path)?;
+    }
     let _lock = if dir.exists() {
         Some(KeygraftLock::acquire(&dir)?)
     } else {
@@ -709,6 +781,9 @@ async fn cmd_rotate(
         );
         if abandon {
             abandon_pending_rotation(&node, &pending).await?;
+            eprintln!(
+                "warning: only the selected node was checked; another node may have committed the rotation"
+            );
             keygraft_store::remove_pending(&dir)?;
             println!("✓ keygraft pending rotation abandoned");
             println!("  DID:  {}", pending.did);
@@ -822,21 +897,18 @@ async fn stage_new_record(
 /// self-certifying, so a hostile or stale node cannot invent a valid one; the
 /// caller verifies the chain before building on it.
 async fn fetch_keygraft_log(node: &str, did: &str) -> Result<Vec<String>> {
-    crate::http::ensure_keygraft_chain_fetch_transport(node)?;
-    let client = crate::http::NodeClient::new(node, None);
+    let client = crate::http::NodeClient::new(crate::http::keygraft_chain_fetch_base(node)?, None);
     let segment = crate::http::path_segment(did)?;
     let resp = client
         .get(&format!("/api/v1/identity/{segment}/keygraft"))
         .await
         .context("failed to fetch the published keygraft identity log")?;
     let status = resp.status();
-    let text = crate::http::read_body_capped(resp, keygraft_store::MAX_PUBLISH_BYTES)
-        .await
-        .text;
     if status == reqwest::StatusCode::NOT_FOUND {
         anyhow::bail!("the node has no published keygraft log for {did}");
     }
     if !status.is_success() {
+        let text = crate::http::read_body_capped(resp, 8 * 1024).await.text;
         let message = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|body| body["message"].as_str().map(str::to_owned))
@@ -846,8 +918,9 @@ async fn fetch_keygraft_log(node: &str, did: &str) -> Result<Vec<String>> {
             crate::http::sanitize_node_msg(&message)
         );
     }
-    let envelopes: Vec<String> = serde_json::from_str(&text)
-        .context("node keygraft log response was not a JSON array of envelopes")?;
+    let envelopes: Vec<String> =
+        crate::http::decode_success_json(resp, "keygraft log", keygraft_store::MAX_PUBLISH_BYTES)
+            .await?;
     anyhow::ensure!(!envelopes.is_empty(), "node returned an empty keygraft log");
     Ok(envelopes)
 }
@@ -872,6 +945,10 @@ fn verify_chain(envelopes: &[String]) -> Result<()> {
 }
 
 async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String) -> Result<()> {
+    let key_path = key_path_for(dir.as_deref())?;
+    let identity_dir = keygraft_identity_dir(dir.clone())?;
+    reject_recovery_state_alias(&recovery_keys, &identity_dir, &key_path)?;
+
     // The recovery key file is the one input recovery cannot work without, and
     // it carries the DID. Neither identity.pem nor the local keygraft store is
     // required: both are exactly what recovery exists to replace.
@@ -882,7 +959,6 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
     // Cross-check the operational identity when one is present. A present
     // identity.pem naming another DID means the wrong recovery file was pointed
     // at this machine; an absent one is the disaster case.
-    let key_path = key_path_for(dir.as_deref())?;
     if key_path.exists() {
         let keypair = load_keypair_from_dir(dir.as_deref())?;
         anyhow::ensure!(
@@ -891,7 +967,7 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
         );
     }
 
-    let dir = keygraft_identity_dir(dir)?;
+    let dir = identity_dir;
     // The recovered state has to land somewhere. On a fresh machine there is
     // no identity directory yet, so create it rather than requiring one.
     crate::secret_file::create_dir(&dir)?;
@@ -925,16 +1001,13 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
     // supersedes, except a binding for another DID, which must never be
     // overwritten.
     let mut envelopes = node_envelopes;
-    if let Some(current) = keygraft_store::load_current(&dir)? {
+    if let Some(current) = keygraft_store::load_cached_log(&dir)? {
         anyhow::ensure!(
             current.did == did,
             "keygraft binding in {} belongs to a different DID; refusing to overwrite it",
             dir.display()
         );
-        if keygraft_store::validate_current(&current).is_ok()
-            && current.envelopes.len() > envelopes.len()
-            && current.envelopes[..envelopes.len()] == envelopes[..]
-        {
+        if current.envelopes.len() > envelopes.len() && current.envelopes.starts_with(&envelopes) {
             verify_chain(&current.envelopes).context(
                 "refusing to recover: the longer local keygraft log failed verification",
             )?;
@@ -974,14 +1047,18 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
 }
 
 async fn cmd_revoke(dir: Option<PathBuf>, node: String) -> Result<()> {
-    let keypair = load_keypair(dir.clone())?;
+    let key_path = key_path_for(dir.as_deref())?;
+    let present_did = if key_path.try_exists()? {
+        Some(load_keypair_from_dir(dir.as_deref())?.did().to_string())
+    } else {
+        None
+    };
     let dir = keygraft_identity_dir(dir)?;
     let _lock = if dir.exists() {
         Some(KeygraftLock::acquire(&dir)?)
     } else {
         None
     };
-    let did = keypair.did().to_string();
     if keygraft_store::load_pending(&dir)?.is_some() {
         anyhow::bail!(
             "a keygraft rotation is pending; run `twigpine identity rotate` before revoking"
@@ -995,9 +1072,10 @@ async fn cmd_revoke(dir: Option<PathBuf>, node: String) -> Result<()> {
     // can still authenticate (for example after losing keygraft-next.json).
     keygraft_store::validate_current(&current)?;
     anyhow::ensure!(
-        current.did == did,
+        present_did.as_ref().is_none_or(|did| *did == current.did),
         "keygraft binding belongs to a different DID"
     );
+    let did = current.did.clone();
     publish_current_with_node(&dir, &node, &mut current, false).await?;
     let last = keygraft_store::last_envelope(&current.envelopes)?;
     if last.body.record_type == keygraft::crypto::SignatureType::Revocation {
@@ -1821,6 +1899,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keygraft_requests_reject_invalid_bases_before_sending() {
+        for base in ["http://", "file:///tmp", "https://localhost/#fragment"] {
+            let err = publish_keygraft_log(base, "did:key:zTest", &["{}".to_owned()])
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid keygraft node base URL"),
+                "{err:#}"
+            );
+            let err = fetch_keygraft_log(base, "did:key:zTest").await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid keygraft node base URL"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keygraft_fetch_rejects_a_complete_json_prefix_of_a_short_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n[\"{}\"]")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let err = fetch_keygraft_log(&format!("http://{addr}"), "did:key:zTest")
+            .await
+            .unwrap_err();
+        response.await.unwrap();
+        assert!(
+            err.to_string()
+                .contains("could not read complete keygraft log"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn keygraft_publish_refuses_plaintext_remote_before_sending() {
         let _env = crate::identity::test_env::set_insecure_http(None);
         let err = publish_keygraft_log(
@@ -2097,6 +2219,48 @@ mod tests {
             keygraft_store::recovery_commitment(&reused).unwrap()
         );
         assert!(std::fs::read(&path).unwrap() == contents);
+    }
+
+    #[tokio::test]
+    async fn keygraft_bind_and_rotate_reject_recovery_paths_that_alias_state() {
+        let dir = TempDir::new().unwrap();
+        let identity_dir = Some(dir.path().to_path_buf());
+        cmd_new(identity_dir.clone(), false).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let publish = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .create_async()
+            .await;
+        let next_path = dir.path().join("offline/../keygraft-next.json");
+        let err = cmd_bind(identity_dir.clone(), server.url(), Some(next_path))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must not alias"));
+        assert!(!keygraft_store::next_path(dir.path()).exists());
+        cmd_bind(identity_dir.clone(), server.url(), None)
+            .await
+            .unwrap();
+
+        #[cfg(unix)]
+        let pending_alias = {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+            keygraft_store::pending_path(&alias)
+        };
+        #[cfg(not(unix))]
+        let pending_alias = keygraft_store::pending_path(dir.path());
+        let err = cmd_rotate(identity_dir, server.url(), Some(pending_alias), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must not alias"));
+        assert!(!keygraft_store::pending_path(dir.path()).exists());
+        publish.assert_async().await;
     }
 
     #[tokio::test]
@@ -2454,7 +2618,7 @@ mod tests {
             .mock("POST", "/api/v1/identity/keygraft")
             .with_status(200)
             .with_body(format!(r#"{{"did":"{did}"}}"#))
-            .expect(2)
+            .expect(3)
             .create_async()
             .await;
         let offline = TempDir::new().unwrap();
@@ -2483,7 +2647,6 @@ mod tests {
         )
         .await
         .unwrap();
-        publish.assert_async().await;
         fetch.assert_async().await;
 
         let recovery = keygraft_store::load_recovery_file(&recovery_path).unwrap();
@@ -2502,6 +2665,21 @@ mod tests {
         );
         assert!(keygraft_store::load_next(fresh.path()).unwrap().is_some());
         assert!(!keygraft_store::pending_path(fresh.path()).exists());
+        assert!(!fresh.path().join("identity.pem").exists());
+        cmd_revoke(Some(fresh.path().to_path_buf()), server.url())
+            .await
+            .unwrap();
+        publish.assert_async().await;
+        let revoked = keygraft_store::load_current(fresh.path()).unwrap().unwrap();
+        assert_eq!(revoked.envelopes.len(), 3);
+        assert_eq!(revoked.published_records, 3);
+        assert_eq!(
+            keygraft_store::last_envelope(&revoked.envelopes)
+                .unwrap()
+                .body
+                .record_type,
+            keygraft::crypto::SignatureType::Revocation
+        );
     }
 
     #[tokio::test]
@@ -2574,6 +2752,53 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("revoked"), "{err:#}");
         assert!(!keygraft_store::pending_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn keygraft_recover_keeps_a_verified_local_extension_without_operational_keys() {
+        let dir = TempDir::new().unwrap();
+        let identity_dir = Some(dir.path().to_path_buf());
+        cmd_new(identity_dir.clone(), false).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let publish = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(4)
+            .create_async()
+            .await;
+        let recovery_path = dir.path().join("recovery.json");
+        cmd_bind(
+            identity_dir.clone(),
+            server.url(),
+            Some(recovery_path.clone()),
+        )
+        .await
+        .unwrap();
+        cmd_rotate(identity_dir.clone(), server.url(), None, false)
+            .await
+            .unwrap();
+        let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        let path = keygraft_store::current_path(dir.path());
+        let mut cached: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        cached.as_object_mut().unwrap().remove("keys");
+        fs::write(path, cached.to_string()).unwrap();
+        let fetch = mock_keygraft_fetch(&mut server, &did, &current.envelopes[..1]).await;
+
+        cmd_recover(recovery_path, identity_dir, server.url())
+            .await
+            .unwrap();
+        publish.assert_async().await;
+        fetch.assert_async().await;
+        let recovered = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        assert_eq!(recovered.envelopes.len(), 3);
+        assert!(recovered.envelopes.starts_with(&current.envelopes));
+        verify_chain(&recovered.envelopes).unwrap();
     }
 
     #[tokio::test]
@@ -2829,6 +3054,37 @@ mod tests {
         // signed from it.
         let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
         assert_eq!(current.envelopes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn keygraft_rotate_abandon_refuses_an_empty_pending_journal() {
+        let dir = TempDir::new().unwrap();
+        let (mut server, did, base) = deadlocked_rotation_fixture(dir.path()).await;
+        let path = keygraft_store::pending_path(dir.path());
+        let mut pending: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        pending["current"]["envelopes"] = serde_json::json!([]);
+        fs::write(&path, pending.to_string()).unwrap();
+        let fetch = server
+            .mock(
+                "GET",
+                format!(
+                    "/api/v1/identity/{}/keygraft",
+                    crate::http::path_segment(&did).unwrap()
+                )
+                .as_str(),
+            )
+            .with_status(200)
+            .with_body(serde_json::to_string(&base).unwrap())
+            .expect(0)
+            .create_async()
+            .await;
+        let err = cmd_rotate(Some(dir.path().to_path_buf()), server.url(), None, true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid keygraft pending journal"));
+        fetch.assert_async().await;
+        assert!(path.exists());
     }
 
     #[tokio::test]
