@@ -22809,6 +22809,47 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn list_certs_pages_equal_timestamps_and_rejects_foreign_cursor(pool: PgPool) {
+        let owner = "did:key:zCERTCOUNTAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = test_state(pool).await;
+        let repo = seed_repo(owner, "history");
+        let other = seed_repo(owner, "other");
+        state.db.create_repo(&repo).await.unwrap();
+        state.db.create_repo(&other).await.unwrap();
+        for (id, repo_id) in [("a", &repo.id), ("b", &repo.id), ("other", &other.id)] {
+            state
+                .db
+                .insert_ref_certificate(&seed_cert(
+                    id,
+                    repo_id,
+                    "refs/heads/main",
+                    "2026-07-03T20:00:00Z",
+                ))
+                .await
+                .unwrap();
+        }
+        let router = Router::new()
+            .route(
+                "/api/v1/repos/{owner}/{repo}/certs",
+                axum::routing::get(crate::api::certs::list_certs),
+            )
+            .with_state(state);
+        let path = format!("/api/v1/repos/{owner}/history/certs");
+        let get = |query| router.clone().oneshot(anon_get(&format!("{path}?{query}")));
+
+        let first = json_body(get("limit=1").await.unwrap()).await;
+        assert_eq!(first["certificates"][0]["id"], "b");
+        assert_eq!(first["next_before"], "b");
+        let second = json_body(get("limit=1&before=b").await.unwrap()).await;
+        assert_eq!(second["certificates"][0]["id"], "a");
+        assert!(second["next_before"].is_null());
+        assert_eq!(
+            get("before=other").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[sqlx::test]
     async fn list_certs_prefix_resolves_deep_cert(pool: PgPool) {
         let owner = "did:key:zPREFIXDEEPTESTAAAAAAAAAAAAAAAAAAAAAAA";
         let state = test_state(pool).await;

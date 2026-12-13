@@ -14832,9 +14832,19 @@ mod tests {
         assert!(!proof.verify(&pusher.did(), owner, repo, &updates[1]));
 
         assert_eq!(push(None, &[]).await.unwrap().status(), StatusCode::OK);
-        let legacy_cert = get_json(cert_path).await;
+        let page = get_json(format!("{certs_path}?limit=1")).await;
+        let legacy_cert = &page["certificates"][0];
         assert_eq!(legacy_cert["pusher_attribution"], "node_only");
         assert!(legacy_cert["pusher_evidence"].is_null());
+        assert_ne!(
+            legacy_cert["id"], cert["id"],
+            "each push keeps its own receipt"
+        );
+        assert_eq!(get_json(cert_path).await, cert);
+        let before = page["next_before"].as_str().unwrap();
+        let older = get_json(format!("{certs_path}?limit=1&before={before}")).await;
+        assert_eq!(older["certificates"], serde_json::json!([cert]));
+        assert!(older["next_before"].is_null());
     }
 
     // The ref-count cap refuses inside `parse_ref_updates`, so the refusal
