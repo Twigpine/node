@@ -44,35 +44,7 @@ pub(crate) fn v2_signing_payload(
 
 /// Issue a signed ref-update certificate for a successful push.
 ///
-/// `cert_id` is the deterministic id derived from `(request_id,
-/// ref_name)` (see [`crate::db::ref_cert_id_for`]). It is required so
-/// the recovery drain and the live handler produce the same primary
-/// key: a live push followed by a recovery pass collapses to a
-/// single cert row, and a re-push to the same `(repo, ref)` updates
-/// the existing row's `old_sha` / `new_sha` / `pusher_did` /
-/// `issued_at` / `signature` to the new transition while preserving
-/// the original `id` (the `insert_ref_certificate` upsert is
-/// keyed on `(repo_id, ref_name)` and only updates fields when the
-/// new `issued_at` is strictly greater).
-///
-/// #26 Split PR 1 P1-B: the live handler routes through this
-/// function (the upsert). After the reviewer-1 round-2 fix, the
-/// recovery drain also routes through this function (P1: refresh a
-/// stale cert), so both paths use the same deterministic `cert_id`
-/// and the same upsert. A re-pass is always safe:
-///
-/// - Live handler → live upsert: re-push updates the row, preserves
-///   the original `id`. The contract pinned by
-///   `insert_ref_certificate_upserts_on_repo_ref` is restored.
-/// - Live handler → recovery: live's `ON CONFLICT (id) DO UPDATE`
-///   preserves the original `id`; the recovery's same upsert is
-///   a no-op for an equal-`issued_at` re-run and a refresh for a
-///   strictly-newer one.
-/// - Recovery → live handler: the recovery wrote a row with the
-///   deterministic `id`; the live upsert (which preserves `id` and
-///   only updates other fields when `issued_at` is strictly newer)
-///   is a no-op for an equal-`issued_at` re-run and a refresh for
-///   a strictly-newer one.
+/// `cert_id` identifies one accepted transition by request and ordinal.
 #[allow(dead_code)] // Round-trip test in db/mod.rs pins the upsert contract.
 pub async fn issue_ref_certificate(
     state: &AppState,
@@ -89,32 +61,8 @@ pub async fn issue_ref_certificate(
     .await
 }
 
-/// #26 Split PR 1 round 4 — variant that lets the caller stamp the
-/// cert's `issued_at` with a transition-time timestamp instead of
-/// `Utc::now()`. The recovery drain passes the persisted
-/// `row.created_at` so a replay after a later live cert does not
-/// outrank the live cert in the `EXCLUDED.issued_at >
-/// ref_certificates.issued_at` upsert guard.
-///
-/// The live handler uses the default `issue_ref_certificate` (no
-/// override), which keeps `Utc::now()` — the reviewer's invariant
-/// is that `issued_at` reflects the transition time, and for a
-/// live push the transition time and the wall-clock are the same.
-///
-/// `issued_at_override` is honored verbatim; passing a value not in
-/// RFC 3339 form is a logic bug (the upsert will mis-order), so
-/// callers must use the row's persisted `created_at`.
-///
-/// # Clippy allow — too many arguments
-/// This is the explicit "stamp a transition-time `issued_at`"
-/// variant of `issue_ref_certificate`. The drain
-/// (`durable_outbox::derive_one`) is the in-crate caller; the
-/// test `replay_of_stale_row_does_not_overwrite_live_cert_b` pins
-/// the contract that a recovery replay's `issued_at` does NOT
-/// outrank a later live cert. Adding a struct-arg would be a
-/// larger refactor for two callers (live + drain) and obscure the
-/// parallel to `issue_ref_certificate` (which is `#[allow]`'d for
-/// the same reason historically).
+/// Live handling and recovery both supply the persisted transition time.
+/// A delayed retry must not sort ahead of a later landing.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_ref_certificate_with_issued_at(
     state: &AppState,
@@ -154,13 +102,6 @@ pub(crate) fn sign_ref_certificate(
     pusher_evidence: Option<twigpine_core::push_evidence::TransitionEvidence>,
 ) -> Result<RefCertificate> {
     let node_did = state.node_did.to_string();
-    // P1 (reviewer-1 round 4): when the caller passes a transition-
-    // time `issued_at` (the recovery drain passes `row.created_at`),
-    // use it verbatim so the upsert's per-column guard
-    // `EXCLUDED.issued_at > ref_certificates.issued_at` correctly
-    // orders transitions regardless of write order. The live handler
-    // passes `None` and gets `Utc::now()` — for a live push the
-    // transition time and the wall-clock are the same.
     let issued_at = issued_at_override.unwrap_or_else(|| Utc::now().to_rfc3339());
 
     // Build the canonical signing payload via the shared builder so
@@ -441,6 +382,24 @@ mod v1_payload_tests {
     async fn issuer_stamps_v1_over_v1_payload(pool: sqlx::PgPool) {
         let state = crate::test_support::test_state(pool.clone()).await;
         let repo_id = "repo-issuer-observe";
+        let now = chrono::Utc::now();
+        state
+            .db
+            .create_repo(&crate::db::RepoRecord {
+                id: repo_id.into(),
+                name: "issuer-observe".into(),
+                owner_did: state.node_did.to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".into(),
+                created_at: now,
+                updated_at: now,
+                disk_path: "issuer-observe.git".into(),
+                forked_from: None,
+                machine_id: None,
+            })
+            .await
+            .unwrap();
         let ref_name = "refs/heads/main";
         let old = "0".repeat(40);
         let new = "a".repeat(40);
