@@ -105,7 +105,7 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
     let Some(repo) = public_anchor_repo(state, &job.repo_id).await? else {
         return state
             .db
-            .set_signed_anchor_status(&job.id, "skipped", "repo not fully public")
+            .set_signed_anchor_status(&job.id, "pending", "skipped", "repo not fully public")
             .await;
     };
     let Some(fence) = fence else {
@@ -116,7 +116,7 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
         _ => {
             return state
                 .db
-                .set_signed_anchor_status(&job.id, "failed", "invalid signed ref anchor")
+                .set_signed_anchor_status(&job.id, "pending", "failed", "invalid signed ref anchor")
                 .await
         }
     };
@@ -129,7 +129,7 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
         if public_anchor_repo(state, &job.repo_id).await?.is_none() || !fence.is_current().await {
             return state
                 .db
-                .set_signed_anchor_status(&job.id, "skipped", "repo policy changed")
+                .set_signed_anchor_status(&job.id, "uncertain", "skipped", "repo policy changed")
                 .await;
         }
         let result = client
@@ -153,7 +153,7 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
                 };
                 return state
                     .db
-                    .set_signed_anchor_status(&job.id, status, reason)
+                    .set_signed_anchor_status(&job.id, "uncertain", status, reason)
                     .await;
             }
             Ok(response) => response,
@@ -164,7 +164,12 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
                 Err(error) => {
                     return state
                         .db
-                        .set_signed_anchor_status(&job.id, "uncertain", &error.to_string())
+                        .set_signed_anchor_status(
+                            &job.id,
+                            "uncertain",
+                            "uncertain",
+                            &error.to_string(),
+                        )
                         .await;
                 }
             },
@@ -188,6 +193,7 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
                     .db
                     .set_signed_anchor_status(
                         &job.id,
+                        "uncertain",
                         state_name,
                         &format!("bundler HTTP {status}"),
                     )

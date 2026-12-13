@@ -2227,14 +2227,18 @@ mod drain_tests {
             upload(&state, &client, job).await.unwrap();
             upload(&state, &client, job).await.unwrap();
         }
-        ok.assert_async().await;
-        mismatch.assert_async().await;
         assert!(state
             .db
             .pending_signed_anchors(&issuer)
             .await
             .unwrap()
             .is_empty());
+        state.db.set_repo_quarantine(repo_id, true).await.unwrap();
+        for job in &jobs {
+            upload(&state, &client, job).await.unwrap();
+        }
+        ok.assert_async().await;
+        mismatch.assert_async().await;
         let stored: (String, serde_json::Value) =
             sqlx::query_as("SELECT status, receipt FROM anchor_jobs WHERE id = $1")
                 .bind(&jobs[0].id)
@@ -2248,6 +2252,71 @@ mod drain_tests {
             .await
             .unwrap();
         assert_eq!(status, "uncertain");
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_promotes_unsigned_job_on_landing_history_retry(pool: sqlx::PgPool) {
+        let mut state =
+            crate::test_support::test_state_with(pool.clone(), |cfg| cfg.bundler_url.clear()).await;
+        let row = make_row(
+            "anchor-retry",
+            "refs/heads/main",
+            &"a".repeat(40),
+            &"b".repeat(40),
+        );
+        stage_request_with_children(
+            &state.db,
+            &row.request_id,
+            &row.repo_id,
+            Some(row.ordinal),
+            std::slice::from_ref(&row),
+            parsed_report_ok(&[(&row.ref_name, true)]),
+        )
+        .await;
+        sqlx::query("ALTER TABLE ref_landing_history RENAME TO unavailable_history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Retry { .. }
+        ));
+        let unsigned: (String, Option<String>) =
+            sqlx::query_as("SELECT id, item_id FROM anchor_jobs WHERE repo_id = $1")
+                .bind(&row.repo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(unsigned.1.is_none());
+
+        sqlx::query("ALTER TABLE unavailable_history RENAME TO ref_landing_history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        std::sync::Arc::make_mut(&mut state.config).bundler_url = "https://bundler.example".into();
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Done
+        ));
+        let jobs = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, unsigned.0);
+        let cert = twigpine_core::ref_anchor::verify(
+            &jobs[0].item_bytes,
+            &jobs[0].item_id,
+            &state.node_did,
+        )
+        .unwrap();
+        assert_eq!(cert.old_sha, row.old_sha);
+        assert_eq!(cert.new_sha, row.new_sha);
     }
 
     /// Unpack-false guard: an `outcomes_committed` row with

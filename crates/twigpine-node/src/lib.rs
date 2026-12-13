@@ -107,7 +107,6 @@ pub async fn run() -> Result<()> {
         .init();
 
     let mut config = Config::parse_with_sources();
-    arweave_v2::validate_config(&config.bundler_url, &config.arweave_gateway)?;
 
     const PUBLIC_READ: &str = "TWIGPINE_PUBLIC_READ";
     let mut legacy = twigpine_core::legacy_env::report();
@@ -146,6 +145,8 @@ pub async fn run() -> Result<()> {
     if let Some(command) = config.command.clone() {
         return run_admin_command(command, &config).await;
     }
+
+    arweave_v2::validate_config(&config.bundler_url, &config.arweave_gateway)?;
 
     let git_bin = twigpine_core::legacy_env::read("GIT_BIN")
         .map(|value| {

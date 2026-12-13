@@ -8681,6 +8681,7 @@ impl Db {
         Ok(res.map(row_to_cert))
     }
 
+    /// Insert an occurrence or attach its first signed item without resetting an upload.
     pub async fn insert_anchor_job_idempotent(
         &self,
         job: &AnchorJob,
@@ -8692,7 +8693,10 @@ impl Db {
                 request_id, request_ordinal, item_id, item_bytes, issuer_did, status)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                        CASE WHEN $11::text IS NOT NULL THEN 'pending' END)
-               ON CONFLICT (id) DO NOTHING"#,
+               ON CONFLICT (id) DO UPDATE SET item_id = EXCLUDED.item_id,
+                   item_bytes = EXCLUDED.item_bytes, issuer_did = EXCLUDED.issuer_did,
+                   status = EXCLUDED.status
+               WHERE anchor_jobs.item_id IS NULL AND EXCLUDED.item_id IS NOT NULL"#,
         )
         .bind(&job.id)
         .bind(&job.repo_id)
@@ -8741,15 +8745,19 @@ impl Db {
     pub(crate) async fn set_signed_anchor_status(
         &self,
         id: &str,
+        expected_status: &str,
         status: &str,
         error: &str,
     ) -> Result<()> {
-        sqlx::query("UPDATE anchor_jobs SET status = $2, last_error = $3 WHERE id = $1")
-            .bind(id)
-            .bind(status)
-            .bind(error)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE anchor_jobs SET status = $3, last_error = $4 WHERE id = $1 AND status = $2",
+        )
+        .bind(id)
+        .bind(expected_status)
+        .bind(status)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
