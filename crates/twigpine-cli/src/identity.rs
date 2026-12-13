@@ -531,8 +531,11 @@ fn load_or_create_recovery_keys(
     path: &Path,
     did: &str,
 ) -> Result<keygraft_store::RecoveryKeygraft> {
-    if path.exists() {
-        return load_recovery_for_did(path, did);
+    if path.try_exists()? {
+        let recovery = load_recovery_for_did(path, did)?;
+        crate::secret_file::sync_existing(path)
+            .with_context(|| format!("failed to sync {}", path.display()))?;
+        return Ok(recovery);
     }
     let recovery = keygraft_store::RecoveryKeygraft::new(
         did.to_owned(),
@@ -546,6 +549,8 @@ fn load_or_create_recovery_keys(
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     keygraft_store::store_new_recovery_file(path, &recovery)?;
+    crate::secret_file::sync_parent_chain(path)
+        .with_context(|| format!("failed to sync directories for {}", path.display()))?;
     Ok(recovery)
 }
 
@@ -651,7 +656,7 @@ async fn cmd_bind(
 /// finish or investigate, never to discard.
 async fn abandon_pending_rotation(node: &str, pending: &PendingRotation) -> Result<()> {
     let envelopes = fetch_keygraft_log(node, &pending.did).await?;
-    verify_fetched_chain(&envelopes)?;
+    verify_chain(&envelopes).context("node keygraft log failed local verification")?;
     let base_len = pending.current.envelopes.len() - 1;
     if envelopes.len() > base_len {
         anyhow::bail!(
@@ -817,6 +822,7 @@ async fn stage_new_record(
 /// self-certifying, so a hostile or stale node cannot invent a valid one; the
 /// caller verifies the chain before building on it.
 async fn fetch_keygraft_log(node: &str, did: &str) -> Result<Vec<String>> {
+    crate::http::ensure_keygraft_chain_fetch_transport(node)?;
     let client = crate::http::NodeClient::new(node, None);
     let segment = crate::http::path_segment(did)?;
     let resp = client
@@ -828,10 +834,7 @@ async fn fetch_keygraft_log(node: &str, did: &str) -> Result<Vec<String>> {
         .await
         .text;
     if status == reqwest::StatusCode::NOT_FOUND {
-        anyhow::bail!(
-            "the node has no published keygraft log for {did}; recovery needs the \
-             published log as its chain base"
-        );
+        anyhow::bail!("the node has no published keygraft log for {did}");
     }
     if !status.is_success() {
         let message = serde_json::from_str::<serde_json::Value>(&text)
@@ -849,11 +852,7 @@ async fn fetch_keygraft_log(node: &str, did: &str) -> Result<Vec<String>> {
     Ok(envelopes)
 }
 
-/// Verify a fetched keygraft chain end to end before extending it. The node
-/// verifies on publish, but the fetch crosses a network the operator does not
-/// control, and recovery is the one path that signs without any local chain to
-/// compare against.
-fn verify_fetched_chain(envelopes: &[String]) -> Result<()> {
+fn verify_chain(envelopes: &[String]) -> Result<()> {
     use keygraft::crypto::aws_lc::AwsLcBackend;
     use keygraft::verify::{verify_log, VerifierConfig};
     let refs: Vec<&[u8]> = envelopes
@@ -867,12 +866,8 @@ fn verify_fetched_chain(envelopes: &[String]) -> Result<()> {
         keygraft_store::now_unix()?,
         &VerifierConfig::default(),
         &AwsLcBackend,
-    )
-    .context("node keygraft log failed local verification")?;
-    anyhow::ensure!(
-        !output.revoked(),
-        "keygraft identity is revoked and cannot recover"
-    );
+    )?;
+    anyhow::ensure!(!output.revoked(), "keygraft identity is revoked");
     Ok(())
 }
 
@@ -911,7 +906,7 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
     // The node's published log is the chain base. Local state is only a cache
     // of it, so recovery does not depend on any file that may have been lost.
     let node_envelopes = fetch_keygraft_log(&node, &did).await?;
-    verify_fetched_chain(&node_envelopes)?;
+    verify_chain(&node_envelopes).context("node keygraft log failed local verification")?;
     // verify_log anchors on the chain's own root DID, so a valid chain for a
     // different identity passes it. Recovery must only extend the chain of the
     // DID the recovery file names: anything else is a hostile or misconfigured
@@ -940,7 +935,10 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
             && current.envelopes.len() > envelopes.len()
             && current.envelopes[..envelopes.len()] == envelopes[..]
         {
-            envelopes = current.envelopes.clone();
+            verify_chain(&current.envelopes).context(
+                "refusing to recover: the longer local keygraft log failed verification",
+            )?;
+            envelopes = current.envelopes;
         }
     }
 
@@ -2085,6 +2083,22 @@ mod tests {
         assert_eq!(recovery.did, did);
     }
 
+    #[test]
+    fn recovery_key_creation_reuses_the_existing_file_in_nested_directories() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("safe/offline/recovery.json");
+        let did = Keypair::generate().did().to_string();
+        let original = load_or_create_recovery_keys(&path, &did).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+
+        let reused = load_or_create_recovery_keys(&path, &did).unwrap();
+        assert_eq!(
+            keygraft_store::recovery_commitment(&original).unwrap(),
+            keygraft_store::recovery_commitment(&reused).unwrap()
+        );
+        assert!(std::fs::read(&path).unwrap() == contents);
+    }
+
     #[tokio::test]
     async fn keygraft_rotate_with_recovery_keys_replaces_the_commitment() {
         let dir = TempDir::new().unwrap();
@@ -2563,6 +2577,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keygraft_recover_refuses_an_invalid_longer_local_chain() {
+        let dir = TempDir::new().unwrap();
+        let identity_dir = Some(dir.path().to_path_buf());
+        cmd_new(identity_dir.clone(), false).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let publish = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(3)
+            .create_async()
+            .await;
+        let recovery_path = dir.path().join("keygraft-recovery.json");
+        cmd_bind(
+            identity_dir.clone(),
+            server.url(),
+            Some(recovery_path.clone()),
+        )
+        .await
+        .unwrap();
+        cmd_rotate(identity_dir.clone(), server.url(), None, false)
+            .await
+            .unwrap();
+
+        let mut current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        verify_chain(&current.envelopes).unwrap();
+        let mut rotation: serde_json::Value = serde_json::from_str(&current.envelopes[1]).unwrap();
+        let mut sig = rotation["sigs"][0]["sig"].as_str().unwrap().to_owned();
+        sig.replace_range(..1, if sig.starts_with('A') { "B" } else { "A" });
+        rotation["sigs"][0]["sig"] = sig.into();
+        current.envelopes[1] = rotation.to_string();
+        keygraft_store::store_current(dir.path(), &current).unwrap();
+        assert!(verify_chain(&current.envelopes).is_err());
+        let fetch = mock_keygraft_fetch(&mut server, &did, &current.envelopes[..1]).await;
+
+        let err = cmd_recover(recovery_path, identity_dir, server.url())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("longer local keygraft log failed verification"),
+            "{err:#}"
+        );
+        publish.assert_async().await;
+        fetch.assert_async().await;
+        assert!(!keygraft_store::pending_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn keygraft_recover_and_abandon_refuse_plaintext_remote_log_fetches() {
+        let dir = TempDir::new().unwrap();
+        let (_server, did, _base) = deadlocked_rotation_fixture(dir.path()).await;
+        let pending = keygraft_store::load_pending(dir.path()).unwrap().unwrap();
+        let offline = TempDir::new().unwrap();
+        let recovery_path = offline.path().join("keygraft-recovery.json");
+        load_or_create_recovery_keys(&recovery_path, &did).unwrap();
+
+        let _env = test_env::set_insecure_http(None);
+        let remote = "http://keygraft-fetch.invalid";
+        let err = abandon_pending_rotation(remote, &pending)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("plaintext http"), "{err:#}");
+        let err = cmd_recover(
+            recovery_path,
+            Some(offline.path().to_path_buf()),
+            remote.to_owned(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("plaintext http"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn keygraft_rotate_without_recovery_keys_stays_version_zero() {
         let dir = TempDir::new().unwrap();
         cmd_new(Some(dir.path().to_path_buf()), false)
@@ -2737,6 +2829,30 @@ mod tests {
         // signed from it.
         let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
         assert_eq!(current.envelopes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn keygraft_rotate_abandon_reports_a_missing_published_log() {
+        let dir = TempDir::new().unwrap();
+        let (mut server, did, _base) = deadlocked_rotation_fixture(dir.path()).await;
+        let segment = crate::http::path_segment(&did).unwrap();
+        let missing = server
+            .mock(
+                "GET",
+                format!("/api/v1/identity/{segment}/keygraft").as_str(),
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+        let err = cmd_rotate(Some(dir.path().to_path_buf()), server.url(), None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("the node has no published keygraft log for {did}")
+        );
+        missing.assert_async().await;
+        assert!(keygraft_store::pending_path(dir.path()).exists());
     }
 
     #[tokio::test]

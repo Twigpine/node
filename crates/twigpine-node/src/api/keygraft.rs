@@ -440,6 +440,30 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn accepts_signed_v0_log_from_before_recovery_support(pool: sqlx::PgPool) {
+        // Signed by the binding and rotation fixture at bdaa54f5 (keygraft 0.1.0).
+        let frozen = include_str!("../../tests/fixtures/keygraft-v0-log.json");
+        let records: Vec<String> = serde_json::from_str(frozen).unwrap();
+        let did = Envelope::parse(records[0].as_bytes()).unwrap().body.did;
+        let app = crate::test_support::app(pool).await;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/identity/keygraft")
+            .header("content-type", "application/json")
+            .body(Body::from(frozen))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app.oneshot(get_log(&did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let stored: Vec<String> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored, records);
+    }
+
+    #[sqlx::test]
     async fn forked_identity_get_returns_conflict(pool: sqlx::PgPool) {
         let fixture = fixture();
         let app = crate::test_support::app(pool).await;

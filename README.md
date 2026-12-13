@@ -204,25 +204,34 @@ re-running `rotate` finishes it. Keygraft state lives beside `identity.pem`
 (`keygraft-pq.json`, `keygraft-next.json`, `keygraft-pending.json`, mode `0600`),
 and `twigpine identity backup` / `restore` carry it together with the PEM.
 
-`bind` and `rotate` accept `--recovery-keys <PATH>`, which creates (or
-replaces) an offline recovery key file and commits it into the log. Store that
-file somewhere separate from the machine; it is the only way back in if both
-`identity.pem` and the keygraft state are lost. Recovery needs nothing but the
-file and a node that holds the log: the chain is fetched from the node,
-verified locally, and extended with a recovery record signed by the offline
-keys.
+For `bind` and `rotate`, `--recovery-keys <PATH>` creates an offline recovery
+key file only if it is missing. If the file already exists, the command loads
+it without overwriting it. Use `bind --recovery-keys` to add a commitment to
+an empty log, or `rotate --recovery-keys` to add one to an already-bound
+identity. Store the file somewhere separate from the machine; it is the only
+way back in if both `identity.pem` and the keygraft state are lost.
+
+Recovery needs only the file and a node that holds the published log. The
+chain is fetched from the node, verified locally, and extended with a
+recovery record signed by the offline keys.
 
 ```bash
 twigpine identity bind --recovery-keys ~/safe/keygraft-recovery.json
 twigpine identity recover --recovery-keys ~/safe/keygraft-recovery.json
+twigpine identity rotate --recovery-keys ~/safe/keygraft-recovery-next.json
 ```
 
-After a recovery, rotate with `--recovery-keys` again to install a fresh
-offline key, since the log no longer commits one. If a rotation fails in a way
-re-running `rotate` cannot finish (the node durably rejects the record),
-`twigpine identity rotate --abandon` discards the pending rotation, but only
-after proving against the node's published log that the record was never
-committed.
+After recovery, use `rotate --recovery-keys` with a fresh path to install
+new offline keys, since the log no longer commits the old ones. If a rotation
+fails in a way re-running `rotate` cannot finish (the node durably rejects the
+record), `twigpine identity rotate --abandon` discards the pending rotation,
+but only after proving against the node's published log that the record was
+never committed.
+
+Both `recover` and `rotate --abandon` require HTTPS for remote node URLs.
+As with publishing, `TWIGPINE_ALLOW_INSECURE_HTTP=1` allows plaintext on a
+trusted private network. On plaintext, anyone on the path can impersonate the
+node, forge a publish acknowledgment, or cut a valid log back to an older tip.
 
 Revocation is an end-of-life operation, not a setup step: it is permanent and a
 revoked log cannot rotate again.

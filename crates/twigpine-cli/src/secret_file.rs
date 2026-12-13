@@ -160,6 +160,27 @@ pub(crate) fn write_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn sync_existing(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    sync_parent_chain(path)
+}
+
+/// Sync directory entries from the file's parent up. On retry there is no
+/// way to tell which ancestors were created by an interrupted first attempt.
+pub(crate) fn sync_parent_chain(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let path = std::path::absolute(path)?;
+        for dir in path.ancestors().skip(1) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Create `path` (and missing parents) as an owner-only directory.
 ///
 /// An existing directory is also re-pinned: a `~/.twigpine` created before

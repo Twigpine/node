@@ -207,8 +207,7 @@ fn ensure_signing_transport(node_base: &str, allow_insecure: bool) -> Result<()>
 /// are self-verifying), but its acknowledgment is load-bearing: the operator
 /// records the log as published and can destroy local recovery state on the
 /// strength of it. Over plaintext, anyone on the path can impersonate the
-/// node, ack the publish, and drop the body. Generic unsigned reads stay
-/// ungated; this gate is only for the publish path because of the ack.
+/// node, ack the publish, and drop the body.
 pub(crate) fn ensure_keygraft_publish_transport(node_base: &str) -> Result<()> {
     if insecure_http_allowed() || !is_insecure_remote(node_base) {
         return Ok(());
@@ -217,6 +216,19 @@ pub(crate) fn ensure_keygraft_publish_transport(node_base: &str) -> Result<()> {
         "refusing to publish the keygraft identity log to {node_base} over plaintext http.\n\
          The acknowledgment is what marks the log as published locally, and anyone on the \
          path can forge it.\n\
+         Use https://, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 to accept the risk \
+         (for a trusted private network only)."
+    )
+}
+
+/// A signed chain can still be truncated to a valid prefix in transit.
+pub(crate) fn ensure_keygraft_chain_fetch_transport(node_base: &str) -> Result<()> {
+    if insecure_http_allowed() || !is_insecure_remote(node_base) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to fetch the keygraft identity log from {node_base} over plaintext http.\n\
+         Anyone on the path can truncate the log to a valid but stale chain.\n\
          Use https://, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 to accept the risk \
          (for a trusted private network only)."
     )
