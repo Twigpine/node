@@ -1189,7 +1189,7 @@ pub enum EffectsOutcome {
 /// per-ref effects fan-out is in exactly one place. The function is
 /// idempotent: every artifact write uses `ON CONFLICT` semantics
 /// (deterministic id, `record_push_with_id` / `insert_anchor_job_idempotent`
-/// / `insert_ref_certificate` upsert), so a recovery replay against
+/// / `insert_ref_certificate`), so a recovery replay against
 /// the same request produces the same artifacts the live path did.
 ///
 /// Crash-safety window: if a crash lands between "git returned" and
@@ -5184,6 +5184,21 @@ mod drain_tests {
             "a".repeat(40),
             "the later landing (A) wins over the earlier one (B) despite intent order"
         );
+        let retained = state
+            .db
+            .list_ref_certificate_history(&rec.id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(retained.len(), 2, "both landed transitions are retained");
+        assert_eq!(retained[0].id, crate::db::ref_cert_id_for("req-land-A", 0));
+        assert_eq!(retained[1].id, crate::db::ref_cert_id_for("req-land-B", 0));
+        state.db.insert_ref_certificate(&retained[1]).await.unwrap();
+        let after_replay = state
+            .db
+            .list_ref_certificate_history(&rec.id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(after_replay.len(), 2, "retry doesn't add another receipt");
     }
 
     // #26 Split PR 1 step 4 — bounded retirement. The periodic
