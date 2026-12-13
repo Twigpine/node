@@ -36,7 +36,7 @@ metrics = ["dep:prometheus"]
 # binary never compiles test-only boot code. Enable with
 # `cargo test -p twigpine-node --features test-harness`.
 test-harness = ["dep:tempfile"]
-model-hosting-e2e = ["test-harness", "ipfs", "dep:twigpine-cli"]
+model-hosting-e2e = ["test-harness", "ipfs"]
 
 # Only builds when `test-harness` is enabled; otherwise skipped (not an error),
 # so `cargo test --workspace` without the feature stays green.
@@ -134,11 +134,9 @@ libp2p-dns = { version = "0.45.0", optional = true, features = ["tokio"] }
 # (test_git_shim, test_harness); dev-deps are invisible to lib code.
 tempfile = { version = "3", optional = true }
 ipnet = "2.12.0"
-# The model-hosting e2e drives `twigpine_cli::model::fetch_model` in-process
-# after the node stops serving. Keep its dependency tree out of other tests.
-twigpine-cli = { path = "../twigpine-cli", optional = true }
 
 [dev-dependencies]
+twigpine-cli = { path = "../twigpine-cli" }
 mockito = "1"
 tempfile = "3"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
