@@ -3328,8 +3328,8 @@ const MIGRATIONS: &[Migration] = &[
         version: 59,
         name: "signed_ref_anchors",
         stmts: &[
-            "ALTER TABLE anchor_jobs ADD COLUMN item_id TEXT, ADD COLUMN item_bytes BYTEA, ADD COLUMN status TEXT, ADD COLUMN last_error TEXT, ADD COLUMN receipt JSONB, ADD COLUMN issuer_did TEXT",
-            "CREATE INDEX idx_anchor_jobs_upload_pending ON anchor_jobs (issuer_did, created_at, id) WHERE status = 'pending'",
+            "ALTER TABLE anchor_jobs ADD COLUMN IF NOT EXISTS item_id TEXT, ADD COLUMN IF NOT EXISTS item_bytes BYTEA, ADD COLUMN IF NOT EXISTS status TEXT, ADD COLUMN IF NOT EXISTS last_error TEXT, ADD COLUMN IF NOT EXISTS receipt JSONB, ADD COLUMN IF NOT EXISTS issuer_did TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_anchor_jobs_upload_pending ON anchor_jobs (issuer_did, created_at, id) WHERE status = 'pending'",
         ],
     },
 ];
@@ -13845,7 +13845,7 @@ mod migration_tests {
         ),
         (
             59,
-            "4270fd2fac4553a8f3ce8133dc123ee25136f7528cf7af6b9a4fb4aab9116b6e",
+            "4f145d9cf5368997140a652e74328ab108f206f42589e1a02c5e8a8f3c58fa5b",
         ),
     ];
 
