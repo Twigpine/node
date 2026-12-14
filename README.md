@@ -662,8 +662,17 @@ Add back any combination with `--features`, for example `--features s3,metrics`.
 | `metrics` | Prometheus instrumentation and the optional metrics listener |
 
 When an integration is omitted, settings that enable it are rejected at startup. Builds without
-`chain` reject non-empty `TWIGPINE_CHAIN_RPC_URL`, `TWIGPINE_CONTRACT_DID_REGISTRY`, and
-`TWIGPINE_CONTRACT_NAME_REGISTRY`, and return null chain fields from `/api/v1/contracts`.
+`chain` reject non-empty values for:
+
+- `TWIGPINE_CHAIN_RPC_URL`
+- `TWIGPINE_CONTRACT_DID_REGISTRY`
+- `TWIGPINE_CONTRACT_NAME_REGISTRY`
+- `TWIGPINE_CONTRACT_NODE_STAKING`
+- `TWIGPINE_OPERATOR_PRIVATE_KEY`
+
+They also reject `TWIGPINE_OPERATOR_STRICT_MODE=true` and return null chain fields from
+`/api/v1/contracts`.
+
 Builds without `p2p` default their P2P port to `0`. Filesystem storage and PostgreSQL are unaffected.
 
 Run tests:

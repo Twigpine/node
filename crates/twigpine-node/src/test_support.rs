@@ -26512,6 +26512,11 @@ mod tests {
         let mut state = test_state(pool).await;
         enable_xff_test_proxy(&mut state);
         let did = "did:key:zMissingWithoutP2p";
+        let error = if cfg!(feature = "p2p") {
+            "DID not found in local peers or Kademlia DHT"
+        } else {
+            "DID not found in local peers"
+        };
 
         let resp = crate::server::build_router(state)
             .oneshot(resolve_get_xff(did, "1.2.3.4"))
@@ -26524,7 +26529,7 @@ mod tests {
                 "did": did,
                 "http_url": null,
                 "source": null,
-                "error": "DID not found in local peers or Kademlia DHT",
+                "error": error,
             })
         );
     }

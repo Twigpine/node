@@ -1,7 +1,10 @@
 //! DID resolution — look up a node by its Twigpine DID.
 //!
-//! First checks the local peers table (HTTP-layer peer discovery),
-//! then queries the Kademlia DHT via the libp2p swarm.
+//! Checks the local peers table (HTTP-layer peer discovery) first.
+#![cfg_attr(
+    feature = "p2p",
+    doc = "Falls back to the Kademlia DHT when the libp2p swarm is running."
+)]
 //!
 //! Routes:
 //!   GET /api/v1/resolve/{did}
@@ -23,8 +26,7 @@ pub(crate) const RESOLVE_RATE_LIMIT_PER_HOUR: usize = 600;
 
 /// GET /api/v1/resolve/{did}
 ///
-/// Resolves a Twigpine DID to an HTTP URL and p2p multiaddr.
-/// Checks local peer cache first, then falls back to Kademlia DHT lookup.
+/// Resolves a Twigpine DID to peer contact information.
 pub async fn resolve_did(
     State(state): State<AppState>,
     Path(did): Path<String>,
@@ -61,11 +63,14 @@ pub async fn resolve_did(
         }
     }
 
-    // Not found
+    #[cfg(feature = "p2p")]
+    let error = "DID not found in local peers or Kademlia DHT";
+    #[cfg(not(feature = "p2p"))]
+    let error = "DID not found in local peers";
     Ok(Json(serde_json::json!({
         "did": did,
         "http_url": null,
         "source": null,
-        "error": "DID not found in local peers or Kademlia DHT",
+        "error": error,
     })))
 }
