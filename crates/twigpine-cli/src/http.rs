@@ -202,6 +202,52 @@ fn ensure_signing_transport(node_base: &str, allow_insecure: bool) -> Result<()>
     )
 }
 
+/// Refuse a keygraft publish to a cleartext hop off this machine unless the
+/// operator has opted in. The publish is unsigned by design (the log envelopes
+/// are self-verifying), but its acknowledgment is load-bearing: the operator
+/// records the log as published and can destroy local recovery state on the
+/// strength of it. Over plaintext, anyone on the path can impersonate the
+/// node, ack the publish, and drop the body.
+pub(crate) fn keygraft_publish_base(node_base: &str) -> Result<String> {
+    let base = parse_keygraft_base(node_base)?;
+    if insecure_http_allowed() || !is_insecure_remote(&base) {
+        return Ok(base);
+    }
+    anyhow::bail!(
+        "refusing to publish the keygraft identity log to a remote node over plaintext http.\n\
+         The acknowledgment is what marks the log as published locally, and anyone on the \
+         path can forge it.\n\
+         Use https://, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 to accept the risk \
+         (for a trusted private network only)."
+    )
+}
+
+/// A signed chain can still be truncated to a valid prefix in transit.
+pub(crate) fn keygraft_chain_fetch_base(node_base: &str) -> Result<String> {
+    let base = parse_keygraft_base(node_base)?;
+    if insecure_http_allowed() || !is_insecure_remote(&base) {
+        return Ok(base);
+    }
+    anyhow::bail!(
+        "refusing to fetch the keygraft identity log from a remote node over plaintext http.\n\
+         Anyone on the path can truncate the log to a valid but stale chain.\n\
+         Use https://, or set TWIGPINE_ALLOW_INSECURE_HTTP=1 to accept the risk \
+         (for a trusted private network only)."
+    )
+}
+
+fn parse_keygraft_base(node_base: &str) -> Result<String> {
+    let url = reqwest::Url::parse(node_base.trim()).context("invalid keygraft node base URL")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid keygraft node base URL: expected an HTTP(S) URL with a host and no query or fragment"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 /// Parse a `TWIGPINE_ALLOW_INSECURE_HTTP` value. Only `1` or `true`
 /// (case-insensitive, after trim) opens the gate. Presence alone is not
 /// consent: `=0`, `=false` and an empty value read as "not opting in" to the
@@ -2933,34 +2979,6 @@ mod tests {
 
     // ── #413 plaintext-remote signing guard ──────────────────────────────
 
-    /// Holds [`ICAPTCHA_ENV_LOCK`] while it points `TWIGPINE_ALLOW_INSECURE_HTTP`
-    /// at `value` (or removes it), restoring the prior value on drop.
-    struct InsecureHttpEnv {
-        _lock: MutexGuard<'static, ()>,
-        prev: Option<OsString>,
-    }
-
-    impl InsecureHttpEnv {
-        fn set(value: Option<&str>) -> Self {
-            let lock = ICAPTCHA_ENV_LOCK.lock().unwrap();
-            let prev = std::env::var_os("TWIGPINE_ALLOW_INSECURE_HTTP");
-            match value {
-                Some(v) => std::env::set_var("TWIGPINE_ALLOW_INSECURE_HTTP", v),
-                None => std::env::remove_var("TWIGPINE_ALLOW_INSECURE_HTTP"),
-            }
-            InsecureHttpEnv { _lock: lock, prev }
-        }
-    }
-
-    impl Drop for InsecureHttpEnv {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => std::env::set_var("TWIGPINE_ALLOW_INSECURE_HTTP", v),
-                None => std::env::remove_var("TWIGPINE_ALLOW_INSECURE_HTTP"),
-            }
-        }
-    }
-
     #[test]
     fn insecure_remote_flags_only_plaintext_off_machine() {
         // Loopback of every spelling is this machine and exempt.
@@ -3008,7 +3026,7 @@ mod tests {
     /// missed guard surfaces as a DNS error rather than a slow timeout.
     #[tokio::test]
     async fn get_signed_refuses_plaintext_remote_before_sending() {
-        let _env = InsecureHttpEnv::set(None);
+        let _env = crate::identity::test_env::set_insecure_http(None);
         let client = NodeClient::new("http://gl-nonexistent-node.invalid", Some(test_keypair()));
         let err = client.get_signed("/api/v1/x").await.unwrap_err();
         assert!(
@@ -3022,7 +3040,7 @@ mod tests {
     /// merely being read.
     #[tokio::test]
     async fn get_signed_proceeds_when_insecure_http_opted_in() {
-        let _env = InsecureHttpEnv::set(Some("1"));
+        let _env = crate::identity::test_env::set_insecure_http(Some("1"));
         let client = NodeClient::new("http://gl-nonexistent-node.invalid", Some(test_keypair()));
         // Under HTTP_PROXY the proxy may answer instead of DNS failing; either
         // way the guard let the request go, which is all this test is about.
@@ -3038,7 +3056,7 @@ mod tests {
     /// signature to leak, and the request proceeds to its own failure.
     #[tokio::test]
     async fn unsigned_call_to_plaintext_remote_is_ungated() {
-        let _env = InsecureHttpEnv::set(None);
+        let _env = crate::identity::test_env::set_insecure_http(None);
         let client = NodeClient::new("http://gl-nonexistent-node.invalid", None);
         if let Err(err) = client.post("/api/v1/x", b"{}").await {
             assert!(
@@ -3063,10 +3081,10 @@ mod tests {
             );
         }
         assert!(!allow_insecure_http_from_str(None));
-        let _env = InsecureHttpEnv::set(Some("0"));
+        let _env = crate::identity::test_env::set_insecure_http(Some("0"));
         assert!(!insecure_http_allowed(), "=0 must not open the gate");
         drop(_env);
-        let _env = InsecureHttpEnv::set(Some("1"));
+        let _env = crate::identity::test_env::set_insecure_http(Some("1"));
         assert!(insecure_http_allowed());
     }
 

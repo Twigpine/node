@@ -5,7 +5,8 @@ use keygraft::crypto::aws_lc::AwsLcBackend;
 use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
 use keygraft::keys::PublicKey;
 use keygraft::record::{
-    build_envelope, build_record_body, commitment_for_keys, Envelope, SigEntry,
+    build_envelope, build_record_body, build_record_body_with_version, commitment_for_keys,
+    Envelope, SigEntry,
 };
 use keygraft::registry::Algorithm;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -17,6 +18,7 @@ pub(crate) const PENDING_FILE: &str = "keygraft-pending.json";
 const CURRENT_SCHEMA: &str = "twigpine-keygraft-current-v1";
 const NEXT_SCHEMA: &str = "twigpine-keygraft-next-v1";
 const PENDING_SCHEMA: &str = "twigpine-keygraft-pending-v1";
+const RECOVERY_SCHEMA: &str = "twigpine-keygraft-recovery-v1";
 /// The node's `MAX_KEYGRAFT_INPUT_BYTES`: a publish body above this is refused
 /// with "keygraft input exceeds the 10 MiB limit".
 pub(crate) const MAX_PUBLISH_BYTES: usize = 10 * 1024 * 1024;
@@ -43,8 +45,22 @@ pub(crate) struct CurrentKeygraft {
     pub published_records: usize,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CachedKeygraftLog {
+    schema: String,
+    pub did: String,
+    pub envelopes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct NextKeygraft {
+    schema: String,
+    pub did: String,
+    pub keys: KeyMaterial,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RecoveryKeygraft {
     schema: String,
     pub did: String,
     pub keys: KeyMaterial,
@@ -127,6 +143,16 @@ impl NextKeygraft {
     }
 }
 
+impl RecoveryKeygraft {
+    pub(crate) fn new(did: String, keys: KeyMaterial) -> Self {
+        Self {
+            schema: RECOVERY_SCHEMA.to_owned(),
+            did,
+            keys,
+        }
+    }
+}
+
 impl PendingRotation {
     pub(crate) fn new(did: String, current: CurrentKeygraft, next: NextKeygraft) -> Self {
         Self {
@@ -154,6 +180,10 @@ pub(crate) fn load_current(dir: &Path) -> Result<Option<CurrentKeygraft>> {
     load_json(&current_path(dir), CURRENT_SCHEMA)
 }
 
+pub(crate) fn load_cached_log(dir: &Path) -> Result<Option<CachedKeygraftLog>> {
+    load_json(&current_path(dir), CURRENT_SCHEMA)
+}
+
 pub(crate) fn load_next(dir: &Path) -> Result<Option<NextKeygraft>> {
     load_json(&next_path(dir), NEXT_SCHEMA)
 }
@@ -175,6 +205,25 @@ pub(crate) fn store_next(dir: &Path, next: &NextKeygraft) -> Result<()> {
 pub(crate) fn store_pending(dir: &Path, pending: &PendingRotation) -> Result<()> {
     validate_pending(pending)?;
     store_json(&pending_path(dir), pending)
+}
+
+pub(crate) fn load_recovery_file(path: &Path) -> Result<RecoveryKeygraft> {
+    load_json(path, RECOVERY_SCHEMA)?.ok_or_else(|| {
+        anyhow!(
+            "keygraft recovery key file {} does not exist",
+            path.display()
+        )
+    })
+}
+
+pub(crate) fn store_new_recovery_file(path: &Path, recovery: &RecoveryKeygraft) -> Result<()> {
+    validate_recovery(recovery)?;
+    let bytes = serde_json::to_vec_pretty(recovery)?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        bail!("keygraft recovery key file exceeds the local store limit");
+    }
+    crate::secret_file::write_new(path, &bytes)
+        .with_context(|| format!("failed to create {}", path.display()))
 }
 
 pub(crate) fn validate_pending(pending: &PendingRotation) -> Result<()> {
@@ -272,9 +321,25 @@ pub(crate) fn validate_next(next: &NextKeygraft) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn next_commitment(next: &NextKeygraft) -> Result<String> {
-    let keys = next.keys.public_key_strings()?;
+pub(crate) fn validate_recovery(recovery: &RecoveryKeygraft) -> Result<()> {
+    if recovery.schema != RECOVERY_SCHEMA {
+        bail!("keygraft recovery key file has the wrong schema");
+    }
+    recovery.keys.public_key_strings()?;
+    Ok(())
+}
+
+fn keyset_commitment(keys: &KeyMaterial) -> Result<String> {
+    let keys = keys.public_key_strings()?;
     Ok(commitment_for_keys(&keys).encoded().to_owned())
+}
+
+pub(crate) fn next_commitment(next: &NextKeygraft) -> Result<String> {
+    keyset_commitment(&next.keys)
+}
+
+pub(crate) fn recovery_commitment(recovery: &RecoveryKeygraft) -> Result<String> {
+    keyset_commitment(&recovery.keys)
 }
 
 pub(crate) fn sign_record(
@@ -285,8 +350,36 @@ pub(crate) fn sign_record(
     keys: &KeyMaterial,
     next: Option<&str>,
 ) -> Result<String> {
+    sign_record_with_version(record_type, did, seq, prev, keys, next, None, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_record_with_version(
+    record_type: SignatureType,
+    did: &str,
+    seq: u64,
+    prev: Option<&str>,
+    keys: &KeyMaterial,
+    next: Option<&str>,
+    recovery: Option<&str>,
+    version: u64,
+) -> Result<String> {
     let key_strings = keys.public_key_strings()?;
-    let body = build_record_body(record_type, did, seq, prev, now_unix()?, &key_strings, next);
+    let body = if version == 0 {
+        build_record_body(record_type, did, seq, prev, now_unix()?, &key_strings, next)
+    } else {
+        build_record_body_with_version(
+            record_type,
+            did,
+            seq,
+            prev,
+            now_unix()?,
+            &key_strings,
+            next,
+            recovery,
+            version,
+        )
+    };
     let message = signing_bytes(record_type, &body);
     let backend = AwsLcBackend;
     let ed_sig = backend.sign(Algorithm::Ed25519, &keys.ed25519_secret_bytes()?, &message)?;
@@ -326,7 +419,7 @@ fn decode_secret(encoded: &str, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn now_unix() -> Result<u64> {
+pub(crate) fn now_unix() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
@@ -378,6 +471,12 @@ impl HasSchema for CurrentKeygraft {
     }
 }
 
+impl HasSchema for CachedKeygraftLog {
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
 impl HasSchema for NextKeygraft {
     fn schema(&self) -> &str {
         &self.schema
@@ -385,6 +484,12 @@ impl HasSchema for NextKeygraft {
 }
 
 impl HasSchema for PendingRotation {
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+impl HasSchema for RecoveryKeygraft {
     fn schema(&self) -> &str {
         &self.schema
     }
