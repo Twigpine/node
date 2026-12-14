@@ -1007,7 +1007,11 @@ pub fn probes_for(row: &Row, fixture: &Fixture) -> Vec<Probe> {
             v
         }
         GateClass::ReadGate => {
-            let path = fill(row.path, fixture, &fixture.private_repo, row.id_source);
+            let mut path = fill(row.path, fixture, &fixture.private_repo, row.id_source);
+            if let Reach::PublicRepoWithQuery(query) = row.reach {
+                path.push('?');
+                path.push_str(query);
+            }
             // INV-8: the private repo's blob and its OID are actually seeded here, so
             // the 404 body must echo neither the secret content nor the blob OID
             // (full or short) nor the private repo's internal id (#195, F4). An empty
@@ -1078,6 +1082,16 @@ pub fn probes_for(row: &Row, fixture: &Fixture) -> Vec<Probe> {
                     label: format!("{} read-reachability twin (sibling public)", row.handler),
                     method,
                     path: fill(sibling, fixture, &fixture.private_repo, row.id_source),
+                    body,
+                    signer: Signer::Anon,
+                    json,
+                    expect: Expect::Ok2xx,
+                    withheld: Vec::new(),
+                },
+                Reach::PublicRepoWithQuery(query) => Probe {
+                    label: format!("{} read-reachability twin (public repo)", row.handler),
+                    method,
+                    path: format!("{}?{query}", fill(row.path, fixture, &fixture.public_repo, row.id_source)),
                     body,
                     signer: Signer::Anon,
                     json,

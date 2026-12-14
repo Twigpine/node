@@ -1,7 +1,8 @@
 //! Path-scoped visibility management API. Owner-only, mirrors `api/protect.rs`.
 
-use axum::extract::{Extension, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
 
@@ -222,6 +223,31 @@ pub async fn withheld_paths(
         "withheld": withheld,
         "reinclude": reinclude,
     })))
+}
+
+pub(crate) async fn mirror_visibility(
+    State(state): State<AppState>,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(query): Query<crate::mirror_visibility::Challenge>,
+) -> Result<impl IntoResponse> {
+    let slug = format!("{}/{repo}", crate::db::normalize_owner_key(&owner));
+    if crate::git::repo_store::validate_repo_slug(&slug).is_err() {
+        return Err(AppError::BadRequest("invalid repo slug".into()));
+    }
+    let restricted = match crate::api::authorize_repo_read(&state, &owner, &repo, None, "/").await {
+        Ok((_, rules)) => !rules.is_empty(),
+        Err(AppError::RepoNotFound(_)) => true,
+        Err(err) => return Err(err),
+    };
+    let receipt =
+        crate::mirror_visibility::receipt(query.nonce, slug, restricted, &state.node_keypair)
+            .map_err(anyhow::Error::from)?;
+    let status = if restricted {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, [(header::CACHE_CONTROL, "no-store")], Json(receipt)))
 }
 
 #[cfg(test)]

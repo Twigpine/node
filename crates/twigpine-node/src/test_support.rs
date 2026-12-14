@@ -1733,12 +1733,12 @@ mod tests {
             repo.id
         );
 
-        // `quarantined` is not in get_repo_by_id's SELECT, so that lookup still
+        // `read_quarantined` is not in get_repo_by_id's SELECT, so that lookup still
         // succeeds and the fault lands on is_repo_quarantined.
-        sqlx::query("ALTER TABLE repos DROP COLUMN quarantined")
+        sqlx::query("ALTER TABLE repos DROP COLUMN read_quarantined")
             .execute(&pool)
             .await
-            .expect("drop quarantined");
+            .expect("drop read_quarantined");
 
         let resp = router()
             .oneshot(signed_request_as(

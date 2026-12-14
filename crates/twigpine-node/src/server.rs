@@ -891,6 +891,10 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::get(visibility::withheld_paths),
         )
         .route(
+            "/api/v1/repos/{owner}/{repo}/mirror-visibility",
+            get(visibility::mirror_visibility),
+        )
+        .route(
             "/api/v1/repos/{owner}/{repo}/icaptcha-proof",
             axum::routing::get(repos::get_icaptcha_proof),
         )
@@ -2676,6 +2680,69 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::db::RepoRecord;
+
+    #[sqlx::test]
+    async fn mirror_visibility_receipt_does_not_disclose_private_repos_or_paths(pool: PgPool) {
+        use crate::db::VisibilityMode;
+        use twigpine_core::identity::{Keypair, Signed};
+
+        let state = test_state(pool).await;
+        let owner = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let short = crate::db::normalize_owner_key(&owner_did);
+        let repo = seed_repo_inline(&owner_did, "mirror-policy");
+        let nonce = uuid::Uuid::new_v4();
+        let path = format!(
+            "/api/v1/repos/{short}/{}/mirror-visibility?nonce={nonce}",
+            repo.name
+        );
+        let router = build_router(state.clone());
+        let read = async |signed: bool| {
+            let mut req = Request::get(&path);
+            if signed {
+                let sig = twigpine_core::http_sig::sign_request(&owner, "GET", &path, b"");
+                req = req
+                    .header("content-digest", sig.content_digest)
+                    .header("signature", sig.signature)
+                    .header("signature-input", sig.signature_input);
+            }
+            let response = router
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let receipt: Signed<crate::mirror_visibility::Policy> =
+                serde_json::from_slice(&body).unwrap();
+            receipt.verify(&state.node_keypair.verifying_key()).unwrap();
+            (status, body)
+        };
+        let missing = read(false).await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+        let mut private = repo.clone();
+        private.is_public = false;
+        state.db.create_repo(&private).await.unwrap();
+        assert_eq!(read(false).await, missing);
+        assert_eq!(read(true).await, missing);
+
+        sqlx::query("UPDATE repos SET is_public = TRUE WHERE id = $1")
+            .bind(&repo.id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(read(false).await.0, StatusCode::OK);
+        state
+            .db
+            .set_visibility_rule(&repo.id, "/hidden/**", VisibilityMode::B, &[], &owner_did)
+            .await
+            .unwrap();
+        assert_eq!(read(false).await, missing);
+    }
 
     /// The real router, not a hand-built one: a refusal carries its code under
     /// the error header's current name and under the name from before the

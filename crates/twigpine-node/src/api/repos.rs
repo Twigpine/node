@@ -2921,7 +2921,7 @@ const NOTIFY_RETRY_POLICY: NotifyRetryPolicy = NotifyRetryPolicy {
 enum NotifyDisposition {
     Delivered,
     /// The peer did not apply the update and said "not now". Re-sending is
-    /// safe because `sign_request` mints a fresh nonce per attempt, so the
+    /// safe because signing mints a fresh nonce per attempt, so the
     /// retry carries a signature the peer's ledger has never seen.
     Retryable,
     /// Anything else, including 409 `signature_replayed`: the peer already
@@ -3062,16 +3062,7 @@ async fn notify_peer_of_ref(
             return NotifyAttempt::Fatal(format!("body not serializable: {e}"));
         }
     };
-    let signed =
-        twigpine_core::http_sig::sign_request(node_keypair, "POST", SYNC_NOTIFY_PATH, &body_bytes);
-    match http_client
-        .post(notify_url)
-        .header("Content-Type", "application/json")
-        .header("Content-Digest", signed.content_digest)
-        .header("Signature-Input", signed.signature_input)
-        .header("Signature", signed.signature)
-        .body(body_bytes)
-        .send()
+    match crate::peer_http::send_signed_json(http_client.post(notify_url), node_keypair, body_bytes)
         .await
     {
         Ok(r) => {
@@ -3126,7 +3117,7 @@ struct FanOutSummary {
 /// Because every request in the fan-out is signed by the same node keypair, a
 /// peer that requires signed peer writes charges them all to one identity, so a
 /// ref the peer is briefly rejecting with `signature_ledger_full` is worth
-/// another attempt: `sign_request` draws a fresh nonce per attempt, so the
+/// another attempt: signing draws a fresh nonce per attempt, so the
 /// retry carries a signature the peer has never seen rather than a replay.
 ///
 /// What the retry does NOT solve is a wide push against a peer whose ledger cap
@@ -10107,6 +10098,37 @@ mod tests {
 
         _mock_a.assert_async().await;
         _mock_b.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn peer_authority_binds_sync_notification() {
+        let mut server = mockito::Server::new_async().await;
+        let notify = server
+            .mock("POST", SYNC_NOTIFY_PATH)
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#""@authority""#.to_owned()),
+            )
+            .with_status(200)
+            .create_async()
+            .await;
+        let result = notify_peer_of_ref(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            "did:key:zPeer",
+            &format!("{}{SYNC_NOTIFY_PATH}", server.url()),
+            "owner/repo",
+            "refs/heads/main",
+            "0000000000000000000000000000000000000000",
+            "1111111111111111111111111111111111111111",
+            "did:key:zNode",
+            "did:key:zPusher",
+            "did:key:zOwner",
+            "2026-08-16T00:00:00Z",
+        )
+        .await;
+        notify.assert_async().await;
+        assert!(matches!(result, NotifyAttempt::Delivered));
     }
 
     // A newly created ref carries the all-zeros hash as its real old_sha — the

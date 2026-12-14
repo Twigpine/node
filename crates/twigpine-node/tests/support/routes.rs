@@ -91,6 +91,8 @@ pub enum Reach {
     /// the 404 is path-scoped withholding, not a blanket/absent 404. Mirrors the
     /// existing U7/U8/anon_ipfs cases in `tests/deny_harness.rs`.
     SiblingPublic(&'static str),
+    /// The same anonymous probe on the public repo, with a required query.
+    PublicRepoWithQuery(&'static str),
 }
 
 /// How a row's `{id}` placeholder is filled. Most id-keyed paths use a fixed
@@ -711,6 +713,18 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             body: None,
             needs: NO_ENTITY,
             reach: Reach::ReaderReads,
+            principals: NO_PRINCIPAL,
+            id_source: IdSource::Fixed,
+            anon_read: AnonRead::Deny404,
+        },
+        Row {
+            method: "GET",
+            path: "/api/v1/repos/{owner}/{repo}/mirror-visibility",
+            gate: GateClass::ReadGate,
+            handler: "visibility::mirror_visibility",
+            body: None,
+            needs: NO_ENTITY,
+            reach: Reach::PublicRepoWithQuery("nonce=4c4dcebf-61e7-453e-a431-ba340dbaf46d"),
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
             anon_read: AnonRead::Deny404,
