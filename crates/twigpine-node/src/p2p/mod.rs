@@ -10744,6 +10744,9 @@ mod tests {
         binding: String,
         rotation: String,
         rival_binding: String,
+        recovery_did: String,
+        binding_v1: String,
+        recovery: String,
     }
 
     fn keygraft_gossip_fixture() -> KeygraftGossipFixture {
@@ -10751,8 +10754,10 @@ mod tests {
         use base64::Engine;
         use keygraft::crypto::aws_lc::AwsLcBackend;
         use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
-        use keygraft::keys::{Commitment, PublicKey, RootDid};
-        use keygraft::record::{key_list_json, Envelope};
+        use keygraft::keys::{PublicKey, RootDid};
+        use keygraft::record::{
+            build_envelope, build_record_body_with_version, commitment_for_keys, Envelope, SigEntry,
+        };
         use keygraft::registry::Algorithm;
 
         struct KeyMaterial {
@@ -10768,6 +10773,19 @@ mod tests {
             }
         }
 
+        fn key_commitment(keys: &[&KeyMaterial]) -> String {
+            let names = keys
+                .iter()
+                .map(|key| key.public.multibase().to_owned())
+                .collect::<Vec<_>>();
+            commitment_for_keys(&names).encoded().to_owned()
+        }
+
+        // Build records with the crate's canonical builders rather than a
+        // hand-rolled body, so the fixture cannot drift from the wire format
+        // and can construct versioned records (v0 chains and v1 recovery
+        // chains) with the same code the verifier parses.
+        #[allow(clippy::too_many_arguments)]
         fn sign_record(
             record_type: SignatureType,
             did: &str,
@@ -10776,55 +10794,42 @@ mod tests {
             created: u64,
             keys: &[&KeyMaterial],
             next_keys: Option<&[&KeyMaterial]>,
+            recovery_keys: Option<&[&KeyMaterial]>,
+            version: u64,
         ) -> String {
             let backend = AwsLcBackend;
-            let type_name = match record_type {
-                SignatureType::Binding => "binding",
-                SignatureType::Rotation => "rotation",
-                SignatureType::Revocation => "revocation",
-                SignatureType::Receipt => unreachable!("tests do not sign receipt records"),
-            };
             let key_names = keys
                 .iter()
                 .map(|key| key.public.multibase().to_owned())
                 .collect::<Vec<_>>();
-            let next = next_keys.map(|keys| {
-                let names = keys
-                    .iter()
-                    .map(|key| key.public.multibase().to_owned())
-                    .collect::<Vec<_>>();
-                Commitment::from_data(&key_list_json(&names))
-                    .encoded()
-                    .to_owned()
-            });
-            let mut body = serde_json::Map::new();
-            body.insert("created".to_owned(), serde_json::json!(created));
-            body.insert("did".to_owned(), serde_json::json!(did));
-            body.insert("keys".to_owned(), serde_json::json!(key_names));
-            if let Some(next) = next {
-                body.insert("next".to_owned(), serde_json::json!(next));
-            }
-            body.insert("prev".to_owned(), serde_json::json!(prev));
-            body.insert("seq".to_owned(), serde_json::json!(seq));
-            body.insert("type".to_owned(), serde_json::json!(type_name));
-            body.insert("v".to_owned(), serde_json::json!(0u64));
-            let body = serde_json::Value::Object(body).to_string();
-            let message = signing_bytes(record_type, body.as_bytes());
+            let next = next_keys.map(key_commitment);
+            let recovery = recovery_keys.map(key_commitment);
+            let body = build_record_body_with_version(
+                record_type,
+                did,
+                seq,
+                prev,
+                created,
+                &key_names,
+                next.as_deref(),
+                recovery.as_deref(),
+                version,
+            );
+            let message = signing_bytes(record_type, &body);
             let sigs = keys
                 .iter()
                 .map(|key| {
                     let sig = backend
                         .sign(key.public.algorithm(), &key.secret, &message)
                         .unwrap();
-                    format!(
-                        r#"{{"key":"{}","sig":"{}"}}"#,
-                        key.public.multibase(),
-                        URL_SAFE_NO_PAD.encode(sig)
-                    )
+                    SigEntry {
+                        key: key.public.multibase().to_owned(),
+                        sig: URL_SAFE_NO_PAD.encode(sig),
+                    }
                 })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(r#"{{"body":{body},"sigs":[{sigs}]}}"#)
+                .collect::<Vec<_>>();
+            let bytes = build_envelope(&body, &sigs).unwrap();
+            String::from_utf8(bytes).unwrap()
         }
 
         let backend = AwsLcBackend;
@@ -10835,6 +10840,10 @@ mod tests {
         let third_ed = keypair(&backend, Algorithm::Ed25519);
         let third_pq = keypair(&backend, Algorithm::MlDsa65);
         let rival_pq = keypair(&backend, Algorithm::MlDsa65);
+        let recovery_ed = keypair(&backend, Algorithm::Ed25519);
+        let recovery_pq = keypair(&backend, Algorithm::MlDsa65);
+        let replacement_ed = keypair(&backend, Algorithm::Ed25519);
+        let replacement_pq = keypair(&backend, Algorithm::MlDsa65);
         let root = RootDid::from_key(&ed.public).unwrap();
         let did = root.as_str().to_owned();
         let binding = sign_record(
@@ -10845,6 +10854,8 @@ mod tests {
             1_700_000_000,
             &[&ed, &pq],
             Some(&[&next_ed, &next_pq]),
+            None,
+            0,
         );
         let binding_id = Envelope::parse(binding.as_bytes())
             .unwrap()
@@ -10859,6 +10870,8 @@ mod tests {
             1_700_000_100,
             &[&next_ed, &next_pq],
             Some(&[&third_ed, &third_pq]),
+            None,
+            0,
         );
         let rival_binding = sign_record(
             SignatureType::Binding,
@@ -10868,12 +10881,52 @@ mod tests {
             1_700_000_001,
             &[&ed, &rival_pq],
             Some(&[&third_ed, &third_pq]),
+            None,
+            0,
+        );
+        // A parallel v1 chain for the same DID would be a fork, so the
+        // recovery chain gets its own root identity.
+        let recovery_root_ed = keypair(&backend, Algorithm::Ed25519);
+        let recovery_root_pq = keypair(&backend, Algorithm::MlDsa65);
+        let recovery_next_ed = keypair(&backend, Algorithm::Ed25519);
+        let recovery_next_pq = keypair(&backend, Algorithm::MlDsa65);
+        let recovery_root = RootDid::from_key(&recovery_root_ed.public).unwrap();
+        let recovery_did = recovery_root.as_str().to_owned();
+        let binding_v1 = sign_record(
+            SignatureType::Binding,
+            &recovery_did,
+            0,
+            None,
+            1_700_000_000,
+            &[&recovery_root_ed, &recovery_root_pq],
+            Some(&[&recovery_next_ed, &recovery_next_pq]),
+            Some(&[&recovery_ed, &recovery_pq]),
+            1,
+        );
+        let binding_v1_id = Envelope::parse(binding_v1.as_bytes())
+            .unwrap()
+            .record_id()
+            .as_str()
+            .to_owned();
+        let recovery = sign_record(
+            SignatureType::Recovery,
+            &recovery_did,
+            1,
+            Some(&binding_v1_id),
+            1_700_000_100,
+            &[&recovery_ed, &recovery_pq],
+            Some(&[&replacement_ed, &replacement_pq]),
+            None,
+            1,
         );
         KeygraftGossipFixture {
             did,
             binding,
             rotation,
             rival_binding,
+            recovery_did,
+            binding_v1,
+            recovery,
         }
     }
 
@@ -11155,6 +11208,26 @@ mod tests {
             KeygraftIngestOutcome::Accepted { new_records: 0 },
             "a valid duplicate is not replication-worthy new state"
         );
+    }
+
+    #[sqlx::test]
+    async fn keygraft_gossip_v1_recovery_log_is_verified_and_persisted(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let bytes = keygraft_gossip_bytes(
+            &fixture.recovery_did,
+            vec![fixture.binding_v1.clone(), fixture.recovery.clone()],
+        );
+
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &bytes, &PeerId::random()).await;
+
+        assert_eq!(outcome, KeygraftIngestOutcome::Accepted { new_records: 2 });
+        let rows = db.keygraft_log_rows(&fixture.recovery_did).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].envelope_json, fixture.binding_v1);
+        assert_eq!(rows[1].envelope_json, fixture.recovery);
+        assert!(!db.keygraft_is_forked(&fixture.recovery_did).await.unwrap());
     }
 
     #[sqlx::test]

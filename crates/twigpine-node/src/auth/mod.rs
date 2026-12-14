@@ -1744,6 +1744,7 @@ mod tests {
             git_read_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_push_advert_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            git_push_advert_owner_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             git_encrypt_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             pin_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             encrypt_inflight: crate::state::EncryptInflight::new(),
@@ -1751,6 +1752,8 @@ mod tests {
             git_read_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(16),
             git_push_advert_per_caller:
                 crate::rate_limit::PerCallerConcurrency::with_default_max_keys(8),
+            git_push_advert_owner_per_caller:
+                crate::rate_limit::PerCallerConcurrency::with_default_max_keys(1),
             git_write_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(8),
             git_ipfs_walk_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             git_ipfs_walk_per_caller:

@@ -7,7 +7,7 @@ use crate::db::Db;
 use crate::git::repo_store::RepoStore;
 #[cfg(feature = "p2p")]
 use crate::p2p::P2pHandle;
-use crate::rate_limit::RateLimiter;
+use crate::rate_limit::{PerCallerConcurrency, RateLimiter};
 
 /// HKDF salt for [`AppState::derive_scan_token_key`]. A constant, not a secret: HKDF's
 /// salt is a domain qualifier, and the confidentiality of the derived key rests entirely
@@ -303,13 +303,10 @@ pub struct AppState {
     /// of push-handshake advertisements can never occupy a permit an authenticated
     /// POST needs at admission (#174).
     pub git_write_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Bounds concurrent anon-reachable `git-receive-pack` `info/refs`
-    /// advertisements — a pool SEPARATE from `git_write_semaphore` so adverts (which
-    /// hold a permit across `acquire_fresh` + `info/refs`) can never consume a slot
-    /// the authenticated POST relies on. A per-source flood can at worst exhaust this
-    /// advert pool (each source also capped by `git_push_advert_per_caller` and the
-    /// per-IP push rate limiter), and the reserved POST pool is untouched (#174).
+    /// General receive-pack advertisements, including unsigned public requests.
     pub git_push_advert_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Receive-pack advertisements reserved for the target repo's verified owner.
+    pub git_push_advert_owner_semaphore: Arc<tokio::sync::Semaphore>,
     /// Bounds concurrent post-receive git scans. Each successful push releases its
     /// handler write permit the moment receive-pack's git group is reaped, then runs
     /// up to four scans over the repo: the anonymous withheld walk
@@ -369,27 +366,21 @@ pub struct AppState {
     /// and does NOT replace the pg lock (which stays the genuine cluster-wide serializer).
     /// See [`RepoWriteLeases`].
     pub repo_write_leases: RepoWriteLeases,
-    /// Per-caller concurrency sub-cap on the read pool: each caller (keyed on the
-    /// resolved source IP, #174 U1) may hold at most `max_concurrent_reads_per_caller`
-    /// in-flight read ops, so one caller cannot monopolize `git_read_semaphore`
-    /// (#174). Applied by `git_upload_pack` and the upload-pack `info/refs`
+    /// Per-source concurrency sub-cap on the read pool: each resolved IPv4 host
+    /// (including IPv4-mapped IPv6) or native IPv6 `/64` may hold at most
+    /// `max_concurrent_reads_per_caller` in-flight read ops, so one source cannot
+    /// monopolize `git_read_semaphore` (#174). Applied by `git_upload_pack` and the upload-pack `info/refs`
     /// advertisement.
     pub git_read_per_caller: crate::rate_limit::PerCallerConcurrency,
-    /// Per-source concurrency sub-cap on the anon-reachable receive-pack `info/refs`
-    /// advertisement: each source IP may hold at most a small share of the DEDICATED
-    /// advert pool (`git_push_advert_semaphore`), so a multi-source flood of
-    /// push-handshake advertisements cannot saturate that pool and shed other sources'
-    /// advertisements (#174). An advert flood cannot reach `git_write_semaphore` at
-    /// all, since the two pools are disjoint. Sized as a fraction of
-    /// `max_concurrent_git_pushes` because the advert pool is created at the same size,
-    /// so filling it takes many distinct source IPs (each also braked by the per-IP
-    /// push rate limiter).
+    /// Per-source concurrency cap for the general receive-pack advertisement pool.
     pub git_push_advert_per_caller: crate::rate_limit::PerCallerConcurrency,
+    /// Independent per-source cap for the owner reservation.
+    pub git_push_advert_owner_per_caller: crate::rate_limit::PerCallerConcurrency,
     /// Per-source concurrency sub-cap on the authenticated `git-receive-pack` POST:
-    /// each source IP may hold at most a small share of `git_write_semaphore`, so one
-    /// host minting disposable `did:key` identities cannot open enough slow pushes to
-    /// monopolize the write pool and 503 every other source's push (#174 P1-d). Keyed
-    /// on the resolved source IP (never the DID — a DID farm defeats a DID key). Sized
+    /// each resolved IPv4 host (including IPv4-mapped IPv6) or native IPv6 `/64`
+    /// may hold at most a small share of `git_write_semaphore`. The cap is never
+    /// keyed on the DID, so minting disposable `did:key` identities cannot bypass
+    /// it and monopolize the write pool (#174 P1-d). Sized
     /// like `git_push_advert_per_caller`, a fraction of `max_concurrent_git_pushes`.
     pub git_write_per_caller: crate::rate_limit::PerCallerConcurrency,
     /// Bounds concurrent `GET /ipfs/{cid}` visibility-walk requests. The public
@@ -404,11 +395,11 @@ pub struct AppState {
     /// surface, so anonymous /ipfs traffic can never shed an authenticated git op.
     pub git_ipfs_walk_semaphore: Arc<tokio::sync::Semaphore>,
     /// Per-source concurrency sub-cap on the `/ipfs/{cid}` walk pool: each source
-    /// (keyed on the resolved source IP, never the DID — `/ipfs` admits any `did:key`
-    /// unthrottled, so a DID key would be free to mint around) may hold at most
-    /// `ipfs_walk_per_source` in-flight walk slots, so one source cannot monopolize
+    /// (resolved IPv4 host, including IPv4-mapped IPv6, or native IPv6 `/64`) may
+    /// hold at most `ipfs_walk_per_source` in-flight walk slots, so one source cannot monopolize
     /// `git_ipfs_walk_semaphore` (#174 P1-3). The key comes from `client_key`, which
-    /// trusts forwarded headers only from a verified proxy peer; a request with no
+    /// trusts forwarded headers only from a verified proxy peer. The key is never the DID:
+    /// `/ipfs` accepts freely minted `did:key` identities. A request with no
     /// verifiable socket peer shares the reserved `UNKNOWN_PEER_KEY` bucket under this
     /// sub-cap. The key map is bounded
     /// (`with_default_max_keys`, reject-before-insert) so a source-key farm cannot grow
@@ -944,8 +935,8 @@ impl Drop for EncryptInflightGuard {
     }
 }
 
-/// Per-repo in-process write-lease serializer (#174 U2/F3). Keyed by the repo's DB
-/// id (1:1 with the pg advisory lock's owner/name key), each entry is a one-permit
+/// Per-repo in-process write-lease serializer (#174 U2/F3). Keyed by stable disk
+/// identity (1:1 with the pg advisory lock's owner/name key), each entry is a one-permit
 /// semaphore: the receive-pack handler takes it BEFORE `acquire_write` (see the acquire
 /// order note on [`acquire`](Self::acquire)) and a second same-repo push BLOCKS on it —
 /// block-and-wait, NOT coalesce. It mirrors [`EncryptInflight`]'s keyed-map + guard +
@@ -959,6 +950,7 @@ pub struct RepoWriteLeases {
     /// Most handlers allowed to be PARKED on one repo's lease at once
     /// (`TWIGPINE_REPO_LEASE_MAX_WAITERS`). Past it `acquire` sheds instead of queueing.
     max_waiters: usize,
+    push_waiters_per_source: PerCallerConcurrency,
 }
 
 /// The stable per-repo identity that [`RepoWriteLeases`] and [`EncryptInflight`]
@@ -1022,12 +1014,20 @@ struct LeaseSlot {
     waiters: usize,
 }
 
+#[derive(Debug)]
+pub(crate) enum RepoWriteLeaseShed {
+    Busy,
+    RepoWaiterCap,
+    SourceWaiterCap,
+}
+
 impl RepoWriteLeases {
-    /// `max_waiters` is the per-repo live-waiter cap (see [`acquire`](Self::acquire)).
+    /// `max_waiters` caps live waiters per repo, and parked pushes per source.
     pub fn new(max_waiters: usize) -> Self {
         Self {
             repos: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             max_waiters: max_waiters.max(1),
+            push_waiters_per_source: PerCallerConcurrency::with_default_max_keys(max_waiters),
         }
     }
 
@@ -1037,9 +1037,7 @@ impl RepoWriteLeases {
     /// already has `max_waiters` handlers parked, so the caller sheds (503) instead of
     /// adding to an unbounded queue: `git_receive_pack` reaches here with the whole pack
     /// already buffered by axum, and the park runs to `steal_after` (1260s at defaults),
-    /// so unbounded parking is unbounded buffered bytes. The cap is per repo and counts
-    /// only live waiters, so shedding is confined to the contended repo; a push to any
-    /// other repo, from any source, is unaffected.
+    /// so unbounded parking is unbounded buffered bytes.
     ///
     /// Why a bounded steal: block-and-wait has no degradation of its own (unlike the
     /// coalescing [`EncryptInflight`], whose lost key merely delays a best-effort copy),
@@ -1061,19 +1059,33 @@ impl RepoWriteLeases {
         repo_id: &str,
         steal_after: std::time::Duration,
     ) -> Option<RepoWriteLease> {
-        self.acquire_inner(repo_id, Some(steal_after)).await
+        self.acquire_inner(repo_id, Some(steal_after), None)
+            .await
+            .ok()
+    }
+
+    /// Apply the source budget only when this push would park on a contended repo.
+    pub(crate) async fn acquire_for_push(
+        &self,
+        repo_id: &str,
+        steal_after: std::time::Duration,
+        source: &str,
+    ) -> Result<RepoWriteLease, RepoWriteLeaseShed> {
+        self.acquire_inner(repo_id, Some(steal_after), Some(source))
+            .await
     }
 
     /// Take the same lease without parking or stealing.
     pub(crate) async fn try_acquire(&self, repo_id: &str) -> Option<RepoWriteLease> {
-        self.acquire_inner(repo_id, None).await
+        self.acquire_inner(repo_id, None, None).await.ok()
     }
 
     async fn acquire_inner(
         &self,
         repo_id: &str,
         steal_after: Option<std::time::Duration>,
-    ) -> Option<RepoWriteLease> {
+        push_source: Option<&str>,
+    ) -> Result<RepoWriteLease, RepoWriteLeaseShed> {
         // Take the entry refcount BEFORE the await, so the entry cannot be GC'd out from
         // under a waiter (a fresh entry for a new acquirer would split serialization).
         let sem = {
@@ -1105,7 +1117,21 @@ impl RepoWriteLeases {
         let permit = match Arc::clone(&sem).try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
-                let steal_after = steal_after?;
+                let steal_after = steal_after.ok_or(RepoWriteLeaseShed::Busy)?;
+                let source_slot = if let Some(source) = push_source {
+                    match self.push_waiters_per_source.try_acquire(source) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            tracing::warn!(
+                                repo = %repo_id, source,
+                                "push source write-lease waiter cap reached"
+                            );
+                            return Err(RepoWriteLeaseShed::SourceWaiterCap);
+                        }
+                    }
+                } else {
+                    None
+                };
                 // Contended: park, holding a waiter slot for exactly the cancellable wait.
                 // Claimed in ONE critical section (check and increment together), so a
                 // burst of concurrent acquirers cannot all read an under-cap count and
@@ -1120,7 +1146,7 @@ impl RepoWriteLeases {
                             "repo write-lease waiter cap reached; shedding this acquirer"
                         );
                         drop(reservation);
-                        return None;
+                        return Err(RepoWriteLeaseShed::RepoWaiterCap);
                     }
                 };
                 let parked =
@@ -1129,6 +1155,7 @@ impl RepoWriteLeases {
                 // this point the handler is a holder, counted by `refs`, and a waiter slot
                 // it kept would be budget no parked request could ever use.
                 drop(waiter);
+                drop(source_slot);
                 match parked {
                     Ok(Ok(p)) => Some(p),
                     // The semaphore is never closed; treat the (unreachable) closed case
@@ -1150,7 +1177,7 @@ impl RepoWriteLeases {
         // Transfer the ref from the reservation to the guard: forget the reservation (so
         // it does NOT decrement) and let the guard own the single decrement on its Drop.
         std::mem::forget(reservation);
-        Some(RepoWriteLease(Arc::new(LeaseGuardInner {
+        Ok(RepoWriteLease(Arc::new(LeaseGuardInner {
             repos: Arc::clone(&self.repos),
             repo_id: repo_id.to_string(),
             _permit: permit,

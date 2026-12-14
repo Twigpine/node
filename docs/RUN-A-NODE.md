@@ -121,9 +121,9 @@ Also move any keygraft state files (`keygraft-pq.json`, `keygraft-next.json`,
 and `keygraft-pending.json`) alongside the PEM so keygraft revocation still
 works.
 
-### Reverse proxy client-IP keying
+### Source limits by IPv4 host or native IPv6 /64
 
-Per-IP brakes key on the socket peer unless you configure both halves of a verified proxy boundary:
+Source limits use the socket peer unless you configure both halves of a verified proxy boundary:
 
 ```bash
 TWIGPINE_TRUSTED_PROXY=x-forwarded-for
@@ -132,7 +132,9 @@ TWIGPINE_TRUSTED_PROXY_CIDRS=10.0.0.8/32
 
 `TWIGPINE_TRUSTED_PROXY` selects the header (`fly` for `Fly-Client-IP`, `x-forwarded-for` for the rightmost `X-Forwarded-For` hop). `TWIGPINE_TRUSTED_PROXY_CIDRS` is a comma-separated list of exact IPv4/IPv6 addresses or CIDR ranges whose socket peers may assert that header. Exact addresses are host prefixes. Blank trusts no proxy peer, and one malformed entry invalidates the whole list, so both cases fail closed: forwarded headers are ignored. Behind a proxy without a verified peer range, clients collapse onto the proxy socket-peer bucket and the node logs a startup warning.
 
-Use the narrowest range you control, preferably the proxy's exact address. Do not guess broad platform ranges. Fly sets `Fly-Client-IP`, but Fly does not publish stable proxy source ranges, so a stock Fly deployment cannot provide verified per-client keying unless the operator can measure and accept a trustworthy range. Full client-IP keys also remain cheaply rotatable for a caller controlling a routed IPv6 `/64`; this boundary stops forwarded-header spoofing, not address-space rotation.
+Use the narrowest range you control, preferably the proxy's exact address. Do not guess broad platform ranges. Fly sets `Fly-Client-IP`, but Fly does not publish stable proxy source ranges, so a stock Fly deployment cannot provide verified per-client keying unless the operator can measure and accept a trustworthy range. After proxy verification, native IPv6 sources share one budget per `/64`; IPv4 and IPv4-mapped IPv6 are keyed by host. Prefix lengths are fixed. Missing or malformed forwarded IPs fall back to the socket peer.
+
+The signed repo owner reserve for receive-pack advertisements uses the same source key. By default an IPv4 host (including IPv4-mapped IPv6) or native IPv6 `/64` gets one concurrent reserved advertisement. Owners behind one NAT share that slot, but minting more owner DIDs cannot buy more reserved capacity.
 
 Outbound requests to URLs other people choose (peer announce and ping, bootstrap, webhook delivery, and the sync worker's git fetch of a peer) resolve each hostname and connect only when every resolved address passes the node's outbound address policy. The policy refuses loopback, private and unique-local, link-local (which covers the `169.254.169.254` cloud metadata address), carrier-grade NAT, multicast, and the documentation, benchmarking and other non-global special-purpose ranges the node lists. It is narrower than every IANA special-purpose range: an address in the well-known NAT64 prefix `64:ff9b::/96` is allowed when the IPv4 address it embeds is public. Every refused lookup is logged at `warn`. An IP-literal URL never reaches a resolver. The URL check at registration and at webhook delivery refuses loopback, private, link-local and carrier-grade NAT literals, and the sync worker and the periodic gossip ping also apply the full policy to a literal before sending anything. The manual `GET /api/v1/peers/{did}/ping` diagnostic makes no outbound request and returns the readiness the periodic gossip ping last recorded. The node ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` for that traffic. Endpoints you configure yourself (`TWIGPINE_IPFS_API`, Pinata and Irys) are unaffected and keep working on a private or loopback hostname, on the push path and in the reconciliation sweep alike.
 
