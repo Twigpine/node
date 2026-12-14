@@ -3201,6 +3201,23 @@ mod tests {
                 "chain",
                 cfg!(feature = "chain"),
             ),
+            (
+                &["--p2p-bootstrap", "/ip4/127.0.0.1/udp/7546/quic-v1"],
+                "p2p",
+                cfg!(feature = "p2p"),
+            ),
+            (
+                &["--operator-private-key", "0x1"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--operator-strict-mode"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (&["--s3-bucket", "archives"], "s3", cfg!(feature = "s3")),
+            (&["--tigris-bucket", "archives"], "s3", cfg!(feature = "s3")),
             (&["--storage-backend", "s3"], "s3", cfg!(feature = "s3")),
             (
                 &["--blockstore-s3-bucket", "blocks"],
@@ -3227,11 +3244,24 @@ mod tests {
                 Config::parse_from(std::iter::once("twigpine-node").chain(args.iter().copied()));
             let result = config.validate_features();
             if enabled {
-                assert_eq!(result, Ok(()));
+                assert_eq!(result, Ok(()), "{args:?}");
             } else {
-                assert!(result
-                    .unwrap_err()
-                    .ends_with(&format!("requires the Cargo feature `{expected}`")));
+                let setting = args[0]
+                    .trim_start_matches("--")
+                    .replace('-', "_")
+                    .to_uppercase();
+                let suffix = if args[0] == "--storage-backend" {
+                    "=s3"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    result,
+                    Err(format!(
+                        "TWIGPINE_{setting}{suffix} requires the Cargo feature `{expected}`"
+                    )),
+                    "{args:?}"
+                );
             }
         }
     }

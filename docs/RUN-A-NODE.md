@@ -110,11 +110,13 @@ directory shared by the two keys. Loading an existing identity key does not
 change its permissions or those of its directory. If the key is in a shared
 system directory, move it to a dedicated private directory and update
 `TWIGPINE_KEY` rather than changing permissions on the shared directory.
-Move any `delegations/` directory and keygraft state files
-(`keygraft-pq.json`, `keygraft-next.json`, and `keygraft-pending.json`, if
-present) alongside the PEM. The Git helper and CLI look for this state beside
-the key, so leaving it behind can break delegated pushes and keygraft
-revocation.
+
+Move `ucan.json` into the new private key parent directory, or recreate it
+there by registering again. Move any per-repo delegation files under
+`delegations/` alongside it, or re-import the delegations after the move.
+Also move any keygraft state files (`keygraft-pq.json`, `keygraft-next.json`,
+and `keygraft-pending.json`) alongside the PEM so keygraft revocation still
+works.
 
 ### Reverse proxy client-IP keying
 

@@ -358,6 +358,57 @@ jobs:
           mv pin-fault-continuation.tail pin-fault-continuation.log
           exit $status
 
+  test-reduced-node:
+    name: test reduced node (${{ matrix.feature }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [none, chain, s3, ipfs, p2p, metrics, test-harness]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gitlawb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
+        with:
+          key: reduced-node-${{ matrix.feature }}
+
+      - name: cargo test (reduced node features)
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
+          NODE_FEATURE: ${{ matrix.feature }}
+        run: |
+          args=()
+          if [ "$NODE_FEATURE" != none ]; then
+            args+=(--features "$NODE_FEATURE")
+          fi
+          cargo test --locked -p twigpine-node --lib --no-default-features "${args[@]}"
+
   build-release:
     name: build --release
     needs: changes
