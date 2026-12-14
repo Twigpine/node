@@ -1,7 +1,9 @@
 //! Decentralized Identifier (DID) types for the Twigpine network.
 //!
 //! Supported methods:
-//!   - `did:key`      — ephemeral, derived directly from an Ed25519 public key
+//!   - `did:key`      — ephemeral, derived directly from the public key it carries:
+//!     Ed25519 under the base58btc `z` spelling, or ML-DSA under the base64url
+//!     `u` spelling (w3c-ccg/did-key-spec#78)
 //!   - `did:web`      — anchored to a domain
 //!   - `did:gitlawb`  — native, anchored to the libp2p DHT
 //!
@@ -50,6 +52,22 @@ impl Did {
 
         let encoded = multibase::encode(Base::Base58Btc, &prefixed);
         Self(format!("did:key:{encoded}"))
+    }
+
+    /// Construct a native post-quantum `did:key` from an ML-DSA public key.
+    ///
+    /// Encoding: multibase(base64url `u`, multicodec(ml-dsa-*) || pubkey_bytes),
+    /// the spelling `w3c-ccg/did-key-spec` #78 assigns to ML-DSA. Classical
+    /// keys are refused: they have exactly one spelling each, and for Ed25519
+    /// that spelling is [`Self::from_verifying_key`].
+    #[cfg(any(feature = "keygraft", test))]
+    pub fn from_ml_dsa_public_key(key: &keygraft::keys::PublicKey) -> Result<Self> {
+        if !is_ml_dsa(key.algorithm()) {
+            return Err(Error::InvalidDid(
+                "only ML-DSA keys use the u multibase spelling".to_string(),
+            ));
+        }
+        Ok(Self(format!("did:key:{}", key.multibase())))
     }
 
     /// Construct a `did:web` DID from a domain.
@@ -190,6 +208,86 @@ impl Did {
             ))),
         }
     }
+}
+
+/// The public key material a bare `did:key` carries, typed by algorithm
+/// family.
+///
+/// `did-key-spec` (w3c-ccg/did-key-spec#78) gives each key type exactly one
+/// multibase spelling: Ed25519 is always base58btc `z`, ML-DSA is always
+/// unpadded base64url `u`. Holding that line is what keeps the mapping from
+/// DID string to key single-valued, so no keypair can present two spellings
+/// to string-comparing gates, allowlists, or replay ledgers.
+#[cfg(any(feature = "keygraft", test))]
+#[derive(Debug)]
+pub enum ResolvedDidKey {
+    /// A classical `did:key:z6Mk...` Ed25519 key. Identity may still be
+    /// upgraded through a keygraft log; this is only the root key.
+    Ed25519(ed25519_dalek::VerifyingKey),
+    /// A native post-quantum `did:key:u...` ML-DSA key. The key is the
+    /// identity: no keygraft log is involved or needed, and [KG-1] forbids
+    /// one anyway.
+    MlDsa(keygraft::keys::PublicKey),
+}
+
+/// Decode the key material of a bare `did:key` of either spelling, offline.
+///
+/// Unlike [`Did::decode_did_key`], which stays Ed25519-only for its existing
+/// callers, this resolver accepts the native ML-DSA spelling as well:
+///
+/// - `did:key:z...` delegates to [`Did::decode_did_key`] unchanged, so every
+///   rejection that path already makes (non-canonical base, wrong multicodec,
+///   small-order point, oversize id) applies here too.
+/// - `did:key:u...` parses through `keygraft::keys::PublicKey::parse`, which
+///   enforces the canonical unpadded base64url form, minimal varints, and the
+///   exact FIPS 204 key lengths, and is accepted only for ML-DSA-44/65/87.
+///   A `u`-spelled classical key (Ed25519, P-256, secp256k1) is rejected so
+///   the single-spelling invariant holds in both directions.
+///
+/// Anything else, including a `#vm` fragment in bare DID position, is
+/// rejected.
+#[cfg(any(feature = "keygraft", test))]
+pub fn resolve_did_key_material(did: &Did) -> crate::Result<ResolvedDidKey> {
+    let invalid = |why: &str| crate::Error::InvalidDid(why.to_string());
+    let Some(method_id) = did.as_str().strip_prefix("did:key:") else {
+        return Err(invalid("expected a did:key"));
+    };
+    if method_id.contains('#') {
+        return Err(invalid(
+            "a verification-method fragment is not part of the DID",
+        ));
+    }
+    if method_id.starts_with('z') {
+        return did.decode_did_key().map(ResolvedDidKey::Ed25519);
+    }
+    if method_id.starts_with('u') {
+        // `PublicKey::parse` caps the input before decoding and validates the
+        // canonical encoding; what remains is pinning the algorithm family.
+        let pk = keygraft::keys::PublicKey::parse(method_id)
+            .map_err(|err| invalid(&format!("invalid ML-DSA did:key: {err}")))?;
+        if !is_ml_dsa(pk.algorithm()) {
+            return Err(invalid(
+                "classical did:key must use base58btc (z-prefix); the u spelling is ML-DSA only",
+            ));
+        }
+        return Ok(ResolvedDidKey::MlDsa(pk));
+    }
+    Err(invalid(
+        "did:key must use base58btc (z-prefix) for Ed25519 or base64url (u-prefix) for ML-DSA",
+    ))
+}
+
+/// The ML-DSA algorithm family, matched explicitly rather than through
+/// `is_quantum_resistant`: the registry may gain another quantum-resistant
+/// family (SLH-DSA is already assigned a multicodec upstream), and the
+/// single-spelling invariant is about ML-DSA, not about quantum policy.
+#[cfg(any(feature = "keygraft", test))]
+fn is_ml_dsa(algorithm: keygraft::registry::Algorithm) -> bool {
+    use keygraft::registry::Algorithm;
+    matches!(
+        algorithm,
+        Algorithm::MlDsa44 | Algorithm::MlDsa65 | Algorithm::MlDsa87
+    )
 }
 
 impl fmt::Display for Did {
@@ -601,6 +699,115 @@ mod tests {
                 "rejection must name the small-order key, got: {msg}"
             ),
             other => panic!("expected Error::InvalidDid, got {other:?}"),
+        }
+    }
+
+    // ---- native ML-DSA did:key resolution (did-key-spec #78) ----
+    use super::ResolvedDidKey;
+    use keygraft::crypto::aws_lc::AwsLcBackend;
+    use keygraft::crypto::CryptoBackend;
+    use keygraft::keys::PublicKey;
+    use keygraft::registry::Algorithm;
+
+    fn ml_dsa_keypair(backend: &AwsLcBackend, algorithm: Algorithm) -> (PublicKey, Vec<u8>) {
+        let pair = backend.generate_keypair(algorithm).unwrap();
+        (
+            PublicKey::from_bytes(algorithm, pair.public_key).unwrap(),
+            pair.secret_key,
+        )
+    }
+
+    #[test]
+    fn native_ml_dsa_dids_round_trip_with_spec_prefixes() {
+        let backend = AwsLcBackend;
+        // The leading characters are pinned by w3c-ccg/did-key-spec #78 test
+        // vectors: ukC for ML-DSA-44, ukS for ML-DSA-65, uki for ML-DSA-87.
+        for (algorithm, prefix) in [
+            (Algorithm::MlDsa44, "did:key:ukC"),
+            (Algorithm::MlDsa65, "did:key:ukS"),
+            (Algorithm::MlDsa87, "did:key:uki"),
+        ] {
+            let (public, _secret) = ml_dsa_keypair(&backend, algorithm);
+            let did = Did::from_ml_dsa_public_key(&public).unwrap();
+            assert!(
+                did.as_str().starts_with(prefix),
+                "{} must start with {prefix}",
+                did.as_str()
+            );
+            match super::resolve_did_key_material(&did).unwrap() {
+                ResolvedDidKey::MlDsa(decoded) => {
+                    assert_eq!(decoded.algorithm(), algorithm);
+                    assert_eq!(decoded.bytes(), public.bytes());
+                }
+                ResolvedDidKey::Ed25519(_) => panic!("ML-DSA did resolved as Ed25519"),
+            }
+        }
+    }
+
+    #[test]
+    fn from_ml_dsa_public_key_rejects_classical_keys() {
+        let backend = AwsLcBackend;
+        let pair = backend.generate_keypair(Algorithm::Ed25519).unwrap();
+        let ed_pub = PublicKey::from_bytes(Algorithm::Ed25519, pair.public_key).unwrap();
+        assert!(Did::from_ml_dsa_public_key(&ed_pub).is_err());
+    }
+
+    #[test]
+    fn resolver_rejects_a_u_spelled_ed25519_key() {
+        let backend = AwsLcBackend;
+        let pair = backend.generate_keypair(Algorithm::Ed25519).unwrap();
+        // PublicKey::from_bytes always encodes with the u prefix, so this is
+        // exactly the dual spelling the single-spelling invariant exists to
+        // refuse: the same Ed25519 key under a second DID string.
+        let ed_pub = PublicKey::from_bytes(Algorithm::Ed25519, pair.public_key).unwrap();
+        let did: Did = format!("did:key:{}", ed_pub.multibase()).parse().unwrap();
+        let err = super::resolve_did_key_material(&did).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidDid(_)),
+            "u-spelled Ed25519 must be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn resolver_rejects_a_z_spelled_mldsa_key() {
+        let backend = AwsLcBackend;
+        let (public, _secret) = ml_dsa_keypair(&backend, Algorithm::MlDsa65);
+        // Rebuild the key bytes under base58btc: varint multicodec then key,
+        // the same layout the u spelling carries, so the only difference is
+        // the alphabet. decode_did_key must refuse it before any of that.
+        let mut varint_key =
+            keygraft::registry::encode_varint(Algorithm::MlDsa65.multicodec_code());
+        varint_key.extend_from_slice(public.bytes());
+        let z_spelled = multibase::encode(multibase::Base::Base58Btc, &varint_key);
+        let did: Did = format!("did:key:{z_spelled}").parse().unwrap();
+        assert!(super::resolve_did_key_material(&did).is_err());
+    }
+
+    #[test]
+    fn resolver_rejects_an_oversized_u_method_id() {
+        let oversized = format!("did:key:u{}", "A".repeat(3461));
+        let did: Did = oversized.parse().unwrap();
+        assert!(super::resolve_did_key_material(&did).is_err());
+    }
+
+    #[test]
+    fn resolver_rejects_a_verification_method_fragment() {
+        let backend = AwsLcBackend;
+        let (public, _secret) = ml_dsa_keypair(&backend, Algorithm::MlDsa65);
+        let did = Did::from_ml_dsa_public_key(&public).unwrap();
+        let with_fragment: Did = format!("{}#vm", did.as_str()).parse().unwrap();
+        assert!(super::resolve_did_key_material(&with_fragment).is_err());
+    }
+
+    #[test]
+    fn resolver_accepts_canonical_ed25519_unchanged() {
+        let keypair = crate::identity::Keypair::generate();
+        let did = keypair.did();
+        match super::resolve_did_key_material(&did).unwrap() {
+            ResolvedDidKey::Ed25519(vk) => {
+                assert_eq!(vk.to_bytes(), keypair.verifying_key().to_bytes());
+            }
+            ResolvedDidKey::MlDsa(_) => panic!("Ed25519 did resolved as ML-DSA"),
         }
     }
 }
