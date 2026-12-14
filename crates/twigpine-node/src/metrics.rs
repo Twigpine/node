@@ -609,7 +609,6 @@ fn operation_duration_buckets() -> Vec<f64> {
 }
 
 /// Update the currently-connected peer count gauge.
-#[cfg(feature = "p2p")]
 pub fn set_peers_connected(count: i64) {
     if let Some(g) = PEERS_CONNECTED.get() {
         g.set(count);
@@ -795,8 +794,38 @@ mod tests {
         observe_pack_size(1024.0);
         observe_push_duration(Duration::from_secs(1));
         observe_fetch_duration(Duration::from_secs(1));
-        #[cfg(feature = "p2p")]
         set_peers_connected(0);
+    }
+
+    #[cfg(not(feature = "p2p"))]
+    #[tokio::test(start_paused = true)]
+    async fn peer_count_poll_sets_gauge_to_zero_without_p2p() {
+        if !crate::isolated_child::in_child() {
+            crate::isolated_child::run_isolated(
+                "metrics::tests::peer_count_poll_sets_gauge_to_zero_without_p2p",
+                &[],
+            );
+            return;
+        }
+
+        init("test", "did:key:test");
+        set_peers_connected(7);
+        let state = crate::test_support::test_state_lazy();
+        let poller = crate::spawn_peer_count_poll(&state);
+        let gauge = PEERS_CONNECTED.get().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while gauge.get() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the first poll must reset the peer count");
+        assert!(encode()
+            .unwrap()
+            .lines()
+            .any(|line| line == "gitlawb_peers_connected 0"));
+        state.shutdown();
+        poller.await.unwrap();
     }
 
     #[test]

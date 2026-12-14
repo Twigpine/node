@@ -738,30 +738,8 @@ pub async fn run() -> Result<()> {
 
     // Periodic peer-count poll for the metrics gauge. If p2p is disabled
     // we still set the gauge to 0 so dashboards don't show "no data".
-    #[cfg(all(feature = "metrics", feature = "p2p"))]
-    {
-        let p2p_for_metrics = state.p2p.clone();
-        let mut shutdown_rx = state.subscribe_shutdown();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        let count = match &p2p_for_metrics {
-                            Some(h) => h.status().await.map(|s| s.connected_peers).unwrap_or(0),
-                            None => 0,
-                        };
-                        metrics::set_peers_connected(count as i64);
-                    }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-    }
+    #[cfg(feature = "metrics")]
+    let _peer_count_poll = spawn_peer_count_poll(&state);
 
     // Periodic cleanup of expired rate limit entries + consumed-proof and
     // spent-signature ledgers
@@ -1038,6 +1016,35 @@ pub async fn run() -> Result<()> {
     serve_result?;
     info!("clean exit");
     Ok(())
+}
+
+#[cfg(feature = "metrics")]
+fn spawn_peer_count_poll(state: &AppState) -> tokio::task::JoinHandle<()> {
+    #[cfg(feature = "p2p")]
+    let p2p = state.p2p.clone();
+    let mut shutdown_rx = state.subscribe_shutdown();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    #[cfg(feature = "p2p")]
+                    let count = match &p2p {
+                        Some(h) => h.status().await.map(|s| s.connected_peers).unwrap_or(0),
+                        None => 0,
+                    };
+                    #[cfg(not(feature = "p2p"))]
+                    let count = 0usize;
+                    metrics::set_peers_connected(count as i64);
+                }
+                result = shutdown_rx.changed() => {
+                    if result.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn drain_pr_merges(tasks: &state::PrMergeTasks, grace: std::time::Duration) {
