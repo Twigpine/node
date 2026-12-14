@@ -8350,7 +8350,10 @@ mod tests {
         use axum::extract::State;
         use axum::Extension;
 
-        let state = crate::test_support::test_state(pool.clone()).await;
+        let state = crate::test_support::test_state_with(pool, |config| {
+            config.repo_creation_min_age_secs = Some(0);
+        })
+        .await;
         // A native ML-DSA-44 did:key is over 1,700 characters; the exact key
         // material is irrelevant because the gate is on the storage cap.
         let long_did = format!("did:key:u{}", "A".repeat(1760));

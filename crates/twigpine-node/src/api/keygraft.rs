@@ -1369,6 +1369,39 @@ mod auth_integration_tests {
     }
 
     #[sqlx::test]
+    async fn native_pq_binds_the_created_timestamp(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+        let mut headers =
+            sign_request_ml_dsa_65(&did.parse().unwrap(), &secret, "POST", "/write", b"{}")
+                .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(signed_request(&headers, "/write"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (head, rest) = headers.signature_input.split_once(";created=").unwrap();
+        let (created, tail) = rest.split_once(';').unwrap();
+        let created = created.parse::<u64>().unwrap() + 1;
+        headers.signature_input = format!("{head};created={created};{tail}");
+
+        let response = app
+            .oneshot(signed_request(&headers, "/write"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+    }
+
+    #[sqlx::test]
     async fn native_pq_rejects_a_mismatched_algorithm(pool: sqlx::PgPool) {
         let (did, secret, _) = native_pq_identity();
         let state = default_auth_test_state(pool).await;

@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use twigpine_core::node_denial::NodeDenial;
 
-use crate::auth::AuthenticatedDid;
+use crate::auth::{AuthenticatedDid, SignatureIdentity};
 
 /// Default ceiling on the number of distinct keys a limiter tracks. Bounds the
 /// limiter's own memory so a caller that can vary the key (many DIDs, or a
@@ -369,15 +369,15 @@ impl Drop for PerCallerPermit {
 }
 
 pub async fn rate_limit_by_did(request: Request, next: Next) -> Response {
-    let limiter = request.extensions().get::<RateLimiter>().cloned();
+    let extensions = request.extensions();
+    let limiter = extensions.get::<RateLimiter>();
+    let key = extensions
+        .get::<SignatureIdentity>()
+        .map(|identity| identity.key_fingerprint.as_str())
+        .or_else(|| extensions.get::<AuthenticatedDid>().map(|a| a.0.as_str()));
 
-    let did = request
-        .extensions()
-        .get::<AuthenticatedDid>()
-        .map(|a| a.0.clone());
-
-    if let (Some(limiter), Some(did)) = (limiter, did) {
-        if let Some(retry_after) = limiter.check_retry(&did).await {
+    if let (Some(limiter), Some(key)) = (limiter, key) {
+        if let Some(retry_after) = limiter.check_retry(key).await {
             return too_many_requests(retry_after);
         }
     }
@@ -691,6 +691,47 @@ pub async fn rate_limit_by_ip(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn did_limiter_prefers_the_verified_key_fingerprint() {
+        use tower::ServiceExt;
+
+        let limiter = RateLimiter::new(1, Duration::from_secs(60));
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(rate_limit_by_did))
+            .layer(axum::Extension(limiter.clone()));
+        let fingerprint = "ab".repeat(32);
+        let fallback_did = "did:key:zlegacy";
+        for (did, signed, expected) in [
+            (
+                format!("did:key:u{}", "A".repeat(1760)),
+                true,
+                StatusCode::OK,
+            ),
+            ("did:key:zalias".into(), true, StatusCode::TOO_MANY_REQUESTS),
+            (fallback_did.into(), false, StatusCode::OK),
+            (fallback_did.into(), false, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let mut request = Request::new(axum::body::Body::empty());
+            if signed {
+                request.extensions_mut().insert(SignatureIdentity {
+                    keyid: did.clone(),
+                    key_fingerprint: fingerprint.clone(),
+                    nonce: None,
+                    signing_string_hash: "cd".repeat(32),
+                });
+            }
+            request.extensions_mut().insert(AuthenticatedDid(did));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+
+        let buckets = limiter.state.lock().await;
+        assert_eq!(buckets.len(), 2);
+        assert!(buckets.contains_key(&fingerprint));
+        assert!(buckets.contains_key(fallback_did));
+    }
 
     /// The brake shares 429 with the spent-signature ledger's
     /// `signature_ledger_full`, so it has to be told apart by something other

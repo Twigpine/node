@@ -38,7 +38,8 @@ pub struct SignatureIdentity {
     /// The signing DID, as it appeared in the `keyid` parameter. Human-readable
     /// and good for logs; NOT an identity key — see [`Self::key_fingerprint`].
     pub keyid: String,
-    /// Hex of the 32 resolved Ed25519 public key bytes: the canonical identity.
+    /// The canonical identity as 64 hex characters: the resolved Ed25519
+    /// public key bytes or a domain-separated digest for a native ML-DSA key.
     ///
     /// `Did` stores the wire string verbatim while `to_verifying_key` resolves
     /// it through `multibase::decode`, which accepts any multibase prefix. One
@@ -381,10 +382,6 @@ fn keygraft_auth_rejection(failure: KeygraftAuthFailure) -> Response {
         .into_response()
 }
 
-/// The hint for an unresolvable DID, chosen by method. The hint is only true
-/// for a method we have no resolver for: a did:key that parsed and then failed
-/// on its key material (a small-order key, wrong multicodec, wrong length)
-/// would be sent looking for the wrong problem by the alpha-support wording.
 /// The signature algorithms a signed request may carry, parsed once so the
 /// gates below branch on a type instead of re-comparing strings. `p256` and
 /// `secp256k1` stay unsupported even though the keygraft registry knows them:
@@ -407,6 +404,9 @@ impl RequestAlgorithm {
     }
 }
 
+/// The hint for an unresolvable DID, chosen by method. The alpha-support hint
+/// only applies to methods with no resolver. A did:key that parsed but failed
+/// to resolve should point to its key material instead.
 fn unresolvable_did_hint(key_id: &Did) -> &'static str {
     if key_id.is_did_key() {
         "the DID is a did:key whose key material did not resolve"
