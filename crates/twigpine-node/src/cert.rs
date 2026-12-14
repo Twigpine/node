@@ -8,44 +8,7 @@ use crate::db::RefCertificate;
 use crate::state::AppState;
 use anyhow::Result;
 use chrono::Utc;
-
-/// Issue a signed ref-update certificate for a successful push. The
-/// live receive-pack handler calls this on every successful push.
-/// Build the v1 signing payload — the EXACT bytes the node signs and
-/// twigpine's `verify_signature` reconstructs. This is the single source
-/// of truth shared by `issue_ref_certificate` and the frozen
-/// canonical-form tests below; drift here is what would break every
-/// existing cert.
-///
-/// Field order and key set are fixed: a default `serde_json::Value`
-/// serializes `Map<String, Value>` with sorted keys, so any change to
-/// the literal is observable as a different byte sequence on the
-/// wire.
-///
-/// v1 is the unversioned legacy shape: no `version` key in the signed
-/// JSON. From v2 onward the version belongs INSIDE the signed bytes
-/// (see `v2_signing_payload`): leaving it as an unsigned sibling
-/// would let a future v2 cert be downgraded to v1 and still verify
-/// cleanly, since the bytes would be identical.
-pub(crate) fn v1_signing_payload(
-    repo_id: &str,
-    ref_name: &str,
-    old_sha: &str,
-    new_sha: &str,
-    pusher_did: &str,
-    node_did: &str,
-    issued_at: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "repo_id": repo_id,
-        "ref":     ref_name,
-        "old":     old_sha,
-        "new":     new_sha,
-        "pusher":  pusher_did,
-        "node":    node_did,
-        "ts":      issued_at,
-    })
-}
+pub(crate) use twigpine_core::ref_anchor::v1_signing_payload;
 
 /// Build the v2 signing payload — the future shape for versioned
 /// certs. Identical to v1 except the wire `version` is part of the
@@ -82,7 +45,7 @@ pub(crate) fn v2_signing_payload(
 /// Issue a signed ref-update certificate for a successful push.
 ///
 /// `cert_id` identifies one accepted transition by request and ordinal.
-#[allow(dead_code)] // round-trip test in db/mod.rs pins the upsert contract; the live path and the drain use issue_ref_certificate_with_issued_at
+#[allow(dead_code)] // Round-trip test in db/mod.rs pins the upsert contract.
 pub async fn issue_ref_certificate(
     state: &AppState,
     repo_id: &str,
@@ -102,6 +65,32 @@ pub async fn issue_ref_certificate(
 /// A delayed retry must not sort ahead of a later landing.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_ref_certificate_with_issued_at(
+    state: &AppState,
+    repo_id: &str,
+    ref_name: &str,
+    old_sha: &str,
+    new_sha: &str,
+    pusher_did: &str,
+    cert_id: &str,
+    issued_at_override: Option<String>,
+    pusher_evidence: Option<twigpine_core::push_evidence::TransitionEvidence>,
+) -> Result<RefCertificate> {
+    let cert = sign_ref_certificate(
+        state,
+        repo_id,
+        ref_name,
+        old_sha,
+        new_sha,
+        pusher_did,
+        cert_id,
+        issued_at_override,
+        pusher_evidence,
+    )?;
+    state.db.insert_ref_certificate(&cert).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_ref_certificate(
     state: &AppState,
     repo_id: &str,
     ref_name: &str,
@@ -150,7 +139,7 @@ pub async fn issue_ref_certificate_with_issued_at(
         pusher_evidence,
     };
 
-    state.db.insert_ref_certificate(&cert).await
+    Ok(cert)
 }
 
 #[cfg(test)]

@@ -419,15 +419,9 @@ fn verify_signature(
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use std::str::FromStr;
 
-    let payload = serde_json::json!({
-        "repo_id": repo_id,
-        "ref":     ref_name,
-        "old":     old_sha,
-        "new":     new_sha,
-        "pusher":  pusher,
-        "node":    node_did,
-        "ts":      issued_at,
-    });
+    let payload = twigpine_core::ref_anchor::v1_signing_payload(
+        repo_id, ref_name, old_sha, new_sha, pusher, node_did, issued_at,
+    );
     let payload_bytes =
         serde_json::to_vec(&payload).map_err(|e| format!("could not serialize payload: {e}"))?;
 

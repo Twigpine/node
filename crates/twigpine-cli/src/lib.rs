@@ -39,6 +39,7 @@ pub mod sync;
 pub mod task;
 mod text;
 pub mod ucan_cmd;
+pub mod verify;
 pub mod visibility;
 pub mod webhook;
 pub mod whoami;

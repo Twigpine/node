@@ -7,11 +7,8 @@
 //! (base64url fields, etc.) is a separate ergonomic layer; the
 //! canonical artifact identity (`base64url(SHA256(signature))`) and
 //! the deep-hash signing input are derived from the binary form. A
-//! signed data item is what an Arweave gateway serves from
-//! `GET /<tx_id>`: parsing the response, verifying the signature
-//! against the expected owner key, and only then trusting the
-//! embedded cert is what a future verify path does (deferred with
-//! the provider-backed endpoint to the vertical slice).
+//! A gateway's data URL typically serves only the payload. Verifying
+//! the envelope requires the full binary item, including its header.
 //!
 //! The Arweave 2.0 deep-hash is the SHA-384 recursive list/blob
 //! construction. The on-wire id is
@@ -912,10 +909,7 @@ fn sha384(data: &[u8]) -> [u8; 48] {
 /// `signature` to the base64url-encoded Ed25519 signature over the
 /// 48-byte deep-hash. Does NOT mutate the rest of the item.
 #[allow(dead_code)] // production caller is the bundler upload, the next slice
-pub fn sign_data_item(
-    item: &mut DataItem,
-    keypair: &twigpine_core::identity::Keypair,
-) -> Result<()> {
+pub fn sign_data_item(item: &mut DataItem, keypair: &crate::identity::Keypair) -> Result<()> {
     // Ed25519 is sigtype 2 in the on-wire frame. Signing always
     // produces Ed25519, so the sigtype is set BEFORE hashing: the
     // deep-hash folds the sigtype ASCII element, and hashing first
@@ -993,7 +987,7 @@ mod tests {
     //! `scripts/ans104_golden_ed25519.mjs` (the Ed25519 interop pin). The team memory
     //! `self-roundtrip-tests-do-not-prove-interop.md` is the policy.
     use super::*;
-    use twigpine_core::identity::Keypair;
+    use crate::identity::Keypair;
 
     fn sample_tags() -> Vec<(&'static [u8], &'static [u8])> {
         vec![
