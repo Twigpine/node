@@ -661,8 +661,10 @@ Add back any combination with `--features`, for example `--features s3,metrics`.
 | `p2p` | libp2p gossip, Kademlia DID resolution, and DNS transport; HTTP peers and sync stay available without it |
 | `metrics` | Prometheus instrumentation and the optional metrics listener |
 
-When an integration is omitted, settings that enable it are rejected at startup. A build without
-`p2p` defaults its P2P port to `0`. Filesystem storage and PostgreSQL are unaffected.
+When an integration is omitted, settings that enable it are rejected at startup. Builds without
+`chain` reject non-empty `TWIGPINE_CHAIN_RPC_URL`, `TWIGPINE_CONTRACT_DID_REGISTRY`, and
+`TWIGPINE_CONTRACT_NAME_REGISTRY`, and return null chain fields from `/api/v1/contracts`.
+Builds without `p2p` default their P2P port to `0`. Filesystem storage and PostgreSQL are unaffected.
 
 Run tests:
 

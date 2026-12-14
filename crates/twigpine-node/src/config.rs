@@ -306,7 +306,7 @@ pub struct Config {
     #[arg(
         long,
         env = "TWIGPINE_CHAIN_RPC_URL",
-        default_value = "https://sepolia.base.org"
+        default_value = if cfg!(feature = "chain") { "https://sepolia.base.org" } else { "" }
     )]
     pub chain_rpc_url: String,
 
@@ -1400,6 +1400,15 @@ impl Config {
                 cfg!(feature = "chain"),
                 "chain",
                 &[
+                    (!self.chain_rpc_url.is_empty(), "TWIGPINE_CHAIN_RPC_URL"),
+                    (
+                        !self.contract_did_registry.is_empty(),
+                        "TWIGPINE_CONTRACT_DID_REGISTRY",
+                    ),
+                    (
+                        !self.contract_name_registry.is_empty(),
+                        "TWIGPINE_CONTRACT_NAME_REGISTRY",
+                    ),
                     (
                         !self.contract_node_staking.is_empty(),
                         "TWIGPINE_CONTRACT_NODE_STAKING",
@@ -3195,10 +3204,29 @@ mod tests {
 
     #[test]
     fn integration_settings_require_their_build_features() {
+        assert_eq!(
+            Config::parse_from(["twigpine-node"]).validate_features(),
+            Ok(())
+        );
         for (args, expected, enabled) in [
             (&["--p2p-port", "7546"][..], "p2p", cfg!(feature = "p2p")),
             (
                 &["--contract-node-staking", "0x1"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--chain-rpc-url", "https://sepolia.base.org"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--contract-did-registry", "0x1"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--contract-name-registry", "0x2"],
                 "chain",
                 cfg!(feature = "chain"),
             ),
