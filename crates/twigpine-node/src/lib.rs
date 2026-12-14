@@ -557,6 +557,7 @@ pub async fn run() -> Result<()> {
     // Initialize the iCaptcha proof gate (inert unless ICAPTCHA_MODE is set).
     icaptcha::init().await;
 
+    let advert_reserve = rate_limit::push_advert_reservation(config.max_concurrent_git_pushes);
     let state = AppState {
         config: Arc::new(config.clone()),
         db,
@@ -596,13 +597,10 @@ pub async fn run() -> Result<()> {
         git_write_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent_git_pushes,
         )),
-        // Anon receive-pack advertisements get their OWN pool, same size as the
-        // write pool but disjoint, so filling it (which takes many source IPs, each
-        // capped by git_push_advert_per_caller) never occupies a permit the
-        // authenticated POST needs (#174).
         git_push_advert_semaphore: Arc::new(tokio::sync::Semaphore::new(
-            config.max_concurrent_git_pushes,
+            config.max_concurrent_git_pushes - advert_reserve,
         )),
+        git_push_advert_owner_semaphore: Arc::new(tokio::sync::Semaphore::new(advert_reserve)),
         // Bounds concurrent detached post-push encryption walks, sized from the push
         // pool (no separate knob — Q1): completed pushes cannot outnumber active
         // encryption walks past this (#174 P1-e).
@@ -626,23 +624,15 @@ pub async fn run() -> Result<()> {
         git_read_per_caller: rate_limit::PerCallerConcurrency::with_default_max_keys(
             config.max_concurrent_reads_per_caller,
         ),
-        // Per-source cap on the receive-pack advertisement, sized to an eighth of the
-        // write pool (min 1): one resolved client key (rate_limit::client_key) can hold
-        // at most this many slots in the DEDICATED advert pool (git_push_advert_semaphore,
-        // disjoint from the write pool), so saturating that pool takes ~8 distinct keys
-        // (#174). That bounds an IPv4 or single-address caller; a caller controlling many
-        // addresses (an IPv6 /64 is 2^64 keys) still gets one cap per address, since
-        // client_key uses the full IP with no prefix folding. Narrowing the keying is a
-        // deferred design call, not something these caps claim to solve. Sized off the
-        // write pool only because the advert pool is created at the same size; an advert
-        // flood cannot touch a write permit.
         git_push_advert_per_caller: rate_limit::PerCallerConcurrency::with_default_max_keys(
-            rate_limit::per_source_push_cap(config.max_concurrent_git_pushes),
+            rate_limit::per_source_push_cap(config.max_concurrent_git_pushes - advert_reserve),
+        ),
+        git_push_advert_owner_per_caller: rate_limit::PerCallerConcurrency::with_default_max_keys(
+            rate_limit::per_source_push_cap(advert_reserve),
         ),
         // Per-source cap on the authenticated receive-pack POST, sized like the advert
         // cap: one resolved client key can hold at most this many write-pool slots, so
-        // monopolizing the pool takes ~8 distinct keys (#174 P1-d). Same residual as
-        // above: keys are full IPs, so a caller with many addresses has many caps.
+        // monopolizing the pool takes multiple distinct keys (#174 P1-d).
         git_write_per_caller: rate_limit::PerCallerConcurrency::with_default_max_keys(
             rate_limit::per_source_push_cap(config.max_concurrent_git_pushes),
         ),

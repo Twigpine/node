@@ -260,16 +260,22 @@ impl RateLimiter {
 
 /// Per-source concurrency cap derived from the write-pool size: one resolved client
 /// key (see [`client_key`]) may hold at most an eighth of the pool, so saturating it
-/// takes ~8 distinct keys. Real for an IPv4 or single-address caller; a caller with a
-/// routed IPv6 /64 has 2^64 keys, because `client_key` returns the full address with
-/// no prefix folding. Narrowing that keying is a deferred decision, so this cap is a
-/// bound per key, not a bound per operator.
+/// takes multiple distinct source keys. This is a bound per key, not per operator.
 ///
 /// Floored at 1 because the value feeds [`PerCallerConcurrency`], where a cap of 0
 /// would shed EVERY receive-pack advertisement and break all pushes. The floor is
 /// load-bearing at the minimum write-pool size (1), which integer-divides to 0.
 pub(crate) fn per_source_push_cap(max_concurrent_git_pushes: usize) -> usize {
     (max_concurrent_git_pushes / 8).max(1)
+}
+
+/// Reserve a quarter for owners without removing the only general advert slot.
+pub(crate) fn push_advert_reservation(total: usize) -> usize {
+    if total > 1 {
+        (total / 4).max(1)
+    } else {
+        0
+    }
 }
 
 /// A bounded per-caller CONCURRENCY limiter — distinct from [`RateLimiter`], which
@@ -502,18 +508,11 @@ fn canonical_net(net: ipnet::IpNet) -> ipnet::IpNet {
     }
 }
 
-fn trimmed_nonempty(v: &str) -> Option<String> {
-    let t = v.trim();
-    (!t.is_empty()).then(|| t.to_string())
-}
-
-/// Resolve the rate-limit key for a request. In a trusted-proxy mode the
+/// Resolve the rate and concurrency key for a request. In a trusted-proxy mode the
 /// operator's edge header is used only when the socket peer is in the configured
-/// trusted-proxy allowlist. When that proof is absent, or the header is missing
-/// or empty, the key falls back to the socket peer address rather than skipping
-/// the limiter (a malformed header must never disable the brake). With no trusted
-/// proxy the socket peer is always used and forwarded headers are ignored entirely.
-/// With no socket peer, the request shares the reserved unknown-peer bucket.
+/// trusted-proxy allowlist and the header is a valid IP. Otherwise the socket peer
+/// is used, or the unknown-peer bucket when there is no peer. After resolution,
+/// native IPv6 shares a /64 budget; IPv4 and IPv4-mapped IPv6 share per-host budgets.
 pub fn client_key(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -528,21 +527,26 @@ pub fn client_key(
             TrustedProxy::Fly => headers
                 .get("fly-client-ip")
                 .and_then(|v| v.to_str().ok())
-                .and_then(trimmed_nonempty),
+                .and_then(|v| v.trim().parse::<IpAddr>().ok()),
             // Rightmost hop = the value appended by the immediately-upstream trusted
             // proxy. The leftmost hop is client-controlled and must not be trusted.
             TrustedProxy::XForwardedFor => headers
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit(',').next())
-                .and_then(trimmed_nonempty),
+                .and_then(|v| v.trim().parse::<IpAddr>().ok()),
         }
     } else {
         None
     };
-    from_header
-        .or_else(|| peer_ip.map(|ip| ip.to_string()))
-        .unwrap_or_else(|| UNKNOWN_PEER_KEY.to_string())
+    match from_header.or(peer_ip).map(canonical_ip) {
+        Some(IpAddr::V4(ip)) => ip.to_string(),
+        Some(IpAddr::V6(ip)) => ipnet::Ipv6Net::new(ip, 64)
+            .expect("valid IPv6 prefix length")
+            .trunc()
+            .to_string(),
+        None => UNKNOWN_PEER_KEY.to_string(),
+    }
 }
 
 /// Per-client-IP limiter for the git push path, carrying the trusted-proxy
@@ -996,6 +1000,37 @@ mod tests {
     }
 
     #[test]
+    fn admission_288_advert_reservation_keeps_a_general_slot() {
+        assert_eq!(push_advert_reservation(1), 0);
+        assert_eq!(push_advert_reservation(2), 1);
+        assert_eq!(push_advert_reservation(32), 8);
+    }
+
+    #[test]
+    fn admission_288_folds_native_ipv6_after_proxy_resolution() {
+        let proxy = peers("2001:db8:9::1");
+        let trusted = peer("[2001:db8:9::1]:443");
+        let header = |address| headers(&[("x-forwarded-for", address)]);
+        let key =
+            |h: &HeaderMap, socket| client_key(h, socket, TrustedProxy::XForwardedFor, &proxy);
+        let direct = key(&HeaderMap::new(), peer("[2001:db8:1::abcd]:1"));
+        assert_eq!(direct, "2001:db8:1::/64");
+        assert_eq!(
+            key(&header("192.0.2.1, 2001:0db8:1:0::99"), trusted),
+            direct
+        );
+        assert_ne!(key(&header("2001:db8:1:1::99"), trusted), direct);
+        assert_eq!(key(&header("::ffff:192.0.2.1"), trusted), "192.0.2.1");
+        assert_eq!(key(&header("192.0.2.2"), trusted), "192.0.2.2");
+        assert_eq!(key(&header("not an address"), trusted), "2001:db8:9::/64");
+        assert_eq!(
+            key(&header("192.0.2.1"), peer("[2001:db8:9::2]:443")),
+            "2001:db8:9::/64",
+            "folding must not widen an exact trusted proxy entry"
+        );
+    }
+
+    #[test]
     fn native_ipv6_allowlist_entries_still_match() {
         let h = headers(&[("fly-client-ip", "203.0.113.7")]);
         for entry in ["2001:db8::1", "2001:db8::/64"] {
@@ -1017,7 +1052,7 @@ mod tests {
                 TrustedProxy::Fly,
                 &peers("2001:db8::/64"),
             ),
-            "2001:db9::1"
+            "2001:db9::/64"
         );
     }
 

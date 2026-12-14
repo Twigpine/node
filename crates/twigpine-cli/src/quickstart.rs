@@ -62,6 +62,9 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
         // name any file, and repository ownership and delegations are tied to its DID.
         match load_keypair_from_dir(args.dir.as_deref()) {
             Ok(kp) => {
+                crate::secret_file::sync_file_and_parent(&pem_path).with_context(|| {
+                    format!("failed to sync identity at {}", pem_path.display())
+                })?;
                 let did = kp.did();
                 println!("  ✓  Identity already exists");
                 println!("     DID: {did}");

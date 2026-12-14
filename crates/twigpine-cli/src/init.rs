@@ -73,8 +73,11 @@ async fn run_in(cwd: &std::path::Path, args: InitArgs) -> Result<()> {
     }
 
     // 2. Ensure identity exists
+    let path = crate::identity::key_path_for(args.dir.as_deref())?;
     let keypair = match load_keypair_from_dir(args.dir.as_deref()) {
         Ok(kp) => {
+            crate::secret_file::sync_file_and_parent(&path)
+                .with_context(|| format!("failed to sync identity at {}", path.display()))?;
             println!("Identity found: {}", kp.did());
             kp
         }
@@ -82,7 +85,6 @@ async fn run_in(cwd: &std::path::Path, args: InitArgs) -> Result<()> {
             // Only a key that is really absent may be created. A file that
             // exists but does not load is reported, never replaced, and a key
             // left in the folder from before the rename is pointed at.
-            let path = crate::identity::key_path_for(args.dir.as_deref())?;
             if path.exists() {
                 return Err(e);
             }

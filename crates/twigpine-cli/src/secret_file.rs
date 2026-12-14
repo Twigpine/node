@@ -70,7 +70,10 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -123,28 +126,108 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
 /// [`write`]. `AlreadyExists` means the key was present, never that it was
 /// touched.
 pub(crate) fn write_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    write_new_with(path, |file| file.write_all(contents))
+}
+
+fn write_new_with(
+    path: &Path,
+    write_contents: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        f.write_all(contents)?;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    #[cfg(not(unix))]
-    {
-        if path.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "refusing to overwrite existing file",
-            ));
+    let mut file = options.open(path)?;
+    if let Err(err) = write_contents(&mut file) {
+        drop(file);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+            Err(cleanup) => {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("{err}; failed to remove the incomplete file: {cleanup}"),
+                ));
+            }
         }
-        std::fs::write(path, contents)?;
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        // Durability matters more here than in an ordinary create: these are
+        // the only copies of identity and recovery keys, and a crash after the
+        // command reports success must not lose them. Sync the file data, then
+        // the parent directory so the new directory entry survives too.
+        file.sync_all()?;
+        sync_parent(path)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
+pub(crate) fn sync_file_and_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()?;
+        sync_parent(path)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn sync_existing(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    sync_parent_chain(path)
+}
+
+/// Sync directory entries from the file's parent up. On retry there is no
+/// way to tell which ancestors were created by an interrupted first attempt.
+pub(crate) fn sync_parent_chain(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let path = std::path::absolute(path)?;
+        for (depth, dir) in path.ancestors().skip(1).enumerate() {
+            match std::fs::File::open(dir) {
+                Ok(opened) => opened.sync_all()?,
+                Err(err) if depth > 0 && err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn create_durable_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let absolute = std::path::absolute(path)?;
+        for ancestor in absolute.ancestors() {
+            if ancestor.try_exists()? {
+                // A missing child's entry cannot be made durable unless its
+                // containing directory can be opened for sync.
+                if ancestor != absolute {
+                    std::fs::File::open(ancestor)?;
+                }
+                break;
+            }
+        }
+    }
+    create_dir(path)
 }
 
 /// Create `path` (and missing parents) as an owner-only directory.
@@ -203,6 +286,47 @@ pub(crate) fn create_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
+
+    #[test]
+    fn incomplete_new_write_is_removed_and_can_be_retried() {
+        use std::io::{Error, Write};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("recovery.json");
+        let err = super::write_new_with(&path, |file| {
+            file.write_all(b"{")?;
+            Err(Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected write failure");
+        assert!(!path.exists());
+        super::write_new(&path, b"{}").unwrap();
+        assert!(super::write_new(&path, b"replacement").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_creation_and_retry_allow_search_only_outer_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let parent = inner.join("offline/nested");
+        let path = parent.join("recovery.json");
+
+        let result = (|| {
+            super::create_durable_dir(&parent)?;
+            super::write_new(&path, b"{}")?;
+            super::sync_parent_chain(&path)?;
+            super::sync_existing(&path)
+        })();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+    }
 
     #[test]
     #[cfg(unix)]

@@ -24,7 +24,7 @@ use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
 use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack};
 use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
-use crate::state::AppState;
+use crate::state::{AppState, RepoWriteLeaseShed};
 use crate::visibility::{visibility_check, withheld_globs, Decision};
 
 /// The sha1 all-zeros object id, the create/delete sentinel in test ref updates.
@@ -1366,23 +1366,23 @@ pub async fn git_info_refs(
     // request must consume no slot, and one source must not hold global slots through
     // the DB/visibility window); bounding the DB window itself would need an admission
     // mechanism this peek is not.
-    {
-        // The receive-pack advertisement peeks its DEDICATED advert pool, not the
-        // write pool the authenticated POST uses (#174) — matching the held acquire
-        // below, so the pre-DB shed and the authoritative hold agree on the pool.
-        let pool = if service == "git-receive-pack" {
-            &state.git_push_advert_semaphore
-        } else {
-            &state.git_read_semaphore
-        };
-        if pool.available_permits() == 0 {
-            tracing::warn!(
-                "served-git concurrency cap reached; shedding request with 503 (pre-DB)"
-            );
-            return Err(AppError::Overloaded(
-                "git service at capacity, retry shortly".into(),
-            ));
-        }
+    let push_advert = service == "git-receive-pack";
+    let caller = auth.as_ref().map(|Extension(did)| did.0.as_str());
+    let general_pool = if push_advert {
+        &state.git_push_advert_semaphore
+    } else {
+        &state.git_read_semaphore
+    };
+    // The path owner is only a cheap hint. The reserve requires ownership of
+    // the actual repo record after the visibility gate.
+    let may_use_reserve = push_advert
+        && state.git_push_advert_owner_semaphore.available_permits() > 0
+        && caller.is_some_and(|did| crate::api::did_matches(did, &owner));
+    if general_pool.available_permits() == 0 && !may_use_reserve {
+        tracing::warn!("served-git concurrency cap reached; shedding request with 503 (pre-DB)");
+        return Err(AppError::Overloaded(
+            "git service at capacity, retry shortly".into(),
+        ));
     }
     tracing::info!(owner = %owner, repo = %name, "info/refs request");
     let record = state
@@ -1408,7 +1408,6 @@ pub async fn git_info_refs(
     // legitimate pusher (the owner) always clears this gate.
     {
         let rules = state.db.list_visibility_rules(&record.id).await?;
-        let caller = auth.as_ref().map(|e| e.0 .0.as_str());
         // Subtree (mode B) rules do not gate the advertisement: refs expose commit
         // tips only, and blob withholding happens in the upload-pack pack build.
         if visibility_check(&rules, record.is_public, &record.owner_did, caller, "/")
@@ -1426,50 +1425,42 @@ pub async fn git_info_refs(
     // acquire so a rejected request does no Tigris work. Same per-IP limiter and
     // trusted-proxy policy as the POST middleware (shared buckets).
     let caller_key = state.client_key(&headers, peer);
-    if service == "git-receive-pack" && !state.push_rate_limiter.check(&caller_key).await {
+    if push_advert && !state.push_rate_limiter.check(&caller_key).await {
         tracing::warn!(repo = %name, key = %caller_key, "receive-pack advertisement rate limited");
         return Err(AppError::TooManyRequests(
             "push rate limit exceeded — try again later".into(),
         ));
     }
 
-    // Per-source concurrency sub-cap (#174), keyed on the resolved source IP and
-    // acquired AFTER the visibility + push-rate gates (KTD7) so a denied or
-    // rate-limited request never consumes a slot; held for the whole op. The
-    // upload-pack advertisement is bounded on the read pool (git_read_per_caller).
-    // The receive-pack advertisement draws from its own dedicated advert pool
-    // (git_push_advert_semaphore, see the _permit block below), so it is bounded per
-    // source by git_push_advert_per_caller instead: without this, an anonymous
-    // multi-source flood of push-handshake advertisements could hold every advert-pool
-    // slot across acquire_fresh and shed other sources' advertisements, since the
-    // per-IP push rate limiter caps rate, not concurrency (#174 review fix).
-    let _caller_permit = if service == "git-receive-pack" {
-        acquire_read_caller_permit(
-            &state.git_push_advert_per_caller,
-            &caller_key,
-            name,
-            "receive-pack advert",
-        )?
-    } else {
-        acquire_read_caller_permit(&state.git_read_per_caller, &caller_key, name, "info/refs")?
+    // Neither advert lane uses POST permits. The owner lane has separate source
+    // slots so general traffic behind the same NAT cannot consume them. The
+    // remote helper sends delegated push grants on POST, not this GET.
+    let try_reserved = || {
+        if !push_advert || !caller.is_some_and(|did| caller_authorized_to_push(&record, did, None))
+        {
+            return None;
+        }
+        let caller_slot = state
+            .git_push_advert_owner_per_caller
+            .try_acquire(&caller_key)?;
+        let slot = state
+            .git_push_advert_owner_semaphore
+            .clone()
+            .try_acquire_owned()
+            .ok()?;
+        Some((slot, caller_slot))
     };
-
-    // Shed with a 503 before spawning git when the concurrency cap is saturated;
-    // held for the whole op (incl. the smart_http call), released on return. Taken
-    // AFTER the per-source cap above so one source cannot occupy global slots it
-    // would be sub-cap-denied for during the DB/visibility window and starve other
-    // sources; still before acquire_fresh/git so it bounds the fresh Tigris acquire
-    // and git exec (INV-10). The receive-pack advertisement is phase one of a push,
-    // but it is ANON-reachable, so it draws from the dedicated advert pool
-    // (`git_push_advert_semaphore`), NOT the write pool the authenticated POST uses:
-    // an advert flood can at worst exhaust the advert pool, never a permit a push
-    // POST needs at admission (#174 U2). A clone flood on the read pool likewise
-    // can't touch either. The upload-pack advertisement stays on the read pool with
-    // its per-caller sub-cap.
-    let _permit = if service == "git-receive-pack" {
-        git_permit(&state.git_push_advert_semaphore)?
-    } else {
-        git_permit(&state.git_read_semaphore)?
+    let (_permit, _caller_permit) = match try_reserved() {
+        Some(permits) => permits,
+        None => {
+            let (limiter, label) = if push_advert {
+                (&state.git_push_advert_per_caller, "receive-pack advert")
+            } else {
+                (&state.git_read_per_caller, "info/refs")
+            };
+            let caller_slot = acquire_read_caller_permit(limiter, &caller_key, name, label)?;
+            (git_permit(general_pool)?, caller_slot)
+        }
     };
 
     // For receive-pack (push), read the latest from Tigris so the client sees
@@ -3682,14 +3673,9 @@ pub async fn git_receive_pack(
     // it. `body: Bytes` means axum has already buffered the whole pack before this handler
     // runs, and the park runs to steal_after (1260s at defaults), so an unbounded waiter
     // set would let same-repo pushes stack buffered bodies. `acquire` therefore counts its
-    // LIVE WAITERS against TWIGPINE_REPO_LEASE_MAX_WAITERS and returns None past the cap,
-    // which sheds here as a 503 + Retry-After like the other admission paths. The cap is
-    // per repo and counts only handlers actually parked, so it denies same-repo
-    // concurrency on the contended repo alone: a push to any other repo, from any source,
-    // is untouched. Taking a per-source or global admission permit above the park instead
-    // is what the F1 review rejected, since TWIGPINE_TRUSTED_PROXY defaults to unset and
-    // every pusher behind a proxy/NAT then resolves to ONE key, turning one contended repo
-    // into a node-wide denial.
+    // LIVE WAITERS against TWIGPINE_REPO_LEASE_MAX_WAITERS both on this repo and across
+    // repos for this source. Only contention spends this budget; a shared NAT cannot
+    // use up a source's ability to acquire free leases or take write permits.
     // The stable disk identity, never record.id: the row id rotates on a
     // delete+recreate under the same slug while the bare repo on disk is reused,
     // and an id-keyed lease stops serializing exactly across that rotation.
@@ -3698,53 +3684,59 @@ pub async fn git_receive_pack(
     // insert-timeout cancellation window is covered too. Explicit refusals
     // below still call `refuse_receive_pack_before_git` inline for a
     // synchronous terminal state; the guard is the backstop for drops.
+    let caller_key = state.client_key(&headers, peer);
     let lease = match state
         .repo_write_leases
-        .acquire(&repo_key, lease_steal_after)
+        .acquire_for_push(&repo_key, lease_steal_after, &caller_key)
         .await
     {
-        Some(l) => l,
-        None => {
+        Ok(lease) => lease,
+        Err(shed) => {
+            let (reason, message) = match shed {
+                RepoWriteLeaseShed::SourceWaiterCap => (
+                    "source write-lease waiter cap reached",
+                    "too many pushes waiting from this source, retry shortly",
+                ),
+                RepoWriteLeaseShed::RepoWaiterCap | RepoWriteLeaseShed::Busy => (
+                    "repo write-lease waiter cap reached",
+                    "repo is busy with another push, retry shortly",
+                ),
+            };
             tracing::warn!(
                 repo = %name,
-                "repo write-lease waiter cap reached; shedding with 503"
+                reason,
+                "write-lease waiter cap reached; shedding with 503"
             );
             if let Err(e) = state
                 .db
-                .refuse_receive_pack_before_git(&request_id, "repo write-lease waiter cap reached")
+                .refuse_receive_pack_before_git(&request_id, reason)
                 .await
             {
                 tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
             }
-            return Err(AppError::Overloaded(
-                "repo is busy with another push, retry shortly".into(),
-            ));
+            return Err(AppError::Overloaded(message.into()));
         }
     };
 
     // Admission permits are taken HERE, AFTER the per-repo lease and BEFORE acquire_write.
-    // Ordering is the fix (#174 P2 DoS): the lease is a block-and-wait serializer, so a
-    // second same-repo push can park on `acquire` above for up to steal_after. Taking the
-    // scarce write permits only once we own the lease means a lease-blocked waiter pins NO
-    // write-pool slot while it waits. Otherwise a few hostile sources could stack same-repo
-    // pushes, hold every global slot on zero-byte lease-waiters, and shed 503 on every push
-    // to every OTHER repo node-wide. The per-source sub-cap belongs below the park for the
-    // same reason: its key is the resolved source IP, which collapses to one key for every
-    // pusher when TWIGPINE_TRUSTED_PROXY is unset (the default), so above the park it sheds
-    // cross-tenant too. Still before acquire_write, so the git op stays admission-gated
-    // (INV-10) and a saturated pool sheds 503 before spawning git.
+    // A push can park on a contended lease for up to steal_after. On that path,
+    // `acquire_for_push` caps both waiters on this repo and parked pushes from the
+    // same source across repos. Uncontended leases spend no waiter slots. A parked
+    // push holds neither a global write slot nor a per-source write slot, so
+    // blocked pushes cannot exhaust either write budget (#174 P2). Both write
+    // permits are still taken before acquire_write and before spawning git (INV-10).
     //
-    // Per-source sub-cap first (#174 P1-d): one source IP cannot occupy the whole write
-    // pool via many slow pushes. The push rate limiter bounds arrival RATE, not in-flight
-    // concurrency, so this cap is what bounds occupancy. Owner enforcement is on by
+    // Take the separate write per-source sub-cap first (#174 P1-d): one source
+    // cannot occupy the whole write pool via many slow pushes. The push rate limiter
+    // bounds arrival rate, not in-flight concurrency. Owner enforcement is on by
     // default now, but it is not what makes this cap load-bearing: an operator may turn it
     // off for a rolling upgrade, and even with it on a single owner can open many
     // concurrent slow pushes to their own repo.
-    // Keyed on the resolved source IP, NEVER the signed DID (a DID farm defeats
-    // a DID key); no verifiable peer uses the reserved unknown-peer bucket. Then the global write permit:
-    // pushes draw from the dedicated WRITE pool, separate from reads, and it is held for the
-    // whole op (moved into the AdmissionGuard below).
-    let caller_key = state.client_key(&headers, peer);
+    // Both source caps use `client_key`: resolved IPv4 host (including IPv4-mapped
+    // IPv6) or native IPv6 /64, never the signed DID. Clients behind the same NAT or
+    // unverified proxy share a key; requests without a verifiable peer share the
+    // unknown-peer bucket. Then take the global permit from the dedicated write pool,
+    // separate from reads, and hold it for the whole op in the AdmissionGuard below.
     let _caller_permit = match acquire_read_caller_permit(
         &state.git_write_per_caller,
         &caller_key,
@@ -11838,6 +11830,45 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn admission_288_owner_can_advertise_when_general_pool_is_full(pool: sqlx::PgPool) {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        use twigpine_core::identity::Keypair;
+
+        let owner = Keypair::generate();
+        let stranger = Keypair::generate();
+        let owner_did = owner.did().to_string();
+        let slug = owner_did.strip_prefix("did:key:").unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = f4_state_with_repo(pool, tmp.path(), "git", slug, "repo", false).await;
+        state.git_push_advert_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let router = crate::server::build_router(state);
+        let target = format!("/{slug}/repo.git/info/refs?service=git-receive-pack");
+        let request = |signer: Option<&Keypair>| {
+            let mut req = Request::builder().uri(&target);
+            if let Some(signer) = signer {
+                let signed = twigpine_core::http_sig::sign_request(signer, "GET", &target, b"");
+                req = req
+                    .header("content-digest", signed.content_digest)
+                    .header("signature-input", signed.signature_input)
+                    .header("signature", signed.signature);
+            }
+            req.body(Body::empty()).unwrap()
+        };
+        for signer in [None, Some(&stranger)] {
+            let response = router.clone().oneshot(request(signer)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+        let response = router.oneshot(request(Some(&owner))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
     /// #174 U2: the receive-pack advertisement is a write-path op, so it must not be
     /// shed by the READ per-caller sub-cap even when the caller's source IP has
     /// exhausted its read budget (e.g. concurrent clones from the same host). Fill
@@ -17418,6 +17449,10 @@ mod tests {
              park queue instead of shedding, holding its fully buffered pack for up to \
              steal_after (1260s at defaults); got {c:?}"
         );
+        assert!(matches!(
+            &c,
+            Err(AppError::Overloaded(message)) if message == "repo is busy with another push, retry shortly"
+        ));
         let resp = c.unwrap_err().into_response();
         assert_eq!(
             resp.status(),
@@ -17442,6 +17477,98 @@ mod tests {
 
         handle_a.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(60), handle_b).await;
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn admission_288_only_parked_pushes_share_a_source_budget(pool: sqlx::PgPool) {
+        use axum::extract::{Path, State};
+        use axum::Extension;
+        use std::time::Duration;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git_bin = write_fake_git(tmp.path(), "#!/bin/sh\ncat >/dev/null\n");
+        let owner = "z6waitscope";
+        let mut state = f4_state_with_repo(pool, tmp.path(), &git_bin, owner, "one", false).await;
+        state.repo_write_leases = crate::state::RepoWriteLeases::new(1);
+        let did = format!("did:key:{owner}");
+        for repo in ["two", "free"] {
+            seed_canonical_repo(&state.db, owner, repo, &format!("/unused-{repo}")).await;
+            state.repo_store.init(&did, repo).await.unwrap();
+        }
+        let one = crate::state::repo_identity_key(&did, "one");
+        let two = crate::state::repo_identity_key(&did, "two");
+        let _held_one = state.repo_write_leases.try_acquire(&one).await.unwrap();
+        let _held_two = state.repo_write_leases.try_acquire(&two).await.unwrap();
+        let push = |repo: &'static str, peer: &'static str| {
+            let state = state.clone();
+            let did = did.clone();
+            async move {
+                git_receive_pack(
+                    State(state),
+                    Path((owner.into(), repo.into())),
+                    Extension(AuthenticatedDid(did)),
+                    None,
+                    crate::rate_limit::PeerAddr(Some(peer.parse().unwrap())),
+                    axum::http::HeaderMap::new(),
+                    axum::body::Bytes::from_static(b"0000"),
+                )
+                .await
+            }
+        };
+        let source = "203.0.113.81:5000";
+        let parked = tokio::spawn(push("one", source));
+        assert!(
+            f1_wait_for(F1_BACKSTOP, || state.repo_write_leases.waiters_for(&one)
+                == 1)
+            .await
+        );
+        let shed = tokio::time::timeout(Duration::from_secs(2), push("two", source))
+            .await
+            .expect("a source at its waiter cap must shed rather than park on another repo");
+        assert!(matches!(shed, Err(AppError::Overloaded(_))), "{shed:?}");
+        let repo = state.db.get_repo(owner, "two").await.unwrap().unwrap();
+        let (status, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, last_error FROM receive_pack_requests WHERE repo_id = $1",
+        )
+        .bind(repo.id)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, crate::db::request_state::REJECTED_AT_GIT);
+        assert_eq!(
+            last_error.as_deref(),
+            Some("source write-lease waiter cap reached")
+        );
+        assert!(matches!(
+            &shed,
+            Err(AppError::Overloaded(message))
+                if message == "too many pushes waiting from this source, retry shortly"
+        ));
+        assert_eq!(state.repo_write_leases.waiters_for(&two), 0);
+        let free = tokio::time::timeout(F1_BACKSTOP, push("free", source))
+            .await
+            .expect("an uncontended repo must never wait for a source slot");
+        assert!(!matches!(free, Err(AppError::Overloaded(_))), "{free:?}");
+
+        let other = tokio::spawn(push("two", "203.0.113.82:5000"));
+        assert!(
+            f1_wait_for(F1_BACKSTOP, || state.repo_write_leases.waiters_for(&two)
+                == 1)
+            .await
+        );
+        other.abort();
+        let _ = other.await;
+        parked.abort();
+        let _ = parked.await;
+        let retry = tokio::spawn(push("two", source));
+        assert!(
+            f1_wait_for(F1_BACKSTOP, || state.repo_write_leases.waiters_for(&two)
+                == 1)
+            .await
+        );
+        retry.abort();
+        let _ = retry.await;
     }
 
     /// #174 U1 scenario 2, THE REGRESSION GUARD for the rejected design. A source parked
