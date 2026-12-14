@@ -102,8 +102,9 @@ Optional:
 On Unix, before reusing an existing identity key with a build that omits
 `p2p`, check that the account running the node owns both the key file and its
 dedicated directory. Use mode `0700` for the directory and `0600` for the key.
-The default key path is `~/.twigpine/identity.pem`; `TWIGPINE_KEY` can point
-to a different file.
+The default key path is `~/.twigpine/identity.pem`. If `~/.twigpine` is absent
+and the legacy `~/.gitlawb` directory exists, the default is
+`~/.gitlawb/identity.pem`. Set `TWIGPINE_KEY` to use a different file.
 
 Without `p2p`, startup skips the libp2p key initialization that can tighten a
 directory shared by the two keys. Loading an existing identity key does not
@@ -111,9 +112,11 @@ change its permissions or those of its directory. If the key is in a shared
 system directory, move it to a dedicated private directory and update
 `TWIGPINE_KEY` rather than changing permissions on the shared directory.
 
-Move `ucan.json` into the new private key parent directory, or recreate it
-there by registering again. Move any per-repo delegation files under
-`delegations/` alongside it, or re-import the delegations after the move.
+Move `ucan.json` into the new private key parent directory. If you no longer
+have it, you can recreate it by registering again, but re-registering resets
+the agent's stored trust score on that node to `0.05`. Move any per-repo
+delegation files under `delegations/` alongside it, or re-import the
+delegations after the move.
 Also move any keygraft state files (`keygraft-pq.json`, `keygraft-next.json`,
 and `keygraft-pending.json`) alongside the PEM so keygraft revocation still
 works.
