@@ -4,7 +4,6 @@
 // real node; `src/main.rs` is a thin shim over `run()`. Modules the harness
 // reaches are `pub`; the rest stay crate-private.
 mod admin;
-mod ans104;
 pub mod api;
 mod arweave;
 mod arweave_v2;
@@ -156,6 +155,8 @@ pub async fn run() -> Result<()> {
         config.validate_features().map_err(anyhow::Error::msg)?;
         return run_admin_command(command, &config).await;
     }
+
+    arweave_v2::validate_config(&config.bundler_url, &config.arweave_gateway)?;
 
     let git_bin = twigpine_core::legacy_env::read("GIT_BIN")
         .map(|value| {
@@ -993,6 +994,9 @@ pub async fn run() -> Result<()> {
     // the note at the other spawns above): its first tick must not interleave
     // with the one-shot reconcile/drain on backlog rows.
     let _due_request_worker = spawn_due_request_worker(&state);
+    if !state.config.bundler_url.is_empty() {
+        tokio::spawn(arweave_v2::run_worker(state.clone()));
+    }
 
     // Model hosting workers (verify + sweep) only run while the operator
     // flag is on; the block store is the flag's live form.

@@ -815,6 +815,26 @@ impl RepoStore {
     /// matching the under-lock refresh path: a transient storage blip must be a
     /// retryable refusal (`RepoUnavailable`), not a 500 or a silently stale read.
     pub async fn read_snapshot(&self, owner_did: &str, repo_name: &str) -> Result<RepoSnapshot> {
+        if let Some(snapshot) = self.read_archive_snapshot(owner_did, repo_name).await? {
+            return Ok(snapshot);
+        }
+        let (owner_slug, local_path) = self.local_path(owner_did, repo_name)?;
+        // A local fallback must pass the same quarantine gate as acquire.
+        Ok(RepoSnapshot::live(
+            self.confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
+                .await?,
+        ))
+    }
+
+    pub(crate) fn has_archive(&self) -> bool {
+        self.tigris.is_some()
+    }
+
+    pub(crate) async fn read_archive_snapshot(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+    ) -> Result<Option<RepoSnapshot>> {
         let (owner_slug, local_path) = self.local_path(owner_did, repo_name)?;
 
         if let Some(ref tigris) = self.tigris {
@@ -847,7 +867,7 @@ impl RepoStore {
                             }
                         })?;
                     return match snapshot {
-                        DownloadExtract::Snapshot(dir) => Ok(dir.into_repo_snapshot()),
+                        DownloadExtract::Snapshot(dir) => Ok(Some(dir.into_repo_snapshot())),
                         DownloadExtract::Published(_) => {
                             unreachable!("snapshot downloads never publish into the live path")
                         }
@@ -864,13 +884,7 @@ impl RepoStore {
             }
         }
 
-        // Tigris disabled or repo not in Tigris — fall back to local, through
-        // the SAME gate `acquire` uses. This reader had none, so the tree one
-        // reader refused as unconfirmed the other handed out as a snapshot.
-        Ok(RepoSnapshot::live(
-            self.confirm_live_tree(owner_did, &owner_slug, repo_name, local_path)
-                .await?,
-        ))
+        Ok(None)
     }
 
     /// Take a write lock (Postgres advisory lock), ensure repo is local, return guard.

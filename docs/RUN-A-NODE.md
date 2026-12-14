@@ -412,6 +412,50 @@ bill forever.
 - `TWIGPINE_BLOCKSTORE_S3_BUCKET` - set to store blocks in S3 instead; reuses the same `AWS_*` endpoint and credentials as the Tigris repo backend.
 - `TWIGPINE_IRYS_URL` - Irys endpoint for the Arweave release anchor consumers discover with `twigpine model fetch` (empty disables anchoring; `https://devnet.irys.xyz` for devnet).
 
+## Arweave ref anchoring
+
+- `TWIGPINE_BUNDLER_URL` - Full signed ANS-104 upload endpoint for ref updates. Empty by default. For Turbo, use `https://upload.ardrive.io/v1/tx/solana` with the node's Ed25519 signer. The endpoint must accept an `application/octet-stream` data item and return HTTP 200 with a JSON receipt containing the same item ID.
+- `TWIGPINE_ARWEAVE_GATEWAY` - Gateway for ref-anchor links and `twigpine verify`. Defaults to `https://ardrive.net`. Verification needs AR.IO item offsets and byte-range reads of the root bundle; the ordinary item URL only exposes the payload.
+
+Ref anchoring publishes accepted transitions on fully public repositories
+only when the push passes the same announce gate as gossip and GraphQL.
+On archive-backed nodes, the archive must also be confirmed before the
+effects drain can queue a signed item or the uploader can claim it.
+An IPFS pin is not required. Ref anchoring no longer uses `TWIGPINE_IRYS_URL`;
+model releases and encrypted manifests still do. The signed item uses the
+`gitlawb/ref-update/v2` tag and carries the existing signed v1 certificate.
+Private repos, mirrors and repos with visibility rules are not eligible.
+
+List accepted uploads with the signed `GET /api/v1/arweave/anchors` request.
+Use `arweave_tx_id` with an independently known issuer:
+
+```sh
+twigpine verify "$ITEM_ID" --expect-node "$ISSUER_DID"
+```
+
+This verifies the item ID, envelope and certificate signatures. It does not
+verify Arweave settlement, pusher authorization, continuity or the served head.
+An item can be accepted by the bundler before the gateway indexes it. The
+node stores the original receipt in `anchor_jobs.receipt`, not as proof of
+settlement. It retries connection failures up to three total attempts, but
+does not resend after a lost or unverifiable response. If releasing a
+known-unsent claim fails, the worker retries that database update while it
+is running and does not resend until the release succeeds. Jobs that cannot read
+repo policy stay pending with a diagnostic. If a valid receipt cannot be
+saved, the worker retries the local write without uploading again. After
+those attempts are exhausted, the job remains uncertain.
+An `uploaded_off_index` job retains its receipt but has no index entry because
+its repo disappeared during the upload. Inspect `item_id`,
+`status` and `last_error` in `anchor_jobs` for gaps. A `NULL` status means
+the bundler was unset when the job was queued. A `pending` job has a signed
+item ready to upload. A `skipped` job was ineligible; `last_error` gives
+the reason. Skipped jobs are not automatically re-queued if the repo later
+becomes public. If visibility rules can't be read at enqueue time, the
+effects drain records the error on the push request and retries instead
+of creating a skipped job. For `uncertain` jobs, use
+the stored item ID to verify independently once the gateway indexes it. A
+gateway miss does not prove the upload failed.
+
 ---
 
 ## Operational checklist

@@ -523,27 +523,24 @@ pub struct RepoPushEvent {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RefCertificate {
+pub use twigpine_core::ref_anchor::RefCertificate;
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct SignedAnchorJob {
     pub id: String,
     pub repo_id: String,
-    pub ref_name: String,
-    pub old_sha: String,
-    pub new_sha: String,
-    pub pusher_did: String,
-    pub node_did: String,
-    pub signature: String,
-    pub issued_at: String,
-    /// #26 Split PR 3 — the wire-format version of this cert. v1 is
-    /// the pre-versioning 7-field payload (no `version` key in the
-    /// signed bytes). v2+ is reserved for a new signed payload shape
-    /// that carries the version inside the signed bytes; it is not
-    /// v1 plus unsigned fields, because flipping this column must
-    /// invalidate the signature. Clients refuse to verify versions
-    /// they cannot represent rather than guessing.
-    pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pusher_evidence: Option<twigpine_core::push_evidence::TransitionEvidence>,
+    pub item_id: String,
+    pub item_bytes: Vec<u8>,
+}
+
+pub(crate) enum AnchorUpload<'a> {
+    Disabled,
+    Skipped(&'a str),
+    Pending {
+        item_id: &'a str,
+        item_bytes: &'a [u8],
+        issuer_did: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3366,6 +3363,21 @@ const MIGRATIONS: &[Migration] = &[
             "ALTER TABLE repos ADD COLUMN IF NOT EXISTS mirror_visibility_checked_at TIMESTAMPTZ",
             "ALTER TABLE repos ADD COLUMN IF NOT EXISTS read_quarantined BOOLEAN GENERATED ALWAYS AS (quarantined OR mirror_visibility_blocked) STORED",
             "CREATE INDEX IF NOT EXISTS idx_repos_mirror_visibility_targets ON repos (id) WHERE origin_node_did IS NOT NULL",
+        ],
+    },
+    Migration {
+        version: 61,
+        name: "signed_ref_anchors",
+        stmts: &[
+            "ALTER TABLE anchor_jobs ADD COLUMN IF NOT EXISTS item_id TEXT, ADD COLUMN IF NOT EXISTS item_bytes BYTEA, ADD COLUMN IF NOT EXISTS status TEXT, ADD COLUMN IF NOT EXISTS last_error TEXT, ADD COLUMN IF NOT EXISTS receipt JSONB, ADD COLUMN IF NOT EXISTS issuer_did TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_anchor_jobs_upload_pending ON anchor_jobs (issuer_did, created_at, id) WHERE status = 'pending'",
+        ],
+    },
+    Migration {
+        version: 62,
+        name: "ref_anchor_archive_publication",
+        stmts: &[
+            "ALTER TABLE receive_pack_requests ADD COLUMN IF NOT EXISTS archive_pending BOOLEAN NOT NULL DEFAULT FALSE",
         ],
     },
 ];
@@ -7372,6 +7384,7 @@ impl Db {
         signature_input: &str,
         content_digest: &str,
         push_evidence: Option<&twigpine_core::push_evidence::PushEvidence>,
+        archive_pending: bool,
     ) -> Result<Vec<PendingRefTransition>> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -7379,8 +7392,8 @@ impl Db {
                (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
                 state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
                 last_error, next_attempt_at, created_at, completed_at,
-                signature_header, signature_input, content_digest)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#,
+                signature_header, signature_input, content_digest, archive_pending)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)"#,
         )
         .bind(&req.id)
         .bind(&req.repo_id)
@@ -7400,6 +7413,7 @@ impl Db {
         .bind(req.signature_header.as_deref())
         .bind(req.signature_input.as_deref())
         .bind(req.content_digest.as_deref())
+        .bind(archive_pending)
         .execute(&mut *tx)
         .await?;
         // Durable versioned proof, same txn as intent: survives child
@@ -8782,19 +8796,37 @@ impl Db {
         Ok(res.map(row_to_cert))
     }
 
-    /// Idempotent anchor job insert. Returns `true` if a NEW row was
-    /// created, `false` if the `(repo_id, ref_name, old_sha, new_sha)`
-    /// unique index already had a row. PR 2's transport will read these
-    /// rows; the recovery drain writes them with `ON CONFLICT DO NOTHING`
-    /// so re-running the drain cannot create a second upload request.
-    #[allow(dead_code)] // wired by the handler refactor in the next slice
-    pub async fn insert_anchor_job_idempotent(&self, job: &AnchorJob) -> Result<bool> {
+    /// Insert an occurrence or upgrade an unsigned, unconfigured occurrence.
+    pub(crate) async fn insert_anchor_job_idempotent(
+        &self,
+        job: &AnchorJob,
+        upload: AnchorUpload<'_>,
+    ) -> Result<bool> {
+        let (item_id, item_bytes, issuer_did, status, last_error) = match upload {
+            AnchorUpload::Disabled => (None, None, None, None, None),
+            AnchorUpload::Skipped(reason) => (None, None, None, Some("skipped"), Some(reason)),
+            AnchorUpload::Pending {
+                item_id,
+                item_bytes,
+                issuer_did,
+            } => (
+                Some(item_id),
+                Some(item_bytes),
+                Some(issuer_did),
+                Some("pending"),
+                None,
+            ),
+        };
         let res = sqlx::query(
             r#"INSERT INTO anchor_jobs
                (id, repo_id, ref_name, old_sha, new_sha, pusher_did, created_at, claimed_at,
-                request_id, request_ordinal)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-               ON CONFLICT (id) DO NOTHING"#,
+                request_id, request_ordinal, item_id, item_bytes, issuer_did, status, last_error)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+               ON CONFLICT (id) DO UPDATE SET item_id = EXCLUDED.item_id,
+                   item_bytes = EXCLUDED.item_bytes, issuer_did = EXCLUDED.issuer_did,
+                   status = EXCLUDED.status, last_error = EXCLUDED.last_error
+               WHERE anchor_jobs.item_id IS NULL AND anchor_jobs.status IS NULL
+                   AND EXCLUDED.status IS NOT NULL"#,
         )
         .bind(&job.id)
         .bind(&job.repo_id)
@@ -8806,9 +8838,106 @@ impl Db {
         .bind(job.claimed_at.as_deref())
         .bind(job.request_id.as_deref())
         .bind(job.request_ordinal)
+        .bind(item_id)
+        .bind(item_bytes)
+        .bind(issuer_did)
+        .bind(status)
+        .bind(last_error)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
+    }
+
+    pub(crate) async fn archive_publication_pending(&self, request_id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT archive_pending FROM receive_pack_requests WHERE id = $1")
+                .bind(request_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn confirm_archive_publication(&self, request_id: &str) -> Result<()> {
+        sqlx::query("UPDATE receive_pack_requests SET archive_pending = FALSE WHERE id = $1 AND archive_pending")
+            .bind(request_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn pending_signed_anchors(
+        &self,
+        issuer: &str,
+    ) -> Result<Vec<SignedAnchorJob>> {
+        Ok(sqlx::query_as(
+            "SELECT id, repo_id, item_id, item_bytes FROM anchor_jobs
+             WHERE status = 'pending' AND issuer_did = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM receive_pack_requests
+                   WHERE id = anchor_jobs.request_id AND archive_pending
+               )
+             ORDER BY created_at, id LIMIT 16",
+        )
+        .bind(issuer)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn claim_signed_anchor(&self, id: &str, epoch: i64) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE anchor_jobs SET status = 'uncertain', claimed_at = $2, last_error = NULL
+             WHERE id = $1 AND status = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM receive_pack_requests
+                   WHERE id = anchor_jobs.request_id AND archive_pending
+               )
+               AND EXISTS (
+                   SELECT 1 FROM repos
+                   WHERE repos.id = anchor_jobs.repo_id AND repos.policy_epoch = $3
+               )
+             RETURNING claimed_at",
+        )
+        .bind(id)
+        .bind(Utc::now().to_rfc3339())
+        .bind(epoch)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn release_unsent_anchor(&self, id: &str, claimed_at: &str) -> Result<bool> {
+        Ok(sqlx::query(
+            "UPDATE anchor_jobs
+             SET status = 'pending', claimed_at = NULL, last_error = 'could not connect to bundler'
+             WHERE id = $1 AND status = 'uncertain' AND claimed_at = $2",
+        )
+        .bind(id)
+        .bind(claimed_at)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    pub(crate) async fn set_signed_anchor_status(
+        &self,
+        id: &str,
+        expected_status: &str,
+        status: &str,
+        error: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE anchor_jobs
+             SET status = $3, last_error = $4,
+                 claimed_at = CASE WHEN $3 = 'pending' THEN NULL ELSE claimed_at END
+             WHERE id = $1 AND status = $2",
+        )
+        .bind(id)
+        .bind(expected_status)
+        .bind(status)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Insert a durable versioned proof record. Idempotent by request_id;
@@ -11764,6 +11893,7 @@ pub struct ArweaveAnchor {
     pub new_sha: String,
     pub cid: Option<String>,
     pub irys_tx_id: String,
+    pub arweave_tx_id: String,
     pub arweave_url: String,
     pub node_did: String,
     pub anchored_at: String,
@@ -11783,7 +11913,25 @@ pub struct RecordAnchorInput<'a> {
 }
 
 impl Db {
+    #[cfg(test)]
     pub async fn record_arweave_anchor(&self, input: &RecordAnchorInput<'_>) -> Result<()> {
+        self.record_anchor(input, None).await
+    }
+
+    pub(crate) async fn record_signed_anchor(
+        &self,
+        input: &RecordAnchorInput<'_>,
+        job: &SignedAnchorJob,
+        receipt: &serde_json::Value,
+    ) -> Result<()> {
+        self.record_anchor(input, Some((job, receipt))).await
+    }
+
+    async fn record_anchor(
+        &self,
+        input: &RecordAnchorInput<'_>,
+        signed: Option<(&SignedAnchorJob, &serde_json::Value)>,
+    ) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         // `arweave_anchors` is slug-scoped and cascaded by `delete_repo_by_id`;
@@ -11793,6 +11941,32 @@ impl Db {
         let slug = normalize_repo_slug(input.repo);
         let mut tx = self.pool.begin().await?;
         lock_repo_slug(&mut tx, &slug).await?;
+        if let Some((job, receipt)) = signed {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repos WHERE id = $1)")
+                    .bind(&job.repo_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let (status, last_error) = if exists {
+                ("accepted", None)
+            } else {
+                ("uploaded_off_index", Some("repo no longer exists"))
+            };
+            let updated = sqlx::query(
+                "UPDATE anchor_jobs SET status = $3, receipt = $2, last_error = $4
+                 WHERE id = $1 AND status = 'uncertain'",
+            )
+            .bind(&job.id)
+            .bind(sqlx::types::Json(receipt))
+            .bind(status)
+            .bind(last_error)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 0 || !exists {
+                tx.commit().await?;
+                return Ok(());
+            }
+        }
         sqlx::query(
             "INSERT INTO arweave_anchors (id, repo, owner_did, ref_name, old_sha, new_sha, cid, irys_tx_id, arweave_url, node_did, anchored_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
@@ -11860,6 +12034,7 @@ impl Db {
                 new_sha: r.get("new_sha"),
                 cid: r.get("cid"),
                 irys_tx_id: r.get("irys_tx_id"),
+                arweave_tx_id: r.get("irys_tx_id"),
                 arweave_url: r.get("arweave_url"),
                 node_did: r.get("node_did"),
                 anchored_at: r.get("anchored_at"),
@@ -13898,6 +14073,14 @@ mod migration_tests {
         (
             60,
             "370ff3f25a40e64f5f4e2285e36acd0f0c38742a22d28ec68825d6a06723fe32",
+        ),
+        (
+            61,
+            "9798f00d1518d3149300b02ac8c96b7c2f78d00ae82f5d341e68c2d82e3d6177",
+        ),
+        (
+            62,
+            "b014f4191aa9b8b799a6cbfde32a4fffd6532242e18c5cdcb850b0a38e37df0b",
         ),
     ];
 
@@ -24606,7 +24789,7 @@ mod pending_ref_transition_tests {
 
     use super::{
         anchor_job_id_for, deterministic_id, pending_state, push_event_id_for, ref_cert_id_for,
-        AnchorJob, Db, PendingRefTransition, RepoRecord,
+        AnchorJob, AnchorUpload, Db, PendingRefTransition, RepoRecord,
     };
     use crate::api::repos::RefUpdate;
     use chrono::Utc;
@@ -24882,9 +25065,14 @@ mod pending_ref_transition_tests {
             request_id: Some(row.request_id.clone()),
             request_ordinal: Some(row.ordinal),
         };
-        assert!(db.insert_anchor_job_idempotent(&job).await.unwrap());
+        assert!(db
+            .insert_anchor_job_idempotent(&job, AnchorUpload::Disabled)
+            .await
+            .unwrap());
         assert!(
-            !db.insert_anchor_job_idempotent(&job).await.unwrap(),
+            !db.insert_anchor_job_idempotent(&job, AnchorUpload::Disabled)
+                .await
+                .unwrap(),
             "a second anchor insert with the same id is a no-op"
         );
         assert_eq!(

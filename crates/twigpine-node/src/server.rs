@@ -613,9 +613,8 @@ pub fn build_router(state: AppState) -> Router {
     // `list_anchors` rejects callers without a verified `AuthenticatedDid`, so
     // unsigned enumeration is denied. The same `optional_signature` layer used
     // on the other read surfaces is applied here, closing the anonymous
-    // anchor-listing gap alongside `/api/v1/ipfs/pins`. The verify endpoint
-    // and its probe are deferred to the vertical slice with the uploader and
-    // a real provider contract.
+    // anchor-listing gap alongside `/api/v1/ipfs/pins`. The CLI verifies
+    // known item IDs independently of this local index.
     let arweave_routes = Router::new()
         .route("/api/v1/arweave/anchors", get(arweave::list_anchors))
         .layer(middleware::from_fn_with_state(

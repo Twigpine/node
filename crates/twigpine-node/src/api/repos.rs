@@ -54,8 +54,8 @@ const FEDERATED_RESPONSE_OVERHEAD_BYTES: usize = 256;
 /// (callers fetch once and may reuse it, e.g. for encrypt-then-pin).
 ///
 /// Returns `(announce, withheld)`: `announce` is whether the repo may be
-/// announced/replicated to the anonymous public at all (also gates gossip and
-/// Arweave anchoring downstream), and `withheld` is the anonymous withheld object
+/// announced/replicated to the anonymous public at all (also gates gossip),
+/// and `withheld` is the anonymous withheld object
 /// set (blobs and withheld-subtree trees) when announceable (`None` when not
 /// announceable). A failed/panicked withheld walk fails closed on both axes:
 /// `announce` is forced false and `withheld` is `None`, so an unvetted push
@@ -170,11 +170,37 @@ async fn replication_withheld_set_capped(
     // Fail closed on a failed/panicked withheld walk: with `announce` already
     // true here, a `None` withheld can only mean the walk errored (rules are
     // necessarily `Some`, else we returned above). Suppress the announce too so
-    // a push we couldn't vet does not gossip, notify peers, or anchor to Arweave.
+    // a push we couldn't vet does not gossip or notify peers.
     match withheld {
         Some(withheld) => (announce, Some(withheld)),
         None => (false, None),
     }
+}
+
+pub(crate) async fn vet_push_announce(
+    state: &AppState,
+    record: &RepoRecord,
+    rules: Option<Vec<crate::db::VisibilityRule>>,
+    disk_path: std::path::PathBuf,
+    updates: &[RefUpdate],
+) -> bool {
+    replication_withheld_set_capped(
+        state.git_encrypt_semaphore.clone(),
+        rules,
+        &record.owner_did,
+        record.is_public,
+        disk_path,
+        state.git_bin.clone(),
+        std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+        None,
+        updates
+            .iter()
+            .map(|update| update.new_sha.clone())
+            .filter(|sha| !is_zero_oid(sha))
+            .collect(),
+    )
+    .await
+    .0
 }
 
 /// The replicable object set for a full-scan pin fallback, failing closed (#99, #172).
@@ -3550,6 +3576,7 @@ pub async fn git_receive_pack(
     // aggregate the early return below would otherwise leave behind. The
     // refuse is a no-op on an id that never committed.
     let _intent_guard = IntentDropGuard::new(state.db.clone(), request_id.clone());
+    let archive_pending = state.repo_store.has_archive();
     let db_result = tokio::time::timeout(
         db_timeout,
         state.db.insert_receive_pack_request_with_children(
@@ -3562,6 +3589,7 @@ pub async fn git_receive_pack(
             &signature_input,
             &content_digest,
             push_evidence.as_ref(),
+            archive_pending,
         ),
     )
     .await;
@@ -4572,6 +4600,11 @@ pub async fn git_receive_pack(
         publish_durability.record(outcome).await;
     }
     outcome.into_result()?;
+    if archive_pending && disposition.release_ok {
+        if let Err(error) = state.db.confirm_archive_publication(&request_id).await {
+            tracing::warn!(%request_id, %error, "archive publication confirmation left for drain");
+        }
+    }
     // Clean path: clone (a) already dropped inside run_git_service when the receive-pack
     // group was reaped; clone (b) held here spanned the success-only Tigris upload that
     // ran inside release() above. Drop it now so a second same-repo push proceeds the
@@ -5188,25 +5221,14 @@ pub(crate) async fn post_receive_replication_tail(
     let vetted = if coalesced || !announce_at_root {
         false
     } else {
-        replication_withheld_set_capped(
-            state.git_encrypt_semaphore.clone(),
+        vet_push_announce(
+            &state,
+            &record,
             rules_opt.clone(),
-            &record.owner_did,
-            record.is_public,
             disk_path.clone(),
-            state.git_bin.clone(),
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            None,
-            // Candidates below come from this push's tips; walk them too.
-            ref_updates
-                .iter()
-                .map(|u| u.new_sha.clone())
-                .filter(|s| !is_zero_oid(s))
-                .collect(),
+            &ref_updates,
         )
         .await
-        .1
-        .is_some()
     };
 
     // The announce verdict this push hands its Pinata worker (#287). An admitted push
@@ -5279,7 +5301,7 @@ pub(crate) async fn post_receive_replication_tail(
     // #174 P2-2 scope note: this SECOND detached spawn is deliberately NOT brought
     // under the per-repo encryption coalescing above, because unlike the idempotent
     // recovery-copy walk it does PER-PUSH, PER-REF work — branch→CID upserts, gossip
-    // publish, GraphQL subscription broadcast, Arweave anchoring, and peer notify, each
+    // publish, GraphQL subscription broadcast, and peer notify, each
     // keyed to THIS push's ref_updates. Coalescing (or shedding) it against an in-flight
     // task for the same repo would DROP a later push's ref-update announcements (a
     // correctness regression), not merely delay a duplicate. So the task stays one per
@@ -5298,9 +5320,6 @@ pub(crate) async fn post_receive_replication_tail(
         repo_id: record.id.clone(),
         // Peer notify targets peer-chosen URLs and keeps the policy client.
         http_client: Arc::clone(&state.http_client),
-        // Pinata and Irys are operator-configured and may be private, as in
-        // the reconciliation sweep.
-        operator_client: crate::operator_http_client(),
         node_did: state.node_did.to_string(),
         repo_slug: format!(
             "{}/{}",
@@ -5315,7 +5334,6 @@ pub(crate) async fn post_receive_replication_tail(
         p2p: state.p2p.clone(),
         pusher_did: did,
         ref_update_tx: state.ref_update_tx.clone(),
-        irys_url: state.config.irys_url.clone(),
         owner_did: record.owner_did.clone(),
         self_public_url: state.config.public_url.clone(),
         node_keypair: Arc::clone(&state.node_keypair),
@@ -5340,7 +5358,6 @@ struct PinataTaskCtx {
     db: Arc<crate::db::Db>,
     repo_id: String,
     http_client: Arc<reqwest::Client>,
-    operator_client: &'static reqwest::Client,
     node_did: String,
     repo_slug: String,
     /// `(ref_name, old_sha, new_sha)` per ref this push moved.
@@ -5349,7 +5366,6 @@ struct PinataTaskCtx {
     p2p: Option<Arc<crate::p2p::P2pHandle>>,
     pusher_did: String,
     ref_update_tx: tokio::sync::broadcast::Sender<crate::state::RefUpdateBroadcast>,
-    irys_url: String,
     owner_did: String,
     self_public_url: Option<String>,
     node_keypair: Arc<twigpine_core::identity::Keypair>,
@@ -5376,8 +5392,8 @@ struct PinataTaskCtx {
 /// the withheld walk here over both current refs and its own non-zero new tips,
 /// before any pin permit, keeps only the bool and drops the set. A failed walk
 /// means no announce, the same fail-closed answer the walk gives everywhere
-/// else. Gossip, GraphQL broadcast, Arweave anchoring and peer notify all fire
-/// before acquiring `pin_semaphore` (with `cid: None`); only after fanout does
+/// else. Gossip, GraphQL broadcast and peer notify all fire
+/// before acquiring `pin_semaphore`; only after fanout does
 /// a push that may announce on a node with a Pinata JWT and pin work take a pin
 /// permit and upsert `branch_cids` for newly confirmed pairs.
 async fn run_pinata_task(ctx: PinataTaskCtx) {
@@ -5435,8 +5451,7 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
         // Gated on `announce`: /graphql/ws is unauthenticated (mounted after
         // the optional_signature layer), and the subscription resolver has no
         // caller to gate against, so only publicly-readable ref updates may
-        // reach anonymous subscribers. Mirrors the gossip (above) and Arweave
-        // (below) sends, which are already `announce`-gated. Without this a
+        // reach anonymous subscribers. Mirrors the gossip send above. Without this a
         // private-repo push would leak live ref metadata over the socket —
         // the subscription analog of #112/#114.
         let now_ts = chrono::Utc::now().to_rfc3339();
@@ -5453,53 +5468,10 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
             });
         }
 
-        // Arweave permanent anchoring — fire for each ref update.
-        // Suppressed for repos the public cannot read (public permanent ledger).
-        if !ctx.irys_url.is_empty() {
-            for (ref_name, old_sha, new_sha) in &ctx.ref_updates {
-                let anchor = crate::arweave::RefAnchor {
-                    repo: ctx.repo_slug.clone(),
-                    owner_did: ctx.owner_did.clone(),
-                    ref_name: ref_name.clone(),
-                    old_sha: old_sha.clone(),
-                    new_sha: new_sha.clone(),
-                    cid: None,
-                    timestamp: now_ts.clone(),
-                    node_did: ctx.node_did.clone(),
-                };
-                match crate::arweave::anchor_ref_update(ctx.operator_client, &ctx.irys_url, &anchor)
-                    .await
-                {
-                    Ok(tx_id) if !tx_id.is_empty() => {
-                        let arweave_url = crate::arweave::arweave_url(&tx_id);
-                        let _ = ctx
-                            .db
-                            .record_arweave_anchor(&crate::db::RecordAnchorInput {
-                                repo: &ctx.repo_slug,
-                                owner_did: &ctx.owner_did,
-                                ref_name,
-                                old_sha,
-                                new_sha,
-                                cid: None,
-                                irys_tx_id: &tx_id,
-                                arweave_url: &arweave_url,
-                                node_did: &ctx.node_did,
-                            })
-                            .await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(repo=%ctx.repo_slug, err=%e, "Arweave anchor failed")
-                    }
-                }
-            }
-        }
-
         // HTTP peer notification — notify all known peers to pull from us.
         // This is the reliable fallback when Gossipsub p2p is not yet connected.
         // Suppressed for repos the public cannot read. Runs after local GraphQL
-        // broadcast and Arweave anchoring so a slow or unreachable peer cannot
-        // delay them.
+        // broadcast so a slow or unreachable peer cannot delay it.
         if let Ok(peers) = ctx.db.list_peers().await {
             let mut shared_retry_sleep = NOTIFY_RETRY_POLICY.budget;
             for peer in peers {
@@ -18591,10 +18563,10 @@ mod tests {
         assert_eq!(broadcast.ref_name, "refs/heads/main");
     }
 
-    /// The live push path reaches operator-configured Pinata and Irys endpoints
+    /// The live push path reaches operator-configured Pinata endpoints
     /// whose hostname resolves to loopback, as the reconciliation sweep does.
     /// The state carries the real policy client, which refuses `localhost`, so
-    /// this fails if either call goes back to `state.http_client`. Runs in a
+    /// this fails if the call goes back to `state.http_client`. Runs in a
     /// child with proxy variables stripped so a runner proxy cannot intercept
     /// the operator client's request. Not `sqlx::test`: parent and child would
     /// share its database name, so the child makes its own scratch database.
@@ -18649,17 +18621,8 @@ mod tests {
             crate::build_http_client().expect("failed to build production http client"),
         );
         let (pinata, cid) = f2a_pinata(&mut state).await;
-        let mut irys = mockito::Server::new_async().await;
-        let irys_mock = irys
-            .mock("POST", "/upload")
-            .with_status(200)
-            .with_body(r#"{"id":"f2alooptx"}"#)
-            .expect_at_least(1)
-            .create_async()
-            .await;
         let mut cfg = (*state.config).clone();
         cfg.pinata_upload_url = format!("http://localhost:{}/", pinata.socket_address().port());
-        cfg.irys_url = format!("http://localhost:{}", irys.socket_address().port());
         state.config = std::sync::Arc::new(cfg);
 
         // Hold the in-flight key so the push coalesces and only the per-push
@@ -18696,15 +18659,6 @@ mod tests {
         assert_eq!(mapped.len(), 1);
         assert_eq!(mapped[0].sha, c2);
         assert_eq!(mapped[0].cid, cid);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !irys_mock.matched_async().await {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for the Irys anchor via a loopback hostname"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
     }
 
     /// A push handler whose `release` parks at its pre-unlock point, so a test can
@@ -19252,6 +19206,82 @@ mod tests {
         gate.open();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         server.abort();
+    }
+
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn signed_anchor_waits_for_archive_publication(pool: sqlx::PgPool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
+        let (mut state, _, puts, server) = p3_compression_gated_state(
+            pool,
+            tmp.path(),
+            "z6p3anchor",
+            "c1",
+            Arc::clone(&gate),
+            true,
+        )
+        .await;
+        Arc::make_mut(&mut state.config).bundler_url = "https://bundler.example".into();
+        let repo = state
+            .db
+            .get_repo("did:key:z6p3anchor", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .db
+            .remove_visibility_rule(&repo.id, "/secret/**")
+            .await
+            .unwrap();
+
+        let mut push = Box::pin(p2_push(&state, "z6p3anchor", "c1"));
+        let request_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(20), &mut push)
+                        .await
+                        .is_err(),
+                    "the archive compression gate must still block the push"
+                );
+                if let Some(request) = state
+                    .db
+                    .list_receive_pack_requests_due(1)
+                    .await
+                    .unwrap()
+                    .pop()
+                {
+                    break request.id;
+                }
+            }
+        })
+        .await;
+        let request_id = request_id.unwrap_or_else(|error| {
+            gate.open();
+            panic!("push did not make its effects due: {error}");
+        });
+        let result = crate::durable_outbox::apply_request_effects(&state, &request_id).await;
+        let early = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        let early_puts = puts.load(std::sync::atomic::Ordering::SeqCst);
+        gate.open();
+        assert_eq!(push.await.unwrap().status(), axum::http::StatusCode::OK);
+        server.abort();
+
+        assert_eq!(early_puts, 0);
+        assert!(
+            early.is_empty(),
+            "effects promoted the anchor before archive publication: {result:?}"
+        );
+        let published = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        assert_eq!(published.len(), 1);
     }
 
     /// THE CONTROL, and what makes the assertion above attributable. Same setup,
@@ -20331,6 +20361,7 @@ exit 0
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -20436,6 +20467,7 @@ exit 0
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -20531,6 +20563,7 @@ exit 0
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -23479,7 +23512,6 @@ exit 0
             db: state.db.clone(),
             repo_id: rec.id.clone(),
             http_client: Arc::clone(&state.http_client),
-            operator_client: crate::operator_http_client(),
             node_did: state.node_did.to_string(),
             repo_slug: f2a_slug(rec),
             ref_updates: vec![(
@@ -23491,7 +23523,6 @@ exit 0
             p2p: None,
             pusher_did: F2A_PUSHER.to_string(),
             ref_update_tx: state.ref_update_tx.clone(),
-            irys_url: String::new(),
             owner_did: rec.owner_did.clone(),
             self_public_url: None,
             node_keypair: Arc::clone(&state.node_keypair),
