@@ -177,6 +177,32 @@ async fn replication_withheld_set_capped(
     }
 }
 
+pub(crate) async fn vet_push_announce(
+    state: &AppState,
+    record: &RepoRecord,
+    rules: Option<Vec<crate::db::VisibilityRule>>,
+    disk_path: std::path::PathBuf,
+    updates: &[RefUpdate],
+) -> bool {
+    replication_withheld_set_capped(
+        state.git_encrypt_semaphore.clone(),
+        rules,
+        &record.owner_did,
+        record.is_public,
+        disk_path,
+        state.git_bin.clone(),
+        std::time::Duration::from_secs(state.config.git_service_timeout_secs),
+        None,
+        updates
+            .iter()
+            .map(|update| update.new_sha.clone())
+            .filter(|sha| !is_zero_oid(sha))
+            .collect(),
+    )
+    .await
+    .0
+}
+
 /// The replicable object set for a full-scan pin fallback, failing closed (#99, #172).
 /// The full-scan candidate set includes dangling objects the reachable-only
 /// withheld set never classified, so compute the reachable visibility-allowed
@@ -5193,25 +5219,14 @@ pub(crate) async fn post_receive_replication_tail(
     let vetted = if coalesced || !announce_at_root {
         false
     } else {
-        replication_withheld_set_capped(
-            state.git_encrypt_semaphore.clone(),
+        vet_push_announce(
+            &state,
+            &record,
             rules_opt.clone(),
-            &record.owner_did,
-            record.is_public,
             disk_path.clone(),
-            state.git_bin.clone(),
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            None,
-            // Candidates below come from this push's tips; walk them too.
-            ref_updates
-                .iter()
-                .map(|u| u.new_sha.clone())
-                .filter(|s| !is_zero_oid(s))
-                .collect(),
+            &ref_updates,
         )
         .await
-        .1
-        .is_some()
     };
 
     // The announce verdict this push hands its Pinata worker (#287). An admitted push

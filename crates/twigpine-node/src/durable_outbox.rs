@@ -22,7 +22,7 @@
 //! rows.
 
 use crate::cert;
-use crate::db::PendingRefTransition;
+use crate::db::{AnchorUpload, PendingRefTransition};
 use crate::state::AppState;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -1334,6 +1334,7 @@ async fn run_effect_bundle(
         .as_ref()
         .and_then(|proof| proof.push_evidence.as_ref())
         .map(twigpine_core::push_evidence::PushEvidence::disclosures);
+    let mut announce = None;
     for (child, update) in accepted_children.iter().zip(&landed) {
         let write_artifacts = async {
             use anyhow::Context;
@@ -1398,24 +1399,46 @@ async fn run_effect_bundle(
                 request_id: Some(req.id.clone()),
                 request_ordinal: Some(child.ordinal),
             };
-            let anchor_repo = if state.config.bundler_url.is_empty() {
-                None
+            let signed;
+            let upload = if state.config.bundler_url.is_empty() {
+                AnchorUpload::Disabled
+            } else if let Some(repo) = crate::arweave_v2::public_anchor_repo(state, &req.repo_id)
+                .await
+                .context("read ref anchor eligibility")?
+            {
+                let allowed = match announce {
+                    Some(allowed) => allowed,
+                    None => {
+                        let rules = state.db.list_visibility_rules(&req.repo_id).await.ok();
+                        let allowed = crate::api::repos::vet_push_announce(
+                            state,
+                            &repo,
+                            rules,
+                            std::path::PathBuf::from(&repo.disk_path),
+                            &landed,
+                        )
+                        .await;
+                        announce = Some(allowed);
+                        allowed
+                    }
+                };
+                if allowed {
+                    signed = crate::arweave_v2::sign_anchor(&repo, &cert, &state.node_keypair)
+                        .context("sign ref anchor")?;
+                    AnchorUpload::Pending {
+                        item_id: &signed.0,
+                        item_bytes: &signed.1,
+                        issuer_did: &cert.node_did,
+                    }
+                } else {
+                    AnchorUpload::Skipped("push did not pass the announce gate")
+                }
             } else {
-                crate::arweave_v2::public_anchor_repo(state, &req.repo_id)
-                    .await
-                    .context("read ref anchor eligibility")?
+                AnchorUpload::Skipped("repo not eligible for public ref anchoring")
             };
-            let item = anchor_repo
-                .as_ref()
-                .map(|repo| crate::arweave_v2::sign_anchor(repo, &cert, &state.node_keypair))
-                .transpose()
-                .context("sign ref anchor")?;
-            let item = item
-                .as_ref()
-                .map(|(id, bytes)| (id.as_str(), bytes.as_slice(), cert.node_did.as_str()));
             state
                 .db
-                .insert_anchor_job_idempotent(&job, item)
+                .insert_anchor_job_idempotent(&job, upload)
                 .await
                 .context("insert anchor job")?;
             Ok::<(), anyhow::Error>(())
@@ -2262,6 +2285,155 @@ mod drain_tests {
             .await
             .unwrap();
         assert_eq!(status, "uncertain");
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_enqueue_skips_when_announce_walk_fails(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state_with(pool.clone(), |cfg| {
+            cfg.bundler_url = "https://bundler.example".into();
+        })
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        state.git_bin = directory.path().join("missing-git").display().to_string();
+        let row = make_row(
+            "anchor-announce",
+            "refs/heads/main",
+            &"a".repeat(40),
+            &"b".repeat(40),
+        );
+        stage_request_with_children(
+            &state.db,
+            &row.request_id,
+            &row.repo_id,
+            Some(row.ordinal),
+            std::slice::from_ref(&row),
+            parsed_report_ok(&[(&row.ref_name, true)]),
+        )
+        .await;
+        state
+            .db
+            .set_visibility_rule(
+                &row.repo_id,
+                "/secret/**",
+                crate::db::VisibilityMode::B,
+                &[],
+                &row.pusher_did,
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE SEQUENCE anchor_rules_read;
+             ALTER TABLE visibility_rules RENAME TO stored_visibility_rules;
+             CREATE VIEW visibility_rules AS
+             SELECT * FROM stored_visibility_rules WHERE nextval('anchor_rules_read') = 3;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(crate::arweave_v2::public_anchor_repo(&state, &row.repo_id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Done
+        ));
+        let job: (Option<Vec<u8>>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT item_bytes, status, last_error FROM anchor_jobs WHERE repo_id = $1",
+        )
+        .bind(&row.repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(job.0.is_none(), "failed announce walk left signed bytes");
+        assert_eq!(job.1.as_deref(), Some("skipped"));
+        assert_eq!(
+            job.2.as_deref(),
+            Some("push did not pass the announce gate")
+        );
+        assert!(state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_enqueue_skips_ineligible_repo_without_requeue(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state_with(pool.clone(), |cfg| {
+            cfg.bundler_url = "https://bundler.example".into();
+        })
+        .await;
+        let row = make_row(
+            "anchor-private",
+            "refs/heads/main",
+            &"a".repeat(40),
+            &"b".repeat(40),
+        );
+        stage_request_with_children(
+            &state.db,
+            &row.request_id,
+            &row.repo_id,
+            Some(row.ordinal),
+            std::slice::from_ref(&row),
+            parsed_report_ok(&[(&row.ref_name, true)]),
+        )
+        .await;
+        sqlx::query("UPDATE repos SET is_public = false WHERE id = $1")
+            .bind(&row.repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE ref_landing_history RENAME TO unavailable_history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Retry { .. }
+        ));
+        let select_job =
+            "SELECT status, last_error, item_bytes FROM anchor_jobs WHERE repo_id = $1";
+        let skipped: (Option<String>, Option<String>, Option<Vec<u8>>) = sqlx::query_as(select_job)
+            .bind(&row.repo_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            skipped,
+            (
+                Some("skipped".into()),
+                Some("repo not eligible for public ref anchoring".into()),
+                None
+            )
+        );
+
+        sqlx::query("UPDATE repos SET is_public = true WHERE id = $1")
+            .bind(&row.repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE unavailable_history RENAME TO ref_landing_history")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Done
+        ));
+        let after: (Option<String>, Option<String>, Option<Vec<u8>>) = sqlx::query_as(select_job)
+            .bind(&row.repo_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after, skipped);
     }
 
     #[sqlx::test]

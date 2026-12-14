@@ -533,6 +533,16 @@ pub(crate) struct SignedAnchorJob {
     pub item_bytes: Vec<u8>,
 }
 
+pub(crate) enum AnchorUpload<'a> {
+    Disabled,
+    Skipped(&'a str),
+    Pending {
+        item_id: &'a str,
+        item_bytes: &'a [u8],
+        issuer_did: &'a str,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnchorJob {
     pub id: String,
@@ -8777,22 +8787,37 @@ impl Db {
         Ok(res.map(row_to_cert))
     }
 
-    /// Insert an occurrence or attach its first signed item without resetting an upload.
-    pub async fn insert_anchor_job_idempotent(
+    /// Insert an occurrence or upgrade an unsigned, unconfigured occurrence.
+    pub(crate) async fn insert_anchor_job_idempotent(
         &self,
         job: &AnchorJob,
-        item: Option<(&str, &[u8], &str)>,
+        upload: AnchorUpload<'_>,
     ) -> Result<bool> {
+        let (item_id, item_bytes, issuer_did, status, last_error) = match upload {
+            AnchorUpload::Disabled => (None, None, None, None, None),
+            AnchorUpload::Skipped(reason) => (None, None, None, Some("skipped"), Some(reason)),
+            AnchorUpload::Pending {
+                item_id,
+                item_bytes,
+                issuer_did,
+            } => (
+                Some(item_id),
+                Some(item_bytes),
+                Some(issuer_did),
+                Some("pending"),
+                None,
+            ),
+        };
         let res = sqlx::query(
             r#"INSERT INTO anchor_jobs
                (id, repo_id, ref_name, old_sha, new_sha, pusher_did, created_at, claimed_at,
-                request_id, request_ordinal, item_id, item_bytes, issuer_did, status)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                       CASE WHEN $11::text IS NOT NULL THEN 'pending' END)
+                request_id, request_ordinal, item_id, item_bytes, issuer_did, status, last_error)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                ON CONFLICT (id) DO UPDATE SET item_id = EXCLUDED.item_id,
                    item_bytes = EXCLUDED.item_bytes, issuer_did = EXCLUDED.issuer_did,
-                   status = EXCLUDED.status
-               WHERE anchor_jobs.item_id IS NULL AND EXCLUDED.item_id IS NOT NULL"#,
+                   status = EXCLUDED.status, last_error = EXCLUDED.last_error
+               WHERE anchor_jobs.item_id IS NULL AND anchor_jobs.status IS NULL
+                   AND EXCLUDED.status IS NOT NULL"#,
         )
         .bind(&job.id)
         .bind(&job.repo_id)
@@ -8804,9 +8829,11 @@ impl Db {
         .bind(job.claimed_at.as_deref())
         .bind(job.request_id.as_deref())
         .bind(job.request_ordinal)
-        .bind(item.map(|(id, _, _)| id))
-        .bind(item.map(|(_, bytes, _)| bytes))
-        .bind(item.map(|(_, _, issuer)| issuer))
+        .bind(item_id)
+        .bind(item_bytes)
+        .bind(issuer_did)
+        .bind(status)
+        .bind(last_error)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -24723,7 +24750,7 @@ mod pending_ref_transition_tests {
 
     use super::{
         anchor_job_id_for, deterministic_id, pending_state, push_event_id_for, ref_cert_id_for,
-        AnchorJob, Db, PendingRefTransition, RepoRecord,
+        AnchorJob, AnchorUpload, Db, PendingRefTransition, RepoRecord,
     };
     use crate::api::repos::RefUpdate;
     use chrono::Utc;
@@ -24999,9 +25026,14 @@ mod pending_ref_transition_tests {
             request_id: Some(row.request_id.clone()),
             request_ordinal: Some(row.ordinal),
         };
-        assert!(db.insert_anchor_job_idempotent(&job, None).await.unwrap());
+        assert!(db
+            .insert_anchor_job_idempotent(&job, AnchorUpload::Disabled)
+            .await
+            .unwrap());
         assert!(
-            !db.insert_anchor_job_idempotent(&job, None).await.unwrap(),
+            !db.insert_anchor_job_idempotent(&job, AnchorUpload::Disabled)
+                .await
+                .unwrap(),
             "a second anchor insert with the same id is a no-op"
         );
         assert_eq!(
