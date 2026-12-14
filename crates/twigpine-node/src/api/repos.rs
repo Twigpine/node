@@ -3693,27 +3693,24 @@ pub async fn git_receive_pack(
     };
 
     // Admission permits are taken HERE, AFTER the per-repo lease and BEFORE acquire_write.
-    // Ordering is the fix (#174 P2 DoS): the lease is a block-and-wait serializer, so a
-    // second same-repo push can park on `acquire` above for up to steal_after. Taking the
-    // scarce write permits only once we own the lease means a lease-blocked waiter pins NO
-    // write-pool slot while it waits. Otherwise a few hostile sources could stack same-repo
-    // pushes, hold every global slot on zero-byte lease-waiters, and shed 503 on every push
-    // to every OTHER repo node-wide. The per-source sub-cap belongs below the park for the
-    // same reason: its key is the resolved source IP, which collapses to one key for every
-    // pusher when TWIGPINE_TRUSTED_PROXY is unset (the default), so above the park it sheds
-    // cross-tenant too. Still before acquire_write, so the git op stays admission-gated
-    // (INV-10) and a saturated pool sheds 503 before spawning git.
+    // A push can park on a contended lease for up to steal_after. On that path,
+    // `acquire_for_push` caps both waiters on this repo and parked pushes from the
+    // same source across repos. Uncontended leases spend no waiter slots. A parked
+    // push holds neither a global write slot nor a per-source write slot, so
+    // blocked pushes cannot exhaust either write budget (#174 P2). Both write
+    // permits are still taken before acquire_write and before spawning git (INV-10).
     //
-    // Per-source sub-cap first (#174 P1-d): one source IP cannot occupy the whole write
-    // pool via many slow pushes. The push rate limiter bounds arrival RATE, not in-flight
-    // concurrency, so this cap is what bounds occupancy. Owner enforcement is on by
+    // Take the separate write per-source sub-cap first (#174 P1-d): one source
+    // cannot occupy the whole write pool via many slow pushes. The push rate limiter
+    // bounds arrival rate, not in-flight concurrency. Owner enforcement is on by
     // default now, but it is not what makes this cap load-bearing: an operator may turn it
     // off for a rolling upgrade, and even with it on a single owner can open many
     // concurrent slow pushes to their own repo.
-    // Keyed on the resolved source IP, NEVER the signed DID (a DID farm defeats
-    // a DID key); no verifiable peer uses the reserved unknown-peer bucket. Then the global write permit:
-    // pushes draw from the dedicated WRITE pool, separate from reads, and it is held for the
-    // whole op (moved into the AdmissionGuard below).
+    // Both source caps use `client_key`: resolved IPv4 host (including IPv4-mapped
+    // IPv6) or native IPv6 /64, never the signed DID. Clients behind the same NAT or
+    // unverified proxy share a key; requests without a verifiable peer share the
+    // unknown-peer bucket. Then take the global permit from the dedicated write pool,
+    // separate from reads, and hold it for the whole op in the AdmissionGuard below.
     let _caller_permit = match acquire_read_caller_permit(
         &state.git_write_per_caller,
         &caller_key,

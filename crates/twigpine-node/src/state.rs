@@ -364,10 +364,10 @@ pub struct AppState {
     /// and does NOT replace the pg lock (which stays the genuine cluster-wide serializer).
     /// See [`RepoWriteLeases`].
     pub repo_write_leases: RepoWriteLeases,
-    /// Per-caller concurrency sub-cap on the read pool: each caller (keyed on the
-    /// resolved source IP, #174 U1) may hold at most `max_concurrent_reads_per_caller`
-    /// in-flight read ops, so one caller cannot monopolize `git_read_semaphore`
-    /// (#174). Applied by `git_upload_pack` and the upload-pack `info/refs`
+    /// Per-source concurrency sub-cap on the read pool: each resolved IPv4 host
+    /// (including IPv4-mapped IPv6) or native IPv6 `/64` may hold at most
+    /// `max_concurrent_reads_per_caller` in-flight read ops, so one source cannot
+    /// monopolize `git_read_semaphore` (#174). Applied by `git_upload_pack` and the upload-pack `info/refs`
     /// advertisement.
     pub git_read_per_caller: crate::rate_limit::PerCallerConcurrency,
     /// Per-source concurrency cap for the general receive-pack advertisement pool.
@@ -375,10 +375,10 @@ pub struct AppState {
     /// Independent per-source cap for the owner reservation.
     pub git_push_advert_owner_per_caller: crate::rate_limit::PerCallerConcurrency,
     /// Per-source concurrency sub-cap on the authenticated `git-receive-pack` POST:
-    /// each source IP may hold at most a small share of `git_write_semaphore`, so one
-    /// host minting disposable `did:key` identities cannot open enough slow pushes to
-    /// monopolize the write pool and 503 every other source's push (#174 P1-d). Keyed
-    /// on the resolved source IP (never the DID — a DID farm defeats a DID key). Sized
+    /// each resolved IPv4 host (including IPv4-mapped IPv6) or native IPv6 `/64`
+    /// may hold at most a small share of `git_write_semaphore`. The cap is never
+    /// keyed on the DID, so minting disposable `did:key` identities cannot bypass
+    /// it and monopolize the write pool (#174 P1-d). Sized
     /// like `git_push_advert_per_caller`, a fraction of `max_concurrent_git_pushes`.
     pub git_write_per_caller: crate::rate_limit::PerCallerConcurrency,
     /// Bounds concurrent `GET /ipfs/{cid}` visibility-walk requests. The public
@@ -393,11 +393,11 @@ pub struct AppState {
     /// surface, so anonymous /ipfs traffic can never shed an authenticated git op.
     pub git_ipfs_walk_semaphore: Arc<tokio::sync::Semaphore>,
     /// Per-source concurrency sub-cap on the `/ipfs/{cid}` walk pool: each source
-    /// (keyed on the resolved source IP, never the DID — `/ipfs` admits any `did:key`
-    /// unthrottled, so a DID key would be free to mint around) may hold at most
-    /// `ipfs_walk_per_source` in-flight walk slots, so one source cannot monopolize
+    /// (resolved IPv4 host, including IPv4-mapped IPv6, or native IPv6 `/64`) may
+    /// hold at most `ipfs_walk_per_source` in-flight walk slots, so one source cannot monopolize
     /// `git_ipfs_walk_semaphore` (#174 P1-3). The key comes from `client_key`, which
-    /// trusts forwarded headers only from a verified proxy peer; a request with no
+    /// trusts forwarded headers only from a verified proxy peer. The key is never the DID:
+    /// `/ipfs` accepts freely minted `did:key` identities. A request with no
     /// verifiable socket peer shares the reserved `UNKNOWN_PEER_KEY` bucket under this
     /// sub-cap. The key map is bounded
     /// (`with_default_max_keys`, reject-before-insert) so a source-key farm cannot grow
