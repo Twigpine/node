@@ -169,9 +169,9 @@ mod tests {
 
     use super::*;
 
-    struct KeyMaterial {
-        public: PublicKey,
-        secret: Vec<u8>,
+    pub(super) struct KeyMaterial {
+        pub(super) public: PublicKey,
+        pub(super) secret: Vec<u8>,
     }
 
     pub(super) struct IdentityFixture {
@@ -185,7 +185,7 @@ mod tests {
         pub(super) next_pq_secret: Vec<u8>,
     }
 
-    fn keypair(backend: &AwsLcBackend, algorithm: Algorithm) -> KeyMaterial {
+    pub(super) fn keypair(backend: &AwsLcBackend, algorithm: Algorithm) -> KeyMaterial {
         let generated = backend.generate_keypair(algorithm).unwrap();
         KeyMaterial {
             public: PublicKey::from_bytes(algorithm, generated.public_key).unwrap(),
@@ -648,6 +648,41 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// A native ML-DSA `did:key:u...` (did-key-spec #78) carries its key
+    /// inline and is never a keygraft root: [KG-1] restricts roots to
+    /// classical `did:key:z...`. Publishing a log rooted at one must fail
+    /// closed rather than anchor state for an identifier the log format does
+    /// not cover.
+    #[sqlx::test]
+    async fn native_pq_rooted_log_is_rejected_without_persisting_state(pool: sqlx::PgPool) {
+        let backend = AwsLcBackend;
+        let pq = keypair(&backend, Algorithm::MlDsa65);
+        let next_pq = keypair(&backend, Algorithm::MlDsa65);
+        let u_did = format!("did:key:{}", pq.public.multibase());
+        assert!(u_did.starts_with("did:key:ukS"));
+        let binding = sign_record_with_version(
+            SignatureType::Binding,
+            &u_did,
+            0,
+            None,
+            1_700_000_000,
+            &[&pq],
+            Some(&[&next_pq]),
+            None,
+            1,
+        );
+
+        let app = crate::test_support::app(pool).await;
+        let response = app.clone().oneshot(post_log(vec![&binding])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error_code"], "KG_BAD_DID");
+
+        let response = app.oneshot(get_log(&u_did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
     /// A recovery record only rotates control when its key set matches the
     /// recovery commitment the previous record published. Two forgeries must
     /// both fail with KG_BAD_COMMITMENT and persist nothing: keys the attacker
@@ -748,7 +783,7 @@ mod auth_integration_tests {
     };
     use twigpine_core::identity::Keypair;
 
-    use super::tests::{fixture, post_log, recovery_fixture};
+    use super::tests::{fixture, keypair, post_log, recovery_fixture};
     use crate::auth::{self, SignatureBodyLimit};
 
     async fn write_ok() -> impl IntoResponse {
@@ -767,14 +802,21 @@ mod auth_integration_tests {
         let did = did.parse().unwrap();
         let body = b"{}";
         let headers = sign_request_ml_dsa_65(&did, secret, "POST", path, body).unwrap();
+        signed_request(&headers, path)
+    }
+
+    fn signed_request(
+        headers: &twigpine_core::http_sig::SignedHeaders,
+        path: &str,
+    ) -> Request<Body> {
         Request::builder()
             .method("POST")
             .uri(path)
             .header("content-type", "application/json")
-            .header("content-digest", headers.content_digest)
-            .header("signature-input", headers.signature_input)
-            .header("signature", headers.signature)
-            .body(Body::from(body.as_slice()))
+            .header("content-digest", &headers.content_digest)
+            .header("signature-input", &headers.signature_input)
+            .header("signature", &headers.signature)
+            .body(Body::from(b"{}".as_slice()))
             .unwrap()
     }
 
@@ -783,17 +825,8 @@ mod auth_integration_tests {
     }
 
     fn signed_write_ed25519_path(keypair: &Keypair, path: &str) -> Request<Body> {
-        let body = b"{}";
-        let headers = sign_request(keypair, "POST", path, body);
-        Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("content-type", "application/json")
-            .header("content-digest", headers.content_digest)
-            .header("signature-input", headers.signature_input)
-            .header("signature", headers.signature)
-            .body(Body::from(body.as_slice()))
-            .unwrap()
+        let headers = sign_request(keypair, "POST", path, b"{}");
+        signed_request(&headers, path)
     }
 
     fn auth_test_app(state: crate::state::AppState) -> Router {
@@ -1281,5 +1314,240 @@ mod auth_integration_tests {
             error["error"], "classical_auth_disabled",
             "the flag must refuse the algorithm, not fail for another reason"
         );
+    }
+
+    /// A native ML-DSA identity per did-key-spec #78: the key is inline in
+    /// the DID, so no keygraft log exists or is needed for it.
+    fn native_pq_identity() -> (String, Vec<u8>, keygraft::keys::PublicKey) {
+        let material = keypair(
+            &keygraft::crypto::aws_lc::AwsLcBackend,
+            keygraft::registry::Algorithm::MlDsa65,
+        );
+        let did = format!("did:key:{}", material.public.multibase());
+        assert!(did.starts_with("did:key:ukS"));
+        (did, material.secret, material.public)
+    }
+
+    fn signed_write_with_alg_rewritten(
+        did: &str,
+        secret: &[u8],
+        from: &str,
+        to: &str,
+    ) -> Request<Body> {
+        let did_parsed = did.parse().unwrap();
+        let headers = sign_request_ml_dsa_65(&did_parsed, secret, "POST", "/write", b"{}").unwrap();
+        let signature_input = headers
+            .signature_input
+            .replace(&format!("alg=\"{from}\""), &format!("alg=\"{to}\""));
+        assert_ne!(signature_input, headers.signature_input);
+        let mut rewritten = headers.clone();
+        rewritten.signature_input = signature_input;
+        signed_request(&rewritten, "/write")
+    }
+
+    #[sqlx::test]
+    async fn native_pq_did_key_authenticates_without_a_keygraft_log(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app.oneshot(signed_write(&did, &secret)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn native_pq_did_key_authenticates_when_pq_auth_is_required(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = crate::test_support::test_state_with(pool, |config| {
+            config.require_pq_auth = true;
+        })
+        .await;
+        let app = auth_test_app(state);
+
+        let response = app.oneshot(signed_write(&did, &secret)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn native_pq_binds_the_created_timestamp(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+        let mut headers =
+            sign_request_ml_dsa_65(&did.parse().unwrap(), &secret, "POST", "/write", b"{}")
+                .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(signed_request(&headers, "/write"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (head, rest) = headers.signature_input.split_once(";created=").unwrap();
+        let (created, tail) = rest.split_once(';').unwrap();
+        let created = created.parse::<u64>().unwrap() + 1;
+        headers.signature_input = format!("{head};created={created};{tail}");
+
+        let response = app
+            .oneshot(signed_request(&headers, "/write"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+    }
+
+    #[sqlx::test]
+    async fn native_pq_rejects_a_mismatched_algorithm(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        for alg in ["ed25519", "ml-dsa-44", "ml-dsa-87"] {
+            let response = app
+                .clone()
+                .oneshot(signed_write_with_alg_rewritten(
+                    &did,
+                    &secret,
+                    "ml-dsa-65",
+                    alg,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "alg {alg} must fail closed for an ML-DSA-65 did:key"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error"], "unsupported_algorithm", "alg {alg}");
+        }
+    }
+
+    #[sqlx::test]
+    async fn native_pq_rejects_a_signature_from_the_wrong_key(pool: sqlx::PgPool) {
+        let (did, _secret, _) = native_pq_identity();
+        let (_, wrong_secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .oneshot(signed_write(&did, &wrong_secret))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+    }
+
+    #[sqlx::test]
+    async fn native_pq_rejects_a_wrong_length_signature(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let did_parsed: twigpine_core::did::Did = did.parse().unwrap();
+        let body = b"{}";
+        let mut headers =
+            sign_request_ml_dsa_65(&did_parsed, &secret, "POST", "/write", body).unwrap();
+        let encoded = headers
+            .signature
+            .strip_prefix("sig1=:")
+            .and_then(|rest| rest.strip_suffix(':'))
+            .unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let truncated =
+            base64::engine::general_purpose::STANDARD.encode(&signature[..signature.len() - 1]);
+        headers.signature = format!("sig1=:{truncated}:");
+
+        let response = app
+            .oneshot(signed_request(&headers, "/write"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_signature");
+        assert_eq!(error["message"], "ml-dsa-65 signature length is wrong");
+    }
+
+    #[sqlx::test]
+    async fn native_pq_fingerprint_is_stable_and_domain_separated(pool: sqlx::PgPool) {
+        use sha2::{Digest, Sha256};
+        let (did, secret, public) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let did_parsed: twigpine_core::did::Did = did.parse().unwrap();
+        let fingerprint_of = |headers: twigpine_core::http_sig::SignedHeaders| {
+            signed_request(&headers, "/fingerprint")
+        };
+        let first =
+            sign_request_ml_dsa_65(&did_parsed, &secret, "POST", "/fingerprint", b"{}").unwrap();
+        let second =
+            sign_request_ml_dsa_65(&did_parsed, &secret, "POST", "/fingerprint", b"{}").unwrap();
+
+        let mut fingerprints = Vec::new();
+        for headers in [first, second] {
+            let response = app.clone().oneshot(fingerprint_of(headers)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            fingerprints.push(String::from_utf8(body.to_vec()).unwrap());
+        }
+        assert_eq!(fingerprints[0], fingerprints[1], "same key, same budget");
+        assert_eq!(fingerprints[0].len(), 64);
+        assert!(fingerprints[0].chars().all(|c| c.is_ascii_hexdigit()));
+
+        // The fingerprint is the domain-separated digest of the key's
+        // multibase string, never raw key material, so it shares no input
+        // space with the raw 32-byte Ed25519 fingerprints the ledger uses
+        // for classical identities.
+        let expected = hex::encode(Sha256::digest(
+            [
+                b"twigpine/did-key-u/v1\0".as_slice(),
+                public.multibase().as_bytes(),
+            ]
+            .concat(),
+        ));
+        assert_eq!(fingerprints[0], expected);
+        let ed = Keypair::generate();
+        assert_ne!(fingerprints[0], hex::encode(ed.verifying_key().to_bytes()));
+    }
+
+    #[sqlx::test]
+    async fn native_pq_signed_provenance_routes_still_fail_closed(pool: sqlx::PgPool) {
+        let (did, secret, _) = native_pq_identity();
+        let state = default_auth_test_state(pool).await;
+        let app = auth_test_app(state);
+
+        let response = app
+            .oneshot(signed_write_path(&did, &secret, "/persist"))
+            .await
+            .unwrap();
+        // Native ML-DSA signatures stay gated out of persisted-provenance
+        // routes, same as keygraft ones, until a provenance format can
+        // re-verify them.
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "pq_provenance_unsupported");
     }
 }
