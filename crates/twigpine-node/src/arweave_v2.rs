@@ -13,6 +13,7 @@ use crate::db::{normalize_owner_key, RecordAnchorInput, RepoRecord, SignedAnchor
 use crate::state::AppState;
 
 const ATTEMPTS: u32 = 3;
+const WORKER_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn public_anchor_repo(state: &AppState, id: &str) -> Result<Option<RepoRecord>> {
@@ -73,7 +74,7 @@ pub(crate) fn upload_client() -> reqwest::Result<Client> {
 
 pub(crate) async fn run_worker(state: AppState) {
     let mut shutdown = state.subscribe_shutdown();
-    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut interval = tokio::time::interval(WORKER_INTERVAL);
     let client = upload_client().expect("build operator bundler HTTP client");
     let issuer = state.node_did.to_string();
     loop {
@@ -165,9 +166,7 @@ pub(crate) async fn upload(state: &AppState, client: &Client, job: &SignedAnchor
             // Connect errors occur before the HTTP request is dispatched. A
             // timeout or error receiving its response is not absence evidence.
             Err(error) if error.is_connect() && attempt + 1 < ATTEMPTS => {
-                let released = retry_local(|| state.db.release_unsent_anchor(&job.id, &claimed_at))
-                    .await
-                    .context("release unsent ref anchor claim")?;
+                let released = release_unsent_with_recovery(state, &job.id, &claimed_at).await;
                 if !released {
                     return Ok(());
                 }
@@ -270,6 +269,21 @@ async fn record_receipt(
         return Err(error.context("record bundler receipt without re-uploading"));
     }
     Ok(())
+}
+
+async fn release_unsent_with_recovery(state: &AppState, job_id: &str, claimed_at: &str) -> bool {
+    let release = || state.db.release_unsent_anchor(job_id, claimed_at);
+    let mut result = retry_local(release).await;
+    loop {
+        match result {
+            Ok(released) => return released,
+            Err(error) => {
+                tracing::warn!(job = job_id, %error, "release of unsent ref anchor will retry");
+                tokio::time::sleep(WORKER_INTERVAL).await;
+                result = release().await;
+            }
+        }
+    }
 }
 
 async fn retry_local<T, F>(mut operation: impl FnMut() -> F) -> Result<T>

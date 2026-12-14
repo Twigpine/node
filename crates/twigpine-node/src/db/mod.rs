@@ -3373,6 +3373,13 @@ const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX IF NOT EXISTS idx_anchor_jobs_upload_pending ON anchor_jobs (issuer_did, created_at, id) WHERE status = 'pending'",
         ],
     },
+    Migration {
+        version: 62,
+        name: "ref_anchor_archive_publication",
+        stmts: &[
+            "ALTER TABLE receive_pack_requests ADD COLUMN IF NOT EXISTS archive_pending BOOLEAN NOT NULL DEFAULT FALSE",
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -7377,6 +7384,7 @@ impl Db {
         signature_input: &str,
         content_digest: &str,
         push_evidence: Option<&twigpine_core::push_evidence::PushEvidence>,
+        archive_pending: bool,
     ) -> Result<Vec<PendingRefTransition>> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -7384,8 +7392,8 @@ impl Db {
                (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
                 state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
                 last_error, next_attempt_at, created_at, completed_at,
-                signature_header, signature_input, content_digest)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#,
+                signature_header, signature_input, content_digest, archive_pending)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)"#,
         )
         .bind(&req.id)
         .bind(&req.repo_id)
@@ -7405,6 +7413,7 @@ impl Db {
         .bind(req.signature_header.as_deref())
         .bind(req.signature_input.as_deref())
         .bind(req.content_digest.as_deref())
+        .bind(archive_pending)
         .execute(&mut *tx)
         .await?;
         // Durable versioned proof, same txn as intent: survives child
@@ -8839,13 +8848,35 @@ impl Db {
         Ok(res.rows_affected() == 1)
     }
 
+    pub(crate) async fn archive_publication_pending(&self, request_id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT archive_pending FROM receive_pack_requests WHERE id = $1")
+                .bind(request_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn confirm_archive_publication(&self, request_id: &str) -> Result<()> {
+        sqlx::query("UPDATE receive_pack_requests SET archive_pending = FALSE WHERE id = $1 AND archive_pending")
+            .bind(request_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn pending_signed_anchors(
         &self,
         issuer: &str,
     ) -> Result<Vec<SignedAnchorJob>> {
         Ok(sqlx::query_as(
             "SELECT id, repo_id, item_id, item_bytes FROM anchor_jobs
-             WHERE status = 'pending' AND issuer_did = $1 ORDER BY created_at, id LIMIT 16",
+             WHERE status = 'pending' AND issuer_did = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM receive_pack_requests
+                   WHERE id = anchor_jobs.request_id AND archive_pending
+               )
+             ORDER BY created_at, id LIMIT 16",
         )
         .bind(issuer)
         .fetch_all(&self.pool)
@@ -8856,6 +8887,10 @@ impl Db {
         Ok(sqlx::query_scalar(
             "UPDATE anchor_jobs SET status = 'uncertain', claimed_at = $2, last_error = NULL
              WHERE id = $1 AND status = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM receive_pack_requests
+                   WHERE id = anchor_jobs.request_id AND archive_pending
+               )
                AND EXISTS (
                    SELECT 1 FROM repos
                    WHERE repos.id = anchor_jobs.repo_id AND repos.policy_epoch = $3
@@ -14042,6 +14077,10 @@ mod migration_tests {
         (
             61,
             "9798f00d1518d3149300b02ac8c96b7c2f78d00ae82f5d341e68c2d82e3d6177",
+        ),
+        (
+            62,
+            "b014f4191aa9b8b799a6cbfde32a4fffd6532242e18c5cdcb850b0a38e37df0b",
         ),
     ];
 

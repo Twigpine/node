@@ -395,6 +395,8 @@ bill forever.
 
 Ref anchoring publishes accepted transitions on fully public repositories
 only when the push passes the same announce gate as gossip and GraphQL.
+On archive-backed nodes, the archive must also be confirmed before the
+effects drain can queue a signed item or the uploader can claim it.
 An IPFS pin is not required. Ref anchoring no longer uses `TWIGPINE_IRYS_URL`;
 model releases and encrypted manifests still do. The signed item uses the
 `gitlawb/ref-update/v2` tag and carries the existing signed v1 certificate.
@@ -412,7 +414,9 @@ verify Arweave settlement, pusher authorization, continuity or the served head.
 An item can be accepted by the bundler before the gateway indexes it. The
 node stores the original receipt in `anchor_jobs.receipt`, not as proof of
 settlement. It retries connection failures up to three total attempts, but
-does not resend after a lost or unverifiable response. Jobs that cannot read
+does not resend after a lost or unverifiable response. If releasing a
+known-unsent claim fails, the worker retries that database update while it
+is running and does not resend until the release succeeds. Jobs that cannot read
 repo policy stay pending with a diagnostic. If a valid receipt cannot be
 saved, the worker retries the local write without uploading again. After
 those attempts are exhausted, the job remains uncertain.

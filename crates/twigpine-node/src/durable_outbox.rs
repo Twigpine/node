@@ -1184,6 +1184,63 @@ pub enum EffectsOutcome {
     AwaitingSiblings,
 }
 
+async fn archive_proves_publication(
+    state: &AppState,
+    repo: &crate::db::RepoRecord,
+    req: &crate::db::ReceivePackRequest,
+    accepted: &[&PendingRefTransition],
+) -> anyhow::Result<bool> {
+    let snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(state.config.lock_held_transfer_timeout_secs),
+        state
+            .repo_store
+            .read_archive_snapshot(&repo.owner_did, &repo.name),
+    )
+    .await??;
+    let Some(snapshot) = snapshot else {
+        return Ok(false);
+    };
+    let path = snapshot.path();
+    let timeout = reconcile_git_timeout(state);
+    let marker_ref = format!("refs/gitlawb/requests/{}", req.id);
+    let marker =
+        crate::git::store::read_ref_bounded(&state.git_bin, path, &marker_ref, timeout).await?;
+    let expected = crate::git::store::marker_value_for_bounded(
+        &state.git_bin,
+        path,
+        &req.request_bytes_hash,
+        timeout,
+    )
+    .await?;
+    if marker.as_deref() != Some(expected.as_str()) {
+        return Ok(false);
+    }
+    for child in accepted {
+        let tip =
+            crate::git::store::read_ref_bounded(&state.git_bin, path, &child.ref_name, timeout)
+                .await?;
+        if crate::git::is_zero_oid(&child.new_sha) {
+            if tip.is_some() {
+                return Ok(false);
+            }
+        } else if tip.as_deref() != Some(child.new_sha.as_str())
+            && !reflog_proves_landing(
+                path,
+                &child.ref_name,
+                &child.old_sha,
+                &child.new_sha,
+                DateTime::parse_from_rfc3339(&child.created_at)
+                    .ok()
+                    .map(|at| at.with_timezone(&Utc)),
+                &req.id,
+            )
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// #26 Split PR 1 step 3 — the shared effect executor. The live
 /// handler and the recovery drain both call this function, so the
 /// per-ref effects fan-out is in exactly one place. The function is
@@ -1233,6 +1290,16 @@ async fn run_effect_bundle(
             });
         }
     };
+    if !state.config.bundler_url.is_empty()
+        && state.db.archive_publication_pending(request_id).await?
+    {
+        if !archive_proves_publication(state, &repo, req, accepted_children).await? {
+            return Ok(EffectsOutcome::Retry {
+                last_error: "repo archive publication not confirmed".into(),
+            });
+        }
+        state.db.confirm_archive_publication(request_id).await?;
+    }
 
     // 6. Push event — written once, for the request. The live and
     //    recovery paths produce the same id because both key on
@@ -2292,6 +2359,88 @@ mod drain_tests {
     }
 
     #[sqlx::test]
+    async fn signed_anchor_recovers_publication_from_the_archive(pool: sqlx::PgPool) {
+        use crate::git::repo_store::{tests as repo_store_tests, RepoStore};
+
+        let mut state = crate::test_support::test_state_with(pool.clone(), |cfg| {
+            cfg.bundler_url = "https://bundler.example".into();
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = repo_store_tests::S3Mock::start().await;
+        let archive = repo_store_tests::mock_tigris(&mock);
+        state.repo_store = RepoStore::for_testing_with_tigris(
+            tmp.path().to_path_buf(),
+            pool.clone(),
+            archive.clone(),
+        );
+        let row = make_row(
+            "anchor-archive",
+            "refs/heads/main",
+            &"a".repeat(40),
+            &"0".repeat(40),
+        );
+        stage_request_with_children(
+            &state.db,
+            &row.request_id,
+            &row.repo_id,
+            Some(row.ordinal),
+            std::slice::from_ref(&row),
+            parsed_report_ok(&[(&row.ref_name, true)]),
+        )
+        .await;
+        sqlx::query("UPDATE receive_pack_requests SET archive_pending = TRUE WHERE id = $1")
+            .bind(&row.request_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let path = crate::git::repo_store::validated_repo_disk_path(
+            tmp.path(),
+            &row.pusher_did,
+            &row.repo_id,
+        )
+        .unwrap();
+        crate::git::store::init_bare(&path).unwrap();
+        stage_marker(&path, &row.request_id, &[0; 32]).await;
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Retry { .. }
+        ));
+        archive
+            .upload(
+                &repo_store_tests::owner_slug_of(&row.pusher_did),
+                &row.repo_id,
+                &path,
+                crate::git::publish::UploadPrecondition::IfAbsent,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Done
+        ));
+        assert!(!state
+            .db
+            .archive_publication_pending(&row.request_id)
+            .await
+            .unwrap());
+        assert_eq!(
+            state
+                .db
+                .pending_signed_anchors(&state.node_did.to_string())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[sqlx::test]
     async fn signed_anchor_enqueue_skips_when_announce_walk_fails(pool: sqlx::PgPool) {
         let mut state = crate::test_support::test_state_with(pool.clone(), |cfg| {
             cfg.bundler_url = "https://bundler.example".into();
@@ -2624,6 +2773,77 @@ mod drain_tests {
                 .await
                 .unwrap();
         assert_eq!(release_attempts, 3);
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_recovers_after_release_retries_are_exhausted(pool: sqlx::PgPool) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (state, job) = stage_signed_anchor(
+            pool.clone(),
+            format!("http://{}", socket.local_addr().unwrap()),
+        )
+        .await;
+        sqlx::raw_sql(
+            "CREATE SEQUENCE anchor_release_attempts;
+             CREATE FUNCTION fail_anchor_release() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM nextval('anchor_release_attempts');
+                 RAISE EXCEPTION 'release unavailable';
+             END;
+             $$;
+             CREATE TRIGGER fail_anchor_release BEFORE UPDATE ON anchor_jobs
+             FOR EACH ROW WHEN (OLD.status = 'uncertain' AND NEW.status = 'pending')
+             EXECUTE FUNCTION fail_anchor_release();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let worker = tokio::spawn(crate::arweave_v2::run_worker(state.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let attempts: i64 = sqlx::query_scalar(
+                    "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM anchor_release_attempts",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if attempts >= 3 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial release retries exhausted");
+        assert!(state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap()
+            .is_empty());
+        sqlx::query("DROP TRIGGER fail_anchor_release ON anchor_jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM anchor_jobs WHERE id = $1")
+                        .bind(&job.id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                if status == "failed" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        state.shutdown();
+        worker.await.unwrap();
+        result.expect("worker should release its unsent claim after the database recovers");
     }
 
     #[sqlx::test]
@@ -6783,6 +7003,7 @@ mod drain_tests {
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -6885,6 +7106,7 @@ mod drain_tests {
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -7007,6 +7229,7 @@ mod drain_tests {
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();

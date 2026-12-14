@@ -3573,6 +3573,7 @@ pub async fn git_receive_pack(
     // aggregate the early return below would otherwise leave behind. The
     // refuse is a no-op on an id that never committed.
     let _intent_guard = IntentDropGuard::new(state.db.clone(), request_id.clone());
+    let archive_pending = state.repo_store.has_archive();
     let db_result = tokio::time::timeout(
         db_timeout,
         state.db.insert_receive_pack_request_with_children(
@@ -3585,6 +3586,7 @@ pub async fn git_receive_pack(
             &signature_input,
             &content_digest,
             push_evidence.as_ref(),
+            archive_pending,
         ),
     )
     .await;
@@ -4595,6 +4597,11 @@ pub async fn git_receive_pack(
         publish_durability.record(outcome).await;
     }
     outcome.into_result()?;
+    if archive_pending && disposition.release_ok {
+        if let Err(error) = state.db.confirm_archive_publication(&request_id).await {
+            tracing::warn!(%request_id, %error, "archive publication confirmation left for drain");
+        }
+    }
     // Clean path: clone (a) already dropped inside run_git_service when the receive-pack
     // group was reaped; clone (b) held here spanned the success-only Tigris upload that
     // ran inside release() above. Drop it now so a second same-repo push proceeds the
@@ -19183,6 +19190,82 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn signed_anchor_waits_for_archive_publication(pool: sqlx::PgPool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gate = Arc::new(crate::storage::archive::BlockingGate::shut());
+        let (mut state, _, puts, server) = p3_compression_gated_state(
+            pool,
+            tmp.path(),
+            "z6p3anchor",
+            "c1",
+            Arc::clone(&gate),
+            true,
+        )
+        .await;
+        Arc::make_mut(&mut state.config).bundler_url = "https://bundler.example".into();
+        let repo = state
+            .db
+            .get_repo("did:key:z6p3anchor", "c1")
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .db
+            .remove_visibility_rule(&repo.id, "/secret/**")
+            .await
+            .unwrap();
+
+        let mut push = Box::pin(p2_push(&state, "z6p3anchor", "c1"));
+        let request_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(20), &mut push)
+                        .await
+                        .is_err(),
+                    "the archive compression gate must still block the push"
+                );
+                if let Some(request) = state
+                    .db
+                    .list_receive_pack_requests_due(1)
+                    .await
+                    .unwrap()
+                    .pop()
+                {
+                    break request.id;
+                }
+            }
+        })
+        .await;
+        let request_id = request_id.unwrap_or_else(|error| {
+            gate.open();
+            panic!("push did not make its effects due: {error}");
+        });
+        let result = crate::durable_outbox::apply_request_effects(&state, &request_id).await;
+        let early = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        let early_puts = puts.load(std::sync::atomic::Ordering::SeqCst);
+        gate.open();
+        assert_eq!(push.await.unwrap().status(), axum::http::StatusCode::OK);
+        server.abort();
+
+        assert_eq!(early_puts, 0);
+        assert!(
+            early.is_empty(),
+            "effects promoted the anchor before archive publication: {result:?}"
+        );
+        let published = state
+            .db
+            .pending_signed_anchors(&state.node_did.to_string())
+            .await
+            .unwrap();
+        assert_eq!(published.len(), 1);
+    }
+
     /// THE CONTROL, and what makes the assertion above attributable. Same setup,
     /// same handler, but nothing holds the gate: the publish completes, the store
     /// sees the PUT, and the tail DOES run its walk.
@@ -20250,6 +20333,7 @@ exit 0
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -20355,6 +20439,7 @@ exit 0
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -20450,6 +20535,7 @@ exit 0
                 "sig-input",
                 "digest",
                 None,
+                false,
             )
             .await
             .unwrap();
