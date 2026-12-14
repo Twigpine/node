@@ -2311,7 +2311,7 @@ mod ref_updates_feed_tests {
     }
 
     /// The gate as it ran before the per-page load: every deduped repo, every
-    /// quarantined repo, and every rule, loaded once before the walk. The new
+    /// effectively withheld repo, and every rule, loaded once before the walk. The new
     /// collector must agree with it row for row on a database that does not
     /// change during the request.
     async fn reference_collect(
@@ -2322,11 +2322,7 @@ mod ref_updates_feed_tests {
     ) -> Vec<String> {
         let want = limit.clamp(0, super::MAX_VISIBLE_REF_UPDATES) as usize;
         let deduped = db.list_all_repos_deduped().await.unwrap();
-        let quarantined_ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM repos WHERE quarantined = TRUE")
-                .fetch_all(db.pool())
-                .await
-                .unwrap();
+        let quarantined_ids = db.list_quarantined_repo_ids().await.unwrap();
         let mut quarantined = Vec::new();
         for id in quarantined_ids {
             quarantined.push(db.get_repo_by_id(&id).await.unwrap().unwrap());

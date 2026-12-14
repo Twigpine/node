@@ -165,7 +165,7 @@ pub fn start(state: crate::state::AppState, mut shutdown_rx: tokio::sync::watch:
 /// Panics rather than falling back to `reqwest::Client::new()`: the default
 /// builder follows redirects and honors proxies, which would silently
 /// reintroduce the SSRF vector this builder closes.
-fn build_sync_http_client() -> reqwest::Client {
+pub(crate) fn build_sync_http_client() -> reqwest::Client {
     build_sync_http_client_with(crate::resolver_policy::ResolverPolicy::production())
 }
 
@@ -1062,6 +1062,31 @@ async fn process_batch(
             }
         };
 
+        let visibility_blocked = if first_sync {
+            crate::mirror_visibility::probe(client, origin_url, node_did, canonical_repo_slug)
+                .await
+                .unwrap_or(false)
+        } else {
+            let refreshed = async {
+                let targets = db
+                    .mirror_visibility_targets(&registration_id, true, 1)
+                    .await?;
+                if let Some(target) = targets.first().filter(|target| {
+                    target.origin_node_did == node_did
+                        && target.http_url.trim_end_matches('/') == origin_url
+                }) {
+                    crate::mirror_visibility::refresh(db, client, target).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(err) = refreshed {
+                warn!(repo = %canonical_repo_slug, %err, "cannot update mirror visibility; leaving sync rows pending");
+                record_sync_processed_many("deferred", item_count);
+                continue;
+            }
+            false
+        };
         let mut withheld = fetch_withheld(client, origin_url, owner_short, repo_name).await;
         // A path that appears during peer contact must not turn a first clone
         // into a fetch into the newly installed live repo.
@@ -1204,6 +1229,7 @@ async fn process_batch(
                     machine_id,
                     quarantined,
                     Some(node_did),
+                    visibility_blocked,
                 )
                 .await
             {
@@ -1276,7 +1302,7 @@ async fn process_batch(
     }
 }
 
-async fn read_peer_json<T: serde::de::DeserializeOwned>(
+pub(crate) async fn read_peer_json<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> anyhow::Result<T> {
@@ -1361,8 +1387,8 @@ fn replica_registration_path(owner: &str, repo: &str) -> String {
 /// re-registering on every successful sync is safe and self-healing.
 ///
 /// Skipped when we have no public URL to advertise. Failures are logged and
-/// never affect the sync result. Reuses the worker's shared `client` (30s
-/// timeout) with a tighter per-request timeout.
+/// never affect the sync result. Reuses the worker's shared `client` with
+/// a 10s timeout per attempt, including any legacy resend.
 async fn register_replica_with_origin(
     client: &reqwest::Client,
     keypair: &Keypair,
@@ -1386,17 +1412,14 @@ async fn register_replica_with_origin(
         }
     };
 
-    let signed = twigpine_core::http_sig::sign_request(keypair, "PUT", &path, &body_bytes);
-    match client
-        .put(format!("{origin_url}{path}"))
-        .header("Content-Type", "application/json")
-        .header("Content-Digest", signed.content_digest)
-        .header("Signature-Input", signed.signature_input)
-        .header("Signature", signed.signature)
-        .body(body_bytes)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
+    match crate::peer_http::send_signed_json(
+        client
+            .put(format!("{origin_url}{path}"))
+            .timeout(Duration::from_secs(10)),
+        keypair,
+        body_bytes,
+    )
+    .await
     {
         Ok(r) if r.status().is_success() => {
             info!(owner, repo, origin = %origin_url, "registered as replica with origin");
@@ -3014,6 +3037,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_authority_binds_replica_registration() {
+        let mut server = mockito::Server::new_async().await;
+        let registration = server
+            .mock("PUT", "/api/v1/repos/owner/repo/replicas")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#""@authority""#.to_owned()),
+            )
+            .with_status(201)
+            .create_async()
+            .await;
+        register_replica_with_origin(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            Some("https://mirror.example"),
+            &server.url(),
+            "owner",
+            "repo",
+        )
+        .await;
+        registration.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn peer_authority_replica_resend_gets_a_fresh_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (finished, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/api/v1/repos/owner/repo/replicas",
+            axum::routing::put(move |headers: axum::http::HeaderMap| {
+                let finished = finished.clone();
+                async move {
+                    let bound = headers["signature-input"]
+                        .to_str()
+                        .unwrap()
+                        .contains("\"@authority\"");
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    finished.send(bound).unwrap();
+                    if bound {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            r#"{"error":"signing_string_error","message":"missing component '@authority'"}"#,
+                        )
+                    } else {
+                        (axum::http::StatusCode::CREATED, "")
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        register_replica_with_origin(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            Some("https://mirror.example"),
+            &format!("http://{addr}"),
+            "owner",
+            "repo",
+        )
+        .await;
+
+        server.abort();
+        assert_eq!(attempts.try_recv(), Ok(true), "bound refusal completed");
+        assert_eq!(attempts.try_recv(), Ok(false), "legacy resend completed");
+        assert!(attempts.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn registration_skipped_without_public_url() {
         // No public URL to advertise → must return without sending anything.
         // An unroutable origin URL would otherwise surface as a warn + delay.
@@ -4253,6 +4345,87 @@ mod tests {
             [(CONTENT_TYPE, content_type.to_string())],
             out.stdout[boundary + 4..].to_vec(),
         )
+    }
+
+    #[sqlx::test]
+    async fn mirror_visibility_hides_cached_repo_even_when_fetch_fails(pool: PgPool) {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use twigpine_core::identity::Signed;
+
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let origin = Keypair::generate();
+        let did = origin.did().to_string();
+        let repo = "z6Mkfoo/hello";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/repos/z6Mkfoo/hello/mirror-visibility",
+                axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                    let origin = origin.clone();
+                    async move {
+                        let payload = serde_json::json!({
+                            "nonce": q["nonce"],
+                            "repo": repo,
+                            "restricted": true,
+                            "version": 1,
+                        });
+                        (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(Signed::new(payload, &origin).unwrap()),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/z6Mkfoo/hello/{*path}",
+                axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        seed_local_peer(&pool, &did, &peer_url).await;
+        let home = TempDir::new().unwrap();
+        let mirror_path = home.path().join("z6Mkfoo/hello.git");
+        let (_origin_disk, origin_url) = rooted_remote(&[repo]);
+        g(
+            &[
+                "clone",
+                "--mirror",
+                &format!("{origin_url}/{repo}"),
+                mirror_path.to_str().unwrap(),
+            ],
+            home.path(),
+        );
+        g(&["cat-file", "-e", "HEAD:a.txt"], &mirror_path);
+        state
+            .db
+            .upsert_mirror_repo_with_origin(
+                "z6Mkfoo",
+                "hello",
+                mirror_path.to_str().unwrap(),
+                None,
+                false,
+                Some(&did),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crate::api::authorize_repo_read(&state, "z6Mkfoo", "hello", None, "/a.txt")
+                .await
+                .is_ok()
+        );
+
+        enqueue(&state.db, repo, &did).await;
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, repo).await, "failed");
+        let denial = crate::api::authorize_repo_read(&state, "z6Mkfoo", "hello", None, "/a.txt")
+            .await
+            .expect_err("mirror still serves cached content after the origin's signed denial")
+            .into_response();
+        assert_eq!(denial.status(), StatusCode::NOT_FOUND);
+        server.abort();
     }
 
     #[sqlx::test]
