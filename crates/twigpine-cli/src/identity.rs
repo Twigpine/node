@@ -621,11 +621,14 @@ fn load_or_create_recovery_keys(
 fn recovery_keys_were_published(
     current: &CurrentKeygraft,
     recovery: &keygraft_store::RecoveryKeygraft,
+    commitment: &str,
 ) -> Result<bool> {
     let recovery_keys = recovery.keys.public_key_strings()?;
     for envelope in &current.envelopes {
         let envelope = keygraft::record::Envelope::parse(envelope.as_bytes())?;
-        if envelope.body.keys == recovery_keys {
+        if envelope.body.keys == recovery_keys
+            || envelope.body.recovery.as_deref() == Some(commitment)
+        {
             return Ok(true);
         }
     }
@@ -834,11 +837,12 @@ async fn cmd_rotate(
     let replacement_commitment = keygraft_store::next_commitment(&replacement)?;
     let recovery_commitment = if let Some(path) = recovery_keys.as_deref() {
         let recovery = load_or_create_recovery_keys(path, &did)?;
+        let commitment = keygraft_store::recovery_commitment(&recovery)?;
         anyhow::ensure!(
-            !recovery_keys_were_published(&current, &recovery)?,
+            !recovery_keys_were_published(&current, &recovery, &commitment)?,
             "recovery keys have already been published; use a fresh recovery key file"
         );
-        Some(keygraft_store::recovery_commitment(&recovery)?)
+        Some(commitment)
     } else {
         last.body.recovery.clone()
     };
@@ -2453,6 +2457,46 @@ mod tests {
         let response = client.post("/write", b"{}").await.unwrap();
         assert_eq!(response.status(), 200);
         write.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn keygraft_rotate_rejects_reusing_the_binding_recovery_commitment() {
+        let dir = TempDir::new().unwrap();
+        let identity_dir = Some(dir.path().to_path_buf());
+        cmd_new(identity_dir.clone(), false).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let did = load_keypair_from_dir(Some(dir.path()))
+            .unwrap()
+            .did()
+            .to_string();
+        let publish = server
+            .mock("POST", "/api/v1/identity/keygraft")
+            .with_status(200)
+            .with_body(format!(r#"{{"did":"{did}"}}"#))
+            .expect(2)
+            .create_async()
+            .await;
+        let recovery_path = dir.path().join("keygraft-recovery.json");
+        cmd_bind(
+            identity_dir.clone(),
+            server.url(),
+            Some(recovery_path.clone()),
+        )
+        .await
+        .unwrap();
+        let binding = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+
+        let err = cmd_rotate(identity_dir, server.url(), Some(recovery_path), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "recovery keys have already been published; use a fresh recovery key file"
+        );
+        let current = keygraft_store::load_current(dir.path()).unwrap().unwrap();
+        assert_eq!(current.envelopes, binding.envelopes);
+        assert!(!keygraft_store::pending_path(dir.path()).exists());
+        publish.assert_async().await;
     }
 
     #[tokio::test]
