@@ -738,7 +738,7 @@ async fn abandon_pending_rotation(node: &str, pending: &PendingRotation) -> Resu
         );
     }
     anyhow::ensure!(
-        envelopes.len() == base_len && envelopes[..] == pending.current.envelopes[..base_len],
+        same_record_ids(&envelopes, &pending.current.envelopes[..base_len]),
         "the node's published log does not match the pending rotation's base; refusing to \
          abandon because the chain histories diverge"
     );
@@ -765,11 +765,10 @@ async fn cmd_rotate(
     if let Some(path) = recovery_keys.as_deref() {
         reject_recovery_state_alias(path, &dir, &key_path)?;
     }
-    let _lock = if dir.exists() {
-        Some(KeygraftLock::acquire(&dir)?)
-    } else {
-        None
-    };
+    if !dir.try_exists()? {
+        crate::secret_file::create_dir(&dir)?;
+    }
+    let _lock = KeygraftLock::acquire(&dir)?;
 
     if let Some(pending) = keygraft_store::load_pending(&dir)? {
         if let Some(present_did) = present_did {
@@ -948,6 +947,18 @@ fn verify_chain(envelopes: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn same_record_ids(a: &[String], b: &[String]) -> bool {
+    use keygraft::record::Envelope;
+
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            match (Envelope::parse(a.as_bytes()), Envelope::parse(b.as_bytes())) {
+                (Ok(a), Ok(b)) => a.record_id() == b.record_id(),
+                _ => false,
+            }
+        })
+}
+
 async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String) -> Result<()> {
     let key_path = key_path_for(dir.as_deref())?;
     let identity_dir = keygraft_identity_dir(dir.clone())?;
@@ -1011,7 +1022,9 @@ async fn cmd_recover(recovery_keys: PathBuf, dir: Option<PathBuf>, node: String)
             "keygraft binding in {} belongs to a different DID; refusing to overwrite it",
             dir.display()
         );
-        if current.envelopes.len() > envelopes.len() && current.envelopes.starts_with(&envelopes) {
+        if current.envelopes.len() > envelopes.len()
+            && same_record_ids(&envelopes, &current.envelopes[..envelopes.len()])
+        {
             verify_chain(&current.envelopes).context(
                 "refusing to recover: the longer local keygraft log failed verification",
             )?;
@@ -2832,7 +2845,8 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         cached.as_object_mut().unwrap().remove("keys");
         fs::write(path, cached.to_string()).unwrap();
-        let fetch = mock_keygraft_fetch(&mut server, &did, &current.envelopes[..1]).await;
+        let respelled_binding = format!(" {}\n", current.envelopes[0]);
+        let fetch = mock_keygraft_fetch(&mut server, &did, &[respelled_binding]).await;
 
         cmd_recover(recovery_path, identity_dir, server.url())
             .await
@@ -3085,10 +3099,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keygraft_rotate_creates_and_locks_a_missing_identity_directory() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("identity");
+
+        let err = cmd_rotate(Some(dir.clone()), "http://127.0.0.1".into(), None, false)
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("no identity found and no keygraft binding exists"));
+        assert!(dir.join(KEYGRAFT_LOCK_FILE).is_file());
+    }
+
+    #[tokio::test]
     async fn keygraft_rotate_abandon_discards_an_uncommitted_pending_rotation() {
         let dir = TempDir::new().unwrap();
         let (mut server, did, base) = deadlocked_rotation_fixture(dir.path()).await;
-        mock_keygraft_fetch(&mut server, &did, &base).await;
+        let respelled_base: Vec<_> = base
+            .iter()
+            .map(|envelope| format!(" {envelope}\n"))
+            .collect();
+        mock_keygraft_fetch(&mut server, &did, &respelled_base).await;
 
         cmd_rotate(Some(dir.path().to_path_buf()), server.url(), None, true)
             .await

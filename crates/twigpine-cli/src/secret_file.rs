@@ -162,12 +162,28 @@ fn write_new_with(
         // command reports success must not lose them. Sync the file data, then
         // the parent directory so the new directory entry survives too.
         file.sync_all()?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
+        sync_parent(path)?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
+}
+
+pub(crate) fn sync_file_and_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()?;
+        sync_parent(path)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
