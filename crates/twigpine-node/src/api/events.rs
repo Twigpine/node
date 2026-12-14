@@ -295,7 +295,7 @@ pub async fn list_repo_events(
     // into an empty 200, matching the gossip half below.
     let cert_events: Vec<serde_json::Value> = state
         .db
-        .list_ref_certificates(&record.id, limit)
+        .list_ref_certificate_history(&record.id, None, limit)
         .await?
         .iter()
         .map(|c| {
@@ -1685,6 +1685,32 @@ mod ref_updates_feed_tests {
         );
     }
 
+    #[sqlx::test]
+    async fn repo_events_report_each_push_with_its_receipt_id(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        let mut older = ref_cert("older", "pub");
+        older.issued_at = "2026-08-01T09:00:00Z".into();
+        let mut newer = ref_cert("newer", "pub");
+        newer.issued_at = "2026-08-01T10:00:00Z".into();
+        newer.new_sha = "c".repeat(40);
+        state.db.insert_ref_certificate(&older).await.unwrap();
+        state.db.insert_ref_certificate(&newer).await.unwrap();
+
+        let req = anon_repo_events("z6MkOwner", "openrepo");
+        let resp = repo_events_router(state).oneshot(req).await.unwrap();
+        let body = body_json(resp).await;
+        assert_eq!(count(&body), 2);
+        assert_eq!(body["events"][0]["id"], newer.id);
+        assert_eq!(body["events"][0]["new_sha"], newer.new_sha);
+        assert_eq!(body["events"][1]["id"], older.id);
+        assert_eq!(body["events"][1]["new_sha"], older.new_sha);
+    }
+
     // A negative limit must floor to 0 at this handler, not wrap to usize::MAX and
     // leave the local ref-cert list untruncated. The bug lives in the LOCAL half's
     // `truncate(limit as usize)` (the gossip half is already clamped in the shared
@@ -1793,7 +1819,7 @@ mod ref_updates_feed_tests {
 
     // Symmetric to the gate DB-error test: a DB error in the CERT fetch (after the gate
     // passes) must also fail closed as 500, not an empty 200. Drop a column
-    // list_ref_certificates selects so its query errors. (sqlx::test gives each test its
+    // list_ref_certificate_history selects so its query errors. (sqlx::test gives each test its
     // own isolated database, so the schema change cannot bleed into other tests.)
     #[sqlx::test]
     async fn repo_events_cert_db_error_fails_closed_500(pool: PgPool) {
@@ -1803,7 +1829,7 @@ mod ref_updates_feed_tests {
             .create_repo(&repo("r1", OWNER, "widget", true))
             .await
             .unwrap();
-        sqlx::query("ALTER TABLE ref_certificates DROP COLUMN signature")
+        sqlx::query("ALTER TABLE ref_certificate_history DROP COLUMN signature")
             .execute(&pool)
             .await
             .unwrap();
@@ -2285,7 +2311,7 @@ mod ref_updates_feed_tests {
     }
 
     /// The gate as it ran before the per-page load: every deduped repo, every
-    /// quarantined repo, and every rule, loaded once before the walk. The new
+    /// effectively withheld repo, and every rule, loaded once before the walk. The new
     /// collector must agree with it row for row on a database that does not
     /// change during the request.
     async fn reference_collect(
@@ -2296,11 +2322,7 @@ mod ref_updates_feed_tests {
     ) -> Vec<String> {
         let want = limit.clamp(0, super::MAX_VISIBLE_REF_UPDATES) as usize;
         let deduped = db.list_all_repos_deduped().await.unwrap();
-        let quarantined_ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM repos WHERE quarantined = TRUE")
-                .fetch_all(db.pool())
-                .await
-                .unwrap();
+        let quarantined_ids = db.list_quarantined_repo_ids().await.unwrap();
         let mut quarantined = Vec::new();
         for id in quarantined_ids {
             quarantined.push(db.get_repo_by_id(&id).await.unwrap().unwrap());

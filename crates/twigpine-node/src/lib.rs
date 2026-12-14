@@ -24,9 +24,11 @@ mod identity_key;
 mod ipfs_pin;
 mod keygraft_log;
 mod metrics;
+mod mirror_visibility;
 pub mod models;
 mod operator;
 mod p2p;
+mod peer_http;
 mod pinata;
 mod pinning;
 mod rate_limit;
@@ -57,8 +59,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
-
-use twigpine_core::http_sig::sign_request;
 
 use config::Config;
 use db::Db;
@@ -837,6 +837,7 @@ pub async fn run() -> Result<()> {
         });
     }
 
+    mirror_visibility::start(state.db.clone(), state.subscribe_shutdown());
     // Start multi-node sync worker if auto_sync is enabled
     if config.auto_sync {
         sync::start(state.clone(), state.subscribe_shutdown());
@@ -1758,24 +1759,16 @@ async fn gossip_task(
                 continue;
             }
         };
-        let signed = sign_request(state.node_keypair.as_ref(), "POST", path, &body_bytes);
-        // Per-request timeout inside the loop; do not let one hung peer
-        // block others. The request itself is a normal tokio future so
-        // it's cancel-safe on shutdown.
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        match peer_http::send_signed_json(
             client
                 .post(&announce_url)
-                .header("Content-Type", "application/json")
-                .header("Content-Digest", signed.content_digest)
-                .header("Signature-Input", signed.signature_input)
-                .header("Signature", signed.signature)
-                .body(body_bytes)
-                .send(),
+                .timeout(std::time::Duration::from_secs(5)),
+            state.node_keypair.as_ref(),
+            body_bytes,
         )
         .await
         {
-            Ok(Ok(resp)) => match classify_announce_response(resp.status(), resp.headers()) {
+            Ok(resp) => match classify_announce_response(resp.status(), resp.headers()) {
                 AnnounceOutcome::Accepted => {
                     if let Ok(json) = resp.json::<serde_json::Value>().await {
                         // Add them back to our peer list
@@ -1828,10 +1821,9 @@ async fn gossip_task(
                     );
                 }
             },
-            Ok(Err(e)) => {
+            Err(e) => {
                 tracing::warn!(url = %announce_url, err = %e, "failed to announce to bootstrap peer")
             }
-            Err(_) => tracing::warn!(url = %announce_url, "bootstrap peer announce timed out (5s)"),
         }
     }
 
@@ -2241,6 +2233,36 @@ mod gossip_ssrf_tests {
     // Lets tests that use a loopback mock exercise the round itself.
     fn permit_all(_: std::net::IpAddr) -> bool {
         true
+    }
+
+    #[sqlx::test]
+    async fn peer_authority_binds_bootstrap_announce(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let announce = server
+            .mock("POST", "/api/v1/peers/announce")
+            .match_header(
+                "signature-input",
+                mockito::Matcher::Regex(r#""@authority""#.to_owned()),
+            )
+            .with_status(200)
+            .with_body(r#"{"node_did":"did:key:zPeer","node_url":"https://peer.example"}"#)
+            .create_async()
+            .await;
+        let mut state = crate::test_support::test_state(pool).await;
+        state.http_client = Arc::new(reqwest::Client::new());
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(super::gossip_task(state, vec![server.url()], receiver));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !announce.matched_async().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .ok();
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        announce.assert_async().await;
     }
 
     #[test]

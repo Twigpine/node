@@ -10,7 +10,7 @@ use crate::db::RefCertificate;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-/// GET /api/v1/repos/{owner}/{repo}/certs?limit=50
+/// GET /api/v1/repos/{owner}/{repo}/certs?limit=50&before=<certificate-id>
 pub async fn list_certs(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
@@ -32,20 +32,50 @@ pub async fn list_certs(
     // generous limit and delegate to the prefix-matched query so the
     // caller can resolve IDs regardless of how many certs exist.
     let prefix = params.get("prefix").filter(|p| !p.is_empty());
-    let certs = if let Some(prefix) = prefix {
-        state
+    let before = params.get("before");
+    let (certs, next_before) = if let Some(prefix) = prefix {
+        if before.is_some() {
+            return Err(AppError::BadRequest(
+                "before cannot be combined with prefix".into(),
+            ));
+        }
+        let certs = state
             .db
             .list_ref_certificates_by_prefix(&record.id, prefix, 200)
-            .await?
+            .await?;
+        (certs, None)
     } else {
-        state.db.list_ref_certificates(&record.id, limit).await?
+        let cursor = match before {
+            Some(id) => Some(
+                state
+                    .db
+                    .get_ref_certificate(id)
+                    .await?
+                    .filter(|cert| cert.repo_id == record.id)
+                    .ok_or_else(|| AppError::BadRequest("invalid before certificate".into()))?,
+            ),
+            None => None,
+        };
+        let mut certs = state
+            .db
+            .list_ref_certificate_history(&record.id, cursor.as_ref(), limit + 1)
+            .await?;
+        let next_before = if certs.len() > limit as usize {
+            certs.pop();
+            certs.last().map(|cert| cert.id.clone())
+        } else {
+            None
+        };
+        (certs, next_before)
     };
     let certs_json: Vec<serde_json::Value> = certs.iter().map(certificate_json).collect();
 
     let count = certs_json.len();
-    Ok(Json(
-        serde_json::json!({ "certificates": certs_json, "count": count }),
-    ))
+    Ok(Json(serde_json::json!({
+        "certificates": certs_json,
+        "count": count,
+        "next_before": next_before,
+    })))
 }
 
 /// GET /api/v1/repos/{owner}/{repo}/certs/{id}

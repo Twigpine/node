@@ -266,7 +266,7 @@ such as `dweb.link` are incompatible with the same-origin redirect policy.
 
 ### Full lifecycle against an iCaptcha-enforcing node
 
-Public nodes (e.g. `node.twigpine.com`) require two things on writes:
+Public nodes (e.g. `node.twigpine.com`) protect writes with:
 
 1. **RFC 9421 HTTP Signatures**: every write is signed by your identity key. `twigpine`
    and the `git-remote-twigpine` helper do this automatically. An old/unsigned CLI
@@ -276,10 +276,15 @@ Public nodes (e.g. `node.twigpine.com`) require two things on writes:
    `x-icaptcha-url` / `x-icaptcha-level` hints, requests a challenge, solves it
    locally (arithmetic / algebra / sequence), and **retries the same signed request**
    with the `x-icaptcha-proof` header. No manual steps, no env vars.
+3. **An established registration** to create or fork a repo. On an enforcing
+   node, the signing DID must have been registered on that node for at least
+   24 hours by default and must still be active. A high activity score does not
+   shorten the wait.
 
 ```bash
 twigpine identity new                                          # create did:key identity
 twigpine register      --node https://node.twigpine.com        # signed + auto-solves iCaptcha
+# Wait until this registration reaches the node's minimum age (24 hours by default).
 twigpine repo create memlawb --node https://node.twigpine.com  # signed + auto-solves iCaptcha
 git push  origin2 main                                         # origin2 = gitlawb://<your-did>/memlawb (signed)
 git clone gitlawb://<your-did>/memlawb                         # public read, no proof needed
@@ -499,6 +504,7 @@ Important node settings:
 | `TWIGPINE_P2P_BOOTSTRAP` | Comma-separated libp2p multiaddrs. |
 | `TWIGPINE_P2P_KEY` | Path to the node's persistent libp2p identity key file, which fixes the PeerId across restarts. Must name a key file inside a directory, such as `/data/keys/p2p.key` or `./keys/p2p.key`. Two kinds of problem are handled differently. A value that cannot name a securable key file at all (a bare filename, `..` traversal, a trailing `/`, the filesystem root, or a `~/` path that escapes home) is refused before the node binds, so the process exits. Anything wrong with the storage itself (a symlinked or non-directory parent, an unsafe ancestor or working directory, an unreadable or malformed key) leaves p2p off while HTTP keeps serving; the node logs it at error level as `p2p_identity_key_load_failed` and sets the `gitlawb_p2p_identity_key_load_failed` metric to 1. Note that `/health` still reports healthy in that state, so alert on the log event or the metric rather than on the health check. Correcting the storage and restarting restores the same PeerId. On Unix a new key is created `0600` inside a `0700` directory. A key directory that grants access beyond its owner is tightened to `0700` on start; one that is closed too far is refused with a `chmod 700` remedy rather than widened, since a directory locked down on purpose is an operator decision. Rotate the key only when the node logs that the directory was group- or world-writable (or the key file itself was group- or world-readable). An ordinary `0755` directory is tightened too, but others could not read a `0600` key or replace its directory entry. An existing key file is never modified: one with group or other bits set is rejected (`chmod 600`), and so is one this node cannot read. On other platforms no permissions are enforced. Default `~/.twigpine/p2p.key`; point it at a persistent volume when running in a container. |
 | `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS` | Disable embedded seed peers for isolated dev/test networks. |
+| `TWIGPINE_REPO_CREATION_MIN_AGE_SECS` | Minimum age in seconds of the signing DID's active local registration for repo create and fork. Defaults to 86400 with `ICAPTCHA_MODE=enforce` and 0 otherwise. Set 0 to disable this check without changing iCaptcha or rate limits. This does not change peer-mirror admission. |
 | `TWIGPINE_REQUIRE_SIGNED_PEER_WRITES` | Require signed peer announce/sync writes. Defaults to `false` during the staged rollout below. |
 | `TWIGPINE_REQUIRE_SIGNATURE_NONCE` | Require a signed `nonce` of at least 16 characters on write routes. Default false; see the staged rollout note above. |
 | `TWIGPINE_ENFORCE_OWNER_PUSH` | Require the pusher on `git-receive-pack` to be the repo owner, or to present an owner-rooted, time-bounded UCAN `git/push` capability naming the repository (`X-Ucan`). **Defaults to `true`.** A `did:key` signature is authentication, not authorization (anyone can mint a key and sign), so with this off every signed caller may push to every repository, private ones included. A CI or delegated key with no such delegation counts as a non-owner and cannot push while this is on. The delegation clears the push gate only; on a private repository the delegate must also be a reader. Set `false` only for a rolling upgrade; see [`docs/RUN-A-NODE.md`](docs/RUN-A-NODE.md). |
