@@ -422,7 +422,9 @@ its repo disappeared during the upload. Inspect `item_id`,
 the bundler was unset when the job was queued. A `pending` job has a signed
 item ready to upload. A `skipped` job was ineligible; `last_error` gives
 the reason. Skipped jobs are not automatically re-queued if the repo later
-becomes public. For `uncertain` jobs, use
+becomes public. If visibility rules can't be read at enqueue time, the
+effects drain records the error on the push request and retries instead
+of creating a skipped job. For `uncertain` jobs, use
 the stored item ID to verify independently once the gateway indexes it. A
 gateway miss does not prove the upload failed.
 

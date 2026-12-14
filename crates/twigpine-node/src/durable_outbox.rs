@@ -1409,11 +1409,15 @@ async fn run_effect_bundle(
                 let allowed = match announce {
                     Some(allowed) => allowed,
                     None => {
-                        let rules = state.db.list_visibility_rules(&req.repo_id).await.ok();
+                        let rules = state
+                            .db
+                            .list_visibility_rules(&req.repo_id)
+                            .await
+                            .context("read visibility rules for ref anchor announce gate")?;
                         let allowed = crate::api::repos::vet_push_announce(
                             state,
                             &repo,
-                            rules,
+                            Some(rules),
                             std::path::PathBuf::from(&repo.disk_path),
                             &landed,
                         )
@@ -2359,6 +2363,87 @@ mod drain_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[sqlx::test]
+    async fn signed_anchor_enqueue_retries_when_announce_rules_read_fails(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state_with(pool.clone(), |cfg| {
+            cfg.bundler_url = "https://bundler.example".into();
+        })
+        .await;
+        let row = make_row(
+            "anchor-announce-rules",
+            "refs/heads/main",
+            &"a".repeat(40),
+            &"b".repeat(40),
+        );
+        stage_request_with_children(
+            &state.db,
+            &row.request_id,
+            &row.repo_id,
+            Some(row.ordinal),
+            std::slice::from_ref(&row),
+            parsed_report_ok(&[(&row.ref_name, true)]),
+        )
+        .await;
+        state
+            .db
+            .set_visibility_rule(
+                &row.repo_id,
+                "/secret/**",
+                crate::db::VisibilityMode::B,
+                &[],
+                &row.pusher_did,
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE SEQUENCE anchor_rules_read;
+             CREATE FUNCTION fail_second_anchor_rules_read() RETURNS boolean LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('anchor_rules_read') = 2 THEN
+                     RAISE EXCEPTION 'injected visibility rules read failure';
+                 END IF;
+                 RETURN false;
+             END;
+             $$;
+             ALTER TABLE visibility_rules RENAME TO stored_visibility_rules;
+             CREATE VIEW visibility_rules AS
+             SELECT * FROM stored_visibility_rules WHERE fail_second_anchor_rules_read();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let outcome = apply_request_effects(&state, &row.request_id)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM anchor_jobs WHERE repo_id = $1")
+            .bind(&row.repo_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outcome, EffectsOutcome::Retry { last_error }
+                if last_error.contains("injected visibility rules read failure")),
+            "expected a visibility rules retry, got {outcome:?} with {count} anchor jobs"
+        );
+        assert_eq!(count, 0);
+
+        assert!(matches!(
+            apply_request_effects(&state, &row.request_id)
+                .await
+                .unwrap(),
+            EffectsOutcome::Done
+        ));
+        assert_eq!(
+            state
+                .db
+                .pending_signed_anchors(&state.node_did.to_string())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[sqlx::test]
