@@ -1401,7 +1401,12 @@ impl Config {
                 "p2p",
                 &[
                     (self.p2p_port != 0, "TWIGPINE_P2P_PORT"),
-                    (!self.p2p_bootstrap.is_empty(), "TWIGPINE_P2P_BOOTSTRAP"),
+                    (
+                        self.p2p_bootstrap
+                            .iter()
+                            .any(|addr| !addr.trim().is_empty()),
+                        "TWIGPINE_P2P_BOOTSTRAP",
+                    ),
                 ][..],
             ),
             (
@@ -3208,6 +3213,38 @@ mod tests {
     fn public_read_flag_is_not_accepted() {
         let error = Config::try_parse_from(["twigpine-node", "--public-read"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[cfg(not(feature = "p2p"))]
+    #[test]
+    #[ignore = "driven as a subprocess by blank_p2p_bootstrap_env_is_accepted_without_p2p"]
+    fn blank_p2p_bootstrap_env_probe() {
+        let config = Config::try_parse_from(["twigpine-node"]).unwrap();
+        assert_eq!(config.p2p_port, 0);
+        assert_eq!(config.validate_features(), Ok(()));
+    }
+
+    #[cfg(not(feature = "p2p"))]
+    #[test]
+    fn blank_p2p_bootstrap_env_is_accepted_without_p2p() {
+        for value in ["", " , "] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::blank_p2p_bootstrap_env_probe",
+                    "--ignored",
+                ])
+                .env("TWIGPINE_P2P_BOOTSTRAP", value)
+                .env("TWIGPINE_P2P_PORT", "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "TWIGPINE_P2P_BOOTSTRAP={value:?}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
