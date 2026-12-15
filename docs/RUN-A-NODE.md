@@ -95,7 +95,7 @@ Required env for on-chain PoS mode:
 Optional:
 - `TWIGPINE_OPERATOR_STRICT_MODE=true` — refuse to start if not registered or not currently active
 - `TWIGPINE_HEARTBEAT_INTERVAL_HOURS=20` — how often to post heartbeats (must be < 24)
-- `TWIGPINE_RECONCILIATION_SWEEP=true` — enable the hourly durability sweep that re-pins/backstops missing objects (default `true`; disabled when no IPFS/Pinata backend is configured). Public pin repair runs against any configured backend. Encrypted recovery repair requires local IPFS (`TWIGPINE_IPFS_API`); Pinata-only nodes reconcile public pins only. Set `=false` to disable.
+- `TWIGPINE_RECONCILIATION_SWEEP=true` — enable the hourly durability sweep that re-pins/backstops missing objects (default `true`; disabled when no IPFS/Pinata backend is configured). Public pin repair runs against any configured backend. Encrypted recovery repair requires local IPFS (`TWIGPINE_IPFS_API`); Pinata-only nodes reconcile public pins only. Set `=false` to disable. Non-empty `TWIGPINE_IPFS_API` or `TWIGPINE_PINATA_JWT` require building with the `ipfs` feature (see the [README integration table](../README.md#building-from-source)).
 
 ### Reuse an identity key without `p2p`
 
