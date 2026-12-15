@@ -435,7 +435,7 @@ thread_local! {
 }
 
 /// Force (or release) the pin-boundary re-derivation failure. Test-only.
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 fn set_fail_pin_boundary_rederive(on: bool) {
     FAIL_PIN_BOUNDARY_REDERIVE.with(|c| c.set(on));
 }
@@ -452,7 +452,7 @@ thread_local! {
 }
 
 /// Force (or release) the injected gap-filter failures. Test-only.
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 fn set_fail_gap_filters(ipfs: bool, pinata: bool) {
     FAIL_IPFS_GAP_FILTER.with(|c| c.set(ipfs));
     FAIL_PINATA_GAP_FILTER.with(|c| c.set(pinata));
@@ -473,7 +473,7 @@ static SCAN_FAILURE_REPOS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Force the public scan to fail for `repo_id`. Test-only.
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 fn inject_scan_failure(repo_id: &str) {
     SCAN_FAILURE_REPOS
         .lock()
@@ -482,7 +482,7 @@ fn inject_scan_failure(repo_id: &str) {
 }
 
 /// Release the injected scan failure for `repo_id`. Test-only.
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 fn clear_scan_failure(repo_id: &str) {
     SCAN_FAILURE_REPOS.lock().unwrap().remove(repo_id);
 }
@@ -504,7 +504,7 @@ thread_local! {
 }
 
 /// Override (or clear, with `None`) the encrypted seal batch budget. Test-only.
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 fn set_seal_batch_budget(budget: Option<Duration>) {
     SEAL_BATCH_BUDGET_OVERRIDE.with(|c| c.set(budget));
 }
@@ -2046,8 +2046,10 @@ mod tests {
     /// Sets the encrypted seal batch budget for its lifetime and clears it on
     /// drop (including on assertion panic), so a forced truncation cannot leak
     /// into another test sharing the thread.
+    #[cfg(feature = "ipfs")]
     struct SealBudgetGuard;
 
+    #[cfg(feature = "ipfs")]
     impl SealBudgetGuard {
         fn set(budget: std::time::Duration) -> Self {
             super::set_seal_batch_budget(Some(budget));
@@ -2055,6 +2057,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ipfs")]
     impl Drop for SealBudgetGuard {
         fn drop(&mut self) {
             super::set_seal_batch_budget(None);
@@ -2425,6 +2428,7 @@ mod tests {
     /// The sweep must repair an IPFS durability gap end to end: a public repo
     /// whose objects were never pinned gets every reachable blob pinned and
     /// recorded (R2-P2 "test the behavior the PR exists to change").
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_fills_ipfs_gap_and_persists_cursor(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -2598,6 +2602,7 @@ mod tests {
     /// assertion is on the side effects of the sweep pass, not on the
     /// counter, because a SQL filter that drops a row at the source makes the
     /// per-row check moot. (Reviewer-1 P2.)
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_skips_quarantined_repos_before_scan(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -2682,6 +2687,7 @@ mod tests {
     /// produce zero mock IPFS traffic. The dedup listing returns it (it is not
     /// quarantined), but the per-repo `listable_at_root` gate aborts before
     /// the expensive scan. (Reviewer-1 P2.)
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_skips_private_repos_before_scan(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -2769,6 +2775,7 @@ mod tests {
     /// stays listable, so the mid-scan refilter AND the pin-boundary re-derivation
     /// are the only layers between a narrowed subtree and irreversible public
     /// publication.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_never_pins_withheld_blob_in_cleartext(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -2875,6 +2882,7 @@ mod tests {
     /// (gaps/filled are 0, exactly one POST lands — the seal envelope, never
     /// a cleartext upload) AND the encrypted recovery copy is sealed and
     /// recorded.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_seals_withheld_blob_when_public_list_is_empty(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3059,6 +3067,7 @@ mod tests {
     /// every copy. The tag shape additionally pins its tag object publicly
     /// (structural metadata, like commits) when the repo is listable — the
     /// blob it points at still never goes public.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_recovers_direct_refs_without_path_rules(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3327,6 +3336,7 @@ mod tests {
     /// not just that a POST happened. Drains the full request before
     /// answering; every request gets the same fixed Hash (the sweep
     /// records locally-computed CIDs, never the provider Hash).
+    #[cfg(feature = "ipfs")]
     async fn storing_kubo_endpoint(
         bodies: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     ) -> String {
@@ -3382,6 +3392,7 @@ mod tests {
     /// evidence (encoding-agnostic: content, filename, and message
     /// survive every git object encoding verbatim) stands in for a
     /// second git implementation.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_retains_safe_root_tree_and_reconstructs_after_loss(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3468,6 +3479,7 @@ mod tests {
     /// pins the public blob but neither the root nor any secret byte
     /// may reach the provider. Same storing endpoint as above, so the
     /// negative (absence of bytes) is observed, not assumed.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_excludes_root_naming_withheld_subtree(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3558,6 +3570,7 @@ mod tests {
     /// pass 1 must persist skip "1000" without sealing it, a
     /// quarantined pass must leave the cursor (and the seal set)
     /// untouched, and pass 2 must seal it and clear the key.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_recovery_cursor_pages_unlistable_history_across_restart(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3819,6 +3832,7 @@ mod tests {
     /// recovery cursor: the window is retried on the next pass and an object
     /// the truncation left unattempted is sealed then. Forces truncation with a
     /// zero batch budget instead of waiting out the real 120s one.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_recovery_holds_cursor_when_seal_batch_truncates(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -4114,6 +4128,7 @@ mod tests {
     /// Exercise bounded discovery across restarts and scan cycles. After a
     /// partial pin batch, the next pass resumes at the tail, and completing
     /// the tail lets a later cycle recover the missed first-window objects.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_scan_cursor_pages_large_history_to_completion(pool: sqlx::PgPool) {
         use std::collections::HashSet;
@@ -4276,6 +4291,7 @@ mod tests {
     /// seconds; routing 260k files through fast-import costs ~9
     /// CPU-minutes). No seam: this exercises the typed
     /// `WalkBudgetExceeded` dispatch at the sweep boundary.
+    #[cfg(feature = "ipfs")]
     fn seed_budget_busting_repo(work: &std::path::Path) {
         fn git(work: &std::path::Path, args: &[&str], stdin: Option<&[u8]>) -> String {
             use std::io::Write;
@@ -4396,6 +4412,7 @@ mod tests {
     /// commits) tripped with real production caps, and each lane's walk
     /// spawns ~1000 git children. Each arm's removal is still denied
     /// independently by its own cursor assertion below.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_budget_exceeded_advances_both_lane_cursors(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -4484,6 +4501,7 @@ mod tests {
     /// recovery walk runs normally; the sweep must fall through to
     /// phase 2 with an empty public list. Fails on the old
     /// whole-iteration `continue` (no phase 2 means no recovery row).
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_scan_failure_still_runs_encrypted_recovery(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -4605,6 +4623,7 @@ mod tests {
     /// nested — so the seal phase cannot wait on a permit the same
     /// iteration still holds. The run is wrapped in a timeout so a
     /// regression fails the test instead of hanging it.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn run_pass_scopes_pin_permits_without_deadlock_at_pool_size_one(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -4697,6 +4716,7 @@ mod tests {
     /// behind the backlog forever. A second pass then proves the suffix is
     /// still ahead: the previously untouched blobs pin, the denied one
     /// never does.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_persists_last_attempted_not_planned_tail_on_mid_batch_narrow(
         pool: sqlx::PgPool,
@@ -4965,6 +4985,7 @@ mod tests {
     /// inside it. With a spent budget `run_pass` must skip the repo entirely
     /// (nothing pinned) — if the mid-scan call site reverted to the fresh
     /// `scan_deadline`, the repo would get pinned and this assertion fails.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn run_pass_starves_repo_on_spent_rederive_budget_and_runs_on_fresh(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -5201,6 +5222,7 @@ mod tests {
     /// consumption are never driven by an unverified primary row,
     /// and never permanently lost to a redundant-write failure
     /// either.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_keeps_confirmed_pair_when_only_source_write_fails(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool.clone());
@@ -5366,6 +5388,7 @@ mod tests {
     /// the row instead of skipping it. Controls: a Pinata-only row and a
     /// dual row keep their provider history verbatim through the pass
     /// (no local write may rewrite provider evidence).
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_rederives_legacy_unknown_row_by_repinning(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -5497,6 +5520,7 @@ mod tests {
     /// the row `done = TRUE` so a stale resume can never re-derive
     /// against an empty missing set. The contract is owned at the
     /// sweep loop's call site to `save_reconciliation_offset`.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_persists_per_backend_continuation_offset(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -5622,6 +5646,7 @@ mod tests {
     /// BYTE-IDENTICAL: not advanced, and not cleared to a done marker either.
     /// Then the seam is released and the same repo, unchanged, advances it — so
     /// the assertion cannot pass merely because the write site is dead.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_leaves_offset_untouched_when_nothing_was_dispatched(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -5743,6 +5768,7 @@ mod tests {
     /// identity (always a fresh UUID) can never resume them. Row
     /// counts — not just `load`, which cannot tell "absent" from
     /// "done tombstone" — carry the storage assertions.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_deletes_offset_on_drain_and_prunes_on_repo_delete(pool: sqlx::PgPool) {
         async fn offset_rows(pool: &sqlx::PgPool, repo_id: &str) -> i64 {
@@ -5911,6 +5937,7 @@ mod tests {
     /// healthy pass proves the holds wedged nothing: the window
     /// advances and both offsets drain. Seams reset at both ends so
     /// no failure leaks into other tests on this thread.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_failed_gap_query_holds_discovery_but_not_healthy_backend(pool: sqlx::PgPool) {
         super::set_fail_gap_filters(false, false);
@@ -6175,6 +6202,7 @@ mod tests {
     /// the cap was tighter than the missing-set size. With the
     /// rotation, `Z` is the first OID strictly greater than the
     /// offset, so the gap-fill reaches it.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_attempts_healthy_oid_past_persistent_offset(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -6325,6 +6353,7 @@ mod tests {
     /// `pinned_cids` row — for the public.txt blob, with
     /// `local_ipfs_provenance = TRUE` — and zero rows for the root
     /// tree or the secret subtree tree.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_never_pins_root_tree_naming_withheld_subtree(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -6458,6 +6487,7 @@ mod tests {
     /// subtree tree are all absent from `pinned_cids`; the
     /// `/public/secret/file.txt` blob is denied; only
     /// `/public/visible.txt` is IPFS-pinned.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_does_not_publish_public_ancestor_tree_naming_withheld_subtree(
         pool: sqlx::PgPool,
@@ -6591,6 +6621,7 @@ mod tests {
     /// itself is not commit-reachable and falls out as an
     /// empty-path entry that the path-based allow filter drops
     /// (fail-closed).
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_repairs_commit_reachable_object_in_repo_with_tag_of_tree(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -6726,6 +6757,7 @@ mod tests {
     /// with byte-level serving covered by the get_by_cid suite).
     /// Public repo, no rules: everything classifies allowed, isolating
     /// chain collection from visibility policy.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn sweep_pins_nested_tag_chain_without_inner_ref(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -6811,6 +6843,7 @@ mod tests {
     /// SDK default), so the dead connection fails the request on the first try
     /// and `sweep_restores_tigris_cache_miss_and_skips_missing` failed with
     /// "repo acquire failed" on a loaded runner.
+    #[cfg(all(feature = "s3", feature = "ipfs"))]
     async fn s3_respond(
         sock: &mut tokio::net::TcpStream,
         status: &str,
@@ -6833,6 +6866,7 @@ mod tests {
     /// Request signing is ignored: the SDK signs, the fake never
     /// verifies. Routing is by path suffix so both virtual-hosted and
     /// path-style addressing work.
+    #[cfg(all(feature = "s3", feature = "ipfs"))]
     async fn fake_s3_endpoint(
         store: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     ) -> String {
@@ -6931,6 +6965,7 @@ mod tests {
     /// missing from both stores is skipped with no pins and no cursor
     /// progress; a repo whose archive check errors is skipped the same
     /// safe way. One pass covers all three through one store.
+    #[cfg(all(feature = "s3", feature = "ipfs"))]
     #[sqlx::test]
     async fn sweep_restores_tigris_cache_miss_and_skips_missing(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool.clone());
@@ -7094,6 +7129,7 @@ mod tests {
     /// (signalled), shutdown fires mid-acquire, and the select must
     /// take the shutdown branch — deterministically, with no sleeps on
     /// the critical path.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn sweep_pass_aborts_hung_acquire_on_shutdown(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool.clone());
@@ -7199,6 +7235,7 @@ mod tests {
     /// failing `acquire_owned` — must not leave the next pass paging past the
     /// interrupted batch in-process: the persisted cursor is authoritative
     /// between passes, so spawn reloads it before the next tick.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn run_pass_err_after_advance_recovers_batch_tail(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);

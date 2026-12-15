@@ -482,11 +482,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[cfg(feature = "ipfs")]
     use crate::blockstore::{BlockId, BlockStore};
     use crate::test_support::test_state_with;
+    #[cfg(feature = "ipfs")]
     use futures::StreamExt as _;
     use twigpine_core::cid::sha256_hex;
 
+    #[cfg(feature = "ipfs")]
     async fn put_block(store: &Arc<dyn BlockStore>, bytes: &[u8]) -> String {
         let sha = sha256_hex(bytes);
         let id = BlockId::parse(&sha).expect("id");
@@ -717,6 +720,7 @@ mod tests {
 
     /// A full drain on a mockito Kubo + Irys pins the block, the manifest,
     /// the block map, and posts the anchor only once every pin is done.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn drain_pins_maps_and_anchors(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -855,6 +859,7 @@ mod tests {
     /// A git-stored file never touches the block store, so only the map
     /// job pins it. The map must index it under `files` keyed by the
     /// manifest sha256 or an off-node fetch cannot rebuild it.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn block_map_indexes_git_files(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;
@@ -976,6 +981,7 @@ mod tests {
     /// While a pin job is still pending, the map and anchor defer rather
     /// than posting incomplete addresses; once the object appears the next
     /// pass completes the chain.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn anchor_defers_until_pins_complete(pool: sqlx::PgPool) {
         let mut kubo = mockito::Server::new_async().await;

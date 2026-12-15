@@ -1803,6 +1803,7 @@ mod tests {
             db,
             node_did,
             node_keypair: Arc::new(keypair),
+            #[cfg(feature = "p2p")]
             p2p: None,
             http_client: Arc::new(reqwest::Client::new()),
             ref_update_tx: ref_tx,
@@ -1918,6 +1919,7 @@ mod tests {
     // mutating out a `record_*` call to confirm RED), run these serially:
     // `cargo test --bin twigpine-node ledger_metrics -- --test-threads=1`.
 
+    #[cfg(feature = "metrics")]
     fn ledger_metric(outcome: &str) -> u64 {
         let needle = format!("gitlawb_signature_ledger_total{{outcome=\"{outcome}\"}} ");
         crate::metrics::encode()
@@ -1958,6 +1960,7 @@ mod tests {
         builder.body(Body::empty()).expect("request builder")
     }
 
+    #[cfg(feature = "metrics")]
     async fn ledger_status(state: crate::state::AppState, request: Request) -> StatusCode {
         ledger_app(state)
             .oneshot(request)
@@ -1966,6 +1969,7 @@ mod tests {
             .status()
     }
 
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn ledger_metrics_count_a_skipped_read() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -1992,6 +1996,7 @@ mod tests {
     /// adds, so a nonzero value anywhere in the binary is the defect.
     /// MUTATION (RED): restore `record_signature_ledger("deferred_to_handler")`
     /// in the `SpendsSignatureInHandler` branch of `consume_signature`.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn ledger_metrics_do_not_double_count_a_deferred_request() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -2017,6 +2022,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn ledger_metrics_count_a_missing_identity() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -2032,6 +2038,7 @@ mod tests {
         assert!(ledger_metric("identity_missing") > before);
     }
 
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn ledger_metrics_count_the_nonce_rejections() {
         use clap::Parser;
@@ -2066,6 +2073,7 @@ mod tests {
     /// for: it is returned by the ledger while the handlers are healthy. The
     /// state here carries a lazy pool pointed at a database that does not
     /// exist, so `consume_signature` returns `Err`.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn ledger_metrics_count_a_ledger_error() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -2081,6 +2089,7 @@ mod tests {
         assert!(ledger_metric("unavailable") > before);
     }
 
+    #[cfg(feature = "metrics")]
     #[sqlx::test]
     async fn ledger_metrics_count_admitted_and_replayed(pool: sqlx::PgPool) {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -2190,6 +2199,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "metrics")]
     #[sqlx::test]
     async fn ledger_metrics_count_a_full_identity_ledger(pool: sqlx::PgPool) {
         crate::metrics::init("0.0.0-test", "did:key:test");

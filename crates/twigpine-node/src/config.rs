@@ -210,7 +210,7 @@ pub struct Config {
     pub pinata_upload_url: String,
 
     /// libp2p QUIC/UDP port (0 = disabled)
-    #[arg(long, env = "TWIGPINE_P2P_PORT", default_value_t = 7546)]
+    #[arg(long, env = "TWIGPINE_P2P_PORT", default_value_t = if cfg!(feature = "p2p") { 7546 } else { 0 })]
     pub p2p_port: u16,
 
     /// Path to the persistent libp2p identity key. A value that cannot name a
@@ -314,7 +314,7 @@ pub struct Config {
     #[arg(
         long,
         env = "TWIGPINE_CHAIN_RPC_URL",
-        default_value = "https://sepolia.base.org"
+        default_value = if cfg!(feature = "chain") { "https://sepolia.base.org" } else { "" }
     )]
     pub chain_rpc_url: String,
 
@@ -1323,7 +1323,7 @@ impl Config {
         }
         if self.key_path.starts_with("~/") {
             let suffix = &self.key_path[2..];
-            if !crate::p2p::tilde_suffix_escapes_home(suffix) {
+            if !crate::key_files::tilde_suffix_escapes_home(suffix) {
                 if let Some(home) = dirs_next::home_dir() {
                     return home.join(suffix);
                 }
@@ -1341,7 +1341,7 @@ impl Config {
         }
         if self.p2p_key_path.starts_with("~/") {
             let suffix = &self.p2p_key_path[2..];
-            if !crate::p2p::tilde_suffix_escapes_home(suffix) {
+            if !crate::key_files::tilde_suffix_escapes_home(suffix) {
                 if let Some(home) = dirs_next::home_dir() {
                     return home.join(suffix);
                 }
@@ -1394,6 +1394,84 @@ impl Config {
             .filter(|a| !a.trim().is_empty())
     }
 
+    pub(crate) fn validate_features(&self) -> Result<(), String> {
+        for (enabled, feature, settings) in [
+            (
+                cfg!(feature = "p2p"),
+                "p2p",
+                &[
+                    (self.p2p_port != 0, "TWIGPINE_P2P_PORT"),
+                    (
+                        self.p2p_bootstrap
+                            .iter()
+                            .any(|addr| !addr.trim().is_empty()),
+                        "TWIGPINE_P2P_BOOTSTRAP",
+                    ),
+                ][..],
+            ),
+            (
+                cfg!(feature = "chain"),
+                "chain",
+                &[
+                    (!self.chain_rpc_url.is_empty(), "TWIGPINE_CHAIN_RPC_URL"),
+                    (
+                        !self.contract_did_registry.is_empty(),
+                        "TWIGPINE_CONTRACT_DID_REGISTRY",
+                    ),
+                    (
+                        !self.contract_name_registry.is_empty(),
+                        "TWIGPINE_CONTRACT_NAME_REGISTRY",
+                    ),
+                    (
+                        !self.contract_node_staking.is_empty(),
+                        "TWIGPINE_CONTRACT_NODE_STAKING",
+                    ),
+                    (
+                        !self.operator_private_key.is_empty(),
+                        "TWIGPINE_OPERATOR_PRIVATE_KEY",
+                    ),
+                    (self.operator_strict_mode, "TWIGPINE_OPERATOR_STRICT_MODE"),
+                ],
+            ),
+            (
+                cfg!(feature = "s3"),
+                "s3",
+                &[
+                    (
+                        self.storage_backend.trim().eq_ignore_ascii_case("s3"),
+                        "TWIGPINE_STORAGE_BACKEND=s3",
+                    ),
+                    (!self.s3_bucket.is_empty(), "TWIGPINE_S3_BUCKET"),
+                    (!self.tigris_bucket.is_empty(), "TWIGPINE_TIGRIS_BUCKET"),
+                    (
+                        !self.blockstore_s3_bucket.is_empty(),
+                        "TWIGPINE_BLOCKSTORE_S3_BUCKET",
+                    ),
+                ],
+            ),
+            (
+                cfg!(feature = "ipfs"),
+                "ipfs",
+                &[
+                    (!self.ipfs_api.is_empty(), "TWIGPINE_IPFS_API"),
+                    (!self.pinata_jwt.is_empty(), "TWIGPINE_PINATA_JWT"),
+                ],
+            ),
+            (
+                cfg!(feature = "metrics"),
+                "metrics",
+                &[(!self.metrics_addr.is_empty(), "TWIGPINE_METRICS_ADDR")],
+            ),
+        ] {
+            if !enabled {
+                if let Some((_, setting)) = settings.iter().find(|(configured, _)| *configured) {
+                    return Err(format!("{setting} requires the Cargo feature `{feature}`"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Cross-field boot validation. Single-field ranges are enforced by clap; this
     /// catches combinations that ship a denial-of-service under otherwise-valid
     /// values. Call once at startup and fail fast on `Err`.
@@ -1404,6 +1482,7 @@ impl Config {
     /// `config.web_url` later must see the same string that was actually
     /// validated.
     pub fn validate(&mut self) -> Result<(), String> {
+        self.validate_features()?;
         self.settle_default_key_paths()?;
         for alias in self.signature_aliases() {
             twigpine_core::http_sig::authority_from_url(alias)
@@ -1505,7 +1584,7 @@ impl Config {
         // include a dedicated directory" rule is not imported.
         if self.key_path.starts_with("~/") {
             let suffix = &self.key_path[2..];
-            if crate::p2p::tilde_suffix_escapes_home(suffix) {
+            if crate::key_files::tilde_suffix_escapes_home(suffix) {
                 return Err(format!(
                     "TWIGPINE_KEY ({}) must stay inside the home directory after `~/` \
                      expansion; rooted suffixes such as `~//etc/identity.pem`, drive-prefixed \
@@ -1523,7 +1602,7 @@ impl Config {
                 self.key_path
             ));
         }
-        if crate::p2p::path_denotes_a_directory(&identity_key_path, Some(&self.key_path))
+        if crate::key_files::path_denotes_a_directory(&identity_key_path, Some(&self.key_path))
             || identity_key_path
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1539,6 +1618,7 @@ impl Config {
         // P2P is optional: an HTTP-only node with TWIGPINE_P2P_PORT=0 never loads
         // or creates this key, so refusing startup on an unused path would be a
         // silent outage with no security benefit.
+        #[cfg(feature = "p2p")]
         if self.p2p_port > 0 {
             // A p2p key path naming no directory puts the node's private key in
             // whatever directory the process was started from. The node cannot
@@ -1564,7 +1644,7 @@ impl Config {
             // ordinary path component, so it has to be caught separately.
             if self.p2p_key_path.starts_with("~/") {
                 let suffix = &self.p2p_key_path[2..];
-                if crate::p2p::tilde_suffix_escapes_home(suffix) {
+                if crate::key_files::tilde_suffix_escapes_home(suffix) {
                     return Err(format!(
                         "TWIGPINE_P2P_KEY ({}) must stay inside the home directory after `~/` \
                          expansion; rooted suffixes such as `~//etc/p2p.key`, drive-prefixed \
@@ -1587,8 +1667,9 @@ impl Config {
             // failure stops the node, so it must not decide anything about
             // live filesystem objects. Storage faults belong to the load path,
             // which degrades instead of exiting.
-            let _ = crate::p2p::validate_p2p_key_config(&p2p_key_path, Some(&self.p2p_key_path))
-                .map_err(|e| e.to_string())?;
+            let _ =
+                crate::key_files::validate_p2p_key_config(&p2p_key_path, Some(&self.p2p_key_path))
+                    .map_err(|e| e.to_string())?;
         }
 
         // TWIGPINE_WEB_URL is advertised in GET / so the CLI can print a working
@@ -3134,6 +3215,131 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
+    #[cfg(not(feature = "p2p"))]
+    #[test]
+    #[ignore = "driven as a subprocess by blank_p2p_bootstrap_env_is_accepted_without_p2p"]
+    fn blank_p2p_bootstrap_env_probe() {
+        let config = Config::try_parse_from(["twigpine-node"]).unwrap();
+        assert_eq!(config.p2p_port, 0);
+        assert_eq!(config.validate_features(), Ok(()));
+    }
+
+    #[cfg(not(feature = "p2p"))]
+    #[test]
+    fn blank_p2p_bootstrap_env_is_accepted_without_p2p() {
+        for value in ["", " , "] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::blank_p2p_bootstrap_env_probe",
+                    "--ignored",
+                ])
+                .env("TWIGPINE_P2P_BOOTSTRAP", value)
+                .env("TWIGPINE_P2P_PORT", "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "TWIGPINE_P2P_BOOTSTRAP={value:?}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn integration_settings_require_their_build_features() {
+        assert_eq!(
+            Config::parse_from(["twigpine-node"]).validate_features(),
+            Ok(())
+        );
+        for (args, expected, enabled) in [
+            (&["--p2p-port", "7546"][..], "p2p", cfg!(feature = "p2p")),
+            (
+                &["--contract-node-staking", "0x1"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--chain-rpc-url", "https://sepolia.base.org"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--contract-did-registry", "0x1"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--contract-name-registry", "0x2"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--p2p-bootstrap", "/ip4/127.0.0.1/udp/7546/quic-v1"],
+                "p2p",
+                cfg!(feature = "p2p"),
+            ),
+            (
+                &["--operator-private-key", "0x1"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (
+                &["--operator-strict-mode"],
+                "chain",
+                cfg!(feature = "chain"),
+            ),
+            (&["--s3-bucket", "archives"], "s3", cfg!(feature = "s3")),
+            (&["--tigris-bucket", "archives"], "s3", cfg!(feature = "s3")),
+            (&["--storage-backend", "s3"], "s3", cfg!(feature = "s3")),
+            (
+                &["--blockstore-s3-bucket", "blocks"],
+                "s3",
+                cfg!(feature = "s3"),
+            ),
+            (
+                &["--ipfs-api", "http://localhost:5001"],
+                "ipfs",
+                cfg!(feature = "ipfs"),
+            ),
+            (
+                &["--pinata-jwt", "test-jwt"],
+                "ipfs",
+                cfg!(feature = "ipfs"),
+            ),
+            (
+                &["--metrics-addr", "127.0.0.1:9000"],
+                "metrics",
+                cfg!(feature = "metrics"),
+            ),
+        ] {
+            let config =
+                Config::parse_from(std::iter::once("twigpine-node").chain(args.iter().copied()));
+            let result = config.validate_features();
+            if enabled {
+                assert_eq!(result, Ok(()), "{args:?}");
+            } else {
+                let setting = args[0]
+                    .trim_start_matches("--")
+                    .replace('-', "_")
+                    .to_uppercase();
+                let suffix = if args[0] == "--storage-backend" {
+                    "=s3"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    result,
+                    Err(format!(
+                        "TWIGPINE_{setting}{suffix} requires the Cargo feature `{expected}`"
+                    )),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
     /// The flip must not strand an operator mid-upgrade.
     ///
     /// Turning the gate on is a breaking change for any deployment whose pushers are
@@ -3167,6 +3373,7 @@ mod tests {
         Config::parse_from(["twigpine-node", "--key-path", path])
     }
 
+    #[cfg(feature = "p2p")]
     fn config_with_p2p_port_and_key(port: u16, path: &str) -> Config {
         Config::parse_from([
             "twigpine-node",
@@ -3188,6 +3395,7 @@ mod tests {
     /// path that an enabled row shows to be invalid, so `Ok` on the disabled
     /// row is direct evidence the validator never resolved or inspected the
     /// unused key storage.
+    #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_storage_contract_config_matrix() {
         enum Expect {
@@ -3386,6 +3594,7 @@ mod tests {
     /// leave HTTP up. Each row also proves validate touched nothing: an
     /// inspection is still an observation, and the port-zero test above is the
     /// disabled half of the same pair.
+    #[cfg(feature = "p2p")]
     #[cfg(unix)]
     #[test]
     fn enabled_p2p_does_not_treat_live_storage_faults_as_configuration_errors() {
@@ -3542,6 +3751,7 @@ mod tests {
     /// private key in whatever directory the process happens to be started from,
     /// which `ensure_key_dir` cannot protect without tightening a directory the
     /// operator never nominated. Reject it at boot instead.
+    #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_path_without_a_directory_component_is_rejected() {
         for path in [
@@ -3575,6 +3785,7 @@ mod tests {
     /// The mirror of the above, and the case that stops the predicate widening
     /// into "reject every relative path". The shipped default is included on
     /// purpose: a predicate that rejects it is a boot failure for every node.
+    #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_path_naming_a_directory_is_accepted() {
         for path in [
@@ -3597,6 +3808,7 @@ mod tests {
 
     /// `~/` expands to the home directory itself, which is a directory rather
     /// than a key file, so it must be rejected before its parent is chmodded.
+    #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_path_is_checked_after_tilde_expansion() {
         if dirs_next::home_dir().is_none() {
@@ -3611,6 +3823,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_path_trailing_directory_separator_is_rejected() {
         let err = config_with_p2p_key("/data/keys/")
@@ -3624,6 +3837,7 @@ mod tests {
 
     /// A terminal `.` is a directory-valued spelling. Rust's Path drops it, so
     /// `/data/keys/.` would otherwise be stored as the file `keys` under `/data`.
+    #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_path_terminal_dot_is_rejected() {
         for path in ["/data/keys/.", "/data/keys/./.", "/data/keys/.//."] {

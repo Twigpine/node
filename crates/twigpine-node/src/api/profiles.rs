@@ -234,8 +234,10 @@ pub async fn get_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ipfs")]
     use crate::isolated_child::{in_child, run_isolated};
     use axum::{body::Body, http::Request, response::Response, Router};
+    #[cfg(feature = "ipfs")]
     use std::str::FromStr;
     use tower::ServiceExt;
     use twigpine_core::{http_sig::sign_request, identity::Keypair};
@@ -379,6 +381,7 @@ mod tests {
         assert_eq!(saved.display_name.as_deref(), Some("first"));
     }
 
+    #[cfg(feature = "ipfs")]
     fn configure_pinata(state: &mut AppState, pinata: &mockito::Server) {
         let cfg = std::sync::Arc::make_mut(&mut state.config);
         cfg.pinata_jwt = "profile-test-jwt".into();
@@ -414,6 +417,7 @@ mod tests {
         assert_eq!(body["pin_status"], "disabled");
     }
 
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn profile_write_saves_without_waiting_for_pin_capacity(pool: sqlx::PgPool) {
         let mut state = crate::test_support::test_state(pool).await;
@@ -472,6 +476,7 @@ mod tests {
         mock.assert_async().await;
     }
 
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn profile_pin_size_includes_inherited_fields(pool: sqlx::PgPool) {
         let mut state = crate::test_support::test_state(pool).await;
@@ -512,6 +517,7 @@ mod tests {
         mock.assert_async().await;
     }
 
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn profile_write_succeeds_when_pinata_fails(pool: sqlx::PgPool) {
         let mut state = crate::test_support::test_state(pool).await;
@@ -550,6 +556,7 @@ mod tests {
     /// proxy variables stripped so a runner proxy cannot intercept the request.
     /// Not `sqlx::test`: parent and child would share its database name, so the
     /// child makes its own scratch database.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn profile_pin_reaches_an_operator_pinata_on_a_loopback_hostname() {
         if !in_child() {
@@ -582,6 +589,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "ipfs")]
     async fn profile_pin_loopback_body(pool: sqlx::PgPool) {
         let mut state = crate::test_support::test_state(pool).await;
         state.http_client = std::sync::Arc::new(

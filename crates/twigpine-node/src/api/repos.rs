@@ -1673,7 +1673,7 @@ struct EncryptTaskCtx {
 enum EncryptSnapshot {
     Deferred(crate::state::PendingWork),
     SealOnly(Option<Vec<crate::db::VisibilityRule>>, bool),
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ipfs"))]
     Resolved(Vec<String>, Option<Vec<crate::db::VisibilityRule>>, bool),
 }
 
@@ -1697,7 +1697,7 @@ async fn run_encrypt_pin_task(
         EncryptSnapshot::SealOnly(rules, is_public) => {
             seal_withheld_objects(&ctx, &ctx.repo_id, rules, is_public).await;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "ipfs"))]
         EncryptSnapshot::Resolved(objects, rules, is_public) => {
             pin_new_objects_gated(
                 &ctx.pin_sem,
@@ -1734,7 +1734,7 @@ async fn run_encrypt_pin_task(
 /// `owner_did` and `repo_name` must name the real seeded row: the drain re-fetches
 /// the record by owner/name every lap, so a blank name resolves `Gone` and every
 /// lap would pin nothing.
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_encrypt_pin_task_for_test(
     state: &AppState,
@@ -1764,7 +1764,7 @@ pub(crate) async fn run_encrypt_pin_task_for_test(
     .await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_encrypt_pin_task_for_test_with_irys(
     state: &AppState,
@@ -1834,6 +1834,7 @@ pub(crate) mod drain_faults {
 
     /// Make the next `repo_read_failures` repo re-reads and the next
     /// `rules_read_failures` rule re-reads for `repo_id` return `Err`, then succeed.
+    #[cfg(feature = "ipfs")]
     pub(crate) fn inject(repo_id: &str, repo_read_failures: usize, rules_read_failures: usize) {
         table().lock().unwrap().insert(
             repo_id.to_string(),
@@ -1846,6 +1847,7 @@ pub(crate) mod drain_faults {
     }
 
     /// Observed attempt counts (and remaining injections) for `repo_id`.
+    #[cfg(feature = "ipfs")]
     pub(crate) fn counters(repo_id: &str) -> Counters {
         table()
             .lock()
@@ -1856,6 +1858,7 @@ pub(crate) mod drain_faults {
     }
 
     /// Whether the drain re-read loop exhausted its retry budget for `repo_id`.
+    #[cfg(feature = "ipfs")]
     pub(crate) fn reread_exhausted(repo_id: &str) -> bool {
         table()
             .lock()
@@ -5360,6 +5363,7 @@ pub(crate) async fn post_receive_replication_tail(
             .iter()
             .map(|u| (u.ref_name.clone(), u.old_sha.clone(), u.new_sha.clone()))
             .collect(),
+        #[cfg(feature = "p2p")]
         p2p: state.p2p.clone(),
         pusher_did: did,
         ref_update_tx: state.ref_update_tx.clone(),
@@ -5391,6 +5395,7 @@ struct PinataTaskCtx {
     repo_slug: String,
     /// `(ref_name, old_sha, new_sha)` per ref this push moved.
     ref_updates: Vec<(String, String, String)>,
+    #[cfg(feature = "p2p")]
     p2p: Option<Arc<crate::p2p::P2pHandle>>,
     pusher_did: String,
     ref_update_tx: tokio::sync::broadcast::Sender<crate::state::RefUpdateBroadcast>,
@@ -5453,6 +5458,7 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
     if announce {
         // Publish gossip before acquiring the pin permit so a saturated pin pool
         // cannot delay user-visible announcements (#287).
+        #[cfg(feature = "p2p")]
         if let Some(p2p) = &ctx.p2p {
             for (ref_name, old_sha, new_sha) in &ctx.ref_updates {
                 p2p.publish_ref_update(crate::p2p::RefUpdateEvent {
@@ -8038,6 +8044,7 @@ mod tests {
     // request. It must count exactly one completion. RED under the old
     // `finalizes || served_filtered_pack` rule (both false across every round -> 0);
     // GREEN once the plain path counts off the response pack.
+    #[cfg(feature = "metrics")]
     #[test]
     fn no_done_plain_fetch_counts_once() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -8071,6 +8078,7 @@ mod tests {
     // (b) A plain negotiation-only round (server replies ACK/NAK with no pack)
     // must count zero, so the intermediate rounds of a multi-round fetch never
     // over-count.
+    #[cfg(feature = "metrics")]
     #[test]
     fn plain_negotiation_only_round_counts_zero() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -8096,6 +8104,7 @@ mod tests {
     // #191) the exchange spans two filtered POSTs, neither carrying `done`. It must
     // count zero, not two. RED under the old rule (each filtered POST set the flag
     // -> counted twice); GREEN once the filtered path is gated on `done`.
+    #[cfg(feature = "metrics")]
     #[test]
     fn rejected_filtered_fetch_counts_zero_not_two() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -8119,6 +8128,7 @@ mod tests {
 
     // (d) A fresh filtered clone carries `want`+`done` and the node serves a full
     // pack; it must count exactly one.
+    #[cfg(feature = "metrics")]
     #[test]
     fn fresh_filtered_clone_counts_once() {
         crate::metrics::init("0.0.0-test", "did:key:test");
@@ -18537,6 +18547,7 @@ mod tests {
 
     /// Mount a Pinata upload endpoint that assigns every object the same CID, and
     /// point the state at it. Returns the server (kept alive by the caller) and CID.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     async fn f2a_pinata(state: &mut AppState) -> (mockito::ServerGuard, String) {
         let cid = "bafyf2acoalescedmapping".to_string();
@@ -18558,6 +18569,7 @@ mod tests {
     /// Poll the branch to CID table until the push's mapping lands (the Pinata
     /// worker is detached), bounded so a regression fails rather than hangs.
     #[cfg(unix)]
+    #[cfg(feature = "ipfs")]
     async fn f2a_wait_for_branch_cid(
         db: &crate::db::Db,
         slug: &str,
@@ -18592,6 +18604,7 @@ mod tests {
     /// lost by leaving the Pinata gate on `withheld.is_some()` (a coalesced push never
     /// walks, so its `withheld` is None) while a test that only checked "the spawn
     /// ran" stayed green.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn f2a_coalesced_push_still_pins_and_announces(pool: sqlx::PgPool) {
@@ -18660,6 +18673,7 @@ mod tests {
     /// child with proxy variables stripped so a runner proxy cannot intercept
     /// the operator client's request. Not `sqlx::test`: parent and child would
     /// share its database name, so the child makes its own scratch database.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[tokio::test]
     async fn f2a_push_reaches_operator_endpoints_on_a_loopback_hostname() {
@@ -18695,6 +18709,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     async fn f2a_loopback_operator_endpoints_body(pool: sqlx::PgPool) {
         let repo = tempfile::TempDir::new().unwrap();
@@ -19093,6 +19108,7 @@ mod tests {
     ///
     /// Not a semantics mock: the whole claim of the tests below is that no PUT
     /// ever arrives, so the only thing it has to do faithfully is notice one.
+    #[cfg(feature = "s3")]
     async fn p3_put_counting_store() -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -19137,6 +19153,7 @@ mod tests {
     /// The bare repo is created directly rather than through `repo_store.init`,
     /// which would spawn a background create-only upload of its own and pollute
     /// the PUT count this test reads.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     async fn p3_compression_gated_state(
         pool: sqlx::PgPool,
@@ -19229,6 +19246,7 @@ mod tests {
     /// The existing `receive_pack_tail_survives_a_disconnect_during_release`
     /// parks at the pre-unlock point, which is AFTER the upload, so it cannot
     /// reach this boundary at all.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_cancelled_during_compression_publishes_nothing_and_runs_no_tail(
@@ -19293,7 +19311,7 @@ mod tests {
         server.abort();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(feature = "s3", unix))]
     #[sqlx::test]
     async fn signed_anchor_waits_for_archive_publication(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -19375,6 +19393,7 @@ mod tests {
     ///
     /// Without this, a green negative would prove only that the walk never runs
     /// in this harness, not that the CANCELLATION is what stops it.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_that_completes_its_publish_still_runs_the_tail(pool: sqlx::PgPool) {
@@ -19419,6 +19438,7 @@ mod tests {
     /// derives it (`.{name}.git.quarantine` beside the validated path) rather
     /// than returned by the state builder.
     #[cfg(unix)]
+    #[cfg(feature = "s3")]
     fn p3_quarantine_marker(
         repos_dir: &std::path::Path,
         owner_did: &str,
@@ -19443,6 +19463,7 @@ mod tests {
     /// The p3 store answers every HEAD 404, so there is nothing stored to serve
     /// in their place: the correct outcome is that the abandoned tree is gone,
     /// not that a stale copy is handed out.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_cancelled_during_compression_leaves_no_servable_refs(pool: sqlx::PgPool) {
@@ -19526,6 +19547,7 @@ mod tests {
     /// The fake git applies the ref and then hangs, which is what puts the
     /// disconnect in that window; argv is
     /// `<bin> receive-pack --stateless-rpc <repo path>`, so `$3` is the tree.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_disconnected_after_refs_are_applied_leaves_no_servable_refs(
@@ -19626,6 +19648,7 @@ exit 0
     /// The read happens immediately after the handler future is dropped, while
     /// the fake receive-pack is still sleeping, so the guard is still alive in
     /// the reaper.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_read_inside_the_reap_window_serves_no_abandoned_refs(pool: sqlx::PgPool) {
@@ -19749,6 +19772,7 @@ exit 0
     /// publish completes, the store acknowledges the PUT, and the tree stays
     /// readable with nothing withholding it. Without this a green refusal above
     /// would prove only that this harness never serves.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_that_completes_its_publish_leaves_the_tree_servable(pool: sqlx::PgPool) {
@@ -19892,6 +19916,7 @@ exit 0
     /// repo got `announce = false` from its own walk; a coalesced push has no walk, so
     /// the announce decision now comes from the Pinata worker's recomputation, which
     /// fails closed the same way. Asserted on the broadcast channel: nothing is sent.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn f2a_coalesced_push_on_a_failing_walk_does_not_publish(pool: sqlx::PgPool) {
@@ -20177,6 +20202,7 @@ exit 0
 
     /// Scenario 7. The first push is unaffected: it is admitted, it runs the walk, and
     /// it still does the full per-push work (pin, mapping, announce).
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn f2a_first_push_is_admitted_and_does_the_full_work(pool: sqlx::PgPool) {
@@ -20231,6 +20257,7 @@ exit 0
     /// Withheld-walk commit-enumeration attempts so far. Each `replication_withheld_set`
     /// runs exactly one `git log --all --raw`, so this counts the walks that were attempted.
     #[cfg(unix)]
+    #[cfg(feature = "ipfs")]
     fn f2b_walk_attempts(log: &std::path::Path) -> usize {
         f2a_log(log)
             .lines()
@@ -20260,6 +20287,7 @@ exit 0
     /// worker parks on the held permit and then walks once it is freed (phase 2 sees 3).
     /// Without the empty-list guard on `pin_new_objects_gated` the recovery task parks
     /// too, so phase 1 sees 1.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn f2b_failed_own_walk_takes_no_pin_permit_and_runs_no_second_walk(pool: sqlx::PgPool) {
@@ -21263,9 +21291,15 @@ exit 0
 
     #[sqlx::test]
     async fn create_repo_row_insert_failure_cleans_disk_and_allows_retry(pool: sqlx::PgPool) {
-        exercise_create_repo_insert_failure(pool, None).await;
+        exercise_create_repo_insert_failure(
+            pool,
+            #[cfg(feature = "s3")]
+            None,
+        )
+        .await;
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn create_repo_row_insert_failure_does_not_publish_archive(pool: sqlx::PgPool) {
         let mock = crate::git::repo_store::tests::S3Mock::start().await;
@@ -21275,20 +21309,26 @@ exit 0
 
     async fn exercise_create_repo_insert_failure(
         pool: sqlx::PgPool,
-        mock: Option<&crate::git::repo_store::tests::S3Mock>,
+        #[cfg(feature = "s3")] mock: Option<&crate::git::repo_store::tests::S3Mock>,
     ) {
-        use crate::git::repo_store::{tests as rs_tests, RepoStore};
+        #[cfg(feature = "s3")]
+        use crate::git::repo_store::tests as rs_tests;
+        use crate::git::repo_store::RepoStore;
 
         let dir = tempfile::TempDir::new().unwrap();
         let mut state = crate::test_support::test_state(pool.clone()).await;
-        state.repo_store = match mock {
-            Some(mock) => RepoStore::for_testing_with_tigris(
-                dir.path().to_path_buf(),
-                pool.clone(),
-                rs_tests::mock_tigris(mock),
-            ),
+        #[cfg(feature = "s3")]
+        let archive = mock.map(rs_tests::mock_tigris);
+        #[cfg(feature = "s3")]
+        let repo_store = match archive {
+            Some(archive) => {
+                RepoStore::for_testing_with_tigris(dir.path().to_path_buf(), pool.clone(), archive)
+            }
             None => RepoStore::for_testing(dir.path().to_path_buf(), pool.clone()),
         };
+        #[cfg(not(feature = "s3"))]
+        let repo_store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
+        state.repo_store = repo_store;
         let owner = "did:key:z6MkCreateInsertFail";
         let name = "insert-fails";
         let path = store::repo_disk_path(dir.path(), owner, name);
@@ -21307,6 +21347,7 @@ exit 0
         ));
         assert!(state.db.get_repo(owner, name).await.unwrap().is_none());
         assert!(!path.exists(), "failed row insert left a bare repo on disk");
+        #[cfg(feature = "s3")]
         if let Some(mock) = mock {
             assert!(mock
                 .object_for(&rs_tests::owner_slug_of(owner), name)
@@ -21323,6 +21364,7 @@ exit 0
         );
         assert!(path.join("HEAD").is_file());
         assert!(state.db.get_repo(owner, name).await.unwrap().is_some());
+        #[cfg(feature = "s3")]
         if let Some(mock) = mock {
             assert!(mock
                 .object_for(&rs_tests::owner_slug_of(owner), name)
@@ -21875,6 +21917,7 @@ exit 0
     /// Seed `FORK_SRC_OWNER/FORK_SRC_NAME` into the mock so a warm local source
     /// does not trigger the lazy-migration PUT (which would consume the fault a
     /// test arms for the fork's own upload).
+    #[cfg(feature = "s3")]
     async fn seed_source_archive(mock: &crate::git::repo_store::tests::S3Mock) {
         let dir = tempfile::TempDir::new().unwrap();
         let bare = dir.path().join("src.git");
@@ -21894,6 +21937,7 @@ exit 0
     // outcome is unknowable: the fork must fail retryably (5xx), insert no
     // repos row, and KEEP the local clone — the only copy of a write that may
     // yet have landed — rather than destroying it.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn fork_ambiguous_upload_failure_keeps_clone_and_inserts_no_row(pool: sqlx::PgPool) {
         use crate::git::repo_store::tests as rs_tests;
@@ -21942,6 +21986,7 @@ exit 0
     // both carry this attempt's stamp, so cleanup removes ONLY this attempt's
     // work. The decoy row holds the fork's exact disk_path under a different
     // name, so the fork's own insert violates disk_path's UNIQUE constraint.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn fork_row_insert_failure_compensates_mirror_and_archive(pool: sqlx::PgPool) {
         use crate::git::repo_store::tests as rs_tests;
@@ -22109,6 +22154,7 @@ exit 0
 
     /// A create whose initial upload fails tells the caller the repo was rolled
     /// back, and keeps the storage error out of the body.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn create_repo_upload_failure_reports_the_rollback(pool: sqlx::PgPool) {
         use crate::git::repo_store::tests as rs_tests;
@@ -22163,6 +22209,7 @@ exit 0
     /// absence answer. Before the fix the failure was folded into absence, so
     /// the tree listing answered `200 {"entries": []}` and the commits listing
     /// and the clone path answered a non-retryable 500.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn cold_reads_refuse_retryably_when_the_storage_head_fails(pool: sqlx::PgPool) {
         use crate::git::repo_store::tests as rs_tests;
@@ -22283,6 +22330,7 @@ exit 0
     /// #300 on the fork path: the source acquire runs before any target work, so
     /// a failed HEAD on a cold source must refuse the fork retryably and leave no
     /// fork behind.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn fork_of_a_cold_source_refuses_retryably_when_the_storage_head_fails(
         pool: sqlx::PgPool,
@@ -23068,6 +23116,7 @@ exit 0
     ///
     /// MUTATION (RED): drop the teardown (release and disarm) from the second
     /// shed and the quarantine-marker assertion fails.
+    #[cfg(feature = "s3")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn receive_pack_deadline_shed_after_path_handout_releases_and_does_not_quarantine(
@@ -23434,6 +23483,7 @@ exit 0
 
     /// #287 must-not: an admitted push whose own walk failed carries that verdict to
     /// the Pinata worker, so it does not announce even on a configured node.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_admitted_push_with_failed_walk_does_not_announce(pool: sqlx::PgPool) {
@@ -23486,6 +23536,7 @@ exit 0
     /// #287: a parked Pinata task holds no object list. A coalesced push on a
     /// configured node runs its announce walk before the pin permit, but builds its
     /// pin set (the candidate scan) only once the permit is granted.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_coalesced_walk_runs_before_the_permit_and_the_pin_set_after(pool: sqlx::PgPool) {
@@ -23571,6 +23622,7 @@ exit 0
                 ZERO_SHA.to_string(),
                 new_sha.to_string(),
             )],
+            #[cfg(feature = "p2p")]
             p2p: None,
             pusher_did: F2A_PUSHER.to_string(),
             ref_update_tx: state.ref_update_tx.clone(),
@@ -23593,6 +23645,7 @@ exit 0
     /// Wait for the pin pool's only permit to come back, bounded so a regression
     /// fails rather than hangs. Returns how long that took.
     #[cfg(unix)]
+    #[cfg(feature = "ipfs")]
     async fn p287_wait_for_permit_release(
         pin_sem: &tokio::sync::Semaphore,
         within: std::time::Duration,
@@ -23613,6 +23666,7 @@ exit 0
     /// re-derivation included. The re-derivation's withheld walk is wedged far past
     /// the budget and its own 120s git bound, so only the pin deadline can end the
     /// hold. The push still announces: it was vetted before the permit.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_wedged_rederivation_releases_the_pin_permit_at_the_deadline(pool: sqlx::PgPool) {
@@ -23728,6 +23782,7 @@ exit 0
     }
 
     /// #287: under the bounded hold, a healthy push still pins.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_healthy_pin_set_pins_within_the_budget(pool: sqlx::PgPool) {
@@ -23759,6 +23814,7 @@ exit 0
     /// A fake git whose withheld walk (`log --all --raw`) sleeps `secs` before
     /// running, logging every invocation.
     #[cfg(unix)]
+    #[cfg(feature = "ipfs")]
     fn p287_slow_walk_git(dir: &std::path::Path, log: &std::path::Path, secs: &str) -> String {
         write_fake_git(
             dir,
@@ -23776,6 +23832,7 @@ exit 0
     /// `PIN_READ_FLOOR` of the pin deadline left is not uploaded. The walk ends
     /// about 0.8s before the deadline, so the re-derivation completes and the skip
     /// is the floor's.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_pin_set_ready_below_the_floor_is_not_uploaded(pool: sqlx::PgPool) {
@@ -23855,6 +23912,7 @@ exit 0
     /// takes 500ms. The loop starts no upload with less than `PIN_READ_FLOOR`
     /// left, so it finishes inside the budget; handed the full budget again it
     /// would hold the permit well past the deadline.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_upload_gets_only_the_rest_of_the_pin_deadline(pool: sqlx::PgPool) {
@@ -24005,6 +24063,7 @@ exit 0
     /// #287: a deletion-only push has nothing to pin, so it must not wait for a pin
     /// permit or walk history under one. With the pin pool exhausted on a Pinata
     /// node, its announcement still goes out and no git runs.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_deletion_only_push_announces_without_a_pin_permit(pool: sqlx::PgPool) {
@@ -24126,6 +24185,7 @@ exit 0
     /// #287: the scan-pool wait under the pin permit is part of the bounded hold.
     /// With the scan pool exhausted the re-derivation never starts, and the permit
     /// still frees at the pin deadline.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_scan_pool_wait_under_the_pin_permit_ends_at_the_deadline(pool: sqlx::PgPool) {
@@ -24227,6 +24287,7 @@ exit 0
     /// saturated pin pool cannot delay GraphQL broadcast, gossip, Arweave
     /// anchoring or peer notify. Once the pin permit frees, pinning and
     /// `branch_cids` upsert still complete.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_configured_pinata_announces_without_a_pin_permit(pool: sqlx::PgPool) {
@@ -24282,6 +24343,7 @@ exit 0
 
     /// #287: a coalesced push on a configured Pinata node (JWT present) also
     /// announces before acquiring `pin_semaphore`, then pins once a permit frees.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn p287_coalesced_push_with_jwt_announces_without_a_pin_permit(pool: sqlx::PgPool) {

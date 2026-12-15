@@ -95,6 +95,7 @@ async fn set_disk_path(pool: &sqlx::PgPool, repo_id: &str, dir: &std::path::Path
 /// row `seed_model_release` pads the commit, which `load_manifest` would
 /// correctly refuse). `branch` records which git branch the release came
 /// from; `rec_sha` links the reconstruction object.
+#[allow(clippy::too_many_arguments)]
 async fn seed_published_release(
     pool: &sqlx::PgPool,
     repo_id: &str,
@@ -153,6 +154,7 @@ struct Fixture {
 /// single-chunk blocks of `chunk_len` bytes, stored in the block store via
 /// the bearer PUT (seeded session) and mapped by a real reconstruction
 /// object.
+#[allow(clippy::too_many_arguments)]
 async fn seed_release(
     node: &twigpine_node::test_harness::TestNode,
     pool: &sqlx::PgPool,

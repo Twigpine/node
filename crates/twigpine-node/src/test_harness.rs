@@ -200,6 +200,7 @@ fn build_state(
         db,
         node_did,
         node_keypair: Arc::new(keypair),
+        #[cfg(feature = "p2p")]
         p2p: None,
         http_client: Arc::new(reqwest::Client::new()),
         ref_update_tx: ref_tx,

@@ -13,7 +13,6 @@ pub const MAX_INFLIGHT_DID_LOOKUPS: usize = 16;
 pub const DID_LOOKUP_REAP_INTERVAL: Duration = Duration::from_secs(1);
 pub const DID_NEGATIVE_TTL: Duration = Duration::from_secs(30);
 pub const DID_NEGATIVE_CACHE_MAX: usize = 1024;
-pub const RESOLVE_RATE_LIMIT_PER_HOUR: usize = 600;
 
 #[derive(Debug)]
 pub enum DidOutcome {

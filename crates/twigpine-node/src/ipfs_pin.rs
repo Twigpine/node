@@ -8,7 +8,9 @@
 //! without a local IPFS daemon.
 
 use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend};
-use anyhow::{Context, Result};
+#[cfg(feature = "ipfs")]
+use anyhow::Context;
+use anyhow::Result;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use twigpine_core::cid::Cid;
@@ -1585,6 +1587,7 @@ pub(crate) const PIN_READ_FLOOR: Duration = Duration::from_millis(1100);
 /// to a loopback or private address, which the shared client refuses. Both sinks
 /// only ever send to the configured `TWIGPINE_IPFS_API` URL, so no remote party
 /// picks a destination here. Keep it that way.
+#[cfg(feature = "ipfs")]
 fn http_client() -> &'static reqwest::Client {
     crate::operator_http_client()
 }
@@ -1603,6 +1606,7 @@ fn http_client() -> &'static reqwest::Client {
 ///   own ceiling.
 ///
 /// Returns the CID string on success, or `""` when IPFS is not configured.
+#[cfg(feature = "ipfs")]
 pub async fn pin_git_object(
     ipfs_api: &str,
     sha256_hex: &str,
@@ -1712,6 +1716,7 @@ pub async fn pin_git_object(
 
 /// Fetch raw bytes for a CID from the local Kubo node (`/api/v0/cat`),
 /// refusing a body larger than `max_bytes`.
+#[cfg(feature = "ipfs")]
 pub async fn cat(ipfs_api: &str, cid: &str, max_bytes: usize) -> Result<Vec<u8>> {
     if ipfs_api.is_empty() {
         return Err(anyhow::anyhow!("IPFS not configured"));
@@ -1776,6 +1781,25 @@ pub async fn cat(ipfs_api: &str, cid: &str, max_bytes: usize) -> Result<Vec<u8>>
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+#[cfg(not(feature = "ipfs"))]
+pub async fn pin_git_object(
+    ipfs_api: &str,
+    _sha256_hex: &str,
+    _data: &[u8],
+    _request_timeout: Option<Duration>,
+) -> Result<String> {
+    anyhow::ensure!(
+        ipfs_api.is_empty(),
+        "TWIGPINE_IPFS_API requires the Cargo feature `ipfs`"
+    );
+    Ok(String::new())
+}
+
+#[cfg(not(feature = "ipfs"))]
+pub async fn cat(_ipfs_api: &str, _cid: &str, _max_bytes: usize) -> Result<Vec<u8>> {
+    anyhow::bail!("Kubo reads require the Cargo feature `ipfs`");
 }
 
 /// The batch's remaining wall-clock, or `None` once too little is left to be worth
@@ -2453,6 +2477,7 @@ mod tests {
     /// full request, headers plus the `Content-Length` body, before answering:
     /// responding early and closing would surface as a write failure on the
     /// client and turn a rejection into something else.
+    #[cfg(feature = "ipfs")]
     async fn rejecting_endpoint(
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> String {
@@ -2626,6 +2651,7 @@ mod tests {
     /// it (`cargo test` has no per-test timeout). The old "no elapsed assertion
     /// because the timeout is a process-global `OnceLock`" caveat no longer
     /// holds now that `request_timeout` overrides it per call.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn pin_git_object_against_silent_endpoint_errors_within_its_own_timeout() {
         let endpoint = crate::test_support::silent_http_endpoint().await;
@@ -2662,6 +2688,7 @@ mod tests {
     /// trusts rows as durability evidence — so the false positive becomes a
     /// permanent blind spot for the backstop. A missing `Hash` must surface as
     /// an explicit error, never a successful pin.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn pin_git_object_rejects_a_2xx_without_a_hash_field() {
         let endpoint = empty_ok_endpoint().await;
@@ -2683,6 +2710,7 @@ mod tests {
 
     /// A 200 that answers with an empty body and no `Hash` — the exact shape of
     /// a proxy or health-check endpoint mistaken for a Kubo API.
+    #[cfg(feature = "ipfs")]
     async fn empty_ok_endpoint() -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2724,9 +2752,11 @@ mod tests {
         endpoint
     }
 
+    #[cfg(feature = "ipfs")]
     const CAT_CID: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
     /// The second unhardened sink, reached from `sync.rs`. Same shape as above.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_against_silent_endpoint_errors_within_its_own_timeout() {
         let endpoint = crate::test_support::silent_http_endpoint().await;
@@ -2745,6 +2775,7 @@ mod tests {
     /// failure. Falling back to the caller-computed CID records an
     /// unverifiable address: above the backend's chunk threshold that raw
     /// CID is not a stored block, so every later cat 500s.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn pin_git_object_rejects_a_200_without_a_hash() {
         let mut server = mockito::Server::new_async().await;
@@ -2763,6 +2794,7 @@ mod tests {
 
     /// A Hash that is a string but not a CID must also fail. It would be
     /// recorded into `encrypted_blobs.cid` and every later cat would miss.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn pin_git_object_rejects_a_malformed_hash() {
         let mut server = mockito::Server::new_async().await;
@@ -2779,6 +2811,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_validates_cid_before_contacting_kubo() {
         let mut server = mockito::Server::new_async().await;
@@ -2813,6 +2846,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_encodes_supported_cids_as_one_query_argument() {
         let hash = cid::multihash::Multihash::wrap(0x12, &[0xff; 32]).unwrap();
@@ -2840,6 +2874,7 @@ mod tests {
     /// #471: `cat` backs the anonymous encrypted-blob serve and the sync
     /// replicate loop, and both buffer what it returns. A body past the served
     /// object ceiling must be refused, not read into memory whole.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_refuses_a_body_over_the_served_ceiling() {
         let ceiling = crate::api::encrypted::MAX_SERVED_ENVELOPE_BYTES;
@@ -2861,6 +2896,7 @@ mod tests {
 
     /// Kubo may stream `cat` with no Content-Length, so the byte count read so
     /// far is the bound that has to hold, not the header.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_refuses_a_chunked_body_over_the_ceiling() {
         let mut server = mockito::Server::new_async().await;
@@ -2887,6 +2923,7 @@ mod tests {
     /// A declared length over the ceiling is refused before any body is read:
     /// this endpoint announces a huge body and then sends nothing, so only the
     /// header check can answer before the client's own timeout.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_refuses_a_declared_oversize_before_reading_the_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2915,6 +2952,7 @@ mod tests {
     /// With no declared length the buffer grows as chunks arrive. Its capacity
     /// must stay within the ceiling too, or a body just past a power of two
     /// holds nearly twice the bytes the ceiling promises.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_keeps_a_chunked_buffer_within_the_ceiling() {
         let max_bytes = 1_100_000;
@@ -2940,6 +2978,7 @@ mod tests {
     }
 
     /// The ceiling is inclusive: a body of exactly `max_bytes` is returned whole.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_returns_a_body_exactly_at_the_ceiling() {
         let mut server = mockito::Server::new_async().await;
@@ -2953,6 +2992,7 @@ mod tests {
         assert_eq!(bytes, vec![9u8; 4096]);
     }
 
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn cat_reports_a_kubo_error_status() {
         let mut server = mockito::Server::new_async().await;
@@ -2968,6 +3008,7 @@ mod tests {
     /// The Hash text goes into the error and `encrypted_pin` logs that error,
     /// so a backend answering with a huge invalid Hash must not produce an
     /// unbounded log entry.
+    #[cfg(feature = "ipfs")]
     #[tokio::test]
     async fn pin_git_object_bounds_an_oversized_invalid_hash_in_the_error() {
         let long = "x".repeat(5000);
@@ -3003,6 +3044,7 @@ mod tests {
     /// answer in under 1.83s, which the endpoint's own 2s sleep forbids, and one
     /// pin needs only the first add to land inside 5.5s, so both bounds hold
     /// with more than a second of slack on a loaded box.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_stops_the_batch_at_its_deadline(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3067,6 +3109,7 @@ mod tests {
     /// the loop body entered — even though nothing was confirmed and two
     /// OIDs were never visited. A cursor persisted from `to_pin.last()`
     /// would rotate the untouched suffix behind the backlog forever.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_reports_last_attempted_not_planned_tail(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3110,6 +3153,7 @@ mod tests {
     /// this fails if the per-request timeout is left at the client default and
     /// fails if any error arm breaks the loop. Two objects, not one, because
     /// with one object "did not abandon the rest" would be vacuous.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_does_not_abandon_the_batch_on_a_slow_but_alive_endpoint(
         pool: sqlx::PgPool,
@@ -3150,6 +3194,7 @@ mod tests {
     /// must still warn and continue and every object must be attempted. Without
     /// this, a `break` arm could be reintroduced and the deadline test above
     /// would not notice.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_continues_past_a_per_object_rejection(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool);
@@ -3376,6 +3421,7 @@ mod tests {
     /// happily spend it spawning a child it cannot afford to reap. The budget is that
     /// large so a read slowed by a loaded box still lands inside it.
     #[cfg(unix)]
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_stops_when_the_remainder_falls_below_the_read_floor(
         pool: sqlx::PgPool,
@@ -3505,6 +3551,7 @@ mod tests {
     /// oids that actually land in it rather than assumed to be one: two seeded blobs can
     /// share a fan-out prefix, and hardcoding "four must pin" would make this test flap on
     /// a collision instead of reporting it.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn pin_new_objects_continues_past_one_unreadable_fanout_dir(pool: sqlx::PgPool) {
@@ -3592,6 +3639,7 @@ mod tests {
     /// Deliberately not the bad-config corruption, which is repo-wide: all five objects
     /// would fault and the test would pin the store-wide case rather than the
     /// object-scoped one this arm rests on.
+    #[cfg(feature = "ipfs")]
     #[cfg(unix)]
     #[sqlx::test]
     async fn pin_new_objects_continues_past_a_deterministic_fault(pool: sqlx::PgPool) {
@@ -3881,6 +3929,7 @@ mod tests {
     /// then breaks the batch, and the call returns at ~budget with nothing pinned.
     /// Pre-fix the bare await blocks on the lock for the lock's whole lifetime,
     /// holding the caller's global pin permit with it.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_stalled_db_returns_by_budget(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool.clone());
@@ -4017,6 +4066,7 @@ mod tests {
     /// object. This is the only loop-level scenario where an absolute-deadline bound
     /// and a per-call duration could differ; every single-object stall test above
     /// passes under either.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_new_objects_multi_object_stall_charges_one_budget(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool.clone());
@@ -4090,6 +4140,7 @@ mod tests {
     /// orders the lock after that read on any box. The times that remain are MARGINS
     /// (the 3s budget against the 1.7s add, the 3.4s hold between the budget and the
     /// floored bound), sized so a loaded box does not change which path runs.
+    #[cfg(feature = "ipfs")]
     #[sqlx::test]
     async fn pin_add_with_spent_budget_still_records_row(pool: sqlx::PgPool) {
         let db = crate::db::Db::for_testing(pool.clone());

@@ -1146,13 +1146,20 @@ async fn ready(State(state): State<AppState>) -> axum::response::Response {
 }
 
 async fn node_info(State(state): State<AppState>) -> Json<serde_json::Value> {
+    #[cfg(feature = "p2p")]
     let p2p_peer_id = state.p2p.as_ref().map(|h| h.local_peer_id.to_string());
+    #[cfg(not(feature = "p2p"))]
+    let p2p_peer_id: Option<String> = None;
+    #[cfg(feature = "p2p")]
+    let protocols = ["git-smart-http", "mcp", "libp2p"];
+    #[cfg(not(feature = "p2p"))]
+    let protocols = ["git-smart-http", "mcp"];
     let mut body = json!({
         "name": "twigpine-node",
         "version": env!("CARGO_PKG_VERSION"),
         "did": state.node_did.to_string(),
         "network": "alpha",
-        "protocols": ["git-smart-http", "mcp", "libp2p"],
+        "protocols": protocols,
         "auth": "http-signature-rfc9421",
         "identity": "ed25519",
         "p2p_peer_id": p2p_peer_id,
@@ -1198,21 +1205,26 @@ pub(crate) async fn stats(State(state): State<AppState>) -> Json<serde_json::Val
 }
 
 async fn contracts_info(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let did_registry = &state.config.contract_did_registry;
-    let name_registry = &state.config.contract_name_registry;
-    let rpc_url = &state.config.chain_rpc_url;
-    let chain_id: u64 = if rpc_url.contains("sepolia") {
-        84532
-    } else {
-        8453
-    };
+    let chain_enabled = cfg!(feature = "chain");
+    let did_registry = state.config.contract_did_registry.as_str();
+    let name_registry = state.config.contract_name_registry.as_str();
+    let rpc_url = chain_enabled.then_some(state.config.chain_rpc_url.as_str());
+    let (chain, chain_id) = rpc_url
+        .map(|url| {
+            if url.contains("sepolia") {
+                ("base-sepolia", 84532)
+            } else {
+                ("base", 8453)
+            }
+        })
+        .unzip();
     Json(serde_json::json!({
-        "chain": if chain_id == 8453 { "base" } else { "base-sepolia" },
+        "chain": chain,
         "chain_id": chain_id,
         "rpc_url": rpc_url,
         "contracts": {
-            "did_registry": if did_registry.is_empty() { serde_json::Value::Null } else { serde_json::json!(did_registry) },
-            "name_registry": if name_registry.is_empty() { serde_json::Value::Null } else { serde_json::json!(name_registry) },
+            "did_registry": (chain_enabled && !did_registry.is_empty()).then_some(did_registry),
+            "name_registry": (chain_enabled && !name_registry.is_empty()).then_some(name_registry),
         },
         "arweave": {
             "enabled": !state.config.irys_url.is_empty(),
@@ -1221,6 +1233,7 @@ async fn contracts_info(State(state): State<AppState>) -> Json<serde_json::Value
     }))
 }
 
+#[cfg(feature = "p2p")]
 async fn p2p_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     match &state.p2p {
         Some(h) => {
@@ -1240,12 +1253,50 @@ async fn p2p_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     }
 }
 
+#[cfg(not(feature = "p2p"))]
+async fn p2p_info() -> Json<serde_json::Value> {
+    Json(json!({ "enabled": false }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::test_state;
     use sqlx::PgPool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn contracts_info_only_advertises_enabled_integrations() {
+        let mut state = crate::test_support::test_state_lazy();
+        let config = std::sync::Arc::make_mut(&mut state.config);
+        config.irys_url = "https://devnet.irys.xyz".into();
+        config.chain_rpc_url = "https://sepolia.base.org".into();
+        config.contract_did_registry = "0x1".into();
+        config.contract_name_registry = "0x2".into();
+        let Json(info) = contracts_info(State(state)).await;
+        let expected = if cfg!(feature = "chain") {
+            json!({
+                "chain": "base-sepolia",
+                "chain_id": 84532,
+                "rpc_url": "https://sepolia.base.org",
+                "contracts": {"did_registry": "0x1", "name_registry": "0x2"},
+            })
+        } else {
+            json!({
+                "chain": null,
+                "chain_id": null,
+                "rpc_url": null,
+                "contracts": {"did_registry": null, "name_registry": null},
+            })
+        };
+        for key in ["chain", "chain_id", "rpc_url", "contracts"] {
+            assert_eq!(info.get(key), expected.get(key), "{key}");
+        }
+        assert_eq!(
+            info["arweave"],
+            json!({"enabled": true, "irys_url": "https://devnet.irys.xyz"})
+        );
+    }
 
     async fn ws_send_text(stream: &mut tokio::net::TcpStream, text: &str) {
         let payload = text.as_bytes();

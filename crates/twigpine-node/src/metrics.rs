@@ -555,6 +555,7 @@ pub(crate) fn record_webhook_event_dropped() {
 /// The label is the variant, never the free-form reason string that
 /// `Rejected`/`WriteFailed` carry: those are attacker-influenced and would blow
 /// up the label cardinality of a process-wide registry.
+#[cfg(feature = "p2p")]
 pub fn record_gossip_ingest(outcome: &str) {
     if let Some(c) = GOSSIP_INGEST.get() {
         c.with_label_values(&[outcome]).inc();
@@ -576,6 +577,7 @@ pub fn record_gossip_ingest(outcome: &str) {
 /// one: while this counter is moving, a captured signature can again be replayed
 /// against the freshness window's full 10 minutes, spending a `peer_exists`
 /// round trip and a debit from the victim author's budget on every replay.
+#[cfg(feature = "p2p")]
 pub fn record_gossip_replay_guard_saturated() {
     if let Some(c) = GOSSIP_REPLAY_GUARD_SATURATED.get() {
         c.inc();
@@ -585,7 +587,7 @@ pub fn record_gossip_replay_guard_saturated() {
 /// Test-only: current `gitlawb_gossip_replay_guard_saturated_total` value (0 if
 /// the registry is not initialized). Lets the seen-set tests assert the
 /// saturation signal fires without scraping the encoded text.
-#[cfg(test)]
+#[cfg(all(test, feature = "p2p"))]
 pub fn replay_guard_saturated_count_for_test() -> u64 {
     GOSSIP_REPLAY_GUARD_SATURATED
         .get()
@@ -628,6 +630,7 @@ pub fn record_reconciliation_gaps_filled(count: u64) {
 }
 
 /// Record whether the node is running without its p2p identity.
+#[cfg(feature = "p2p")]
 pub fn set_p2p_key_load_failed(failed: bool) {
     if let Some(g) = P2P_KEY_LOAD_FAILED.get() {
         g.set(i64::from(failed));
@@ -786,11 +789,43 @@ mod tests {
         // that asserts it asserts a before/after delta, so an increment from a
         // second test running concurrently in this binary would be a flake with
         // no diagnostic value.
+        #[cfg(feature = "p2p")]
         record_gossip_ingest("accepted");
         observe_pack_size(1024.0);
         observe_push_duration(Duration::from_secs(1));
         observe_fetch_duration(Duration::from_secs(1));
         set_peers_connected(0);
+    }
+
+    #[cfg(not(feature = "p2p"))]
+    #[tokio::test(start_paused = true)]
+    async fn peer_count_poll_sets_gauge_to_zero_without_p2p() {
+        if !crate::isolated_child::in_child() {
+            crate::isolated_child::run_isolated(
+                "metrics::tests::peer_count_poll_sets_gauge_to_zero_without_p2p",
+                &[],
+            );
+            return;
+        }
+
+        init("test", "did:key:test");
+        set_peers_connected(7);
+        let state = crate::test_support::test_state_lazy();
+        let poller = crate::spawn_peer_count_poll(&state);
+        let gauge = PEERS_CONNECTED.get().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while gauge.get() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the first poll must reset the peer count");
+        assert!(encode()
+            .unwrap()
+            .lines()
+            .any(|line| line == "gitlawb_peers_connected 0"));
+        state.shutdown();
+        poller.await.unwrap();
     }
 
     #[test]

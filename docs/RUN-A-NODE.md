@@ -95,7 +95,31 @@ Required env for on-chain PoS mode:
 Optional:
 - `TWIGPINE_OPERATOR_STRICT_MODE=true` — refuse to start if not registered or not currently active
 - `TWIGPINE_HEARTBEAT_INTERVAL_HOURS=20` — how often to post heartbeats (must be < 24)
-- `TWIGPINE_RECONCILIATION_SWEEP=true` — enable the hourly durability sweep that re-pins/backstops missing objects (default `true`; disabled when no IPFS/Pinata backend is configured). Public pin repair runs against any configured backend. Encrypted recovery repair requires local IPFS (`TWIGPINE_IPFS_API`); Pinata-only nodes reconcile public pins only. Set `=false` to disable.
+- `TWIGPINE_RECONCILIATION_SWEEP=true` — enable the hourly durability sweep that re-pins/backstops missing objects (default `true`; disabled when no IPFS/Pinata backend is configured). Public pin repair runs against any configured backend. Encrypted recovery repair requires local IPFS (`TWIGPINE_IPFS_API`); Pinata-only nodes reconcile public pins only. Set `=false` to disable. Non-empty `TWIGPINE_IPFS_API` or `TWIGPINE_PINATA_JWT` require building with the `ipfs` feature (see the [README integration table](../README.md#building-from-source)).
+
+### Reuse an identity key without `p2p`
+
+On Unix, before reusing an existing identity key with a build that omits
+`p2p`, check that the account running the node owns both the key file and its
+dedicated directory. Use mode `0700` for the directory and `0600` for the key.
+The default key path is `~/.twigpine/identity.pem`. If `~/.twigpine` is absent
+and the legacy `~/.gitlawb` directory exists, the default is
+`~/.gitlawb/identity.pem`. Set `TWIGPINE_KEY` to use a different file.
+
+Without `p2p`, startup skips the libp2p key initialization that can tighten a
+directory shared by the two keys. Loading an existing identity key does not
+change its permissions or those of its directory. If the key is in a shared
+system directory, move it to a dedicated private directory and update
+`TWIGPINE_KEY` rather than changing permissions on the shared directory.
+
+Move `ucan.json` into the new private key parent directory. If you no longer
+have it, you can recreate it by registering again, but re-registering resets
+the agent's stored trust score on that node to `0.05`. Move any per-repo
+delegation files under `delegations/` alongside it, or re-import the
+delegations after the move.
+Also move any keygraft state files (`keygraft-pq.json`, `keygraft-next.json`,
+and `keygraft-pending.json`) alongside the PEM so keygraft revocation still
+works.
 
 ### Source limits by IPv4 host or native IPv6 /64
 

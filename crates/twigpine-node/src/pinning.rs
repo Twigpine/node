@@ -61,7 +61,7 @@ pub(crate) struct PinBatchOutcome {
     pub last_attempted: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ipfs"))]
 mod tests {
     use super::*;
     use clap::Parser;

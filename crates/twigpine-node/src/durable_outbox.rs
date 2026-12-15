@@ -2358,6 +2358,7 @@ mod drain_tests {
         assert_eq!(status, "uncertain");
     }
 
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn signed_anchor_recovers_publication_from_the_archive(pool: sqlx::PgPool) {
         use crate::git::repo_store::{tests as repo_store_tests, RepoStore};

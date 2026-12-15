@@ -4158,6 +4158,7 @@ mod tests {
     /// scan is truncated: retryable 503 + Retry-After, never the old silent-skip 404.
     /// MUTATION (RED): drop the taint on the acquire-timeout arm and this decays to
     /// a 404.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn get_by_cid_acquire_timeout_taints_scan_to_503(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -4219,6 +4220,7 @@ mod tests {
     /// served from a cheap probe — found beats taint: 200 with the blob bytes,
     /// never the truncation 503. MUTATION (RED): turn the acquire-timeout arm's
     /// `continue` into a `break` and the public copy never serves (503).
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn get_by_cid_acquire_taint_does_not_block_later_public_copy(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8343,6 +8345,7 @@ mod tests {
     /// and the buried blob would serve 200 (the recorded RED). MUTATION (RED):
     /// remove the `request_deadline` capture (or make the remaining budget
     /// infinite) and this serves 200 again.
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn get_by_cid_request_budget_expiry_stops_scan_with_503(pool: sqlx::PgPool) {
         let tmp = tempfile::TempDir::new().unwrap();
