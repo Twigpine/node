@@ -407,6 +407,29 @@ fn validate_repo_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Repository writes are not yet available for an identity whose DID exceeds
+/// the 256-byte cap that owner storage (`validate_owner_did`), owner/name
+/// indexes, and the ref-update replication format (`MAX_REF_UPDATE_DID_LEN`)
+/// all enforce. A native ML-DSA `did:key:u...` carries its public key inline,
+/// so even ML-DSA-44 is over 1,700 characters. Such an identity authenticates
+/// fine, but a repository it owned could never replicate and a push it made
+/// would emit ref-update events every peer rejects at ingest, so the write
+/// would succeed locally and die silently downstream. Until the storage and
+/// transport contracts widen for post-quantum identities, fail closed at the
+/// write edge, before any proof is spent or any durable work happens.
+fn reject_unreplicable_identity(did: &str) -> Result<()> {
+    if did.len() > crate::db::MAX_REF_UPDATE_DID_LEN {
+        return Err(AppError::BadRequest(format!(
+            "repository writes are not yet available for post-quantum did:key identities: \
+             the inline key makes this DID {} bytes, over the {}-byte limit storage and \
+             replication enforce",
+            did.len(),
+            crate::db::MAX_REF_UPDATE_DID_LEN,
+        )));
+    }
+    Ok(())
+}
+
 async fn require_established_repo_creator(
     state: &AppState,
     did: &str,
@@ -466,6 +489,11 @@ pub async fn create_repo(
 
     // Owner is the authenticated agent's DID
     let owner_did = auth.0;
+
+    // Before the proof spend: a create rejected for the owner DID must never
+    // burn a valid proof. Fork runs the same barrier through
+    // `validated_repo_disk_path` in its own admissibility checks.
+    reject_unreplicable_identity(&owner_did)?;
 
     // Serialize against a concurrent purge of the SAME owner/name. The purge
     // holds this per-repo advisory lock across its delete-row + remove-dir, so
@@ -3344,6 +3372,11 @@ pub async fn git_receive_pack(
 ) -> Result<Response> {
     let push_started = std::time::Instant::now();
     let name = smart_http_repo_name(&repo)?;
+    // The pusher DID is stamped into the emitted ref-update events verbatim;
+    // one over the transport cap replicates nowhere. Reject before any DB or
+    // git work so the caller learns the push cannot replicate instead of
+    // watching it succeed locally and vanish downstream.
+    reject_unreplicable_identity(&auth.0)?;
     // Fast-path shed before the DB lookup when the write pool is ALREADY saturated, so a
     // push flood against a full pool does not hit Postgres per request. Best-effort
     // (racy) and NON-holding: a snapshot, not admission. It spares this request's DB
@@ -8322,6 +8355,76 @@ mod tests {
     // #511: a sha256 push into the internal namespace is refused by the gate.
     // Before the fix the command parsed to nothing, the gate saw no ref names,
     // and the push went on toward git.
+    #[sqlx::test]
+    async fn create_rejects_an_overlong_owner_did_before_any_write(pool: sqlx::PgPool) {
+        use axum::extract::State;
+        use axum::Extension;
+
+        let state = crate::test_support::test_state_with(pool, |config| {
+            config.repo_creation_min_age_secs = Some(0);
+        })
+        .await;
+        // A native ML-DSA-44 did:key is over 1,700 characters; the exact key
+        // material is irrelevant because the gate is on the storage cap.
+        let long_did = format!("did:key:u{}", "A".repeat(1760));
+        let result = create_repo(
+            State(state.clone()),
+            Extension(crate::auth::AuthenticatedDid(long_did.clone())),
+            axum::http::HeaderMap::new(),
+            Json(CreateRepoRequest {
+                name: "pqrepo".to_string(),
+                description: None,
+                is_public: true,
+                default_branch: "main".to_string(),
+            }),
+        )
+        .await;
+        let err = result.expect_err("an over-length owner DID must not create a repo");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("post-quantum did:key"),
+            "the refusal must name the limitation, got: {msg}"
+        );
+        assert!(
+            state
+                .db
+                .get_repo(&long_did, "pqrepo")
+                .await
+                .unwrap()
+                .is_none(),
+            "no repo row may persist"
+        );
+    }
+
+    #[sqlx::test]
+    async fn receive_pack_rejects_an_overlong_pusher_before_the_repo_lookup(pool: sqlx::PgPool) {
+        use axum::extract::{Path, State};
+        use axum::Extension;
+        use std::net::SocketAddr;
+
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let long_did = format!("did:key:u{}", "A".repeat(1760));
+        // The repo does not exist, so a 404 would prove the gate did not fire
+        // first: the write-edge refusal must precede the lookup.
+        let peer: SocketAddr = "203.0.113.96:5000".parse().unwrap();
+        let result = git_receive_pack(
+            State(state.clone()),
+            Path(("someowner".to_string(), "somerepo".to_string())),
+            Extension(crate::auth::AuthenticatedDid(long_did)),
+            None,
+            crate::rate_limit::PeerAddr(Some(peer)),
+            axum::http::HeaderMap::new(),
+            axum::body::Bytes::from("0000"),
+        )
+        .await;
+        let err = result.expect_err("an over-length pusher DID must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("post-quantum did:key"),
+            "the refusal must name the limitation, got: {msg}"
+        );
+    }
+
     #[sqlx::test]
     async fn receive_pack_gates_a_sha256_push_into_the_internal_namespace(pool: sqlx::PgPool) {
         use axum::extract::{Path, State};

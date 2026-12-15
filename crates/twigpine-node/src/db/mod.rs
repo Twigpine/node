@@ -68,7 +68,7 @@ pub(crate) const MAX_REPO_NAME_LEN: usize = 100;
 /// byte bounds, not character counts: the amplification being bounded is the
 /// row size a peer can make this node store and later serialize.
 const MAX_REF_UPDATE_REF_NAME_LEN: usize = 1024;
-const MAX_REF_UPDATE_DID_LEN: usize = 256;
+pub(crate) const MAX_REF_UPDATE_DID_LEN: usize = 256;
 const MAX_REF_UPDATE_TIMESTAMP_LEN: usize = 64;
 const MAX_REF_UPDATE_CERT_ID_LEN: usize = 128;
 const MAX_REF_UPDATE_CID_LEN: usize = 128;

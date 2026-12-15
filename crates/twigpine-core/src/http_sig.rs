@@ -494,12 +494,21 @@ fn sign_request_ml_dsa_65_with_authority(
     body: &[u8],
     authority: Option<&str>,
 ) -> Result<SignedHeaders> {
-    // The root identity is an Ed25519 `did:key`; keygraft is what binds the
-    // ML-DSA key to it, and the node resolves the `keyid` with
-    // `decode_did_key` before it verifies anything. Refuse to sign a `keyid`
-    // the node can never resolve, rather than returning a signature that is
-    // guaranteed to be rejected.
-    did.decode_did_key()?;
+    // Two `keyid` shapes verify on a node: an Ed25519 `did:key:z...` root
+    // whose keygraft log binds the ML-DSA key, or a native ML-DSA-65
+    // `did:key:ukS...` that carries the key inline. Anything else is a keyid
+    // the node can never verify this signature for, so refuse to produce it
+    // rather than returning a signature that is guaranteed to be rejected.
+    match crate::did::resolve_did_key_material(did)? {
+        crate::did::ResolvedDidKey::Ed25519(_) => {}
+        crate::did::ResolvedDidKey::MlDsa(pk) => {
+            if pk.algorithm() != keygraft::registry::Algorithm::MlDsa65 {
+                return Err(Error::HttpSignature(
+                    "a native ML-DSA did:key can only sign with its own algorithm".to_string(),
+                ));
+            }
+        }
+    }
     let backend = keygraft::crypto::aws_lc::AwsLcBackend;
     sign_algorithm(
         did,
@@ -1371,6 +1380,50 @@ mod tests {
             "the advertised list must be the list that was signed"
         );
         assert!(sig.missing_components().is_empty());
+    }
+
+    #[cfg(feature = "keygraft")]
+    #[test]
+    fn sign_request_ml_dsa_65_accepts_a_native_mldsa65_did_key() {
+        use keygraft::crypto::aws_lc::AwsLcBackend;
+        use keygraft::crypto::CryptoBackend;
+        let generated = AwsLcBackend
+            .generate_keypair(keygraft::registry::Algorithm::MlDsa65)
+            .unwrap();
+        let public = keygraft::keys::PublicKey::from_bytes(
+            keygraft::registry::Algorithm::MlDsa65,
+            generated.public_key,
+        )
+        .unwrap();
+        let did = Did::from_ml_dsa_public_key(&public).unwrap();
+        assert!(did.as_str().starts_with("did:key:ukS"));
+        let headers =
+            sign_request_ml_dsa_65(&did, &generated.secret_key, "POST", "/api/x", b"").unwrap();
+        let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
+        assert_eq!(sig.key_id, did);
+    }
+
+    #[cfg(feature = "keygraft")]
+    #[test]
+    fn sign_request_ml_dsa_65_rejects_a_native_did_of_the_wrong_level() {
+        use keygraft::crypto::aws_lc::AwsLcBackend;
+        use keygraft::crypto::CryptoBackend;
+        for algorithm in [
+            keygraft::registry::Algorithm::MlDsa44,
+            keygraft::registry::Algorithm::MlDsa87,
+        ] {
+            let generated = AwsLcBackend.generate_keypair(algorithm).unwrap();
+            let public =
+                keygraft::keys::PublicKey::from_bytes(algorithm, generated.public_key).unwrap();
+            let did = Did::from_ml_dsa_public_key(&public).unwrap();
+            let signing = AwsLcBackend
+                .generate_keypair(keygraft::registry::Algorithm::MlDsa65)
+                .unwrap();
+            assert!(
+                sign_request_ml_dsa_65(&did, &signing.secret_key, "POST", "/api/x", b"").is_err(),
+                "a {algorithm:?} did:key must not sign with alg ml-dsa-65"
+            );
+        }
     }
 
     #[cfg(feature = "keygraft")]

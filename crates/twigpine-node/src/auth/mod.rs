@@ -38,7 +38,8 @@ pub struct SignatureIdentity {
     /// The signing DID, as it appeared in the `keyid` parameter. Human-readable
     /// and good for logs; NOT an identity key — see [`Self::key_fingerprint`].
     pub keyid: String,
-    /// Hex of the 32 resolved Ed25519 public key bytes: the canonical identity.
+    /// The canonical identity as 64 hex characters: the resolved Ed25519
+    /// public key bytes or a domain-separated digest for a native ML-DSA key.
     ///
     /// `Did` stores the wire string verbatim while `to_verifying_key` resolves
     /// it through `multibase::decode`, which accepts any multibase prefix. One
@@ -381,10 +382,31 @@ fn keygraft_auth_rejection(failure: KeygraftAuthFailure) -> Response {
         .into_response()
 }
 
-/// The hint for an unresolvable DID, chosen by method. The hint is only true
-/// for a method we have no resolver for: a did:key that parsed and then failed
-/// on its key material (a small-order key, wrong multicodec, wrong length)
-/// would be sent looking for the wrong problem by the alpha-support wording.
+/// The signature algorithms a signed request may carry, parsed once so the
+/// gates below branch on a type instead of re-comparing strings. `p256` and
+/// `secp256k1` stay unsupported even though the keygraft registry knows them:
+/// no Twigpine signature format uses them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestAlgorithm {
+    Ed25519,
+    MlDsa(keygraft::registry::Algorithm),
+}
+
+impl RequestAlgorithm {
+    fn parse(tag: &str) -> Option<Self> {
+        match tag {
+            "ed25519" => Some(Self::Ed25519),
+            "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87" => keygraft::registry::Algorithm::from_tag(tag)
+                .ok()
+                .map(Self::MlDsa),
+            _ => None,
+        }
+    }
+}
+
+/// The hint for an unresolvable DID, chosen by method. The alpha-support hint
+/// only applies to methods with no resolver. A did:key that parsed but failed
+/// to resolve should point to its key material instead.
 fn unresolvable_did_hint(key_id: &Did) -> &'static str {
     if key_id.is_did_key() {
         "the DID is a did:key whose key material did not resolve"
@@ -409,16 +431,19 @@ fn bounded_did_echo(key_id: &str) -> String {
 ///   Signature-Input:  sig1=("@method" "@path" "content-digest");keyid="did:key:...";alg="ed25519";created=<unix>;nonce="..."
 ///   Signature:        sig1=:base64signature:
 ///
-/// `alg` may also be a keygraft ML-DSA tag when the DID has published a valid
-/// keygraft identity log.
+/// `alg` may also be an ML-DSA tag, in either of two shapes: a keygraft-bound
+/// Ed25519 `did:key:z...` whose published identity log binds the ML-DSA key,
+/// or a native ML-DSA `did:key:u...` that carries the key inline and verifies
+/// offline with no log involved.
 ///
 /// The middleware:
 ///   1. Buffers the request body (needed for content-digest verification)
 ///   2. Parses Signature-Input + Signature headers (RFC 9421)
 ///   3. Checks clock skew on `created` parameter
-///   4. Resolves the root did:key and, for a post-quantum algorithm, the DID's
-///      current keygraft key set
-///   5. Rebuilds the signing string and verifies the Ed25519 or keygraft signature
+///   4. Resolves the root did:key and, for a post-quantum algorithm on an
+///      Ed25519 root, the DID's current keygraft key set
+///   5. Rebuilds the signing string and verifies the Ed25519, keygraft, or
+///      native ML-DSA signature
 ///   6. Verifies Content-Digest matches the request body
 pub async fn require_signature(
     State(limit): State<SignatureBodyLimit>,
@@ -578,8 +603,7 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
         vec![None]
     };
 
-    let is_ed25519 = sig.alg == "ed25519";
-    let is_keygraft_pq = matches!(sig.alg.as_str(), "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87");
+    let request_algorithm = RequestAlgorithm::parse(&sig.alg);
     // Routes marked `PersistsSignedBody` store the request as long-lived
     // provenance. Their present format is re-verifiable from the row because a
     // classical did:key carries its Ed25519 public key. A keygraft signature
@@ -587,7 +611,9 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
     // at the artifact's `created` time. Until that historical provenance format
     // exists, fail closed here rather than writing rows a later verifier cannot
     // validate.
-    if is_keygraft_pq && parts.extensions.get::<PersistsSignedBody>().is_some() {
+    if matches!(request_algorithm, Some(RequestAlgorithm::MlDsa(_)))
+        && parts.extensions.get::<PersistsSignedBody>().is_some()
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -597,7 +623,7 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
         )
             .into_response();
     }
-    if !is_ed25519 && !is_keygraft_pq {
+    let Some(request_algorithm) = request_algorithm else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -606,14 +632,16 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
             })),
         )
             .into_response();
-    }
+    };
 
     // The root `did:key` remains the identity even when the artifact signature
     // is post-quantum. Resolve it for every algorithm so the replay ledger's
     // identity fingerprint stays stable across keygraft rotations instead of
-    // becoming a per-key budget.
-    let verifying_key = match sig.key_id.decode_did_key() {
-        Ok(vk) => vk,
+    // becoming a per-key budget. A native ML-DSA `did:key:u...` (did-key-spec
+    // #78) resolves here too: it carries its key inline, needs no keygraft
+    // log, and branches separately below.
+    let resolved = match twigpine_core::did::resolve_did_key_material(&sig.key_id) {
+        Ok(resolved) => resolved,
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -690,43 +718,46 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
         }
     }
 
-    let app_state = parts.extensions.get::<AppState>().cloned();
-    let (signing_string, key_fingerprint) = if is_ed25519 {
-        if app_state
-            .as_ref()
-            .is_some_and(|state| state.config.require_pq_auth)
-        {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "classical_auth_disabled",
-                    "message": "this node requires a quantum-resistant keygraft signature",
-                })),
-            )
-                .into_response();
-        }
-        let sig_array: [u8; 64] = match sig.signature_bytes.as_slice().try_into() {
-            Ok(a) => a,
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": "invalid_signature",
-                        "message": "Ed25519 signature must be exactly 64 bytes",
-                    })),
-                )
-                    .into_response()
-            }
-        };
+    let (signing_string, key_fingerprint) = match resolved {
+        twigpine_core::did::ResolvedDidKey::Ed25519(verifying_key) => {
+            let app_state = parts.extensions.get::<AppState>().cloned();
+            match request_algorithm {
+                RequestAlgorithm::Ed25519 => {
+                    if app_state
+                        .as_ref()
+                        .is_some_and(|state| state.config.require_pq_auth)
+                    {
+                        return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "classical_auth_disabled",
+                            "message": "this node requires a quantum-resistant keygraft signature",
+                        })),
+                    )
+                        .into_response();
+                    }
+                    let sig_array: [u8; 64] = match sig.signature_bytes.as_slice().try_into() {
+                        Ok(a) => a,
+                        Err(_) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_signature",
+                                    "message": "Ed25519 signature must be exactly 64 bytes",
+                                })),
+                            )
+                                .into_response()
+                        }
+                    };
 
-        let Some(signing_string) = signing_strings
-            .iter()
-            .find(|s| verify(&verifying_key, s.as_bytes(), &sig_array).is_ok())
-            .cloned()
-        else {
-            // Generic on purpose: the accepted authorities are not echoed, so an
-            // unauthenticated caller cannot enumerate this node's aliases.
-            return (
+                    let Some(signing_string) = signing_strings
+                        .iter()
+                        .find(|s| verify(&verifying_key, s.as_bytes(), &sig_array).is_ok())
+                        .cloned()
+                    else {
+                        // Generic on purpose: the accepted authorities are not echoed, so an
+                        // unauthenticated caller cannot enumerate this node's aliases.
+                        return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "invalid_signature",
@@ -738,133 +769,198 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
                 })),
             )
                 .into_response();
-        };
-        // Only now spend the database and keygraft log verification. Doing it
-        // before the cheap Ed25519 check would let anyone naming a victim DID
-        // make the node verify that victim's log for a request signature that
-        // was never valid.
-        if let Some(app_state) = app_state.as_ref() {
-            if let Err(failure) = resolve_keygraft_identity(app_state, &sig.key_id).await {
-                return keygraft_auth_rejection(failure);
+                    };
+                    // Only now spend the database and keygraft log verification. Doing it
+                    // before the cheap Ed25519 check would let anyone naming a victim DID
+                    // make the node verify that victim's log for a request signature that
+                    // was never valid.
+                    if let Some(app_state) = app_state.as_ref() {
+                        if let Err(failure) =
+                            resolve_keygraft_identity(app_state, &sig.key_id).await
+                        {
+                            return keygraft_auth_rejection(failure);
+                        }
+                    }
+                    (signing_string, hex::encode(verifying_key.to_bytes()))
+                }
+                RequestAlgorithm::MlDsa(algorithm) => {
+                    let Some(app_state) = app_state else {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "error": "internal_error",
+                                "message": crate::error::INTERNAL_ERROR_MESSAGE,
+                            })),
+                        )
+                            .into_response();
+                    };
+                    // Cheap shape checks first: a wrong-length signature can never
+                    // verify, so reject it before touching the database or
+                    // building the caller's keygraft log.
+                    if sig.signature_bytes.len() != algorithm.signature_len() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "invalid_signature",
+                                "message": format!("{} signature length is wrong", sig.alg),
+                            })),
+                        )
+                            .into_response();
+                    }
+
+                    let mut snapshot =
+                        match keygraft_snapshot(&app_state, &sig.key_id).await {
+                            Ok(Some(snapshot)) => snapshot,
+                            Ok(None) => return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({
+                                    "error": "invalid_signature",
+                                    "message": "no keygraft identity log is published for this DID",
+                                })),
+                            )
+                                .into_response(),
+                            Err(failure) => return keygraft_auth_rejection(failure),
+                        };
+
+                    let backend = keygraft::crypto::aws_lc::AwsLcBackend;
+                    let now =
+                        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                            Ok(duration) => duration.as_secs(),
+                            Err(_) => {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({
+                                        "error": "internal_error",
+                                        "message": crate::error::INTERNAL_ERROR_MESSAGE,
+                                    })),
+                                )
+                                    .into_response()
+                            }
+                        };
+                    let mut matched = None;
+                    for candidate in &signing_strings {
+                        let result = twigpine_core::keygraft_adapter::verify_artifact_signature(
+                            &sig.key_id,
+                            &mut snapshot.store,
+                            &[],
+                            Some(&mut snapshot.verifier_state),
+                            now,
+                            &keygraft::verify::VerifierConfig::default(),
+                            &backend,
+                            &sig.alg,
+                            candidate.as_bytes(),
+                            &sig.signature_bytes,
+                            true,
+                        );
+                        match result {
+                            Ok(_) => {
+                                matched = Some((
+                                    candidate.clone(),
+                                    hex::encode(verifying_key.to_bytes()),
+                                ));
+                                break;
+                            }
+                            Err(keygraft::adapter::AdapterError::Verification(err))
+                                if err.code() == keygraft::ErrorCode::BadSignature =>
+                            {
+                                continue;
+                            }
+                            Err(keygraft::adapter::AdapterError::Verification(err))
+                                if err.code() == keygraft::ErrorCode::Fork =>
+                            {
+                                return keygraft_auth_rejection(KeygraftAuthFailure::Forked);
+                            }
+                            Err(keygraft::adapter::AdapterError::Verification(err))
+                                if err.code() == keygraft::ErrorCode::AfterRevocation =>
+                            {
+                                return keygraft_auth_rejection(KeygraftAuthFailure::Revoked);
+                            }
+                            Err(_) => return keygraft_auth_rejection(KeygraftAuthFailure::Invalid),
+                        }
+                    }
+                    let Some(matched) = matched else {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": "invalid_signature",
+                                "message": "post-quantum signature verification failed",
+                            })),
+                        )
+                            .into_response();
+                    };
+                    matched
+                }
             }
         }
-        (signing_string, hex::encode(verifying_key.to_bytes()))
-    } else {
-        let Some(app_state) = app_state else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": "internal_error",
-                    "message": crate::error::INTERNAL_ERROR_MESSAGE,
-                })),
-            )
-                .into_response();
-        };
-        // Cheap shape checks first: an unsupported tag or a wrong-length
-        // signature can never verify, so reject it before touching the
-        // database or building the caller's keygraft log.
-        let algorithm = match keygraft::registry::Algorithm::from_tag(&sig.alg) {
-            Ok(algorithm) => algorithm,
-            Err(_) => {
+        twigpine_core::did::ResolvedDidKey::MlDsa(did_pk) => {
+            // A native ML-DSA did:key carries its key inline, so verification
+            // is entirely offline: no keygraft log exists for it or is needed,
+            // and the signature algorithm must be the key's own. A classical
+            // alg or the wrong ML-DSA level can never verify, so refuse the
+            // shape before any crypto work.
+            if request_algorithm != RequestAlgorithm::MlDsa(did_pk.algorithm()) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
                         "error": "unsupported_algorithm",
-                        "message": format!("algorithm '{}' not supported", sig.alg),
+                        "message": format!(
+                            "algorithm '{}' does not match the {} did:key",
+                            sig.alg,
+                            did_pk.algorithm().tag()
+                        ),
                     })),
                 )
-                    .into_response()
+                    .into_response();
             }
-        };
-        if sig.signature_bytes.len() != algorithm.signature_len() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "invalid_signature",
-                    "message": format!("{} signature length is wrong", sig.alg),
-                })),
-            )
-                .into_response();
-        }
-
-        let mut snapshot = match keygraft_snapshot(&app_state, &sig.key_id).await {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
+            if sig.signature_bytes.len() != did_pk.algorithm().signature_len() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_signature",
+                        "message": format!("{} signature length is wrong", sig.alg),
+                    })),
+                )
+                    .into_response();
+            }
+            let backend = keygraft::crypto::aws_lc::AwsLcBackend;
+            use keygraft::crypto::CryptoBackend;
+            // `verify` reports a mismatch as `Ok(false)`, not `Err`, so only
+            // an explicit `Ok(true)` counts as a verifying candidate.
+            let Some(signing_string) = signing_strings
+                .iter()
+                .find(|candidate| {
+                    matches!(
+                        backend.verify(&did_pk, candidate.as_bytes(), &sig.signature_bytes),
+                        Ok(true)
+                    )
+                })
+                .cloned()
+            else {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
                         "error": "invalid_signature",
-                        "message": "no keygraft identity log is published for this DID",
+                        "message": if covers_authority {
+                            "post-quantum verification failed, or the signature was made for a different node"
+                        } else {
+                            "post-quantum verification failed"
+                        },
                     })),
                 )
-                    .into_response()
-            }
-            Err(failure) => return keygraft_auth_rejection(failure),
-        };
-
-        let backend = keygraft::crypto::aws_lc::AwsLcBackend;
-        let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(duration) => duration.as_secs(),
-            Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "error": "internal_error",
-                        "message": crate::error::INTERNAL_ERROR_MESSAGE,
-                    })),
-                )
-                    .into_response()
-            }
-        };
-        let mut matched = None;
-        for candidate in &signing_strings {
-            let result = twigpine_core::keygraft_adapter::verify_artifact_signature(
-                &sig.key_id,
-                &mut snapshot.store,
-                &[],
-                Some(&mut snapshot.verifier_state),
-                now,
-                &keygraft::verify::VerifierConfig::default(),
-                &backend,
-                &sig.alg,
-                candidate.as_bytes(),
-                &sig.signature_bytes,
-                true,
+                    .into_response();
+            };
+            // Domain-separated 32-byte digest (64 hex chars) so a native
+            // ML-DSA fingerprint can never collide with a raw 32-byte Ed25519
+            // key fingerprint in the replay ledger.
+            let fingerprint = twigpine_core::cid::sha256_hex(
+                &[
+                    b"twigpine/did-key-u/v1\0".as_slice(),
+                    did_pk.multibase().as_bytes(),
+                ]
+                .concat(),
             );
-            match result {
-                Ok(_) => {
-                    matched = Some((candidate.clone(), hex::encode(verifying_key.to_bytes())));
-                    break;
-                }
-                Err(keygraft::adapter::AdapterError::Verification(err))
-                    if err.code() == keygraft::ErrorCode::BadSignature =>
-                {
-                    continue;
-                }
-                Err(keygraft::adapter::AdapterError::Verification(err))
-                    if err.code() == keygraft::ErrorCode::Fork =>
-                {
-                    return keygraft_auth_rejection(KeygraftAuthFailure::Forked);
-                }
-                Err(keygraft::adapter::AdapterError::Verification(err))
-                    if err.code() == keygraft::ErrorCode::AfterRevocation =>
-                {
-                    return keygraft_auth_rejection(KeygraftAuthFailure::Revoked);
-                }
-                Err(_) => return keygraft_auth_rejection(KeygraftAuthFailure::Invalid),
-            }
+            (signing_string, fingerprint)
         }
-        let Some(matched) = matched else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": "invalid_signature",
-                    "message": "post-quantum signature verification failed",
-                })),
-            )
-                .into_response();
-        };
-        matched
     };
 
     // Verify Content-Digest matches the actual request body. Unconditional: the
