@@ -347,6 +347,43 @@ pub(crate) fn run_bounded_git_streaming(
     Ok((status, err, stopped))
 }
 
+/// [`run_bounded_git_streaming`] without inheriting ambient Git/proxy/credential
+/// configuration, for reads that can trigger a lazy fetch from a mirror's
+/// promisor remote (see [`run_bounded_git_raw_isolated_https`]).
+#[cfg(unix)]
+pub(crate) fn run_bounded_git_streaming_isolated_https(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+    run_bounded_git_sink_impl(
+        git_child_command(git_bin, args, repo_path, true, &[]),
+        args.first().copied().unwrap_or("git"),
+        stdin_bytes,
+        deadline,
+        on_chunk,
+    )
+}
+
+/// Non-Unix fallback: buffers, then delivers the output to the sink in one piece.
+#[cfg(not(unix))]
+pub(crate) fn run_bounded_git_streaming_isolated_https(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+    let (status, out, err) =
+        run_bounded_git_raw_isolated_https(git_bin, args, repo_path, stdin_bytes, deadline)?;
+    let stopped = !on_chunk(&out);
+    Ok((status, err, stopped))
+}
+
 /// Run a bounded Git child without inheriting ambient Git/proxy/credential
 /// configuration. Use for owner-selected HTTPS destinations, including reads
 /// that can trigger a lazy fetch from a mirror's promisor remote. The repository's

@@ -1218,7 +1218,7 @@ pub async fn get_blob(
     let default_branch = record.default_branch.clone();
     let repo = record.name.clone();
     let blob_path = file_path.to_string();
-    let content = run_repo_git_read(
+    let spool = run_repo_git_read(
         &state,
         &headers,
         peer,
@@ -1253,8 +1253,31 @@ pub async fn get_blob(
         _ => "application/octet-stream",
     };
 
-    Ok(([(header::CONTENT_TYPE, mime)], content).into_response())
+    // The blob was spooled to disk under the read permits and re-checked against
+    // the repo row; stream it from there so memory stays at one chunk per request.
+    let len = spool
+        .metadata()
+        .map_err(|e| {
+            tracing::error!(repo = %record.name, err = %e, "blob spool metadata failed");
+            AppError::GitClientMessage(GIT_READ_FAILED_MESSAGE)
+        })?
+        .len();
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+        tokio::fs::File::from_std(spool),
+        BLOB_STREAM_CHUNK_BYTES,
+    ));
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        body,
+    )
+        .into_response())
 }
+
+/// Bytes per body frame when a blob is streamed from its spool file.
+const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// GET /api/v1/repos/:owner/:repo/tree  (root listing)
 pub async fn get_tree_root(
@@ -26576,6 +26599,48 @@ mod commits_tags_tests {
         let (status, _, body) = get(&fx, "dir-blob", "blob/secret/public.txt").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, "public\n");
+    }
+
+    /// A large blob must reach the client as many bounded frames, not as one
+    /// allocation the size of the file (#842). The body is read frame by frame so
+    /// a whole-file buffer shows up as a single oversized frame.
+    #[sqlx::test]
+    async fn blob_of_a_large_file_is_served_in_bounded_frames(pool: sqlx::PgPool) {
+        use futures::StreamExt;
+
+        const SIZE: usize = 4 * 1024 * 1024;
+        const MAX_FRAME: usize = 256 * 1024;
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("big", true).await;
+        let content: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("big.bin"), &content).unwrap();
+        git_at(&dir, &["add", "."], T0);
+        git_at(&dir, &["commit", "-q", "-m", "big"], T0);
+
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/big/blob/big.bin");
+        let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(PEER.parse::<SocketAddr>().unwrap()));
+        let resp = router(&fx.state, None).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut stream = resp.into_body().into_data_stream();
+        let (mut total, mut largest, mut got) = (0usize, 0usize, Vec::with_capacity(SIZE));
+        while let Some(frame) = stream.next().await {
+            let frame = frame.unwrap();
+            total += frame.len();
+            largest = largest.max(frame.len());
+            got.extend_from_slice(&frame);
+        }
+        assert_eq!(total, SIZE);
+        assert!(
+            got == content,
+            "served bytes differ from the committed blob"
+        );
+        assert!(
+            largest <= MAX_FRAME,
+            "largest body frame was {largest} bytes; the file is buffered whole"
+        );
     }
 
     #[sqlx::test]

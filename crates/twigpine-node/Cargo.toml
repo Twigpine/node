@@ -35,7 +35,7 @@ metrics = ["dep:prometheus"]
 # real-node deny-harness integration crate. Off by default so the production
 # binary never compiles test-only boot code. Enable with
 # `cargo test -p twigpine-node --features test-harness`.
-test-harness = ["dep:tempfile"]
+test-harness = []
 model-hosting-e2e = ["test-harness", "ipfs"]
 
 # Only builds when `test-harness` is enabled; otherwise skipped (not an error),
@@ -130,9 +130,9 @@ alloy = { version = "1", optional = true, default-features = false, features = [
 ] }
 rand = { workspace = true }
 libp2p-dns = { version = "0.45.0", optional = true, features = ["tokio"] }
-# Optional: only needed by the test-harness feature's lib modules
-# (test_git_shim, test_harness); dev-deps are invisible to lib code.
-tempfile = { version = "3", optional = true }
+# Spools blob reads to an anonymous file; also used by the test-harness lib
+# modules (test_git_shim, test_harness).
+tempfile = "3"
 ipnet = "2.12.0"
 
 [dev-dependencies]
