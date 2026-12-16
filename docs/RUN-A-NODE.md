@@ -158,7 +158,7 @@ TWIGPINE_SIGNATURE_AUTHORITIES=https://my-node.fly.dev
 
 List only names that reach this node. A name another node serves lets that node's operator replay its clients' signed requests here. The public URL and the aliases together may name at most 8 distinct authorities. If neither setting supplies a usable authority, the node refuses every bound signature with `500 signature_authority_unconfigured` and logs a startup warning when it starts.
 
-`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It defaults to off for rolling upgrades. A node signs outbound HTTP peer announces, sync notifications, and replica registrations with the authority of the URL it dials. It retries without the binding only when the receiving node lacks support or has no authority configured. Set the requirement after your clients and peers have upgraded, or their unbound requests will fail. With it on and no public URL or alias, the node refuses to start.
+`TWIGPINE_REQUIRE_SIGNATURE_AUTHORITY=true` refuses every signed request, reads included, that does not cover `@authority` (`400 signature_authority_required`). It defaults to off for rolling upgrades. A node signs outbound HTTP peer announces, sync notifications, and replica registrations with the authority of the URL it dials. It never retries without the binding, so a peer that predates `@authority` or has no authority configured refuses those requests until it is upgraded or configured. Set the requirement after your clients and peers have upgraded, or their unbound requests will fail. With it on and no public URL or alias, the node refuses to start.
 
 ## 5. Verify
 
