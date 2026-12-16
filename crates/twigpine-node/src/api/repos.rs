@@ -1198,7 +1198,7 @@ pub async fn get_blob(
     use axum::http::header;
     use axum::response::IntoResponse;
 
-    // Unnormalized paths ("../..", "./", "//") can't resolve in `git show`
+    // Unnormalized paths ("../..", "./", "//") can't resolve in `git cat-file`
     // and crawlers combinatorially explode them from relative links — that's
     // a client error, not a 500.
     let file_path = file_path.trim_matches('/');
@@ -1265,10 +1265,18 @@ pub async fn get_tree_root(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     let caller = auth.as_ref().map(|e| e.0 .0.as_str());
-    let (record, _rules) =
+    let (record, rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, "/").await?;
 
-    let entries = read_head_tree(&state, &headers, peer, &record, String::new()).await?;
+    let mut entries = read_head_tree(&state, &headers, peer, &record, String::new()).await?;
+    retain_readable_tree_entries(
+        &mut entries,
+        &rules,
+        record.is_public,
+        &record.owner_did,
+        caller,
+        "",
+    );
 
     Ok(Json(serde_json::json!({ "entries": entries, "path": "" })))
 }
@@ -1299,14 +1307,41 @@ pub async fn get_tree(
     } else {
         format!("/{normalized}")
     };
-    let (record, _rules) =
+    let (record, rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, &gate_path).await?;
 
-    let entries = read_head_tree(&state, &headers, peer, &record, tree_path.clone()).await?;
+    let mut entries = read_head_tree(&state, &headers, peer, &record, tree_path.clone()).await?;
+    retain_readable_tree_entries(
+        &mut entries,
+        &rules,
+        record.is_public,
+        &record.owner_did,
+        caller,
+        normalized,
+    );
 
     Ok(Json(
         serde_json::json!({ "entries": entries, "path": tree_path }),
     ))
+}
+
+fn retain_readable_tree_entries(
+    entries: &mut Vec<store::TreeEntry>,
+    rules: &[crate::db::VisibilityRule],
+    is_public: bool,
+    owner_did: &str,
+    caller: Option<&str>,
+    tree_path: &str,
+) {
+    let base = tree_path.trim_matches('/');
+    entries.retain(|entry| {
+        let entry_path = if base.is_empty() {
+            format!("/{}", entry.path)
+        } else {
+            format!("/{base}/{}", entry.path)
+        };
+        visibility_check(rules, is_public, owner_did, caller, &entry_path) == Decision::Allow
+    });
 }
 
 /// The tree listing at `tree_path` in the served head, read under
@@ -26307,6 +26342,16 @@ mod commits_tags_tests {
         git_at(dir, &["commit", "-q", "-m", "files"], T0);
     }
 
+    /// A directory with one readable and one withholdable child.
+    fn visibility_tree_fixture(dir: &Path) {
+        std::fs::create_dir_all(dir.join("secret")).unwrap();
+        std::fs::write(dir.join("secret/hidden.txt"), b"withheld\n").unwrap();
+        std::fs::write(dir.join("secret/public.txt"), b"public\n").unwrap();
+        std::fs::write(dir.join("README.md"), b"# fixture\n").unwrap();
+        git_at(dir, &["add", "."], T0);
+        git_at(dir, &["commit", "-q", "-m", "visibility fixture"], T0);
+    }
+
     async fn get(fx: &Fx, repo: &str, route: &str) -> (StatusCode, HeaderMap, String) {
         let uri = format!("/api/v1/repos/{OWNER_SHORT}/{repo}/{route}");
         call(&fx.state, None, Some(PEER), &uri).await
@@ -26344,6 +26389,100 @@ mod commits_tags_tests {
         let (status, _, body) = get(&fx, "files", "tree/src/").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(entry_paths(&body), ["lib.rs"]);
+    }
+
+    #[sqlx::test]
+    async fn tree_listing_omits_entries_withheld_from_the_caller(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("entries", true).await;
+        visibility_tree_fixture(&dir);
+        let id = fx.repo_id("entries").await;
+        fx.state
+            .db
+            .set_visibility_rule(
+                &id,
+                "/secret/hidden.txt",
+                crate::db::VisibilityMode::B,
+                &[],
+                OWNER,
+            )
+            .await
+            .unwrap();
+
+        let (status, _, body) = get(&fx, "entries", "tree/secret").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["public.txt"], "{body}");
+        assert!(!body.contains("hidden.txt"), "{body}");
+
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/entries/tree/secret");
+        let (status, _, owner_body) = call(&fx.state, Some(OWNER), Some(PEER), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{owner_body}");
+        assert_eq!(entry_paths(&owner_body), ["hidden.txt", "public.txt"]);
+    }
+
+    #[sqlx::test]
+    async fn tree_listing_matches_a_unicode_entry_path_nfc(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("unicode-entries", true).await;
+        visibility_tree_fixture(&dir);
+        let nfd_name = "secret/e\u{0301}.txt";
+        std::fs::write(dir.join(nfd_name), b"unicode\n").unwrap();
+        git_at(&dir, &["add", nfd_name], T0);
+        git_at(&dir, &["commit", "-q", "-m", "unicode"], T0);
+        let id = fx.repo_id("unicode-entries").await;
+        fx.state
+            .db
+            .set_visibility_rule(
+                &id,
+                "/secret/\u{00e9}.txt",
+                crate::db::VisibilityMode::B,
+                &[],
+                OWNER,
+            )
+            .await
+            .unwrap();
+
+        let (status, _, body) = get(&fx, "unicode-entries", "tree/secret").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["hidden.txt", "public.txt"], "{body}");
+    }
+
+    #[sqlx::test]
+    async fn tree_root_omits_a_withheld_directory_entry(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("root-entries", true).await;
+        visibility_tree_fixture(&dir);
+        let id = fx.repo_id("root-entries").await;
+        fx.state
+            .db
+            .set_visibility_rule(&id, "/secret/**", crate::db::VisibilityMode::B, &[], OWNER)
+            .await
+            .unwrap();
+
+        let (status, _, body) = get(&fx, "root-entries", "tree").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(entry_paths(&body), ["README.md"], "{body}");
+        assert!(!body.contains("secret"), "{body}");
+
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/root-entries/tree");
+        let (status, _, owner_body) = call(&fx.state, Some(OWNER), Some(PEER), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{owner_body}");
+        assert_eq!(entry_paths(&owner_body), ["README.md", "secret"]);
+    }
+
+    #[sqlx::test]
+    async fn blob_of_a_directory_is_not_a_file_listing(pool: sqlx::PgPool) {
+        let fx = Fx::new(pool).await;
+        let dir = fx.repo("dir-blob", true).await;
+        visibility_tree_fixture(&dir);
+
+        let (status, _, body) = get(&fx, "dir-blob", "blob/secret").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(!body.contains("hidden.txt"), "{body}");
+
+        let (status, _, body) = get(&fx, "dir-blob", "blob/secret/public.txt").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "public\n");
     }
 
     #[sqlx::test]
@@ -26465,7 +26604,7 @@ mod commits_tags_tests {
         }
     }
 
-    /// A wedged `git show` or `git ls-tree` is reaped at the read deadline and
+    /// A wedged `git cat-file` or `git ls-tree` is reaped at the read deadline and
     /// answers 504, while the runtime keeps serving: a timer on the same
     /// current-thread runtime still fires on time during the stall.
     #[cfg(unix)]
@@ -26479,7 +26618,7 @@ mod commits_tags_tests {
         let shim = tempfile::TempDir::new().unwrap();
         fx.state.git_bin = fake_git(
             shim.path(),
-            "#!/bin/sh\ncase \" $*\" in *\" show \"*|*\" ls-tree \"*) sleep 30;; esac\nexec git \"$@\"\n",
+            "#!/bin/sh\ncase \" $*\" in *\" cat-file \"*|*\" ls-tree \"*) sleep 30;; esac\nexec git \"$@\"\n",
         );
         fx.set_deadline_secs(1);
         for route in ["blob/README.md", "tree", "tree/src"] {
@@ -26515,7 +26654,7 @@ mod commits_tags_tests {
         fx.state.git_bin = fake_git(
             shim.path(),
             &format!(
-                "#!/bin/sh\ncase \" $*\" in *\" show \"*) touch '{}'; sleep 1;; esac\nexec git \"$@\"\n",
+                "#!/bin/sh\ncase \" $*\" in *\" cat-file blob \"*) touch '{}'; sleep 1;; esac\nexec git \"$@\"\n",
                 marker.display()
             ),
         );

@@ -1832,15 +1832,21 @@ pub fn ls_tree_bounded(
         format!("{commit_id}:{tree_path}")
     };
 
-    // Use -l to include blob sizes; standard output: "<mode> <type> <hash> <size>\t<name>"
-    let out = ls_tree(&["ls-tree", "-l", &tree_spec])?;
+    // Use -l to include blob sizes and -z so unicode or whitespace-bearing
+    // names arrive byte-for-byte rather than C-quoted. The visibility filter
+    // compares real paths, and quoted octal bytes would slip past its rules.
+    let out = ls_tree(&["ls-tree", "-l", "-z", &tree_spec])?;
 
-    let stdout = String::from_utf8_lossy(&out);
+    let stdout = match std::str::from_utf8(&out) {
+        Ok(stdout) => stdout,
+        Err(_) => bail!("git ls-tree -z {tree_spec} returned a non-UTF-8 path"),
+    };
     let entries = stdout
-        .lines()
-        .filter_map(|line| {
+        .split('\0')
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
             // format: "100644 blob <hash>      <size>\t<name>"
-            let (meta, name) = line.split_once('\t')?;
+            let (meta, name) = record.split_once('\t')?;
             let mut parts = meta.split_whitespace();
             let mode = parts.next()?.to_string();
             let kind = parts.next()?.to_string();
@@ -1859,9 +1865,9 @@ pub fn ls_tree_bounded(
     Ok(entries)
 }
 
-/// Read `commit_id:file_path` with `git show`, the git child bounded by
-/// `deadline`. `None` means the path is not in that commit's tree; any other
-/// git failure is an error.
+/// Read `commit_id:file_path` as a blob, the git children bounded by
+/// `deadline`. `None` means the path is not in that commit's tree or is not a
+/// blob; any other git failure is an error.
 pub fn read_file_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -1870,26 +1876,48 @@ pub fn read_file_bounded(
     deadline: std::time::Instant,
 ) -> Result<Option<Vec<u8>>> {
     let spec = format!("{commit_id}:{file_path}");
+    let missing = |err: &[u8]| {
+        let stderr = String::from_utf8_lossy(err);
+        stderr.contains("does not exist in")
+            || stderr.contains("invalid object name")
+            || stderr.contains("exists on disk, but not in")
+    };
     let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
         git_bin,
-        &["show", &spec],
+        &["cat-file", "blob", &spec],
         repo_path,
         b"",
         deadline,
     )?;
-
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&err);
-        if stderr.contains("does not exist in")
-            || stderr.contains("invalid object name")
-            || stderr.contains("exists on disk, but not in")
-        {
-            return Ok(None);
-        }
-        bail!("git show failed: {}", stderr.trim());
+    if status.success() {
+        return Ok(Some(out));
+    }
+    if missing(&err) {
+        return Ok(None);
     }
 
-    Ok(Some(out))
+    // A present non-blob is absence on a file route, not a git failure. Probe
+    // the type only after the content read fails, so the common blob read stays
+    // one git child while a directory is still a verified 404 rather than a
+    // type-mismatch error.
+    let (type_status, type_out, type_err) =
+        crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
+            git_bin,
+            &["cat-file", "-t", &spec],
+            repo_path,
+            b"",
+            deadline,
+        )?;
+    if type_status.success() && String::from_utf8_lossy(&type_out).trim() != "blob" {
+        return Ok(None);
+    }
+    if !type_status.success() && missing(&type_err) {
+        return Ok(None);
+    }
+    bail!(
+        "git cat-file blob failed: {}",
+        String::from_utf8_lossy(&err).trim()
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4844,6 +4872,48 @@ mod tests {
                 assert_eq!(entries[0].size, Some(b"promisor blob\n".len() as u64));
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_listing_refuses_a_non_utf8_entry_name() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path().join("work");
+        let bare = td.path().join("bare.git");
+        std::fs::create_dir_all(&work).unwrap();
+        git_at(&work, &["init", "-q", "--object-format=sha256", "."], T0);
+        let name = std::ffi::OsString::from_vec(vec![b'b', 0xff, b'.', b't', b'x', b't']);
+        std::fs::write(work.join(&name), b"non-utf8\n").unwrap();
+        let add = Command::new("git")
+            .arg("add")
+            .arg("--")
+            .arg(&name)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        git_at(&work, &["commit", "-qm", "non-utf8"], T0);
+        git_at(
+            &work,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            T0,
+        );
+
+        let err = super::ls_tree_bounded("git", &bare, "HEAD", "", far_deadline())
+            .expect_err("a non-UTF-8 entry name must fail closed");
+        assert!(err.to_string().contains("non-UTF-8"), "{err:#}");
     }
 
     #[cfg(unix)]
