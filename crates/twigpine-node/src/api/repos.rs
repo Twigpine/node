@@ -1268,15 +1268,14 @@ pub async fn get_tree_root(
     let (record, rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, "/").await?;
 
-    let mut entries = read_head_tree(&state, &headers, peer, &record, String::new()).await?;
-    retain_readable_tree_entries(
-        &mut entries,
-        &rules,
-        record.is_public,
-        &record.owner_did,
-        caller,
-        "",
-    );
+    let visibility = TreeEntryVisibility {
+        rules,
+        is_public: record.is_public,
+        owner_did: record.owner_did.clone(),
+        caller: caller.map(str::to_owned),
+    };
+    let entries =
+        read_head_tree(&state, &headers, peer, &record, String::new(), visibility).await?;
 
     Ok(Json(serde_json::json!({ "entries": entries, "path": "" })))
 }
@@ -1310,38 +1309,69 @@ pub async fn get_tree(
     let (record, rules) =
         crate::api::authorize_repo_read(&state, &owner, &name, caller, &gate_path).await?;
 
-    let mut entries = read_head_tree(&state, &headers, peer, &record, tree_path.clone()).await?;
-    retain_readable_tree_entries(
-        &mut entries,
-        &rules,
-        record.is_public,
-        &record.owner_did,
-        caller,
-        normalized,
-    );
+    let visibility = TreeEntryVisibility {
+        rules,
+        is_public: record.is_public,
+        owner_did: record.owner_did.clone(),
+        caller: caller.map(str::to_owned),
+    };
+    let entries = read_head_tree(
+        &state,
+        &headers,
+        peer,
+        &record,
+        tree_path.clone(),
+        visibility,
+    )
+    .await?;
 
     Ok(Json(
         serde_json::json!({ "entries": entries, "path": tree_path }),
     ))
 }
 
+struct TreeEntryVisibility {
+    rules: Vec<crate::db::VisibilityRule>,
+    is_public: bool,
+    owner_did: String,
+    caller: Option<String>,
+}
+
 fn retain_readable_tree_entries(
     entries: &mut Vec<store::TreeEntry>,
-    rules: &[crate::db::VisibilityRule],
-    is_public: bool,
-    owner_did: &str,
-    caller: Option<&str>,
+    visibility: &TreeEntryVisibility,
     tree_path: &str,
-) {
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    // Filtering is part of the admitted git read, not async-tail work after the
+    // read permits drop. Check the shared deadline in fixed batches so a large
+    // entries x rules scan cannot run past the envelope the git children used.
+    const DEADLINE_CHECK_BATCH: usize = 32;
+
     let base = tree_path.trim_matches('/');
-    entries.retain(|entry| {
+    let mut kept = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.drain(..).enumerate() {
+        if index % DEADLINE_CHECK_BATCH == 0 && std::time::Instant::now() >= deadline {
+            return Err(smart_http::GitServiceTimeout.into());
+        }
         let entry_path = if base.is_empty() {
             format!("/{}", entry.path)
         } else {
             format!("/{base}/{}", entry.path)
         };
-        visibility_check(rules, is_public, owner_did, caller, &entry_path) == Decision::Allow
-    });
+        if visibility_check(
+            &visibility.rules,
+            visibility.is_public,
+            &visibility.owner_did,
+            visibility.caller.as_deref(),
+            &entry_path,
+        ) == Decision::Allow
+        {
+            kept.push(entry);
+        }
+    }
+    *entries = kept;
+    Ok(())
 }
 
 /// The tree listing at `tree_path` in the served head, read under
@@ -1353,6 +1383,7 @@ async fn read_head_tree(
     peer: Option<std::net::SocketAddr>,
     record: &RepoRecord,
     tree_path: String,
+    visibility: TreeEntryVisibility,
 ) -> Result<Vec<store::TreeEntry>> {
     let default_branch = record.default_branch.clone();
     let repo = record.name.clone();
@@ -1376,7 +1407,11 @@ async fn read_head_tree(
             else {
                 return Ok(Vec::new());
             };
-            store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline).map_err(fail)
+            let mut entries =
+                store::ls_tree_bounded(git_bin, path, &head, &tree_path, deadline).map_err(fail)?;
+            retain_readable_tree_entries(&mut entries, &visibility, &tree_path, deadline)
+                .map_err(fail)?;
+            Ok(entries)
         },
     )
     .await
@@ -26391,6 +26426,49 @@ mod commits_tags_tests {
         assert_eq!(entry_paths(&body), ["lib.rs"]);
     }
 
+    #[test]
+    fn tree_entry_filter_is_wired_inside_the_bounded_git_read() {
+        let src = include_str!("repos.rs");
+        let body = crate::test_support::scrape_source_region(
+            src,
+            Some("async fn read_head_tree("),
+            Some("\n}"),
+        )
+        .expect("read_head_tree not found (renamed or removed?)");
+        assert!(
+            body.contains("retain_readable_tree_entries("),
+            "the visibility filter must run inside read_head_tree's admitted work"
+        );
+    }
+
+    #[test]
+    fn tree_entry_filter_stops_at_the_shared_read_deadline() {
+        let mut entries = vec![crate::git::store::TreeEntry {
+            mode: "100644".into(),
+            kind: "blob".into(),
+            hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            path: "public.txt".into(),
+            size: Some(1),
+        }];
+        let visibility = super::TreeEntryVisibility {
+            rules: Vec::new(),
+            is_public: true,
+            owner_did: OWNER.into(),
+            caller: None,
+        };
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        let err = super::retain_readable_tree_entries(&mut entries, &visibility, "", expired)
+            .expect_err("an expired read deadline must stop the filter");
+        assert!(
+            err.downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
+                .is_some(),
+            "the filter deadline must surface as GitServiceTimeout, got {err:#}"
+        );
+    }
+
     #[sqlx::test]
     async fn tree_listing_omits_entries_withheld_from_the_caller(pool: sqlx::PgPool) {
         let fx = Fx::new(pool).await;
@@ -26403,7 +26481,7 @@ mod commits_tags_tests {
                 &id,
                 "/secret/hidden.txt",
                 crate::db::VisibilityMode::B,
-                &[],
+                &[STRANGER.to_string()],
                 OWNER,
             )
             .await
@@ -26413,6 +26491,11 @@ mod commits_tags_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(entry_paths(&body), ["public.txt"], "{body}");
         assert!(!body.contains("hidden.txt"), "{body}");
+
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/entries/tree/secret");
+        let (status, _, reader_body) = call(&fx.state, Some(STRANGER), Some(PEER), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{reader_body}");
+        assert_eq!(entry_paths(&reader_body), ["hidden.txt", "public.txt"]);
 
         let uri = format!("/api/v1/repos/{OWNER_SHORT}/entries/tree/secret");
         let (status, _, owner_body) = call(&fx.state, Some(OWNER), Some(PEER), &uri).await;
@@ -26445,6 +26528,16 @@ mod commits_tags_tests {
         let (status, _, body) = get(&fx, "unicode-entries", "tree/secret").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(entry_paths(&body), ["hidden.txt", "public.txt"], "{body}");
+
+        let uri = format!("/api/v1/repos/{OWNER_SHORT}/unicode-entries/tree/secret");
+        let (status, _, owner_body) = call(&fx.state, Some(OWNER), Some(PEER), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{owner_body}");
+        assert!(
+            entry_paths(&owner_body)
+                .iter()
+                .any(|path| path == "e\u{0301}.txt"),
+            "the owner must still see the unicode entry: {owner_body}"
+        );
     }
 
     #[sqlx::test]
