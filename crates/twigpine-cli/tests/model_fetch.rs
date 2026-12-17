@@ -546,6 +546,66 @@ async fn symlink_output_is_refused_before_any_write() {
 }
 
 #[tokio::test]
+async fn concurrent_git_layout_is_refused_and_the_output_is_removed() {
+    // The manifest scan cannot see a layout an outside writer creates while
+    // the fetch runs (the on-disk backstop exists for aliasing and for this).
+    // Plant one from the gateway handler, then assert fetch_model refuses it
+    // and removes the tree it wrote.
+    let owner = Keypair::generate();
+    let release = build_release(&owner);
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("out");
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/graphql")
+        .with_status(200)
+        .with_body(gql_page(&[("tx-good", 1000)]).to_string())
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/tx-good")
+        .with_status(200)
+        .with_body(anchor.to_string())
+        .create_async()
+        .await;
+    for (cid, bytes) in &release.objects {
+        // The Git-stored file's object is served with the side effect below.
+        if cid == "bafy-readme" {
+            continue;
+        }
+        server
+            .mock("GET", format!("/ipfs/{cid}").as_str())
+            .with_status(200)
+            .with_body(bytes.clone())
+            .create_async()
+            .await;
+    }
+    let plant = out_dir.clone();
+    server
+        .mock("GET", "/ipfs/bafy-readme")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            std::fs::create_dir_all(plant.join("objects")).unwrap();
+            std::fs::create_dir_all(plant.join("refs")).unwrap();
+            std::fs::write(plant.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            b"# tiny test model\n".to_vec()
+        })
+        .create_async()
+        .await;
+
+    let mut fetch_args = args(&server.url(), &release.did, &tmp);
+    fetch_args.output = Some(out_dir.clone());
+    let err = fetch_model(&fetch_args)
+        .await
+        .expect_err("a git layout written during the fetch must be refused");
+    assert!(err.to_string().contains("git repository"), "{err}");
+    assert!(!out_dir.exists(), "the refused output tree must be removed");
+}
+
+#[tokio::test]
 async fn late_git_dir_path_is_refused_before_any_write() {
     let owner = Keypair::generate();
     let mut release = build_release(&owner);
