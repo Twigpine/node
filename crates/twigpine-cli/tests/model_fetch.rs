@@ -518,6 +518,33 @@ async fn manifest_bare_repo_layout_is_refused() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_output_is_refused_before_any_write() {
+    let owner = Keypair::generate();
+    let release = build_release(&owner);
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut fetch_args = args(&server.url(), &release.did, &tmp);
+    fetch_args.output = Some(link);
+
+    let err = fetch_model(&fetch_args)
+        .await
+        .expect_err("a symlink output must be refused");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(
+        std::fs::read_dir(&target).unwrap().next().is_none(),
+        "nothing may be written through the link"
+    );
+}
+
 #[tokio::test]
 async fn late_git_dir_path_is_refused_before_any_write() {
     let owner = Keypair::generate();

@@ -1832,7 +1832,10 @@ async fn rebuild_chunked(
     let blocks: HashMap<&str, &BlockEntry> =
         rec.blocks.iter().map(|b| (b.sha256.as_str(), b)).collect();
     let mut out = std::io::BufWriter::new(
-        std::fs::File::create(out_path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_path)
             .with_context(|| format!("create {}", out_path.display()))?,
     );
     let mut hasher = sha2::Sha256::new();
@@ -1914,10 +1917,16 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 /// Refuse a release whose paths, taken together, make some directory a bare
-/// git repository: `HEAD` beside `objects/` and `refs/` (or a `commondir`
-/// that relocates them). Git then reads that directory's `config`, so the
-/// per-path `.git` check alone does not keep the output inert.
-fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+/// git repository: a `HEAD` file beside `objects/` and `refs/` (or a
+/// `commondir` that relocates them). Git then reads that directory's
+/// `config`, so the per-path `.git` check alone does not keep the output
+/// inert.
+///
+/// Each item is a relative path and whether it is a directory. The type
+/// matters for `HEAD`: git reads it as a file or a supported symlink, so a
+/// directory named `HEAD` is not a HEAD and must not refuse an otherwise
+/// benign release.
+fn refuse_bare_repo_layout<'a>(entries: impl IntoIterator<Item = (&'a str, bool)>) -> Result<()> {
     use std::collections::HashMap;
     use std::path::Component;
     // Directories are interned nodes: (parent node, folded name) -> node id.
@@ -1938,11 +1947,20 @@ fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Resu
     }
     let mut nodes: Vec<Node> = vec![Node::default()];
     let mut by_edge: HashMap<(usize, String), usize> = HashMap::new();
-    for rel in paths {
+    for (rel, is_dir) in entries {
         let mut at = 0usize;
-        for c in Path::new(rel).components() {
-            let Component::Normal(s) = c else { continue };
-            let name = fold_git_name(&s.to_string_lossy());
+        let mut comps = Path::new(rel)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy()),
+                _ => None,
+            })
+            .peekable();
+        while let Some(component) = comps.next() {
+            let name = fold_git_name(&component);
+            // Intermediate components are directories whatever the entry is;
+            // only the last component carries the entry's own type.
+            let component_is_dir = comps.peek().is_some() || is_dir;
             let next = nodes.len();
             let id = *by_edge.entry((at, name.clone())).or_insert(next);
             if id == next {
@@ -1952,17 +1970,12 @@ fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Resu
                     ..Node::default()
                 });
             }
-            if nodes[id].name == "head" {
-                nodes[at].head = true;
-            }
-            if nodes[id].name == "objects" {
-                nodes[at].objects = true;
-            }
-            if nodes[id].name == "refs" {
-                nodes[at].refs = true;
-            }
-            if nodes[id].name == "commondir" {
-                nodes[at].commondir = true;
+            match nodes[id].name.as_str() {
+                "head" if !component_is_dir => nodes[at].head = true,
+                "objects" => nodes[at].objects = true,
+                "refs" => nodes[at].refs = true,
+                "commondir" => nodes[at].commondir = true,
+                _ => {}
             }
             at = id;
         }
@@ -1991,21 +2004,34 @@ fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Resu
 /// refusal. `Err` means the walk itself failed: an I/O error says nothing
 /// about the layout, so callers must not treat it as a refusal.
 fn bare_repo_layout_on_disk(dir: &Path) -> Result<Option<anyhow::Error>> {
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
-        for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-            let entry = entry?;
-            let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if entry.file_type()?.is_dir() {
-                walk(&entry.path(), &format!("{rel}/"), out)?;
-            } else {
-                out.push(rel);
+    // A worklist, not recursion: a directory iterator holds its descriptor
+    // until it is dropped, so descending inside the loop keeps one descriptor
+    // per ancestor open and can exhaust the process limit on a deep tree that
+    // was written successfully. Each directory is read to the end before the
+    // next one is opened.
+    fn walk(dir: &Path, out: &mut Vec<(String, bool)>) -> Result<()> {
+        let mut pending = vec![(dir.to_path_buf(), String::new())];
+        while let Some((dir, prefix)) = pending.pop() {
+            for entry in
+                std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?
+            {
+                let entry = entry?;
+                let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                let is_dir = entry.file_type()?.is_dir();
+                if is_dir {
+                    pending.push((entry.path(), format!("{rel}/")));
+                }
+                // Directories are kept too: git only needs `objects` and
+                // `refs` to exist and be readable, so an empty one still
+                // completes the layout.
+                out.push((rel, is_dir));
             }
         }
         Ok(())
     }
-    let mut files = Vec::new();
-    walk(dir, "", &mut files)?;
-    Ok(refuse_bare_repo_layout(files.iter().map(String::as_str)).err())
+    let mut entries = Vec::new();
+    walk(dir, &mut entries)?;
+    Ok(refuse_bare_repo_layout(entries.iter().map(|(p, d)| (p.as_str(), *d))).err())
 }
 
 /// Remove an output tree that was refused, keeping the refusal as the error
@@ -2137,6 +2163,18 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         let short: String = anchor.release_commit.chars().take(8).collect();
         PathBuf::from(format!("{name}-{short}"))
     });
+    if out_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        // Writes would follow the link while a refused tree's cleanup only
+        // unlinks it, leaving the poisoned tree behind at the target.
+        bail!(
+            "output path {} is a symlink; pass the directory it points to",
+            out_dir.display()
+        );
+    }
     if out_dir.exists() {
         let non_empty = out_dir
             .read_dir()
@@ -2152,7 +2190,7 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         .iter()
         .map(|f| safe_output_path(&out_dir, &f.path))
         .collect::<Result<_>>()?;
-    refuse_bare_repo_layout(manifest.files.iter().map(|f| f.path.as_str()))?;
+    refuse_bare_repo_layout(manifest.files.iter().map(|f| (f.path.as_str(), false)))?;
 
     let rec = match &manifest.reconstruction {
         None => None,
@@ -2256,7 +2294,14 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
                             file.sha256
                         );
                     }
-                    std::fs::write(out_path, &bytes)
+                    // `create_new`: a file that appeared at this path after
+                    // the emptiness check is refused, not overwritten.
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(out_path)
+                        .with_context(|| format!("write {}", out_path.display()))?;
+                    f.write_all(&bytes)
                         .with_context(|| format!("write {}", out_path.display()))?;
                     total += bytes.len() as u64;
                 }
@@ -2345,6 +2390,9 @@ mod tests {
 
     #[test]
     fn bare_repo_layout_is_refused_at_any_depth() {
+        let as_files = |v: &Vec<&'static str>| -> Vec<(&'static str, bool)> {
+            v.iter().map(|p| (*p, false)).collect()
+        };
         for bad in [
             vec!["HEAD", "objects/x", "refs/heads/m", "config"],
             vec!["sub/HEAD", "sub/objects/x", "sub/refs/heads/m"],
@@ -2358,7 +2406,7 @@ mod tests {
             vec!["HEAD", "objectſ/x", "refſ/y"],
         ] {
             assert!(
-                refuse_bare_repo_layout(bad.iter().copied()).is_err(),
+                refuse_bare_repo_layout(as_files(&bad)).is_err(),
                 "{bad:?} must be refused"
             );
         }
@@ -2370,10 +2418,24 @@ mod tests {
             vec!["README.md", "weights/model.bin"],
         ] {
             assert!(
-                refuse_bare_repo_layout(ok.iter().copied()).is_ok(),
+                refuse_bare_repo_layout(as_files(&ok)).is_ok(),
                 "{ok:?} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn bare_repo_layout_needs_head_to_be_a_file() {
+        // Git reads HEAD as a file or a supported symlink: a directory named
+        // HEAD is not a repository's HEAD, so it must not refuse a release.
+        let dir_head = [
+            ("HEAD/notes.txt", false),
+            ("objects/x", false),
+            ("refs/y", false),
+        ];
+        assert!(refuse_bare_repo_layout(dir_head.into_iter()).is_ok());
+        let file_head = [("HEAD", false), ("objects/x", false), ("refs/y", false)];
+        assert!(refuse_bare_repo_layout(file_head.into_iter()).is_err());
     }
 
     #[test]
@@ -2395,6 +2457,27 @@ mod tests {
             std::fs::write(path, b"x").unwrap();
         }
         assert!(bare_repo_layout_on_disk(ok.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn on_disk_layout_counts_empty_dirs_and_ignores_a_head_directory() {
+        // Git only needs `objects` and `refs` to exist: empty ones still
+        // complete the layout, and the write loop can leave empty parents.
+        let empty_dirs = tempfile::tempdir().unwrap();
+        std::fs::write(empty_dirs.path().join("HEAD"), b"x").unwrap();
+        std::fs::create_dir(empty_dirs.path().join("objects")).unwrap();
+        std::fs::create_dir(empty_dirs.path().join("refs")).unwrap();
+        assert!(bare_repo_layout_on_disk(empty_dirs.path())
+            .unwrap()
+            .is_some());
+
+        // A directory named HEAD is not a Git HEAD file.
+        let dir_head = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir_head.path().join("HEAD")).unwrap();
+        std::fs::write(dir_head.path().join("HEAD/notes.txt"), b"x").unwrap();
+        std::fs::create_dir(dir_head.path().join("objects")).unwrap();
+        std::fs::create_dir(dir_head.path().join("refs")).unwrap();
+        assert!(bare_repo_layout_on_disk(dir_head.path()).unwrap().is_none());
     }
 
     #[test]
@@ -2442,11 +2525,11 @@ mod tests {
             "cafe\u{301}/objects/x",
             "cafe\u{301}/refs/y",
         ];
-        let err = refuse_bare_repo_layout(paths).unwrap_err();
+        let err = refuse_bare_repo_layout(paths.into_iter().map(|p| (p, false))).unwrap_err();
         assert!(err.to_string().contains("git repository"), "{err}");
         // Two genuinely different directories stay accepted.
         let ok = ["caf\u{e9}/HEAD", "cafe/objects/x", "cafe/refs/y"];
-        assert!(refuse_bare_repo_layout(ok.into_iter()).is_ok());
+        assert!(refuse_bare_repo_layout(ok.into_iter().map(|p| (p, false))).is_ok());
     }
 
     #[test]
@@ -2458,7 +2541,12 @@ mod tests {
         let objects = format!("{}objects/x", "a/".repeat(4096));
         let refs = format!("{}refs/y", "a/".repeat(4096));
         assert!(refuse_bare_repo_layout(
-            [deep.as_str(), objects.as_str(), refs.as_str()].into_iter()
+            [
+                (deep.as_str(), false),
+                (objects.as_str(), false),
+                (refs.as_str(), false)
+            ]
+            .into_iter()
         )
         .is_err());
     }
