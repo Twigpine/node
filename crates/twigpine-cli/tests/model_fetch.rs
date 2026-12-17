@@ -473,7 +473,14 @@ async fn manifest_git_dir_path_is_refused() {
         err.to_string().contains(".git directory"),
         "git dir path must be refused: {err}"
     );
-    assert!(!out.path().join(".git").exists());
+    // `args()` writes under `<tmp>/out`; assert there, and that the refusal
+    // happened before the output directory was even created.
+    let out_dir = out.path().join("out");
+    assert!(!out_dir.join(".git").exists());
+    assert!(
+        !out_dir.exists(),
+        "a refused manifest must not create the output directory"
+    );
 }
 
 #[tokio::test]
@@ -503,7 +510,41 @@ async fn manifest_bare_repo_layout_is_refused() {
         err.to_string().contains("git repository"),
         "bare repo layout must be refused: {err}"
     );
-    assert!(!out.path().join("HEAD").exists());
+    let out_dir = out.path().join("out");
+    assert!(!out_dir.join("HEAD").exists());
+    assert!(
+        !out_dir.exists(),
+        "a refused manifest must not create the output directory"
+    );
+}
+
+#[tokio::test]
+async fn late_git_dir_path_is_refused_before_any_write() {
+    let owner = Keypair::generate();
+    let mut release = build_release(&owner);
+    // The first manifest entry is benign and sorts first: a per-file check
+    // would write it before refusing the last entry.
+    let mut manifest: Manifest = serde_json::from_slice(&release.manifest_bytes).unwrap();
+    manifest.files[1].path = ".git/config".to_string();
+    release.manifest_bytes = manifest.to_bytes().unwrap();
+    release
+        .objects
+        .insert("bafy-manifest".to_string(), release.manifest_bytes.clone());
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let out = TempDir::new().unwrap();
+    let err = fetch_model(&args(&server.url(), &release.did, &out))
+        .await
+        .expect_err("a late git dir path must be refused");
+    assert!(
+        err.to_string().contains(".git directory"),
+        "git dir path must be refused: {err}"
+    );
+    let out_dir = out.path().join("out");
+    assert!(!out_dir.join("README.md").exists());
+    assert!(!out_dir.exists());
 }
 
 #[tokio::test]
