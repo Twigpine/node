@@ -871,7 +871,10 @@ async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
         "abc123",
         "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
     ];
-    let mut blobs: Vec<_> = bad.iter().map(|o| serde_json::json!({ "oid": o })).collect();
+    let mut blobs: Vec<_> = bad
+        .iter()
+        .map(|o| serde_json::json!({ "oid": o }))
+        .collect();
     blobs.push(serde_json::json!({ "oid": oid }));
 
     let mut server = mockito::Server::new_async().await;
