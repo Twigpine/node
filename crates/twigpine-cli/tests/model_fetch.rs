@@ -499,7 +499,10 @@ async fn manifest_bare_repo_layout_is_refused() {
     let err = fetch_model(&args(&server.url(), &release.did, &out))
         .await
         .expect_err("bare repo layout must be refused");
-    assert!(err.to_string().contains("git repository"), "{err}");
+    assert!(
+        err.to_string().contains("git repository"),
+        "bare repo layout must be refused: {err}"
+    );
     assert!(!out.path().join("HEAD").exists());
 }
 
