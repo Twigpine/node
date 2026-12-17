@@ -1947,6 +1947,28 @@ fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Resu
     Ok(())
 }
 
+/// The same layout check over what is actually on disk. Filesystems alias
+/// names the manifest text does not (Unicode normalization, 8.3 short
+/// names), so two spellings can share one directory; the real tree cannot
+/// disagree with itself.
+fn refuse_bare_repo_on_disk(dir: &Path) -> Result<()> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+        for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry?;
+            let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.file_type()?.is_dir() {
+                walk(&entry.path(), &format!("{rel}/"), out)?;
+            } else {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, "", &mut files)?;
+    refuse_bare_repo_layout(files.iter().map(String::as_str))
+}
+
 /// True for names git, or the filesystem under it, treats as `.git`: any
 /// case, trailing dots and spaces and NTFS stream suffixes (Windows), the
 /// `git~1` short name, and HFS+ ignorable code points (macOS).
@@ -2188,6 +2210,11 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         }
     }
 
+    if let Err(e) = refuse_bare_repo_on_disk(&out_dir) {
+        let _ = std::fs::remove_dir_all(&out_dir);
+        return Err(e);
+    }
+
     Ok(FetchReport {
         repo,
         release_commit: anchor.release_commit,
@@ -2250,6 +2277,25 @@ mod tests {
                 "{ok:?} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn on_disk_bare_repo_layout_is_refused_and_benign_trees_pass() {
+        let bad = tempfile::tempdir().unwrap();
+        for f in ["sub/HEAD", "sub/objects/x", "sub/deep/refs/y", "sub/refs/z"] {
+            let path = bad.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        assert!(refuse_bare_repo_on_disk(bad.path()).is_err());
+
+        let ok = tempfile::tempdir().unwrap();
+        for f in ["HEAD", "a/objects/x", "b/refs/y", "README.md"] {
+            let path = ok.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        assert!(refuse_bare_repo_on_disk(ok.path()).is_ok());
     }
 
     #[test]
