@@ -1912,10 +1912,44 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(base.join(p))
 }
 
+/// Refuse a release whose paths, taken together, make some directory a bare
+/// git repository: `HEAD` beside `objects/` and `refs/` (or a `commondir`
+/// that relocates them). Git then reads that directory's `config`, so the
+/// per-path `.git` check alone does not keep the output inert.
+fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    // directory prefix -> (names present, names that are directories)
+    let mut dirs: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
+    for rel in paths {
+        let parts: Vec<String> = rel.split('/').map(fold_git_name).collect();
+        for i in 0..parts.len() {
+            let entry = dirs.entry(parts[..i].join("/")).or_default();
+            entry.0.insert(parts[i].clone());
+            if i + 1 < parts.len() {
+                entry.1.insert(parts[i].clone());
+            }
+        }
+    }
+    for (dir, (names, subdirs)) in &dirs {
+        let relocated = names.contains("commondir");
+        let in_place = subdirs.contains("objects") && subdirs.contains("refs");
+        if names.contains("head") && (relocated || in_place) {
+            bail!("manifest paths under {dir:?} would make it a git repository");
+        }
+    }
+    Ok(())
+}
+
 /// True for names git, or the filesystem under it, treats as `.git`: any
 /// case, trailing dots and spaces and NTFS stream suffixes (Windows), the
 /// `git~1` short name, and HFS+ ignorable code points (macOS).
 fn is_git_dir_name(name: &str) -> bool {
+    let folded = fold_git_name(name);
+    folded == ".git" || folded == "git~1"
+}
+
+/// Normalize a path component the way the filesystems under git compare it.
+fn fold_git_name(name: &str) -> String {
     let name = name.split(':').next().unwrap_or("");
     let folded: String = name
         .chars()
@@ -1924,8 +1958,7 @@ fn is_git_dir_name(name: &str) -> bool {
                 '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
         })
         .collect();
-    let folded = folded.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    folded == ".git" || folded == "git~1"
+    folded.trim_end_matches(['.', ' ']).to_ascii_lowercase()
 }
 
 /// Rebuild a published release from Arweave and IPFS, without the node
@@ -2080,6 +2113,7 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         .unwrap_or_default();
     let mut cache = BlockCache::new();
     let mut total = 0u64;
+    refuse_bare_repo_layout(manifest.files.iter().map(|f| f.path.as_str()))?;
     for file in &manifest.files {
         let out_path = safe_output_path(&out_dir, &file.path)?;
         if let Some(parent) = out_path.parent() {
@@ -2173,6 +2207,35 @@ async fn cmd_fetch(args: FetchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_repo_layout_is_refused_at_any_depth() {
+        for bad in [
+            vec!["HEAD", "objects/x", "refs/heads/m", "config"],
+            vec!["sub/HEAD", "sub/objects/x", "sub/refs/heads/m"],
+            vec!["head", "Objects/x", "REFS/heads/m"],
+            vec!["HEAD", "commondir"],
+            vec!["a/b/HEAD", "a/b/commondir"],
+        ] {
+            assert!(
+                refuse_bare_repo_layout(bad.iter().copied()).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        for ok in [
+            vec!["HEAD"],
+            vec!["HEAD", "objects/x"],
+            vec!["objects/x", "refs/heads/m"],
+            vec!["HEAD", "objects", "refs"],
+            vec!["HEAD", "a/objects/x", "b/refs/y"],
+            vec!["README.md", "weights/model.bin"],
+        ] {
+            assert!(
+                refuse_bare_repo_layout(ok.iter().copied()).is_ok(),
+                "{ok:?} must be accepted"
+            );
+        }
+    }
 
     #[test]
     fn output_path_refuses_git_dir_components_and_keeps_git_named_files() {

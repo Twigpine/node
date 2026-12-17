@@ -477,6 +477,33 @@ async fn manifest_git_dir_path_is_refused() {
 }
 
 #[tokio::test]
+async fn manifest_bare_repo_layout_is_refused() {
+    let owner = Keypair::generate();
+    let mut release = build_release(&owner);
+    // Each path is harmless alone; together git reads the output as a repository.
+    let mut manifest: Manifest = serde_json::from_slice(&release.manifest_bytes).unwrap();
+    let names = ["HEAD", "commondir"];
+    assert!(manifest.files.len() >= names.len());
+    for (f, n) in manifest.files.iter_mut().zip(names) {
+        f.path = n.to_string();
+    }
+    release.manifest_bytes = manifest.to_bytes().unwrap();
+    release
+        .objects
+        .insert("bafy-manifest".to_string(), release.manifest_bytes.clone());
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let out = TempDir::new().unwrap();
+    let err = fetch_model(&args(&server.url(), &release.did, &out))
+        .await
+        .expect_err("bare repo layout must be refused");
+    assert!(err.to_string().contains("git repository"), "{err}");
+    assert!(!out.path().join("HEAD").exists());
+}
+
+#[tokio::test]
 async fn anchor_with_traversal_release_commit_is_skipped() {
     let owner = Keypair::generate();
     let release = build_release(&owner);
