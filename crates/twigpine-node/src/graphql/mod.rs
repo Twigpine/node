@@ -216,6 +216,8 @@ impl async_graphql::extensions::Extension for WsQueryBudgetExtensionImpl {
             .get(&std::any::TypeId::of::<crate::rate_limit::WsQueryBudget>())
             .and_then(|d| d.downcast_ref::<crate::rate_limit::WsQueryBudget>())
         {
+            // proven-key: `key` is resolved from the socket peer and trusted-proxy
+            // config by `graphql_ws_handler`, never read from a client message.
             Some(budget) => budget.limiter.check(&budget.key).await,
             None => false,
         };
