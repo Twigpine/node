@@ -1918,21 +1918,28 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
 /// per-path `.git` check alone does not keep the output inert.
 fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     use std::collections::{HashMap, HashSet};
-    // directory prefix -> (names present, names that are directories)
-    let mut dirs: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
+    use std::path::Component;
+    // directory prefix -> names present directly under it. Components come
+    // from `Path` exactly as `safe_output_path` reads them, so `a//b` and
+    // `a/./b` land in the same directory the write path uses.
+    let mut dirs: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
     for rel in paths {
-        let parts: Vec<String> = rel.split('/').map(fold_git_name).collect();
+        let parts: Vec<String> = Path::new(rel)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(fold_git_name(&s.to_string_lossy())),
+                _ => None,
+            })
+            .collect();
         for i in 0..parts.len() {
-            let entry = dirs.entry(parts[..i].join("/")).or_default();
-            entry.0.insert(parts[i].clone());
-            if i + 1 < parts.len() {
-                entry.1.insert(parts[i].clone());
-            }
+            dirs.entry(parts[..i].to_vec())
+                .or_default()
+                .insert(parts[i].clone());
         }
     }
-    for (dir, (names, subdirs)) in &dirs {
+    for (dir, names) in &dirs {
         let relocated = names.contains("commondir");
-        let in_place = subdirs.contains("objects") && subdirs.contains("refs");
+        let in_place = names.contains("objects") && names.contains("refs");
         if names.contains("head") && (relocated || in_place) {
             bail!("manifest paths under {dir:?} would make it a git repository");
         }
@@ -1958,7 +1965,11 @@ fn fold_git_name(name: &str) -> String {
                 '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
         })
         .collect();
-    folded.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+    // Upper then lower folds non-ASCII letters that case-fold to ASCII (U+017F).
+    folded
+        .trim_end_matches(['.', ' '])
+        .to_uppercase()
+        .to_lowercase()
 }
 
 /// Rebuild a published release from Arweave and IPFS, without the node
@@ -2216,6 +2227,11 @@ mod tests {
             vec!["head", "Objects/x", "REFS/heads/m"],
             vec!["HEAD", "commondir"],
             vec!["a/b/HEAD", "a/b/commondir"],
+            vec!["HEAD", "objects", "refs"],
+            vec!["sub//HEAD", "sub/objects/x", "sub/refs/y"],
+            vec!["sub/./HEAD", "sub/./commondir"],
+            vec!["sub/HEAD", "sub//objects/x", "sub/./refs/y"],
+            vec!["HEAD", "objectſ/x", "refſ/y"],
         ] {
             assert!(
                 refuse_bare_repo_layout(bad.iter().copied()).is_err(),
@@ -2226,7 +2242,6 @@ mod tests {
             vec!["HEAD"],
             vec!["HEAD", "objects/x"],
             vec!["objects/x", "refs/heads/m"],
-            vec!["HEAD", "objects", "refs"],
             vec!["HEAD", "a/objects/x", "b/refs/y"],
             vec!["README.md", "weights/model.bin"],
         ] {
