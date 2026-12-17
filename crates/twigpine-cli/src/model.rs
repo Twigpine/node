@@ -1903,7 +1903,29 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
     if parts.is_empty() {
         bail!("manifest path is empty");
     }
+    // A `.git` component at any depth lets a release plant git config, hooks
+    // or a gitfile that makes a later git command in the output run
+    // publisher-chosen commands.
+    if parts.iter().any(|s| is_git_dir_name(&s.to_string_lossy())) {
+        bail!("manifest path {rel:?} names a .git directory");
+    }
     Ok(base.join(p))
+}
+
+/// True for names git, or the filesystem under it, treats as `.git`: any
+/// case, trailing dots and spaces and NTFS stream suffixes (Windows), the
+/// `git~1` short name, and HFS+ ignorable code points (macOS).
+fn is_git_dir_name(name: &str) -> bool {
+    let name = name.split(':').next().unwrap_or("");
+    let folded: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(c,
+                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    let folded = folded.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    folded == ".git" || folded == "git~1"
 }
 
 /// Rebuild a published release from Arweave and IPFS, without the node
@@ -2151,6 +2173,49 @@ async fn cmd_fetch(args: FetchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_path_refuses_git_dir_components_and_keeps_git_named_files() {
+        let base = Path::new("/out");
+        for bad in [
+            ".git",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            ".Git/config",
+            "sub/.git",
+            "sub/.git/config",
+            ".git./config",
+            ".git /config",
+            ".git::$INDEX_ALLOCATION/config",
+            "git~1/config",
+            "GIT~1/config",
+            ".g\u{200c}it/config",
+            ".\u{feff}git/config",
+        ] {
+            assert!(
+                safe_output_path(base, bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        for ok in [
+            ".gitignore",
+            ".gitattributes",
+            ".github/workflows/x.yml",
+            "model.git/config",
+            "weights/.gitkeep",
+            "git/config",
+            "git~2/config",
+            "my.git",
+            "README.md",
+        ] {
+            assert_eq!(
+                safe_output_path(base, ok).unwrap(),
+                base.join(ok),
+                "{ok:?} must be accepted"
+            );
+        }
+    }
 
     #[test]
     fn remaining_url_encoding_model_gateway_rejects_dot_segment() {

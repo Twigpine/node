@@ -451,6 +451,32 @@ async fn manifest_path_traversal_is_refused() {
 }
 
 #[tokio::test]
+async fn manifest_git_dir_path_is_refused() {
+    let owner = Keypair::generate();
+    let mut release = build_release(&owner);
+    // Re-sign a manifest whose git file lands inside `.git` of the output.
+    let mut manifest: Manifest = serde_json::from_slice(&release.manifest_bytes).unwrap();
+    manifest.files[0].path = ".git/config".to_string();
+    release.manifest_bytes = manifest.to_bytes().unwrap();
+    release
+        .objects
+        .insert("bafy-manifest".to_string(), release.manifest_bytes.clone());
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let out = TempDir::new().unwrap();
+    let err = fetch_model(&args(&server.url(), &release.did, &out))
+        .await
+        .expect_err("git dir path must be refused");
+    assert!(
+        err.to_string().contains(".git directory"),
+        "git dir path must be refused: {err}"
+    );
+    assert!(!out.path().join(".git").exists());
+}
+
+#[tokio::test]
 async fn anchor_with_traversal_release_commit_is_skipped() {
     let owner = Keypair::generate();
     let release = build_release(&owner);
