@@ -1927,72 +1927,116 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
 /// directory named `HEAD` is not a HEAD and must not refuse an otherwise
 /// benign release.
 fn refuse_bare_repo_layout<'a>(entries: impl IntoIterator<Item = (&'a str, bool)>) -> Result<()> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::Component;
-    // Directories are interned nodes: (parent node, folded name) -> node id.
-    // Each component costs one node and one edge, so memory is linear in the
-    // total component count. A manifest can be deep (the byte cap does not
-    // bound depth), and cloning every path prefix per component would grow
-    // quadratically. Components come from `Path` exactly as `safe_output_path`
-    // reads them, so `a//b` and `a/./b` land in the same directory the write
-    // path uses.
+
+    fn normal(c: Component<'_>) -> Option<std::borrow::Cow<'_, str>> {
+        match c {
+            Component::Normal(s) => Some(s.to_string_lossy()),
+            _ => None,
+        }
+    }
+    let entries: Vec<(&str, bool)> = entries.into_iter().collect();
+
+    // A repository root must hold a HEAD file, so first find the directories
+    // that do. Prefixes are keyed by a rolling hash of their folded
+    // components and compared exactly only when the hash matches.
+    let mut head_dirs: HashMap<u64, HashSet<String>> = HashMap::new();
+    for (rel, is_dir) in &entries {
+        let mut hash = 0u64;
+        let mut prefix = String::new();
+        let mut comps = Path::new(rel).components().filter_map(normal).peekable();
+        while let Some(component) = comps.next() {
+            let name = fold_git_name(&component);
+            if comps.peek().is_none() {
+                if !is_dir && name == "head" {
+                    head_dirs.entry(hash).or_default().insert(prefix.clone());
+                }
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(&name);
+            hash = edge_hash(hash, &name);
+        }
+    }
+    if head_dirs.is_empty() {
+        return Ok(());
+    }
+
+    // Second pass: the names that sit beside each candidate HEAD. Only
+    // candidate directories are indexed, so memory stays proportional to the
+    // paths that can actually form a repository, not to every component.
     #[derive(Default)]
-    struct Node {
-        name: String,
-        parent: usize,
-        head: bool,
+    struct Beside {
         objects: bool,
         refs: bool,
         commondir: bool,
     }
-    let mut nodes: Vec<Node> = vec![Node::default()];
-    let mut by_edge: HashMap<(usize, String), usize> = HashMap::new();
-    for (rel, is_dir) in entries {
-        let mut at = 0usize;
-        let mut comps = Path::new(rel)
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy()),
-                _ => None,
-            })
-            .peekable();
+    let mut beside: HashMap<String, Beside> = head_dirs
+        .values()
+        .flatten()
+        .map(|prefix| (prefix.clone(), Beside::default()))
+        .collect();
+    for (rel, is_dir) in &entries {
+        let mut hash = 0u64;
+        let mut stack: Vec<String> = Vec::new();
+        let mut comps = Path::new(rel).components().filter_map(normal).peekable();
         while let Some(component) = comps.next() {
             let name = fold_git_name(&component);
             // Intermediate components are directories whatever the entry is;
-            // only the last component carries the entry's own type.
-            let component_is_dir = comps.peek().is_some() || is_dir;
-            let next = nodes.len();
-            let id = *by_edge.entry((at, name.clone())).or_insert(next);
-            if id == next {
-                nodes.push(Node {
-                    name,
-                    parent: at,
-                    ..Node::default()
-                });
+            // only the last carries the entry's own type. Git stats entries,
+            // so `objects` and `refs` count only as directories.
+            let component_is_dir = comps.peek().is_some() || *is_dir;
+            if let Some(prefixes) = head_dirs.get(&hash) {
+                let prefix = stack.join("/");
+                if prefixes.contains(&prefix) {
+                    let found = beside
+                        .get_mut(&prefix)
+                        .expect("every candidate is initialized");
+                    match name.as_str() {
+                        "objects" if component_is_dir => found.objects = true,
+                        "refs" if component_is_dir => found.refs = true,
+                        "commondir" => found.commondir = true,
+                        _ => {}
+                    }
+                }
             }
-            match nodes[id].name.as_str() {
-                "head" if !component_is_dir => nodes[at].head = true,
-                "objects" => nodes[at].objects = true,
-                "refs" => nodes[at].refs = true,
-                "commondir" => nodes[at].commondir = true,
-                _ => {}
-            }
-            at = id;
+            stack.push(name.clone());
+            hash = edge_hash(hash, &name);
         }
     }
-    for (id, node) in nodes.iter().enumerate() {
-        if node.head && (node.commondir || (node.objects && node.refs)) {
-            let mut parts = Vec::new();
-            let mut at = id;
-            while at != 0 {
-                parts.push(nodes[at].name.as_str());
-                at = nodes[at].parent;
-            }
-            parts.reverse();
-            bail!("manifest paths under {parts:?} would make it a git repository");
-        }
+    let mut refused: Vec<&String> = beside
+        .iter()
+        .filter(|(_, found)| found.commondir || (found.objects && found.refs))
+        .map(|(prefix, _)| prefix)
+        .collect();
+    // Deterministic message: the shallowest then lexicographically first.
+    refused.sort_by_key(|prefix| (prefix.matches('/').count(), (*prefix).clone()));
+    if let Some(prefix) = refused.first() {
+        let shown = if prefix.is_empty() {
+            "<output root>".to_string()
+        } else {
+            (*prefix).clone()
+        };
+        bail!("manifest paths under {shown:?} would make it a git repository");
     }
     Ok(())
+}
+
+/// Chain one folded path component into a prefix hash (FNV-1a). Used only to
+/// select candidates for exact comparison, so collisions cost work, never a
+/// wrong answer.
+fn edge_hash(parent: u64, name: &str) -> u64 {
+    let mut hash = parent ^ 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Separator, so ("ab", "c") and ("a", "bc") do not share a hash.
+    hash ^= 0x2f;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
 }
 
 /// The same layout check over what is actually on disk. Filesystems alias
@@ -2017,8 +2061,17 @@ fn bare_repo_layout_on_disk(dir: &Path) -> Result<Option<anyhow::Error>> {
             {
                 let entry = entry?;
                 let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
-                let is_dir = entry.file_type()?.is_dir();
-                if is_dir {
+                // Git stats entries, so a symlink to a directory counts as a
+                // directory. Descend only into real directories: following
+                // links in the walk could loop.
+                let real_dir = entry.file_type()?.is_dir();
+                // `DirEntry::metadata` does not follow links; git stats
+                // entries, so use a following metadata call for the type.
+                let is_dir = real_dir
+                    || std::fs::metadata(entry.path())
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
+                if real_dir {
                     pending.push((entry.path(), format!("{rel}/")));
                 }
                 // Directories are kept too: git only needs `objects` and
@@ -2163,6 +2216,10 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         let short: String = anchor.release_commit.chars().take(8).collect();
         PathBuf::from(format!("{name}-{short}"))
     });
+    // `symlink_metadata` follows a trailing separator or `.`, so `link/` would
+    // pass a check on the raw path while every write goes through the link.
+    // Probe the path the way the OS resolves it.
+    let out_dir: PathBuf = out_dir.components().collect();
     if out_dir
         .symlink_metadata()
         .map(|m| m.file_type().is_symlink())
@@ -2399,7 +2456,6 @@ mod tests {
             vec!["head", "Objects/x", "REFS/heads/m"],
             vec!["HEAD", "commondir"],
             vec!["a/b/HEAD", "a/b/commondir"],
-            vec!["HEAD", "objects", "refs"],
             vec!["sub//HEAD", "sub/objects/x", "sub/refs/y"],
             vec!["sub/./HEAD", "sub/./commondir"],
             vec!["sub/HEAD", "sub//objects/x", "sub/./refs/y"],
@@ -2416,6 +2472,9 @@ mod tests {
             vec!["objects/x", "refs/heads/m"],
             vec!["HEAD", "a/objects/x", "b/refs/y"],
             vec!["README.md", "weights/model.bin"],
+            // Git requires `objects` and `refs` to be directories; regular
+            // files with those names do not make a repository.
+            vec!["HEAD", "objects", "refs"],
         ] {
             assert!(
                 refuse_bare_repo_layout(as_files(&ok)).is_ok(),
@@ -2478,6 +2537,31 @@ mod tests {
         std::fs::create_dir(dir_head.path().join("objects")).unwrap();
         std::fs::create_dir(dir_head.path().join("refs")).unwrap();
         assert!(bare_repo_layout_on_disk(dir_head.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn on_disk_layout_requires_objects_and_refs_to_be_directories() {
+        // Git stats these entries: regular files do not make a repository,
+        // but a symlink that resolves to a directory does.
+        let files = tempfile::tempdir().unwrap();
+        std::fs::write(files.path().join("HEAD"), b"x").unwrap();
+        std::fs::write(files.path().join("objects"), b"x").unwrap();
+        std::fs::write(files.path().join("refs"), b"x").unwrap();
+        assert!(bare_repo_layout_on_disk(files.path()).unwrap().is_none());
+
+        #[cfg(unix)]
+        {
+            let linked = tempfile::tempdir().unwrap();
+            std::fs::write(linked.path().join("HEAD"), b"x").unwrap();
+            std::fs::create_dir(linked.path().join("objects-target")).unwrap();
+            std::fs::create_dir(linked.path().join("refs")).unwrap();
+            std::os::unix::fs::symlink(
+                linked.path().join("objects-target"),
+                linked.path().join("objects"),
+            )
+            .unwrap();
+            assert!(bare_repo_layout_on_disk(linked.path()).unwrap().is_some());
+        }
     }
 
     #[test]

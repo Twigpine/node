@@ -5,6 +5,7 @@
 //! trusting nothing but the caller-supplied owner DID.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -532,17 +533,21 @@ async fn symlink_output_is_refused_before_any_write() {
     std::fs::create_dir(&target).unwrap();
     let link = tmp.path().join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    let mut fetch_args = args(&server.url(), &release.did, &tmp);
-    fetch_args.output = Some(link);
+    // A trailing separator or `.` makes the OS follow the link, so the guard
+    // must probe the same path the writes resolve to.
+    for suffix in ["", "/", "/."] {
+        let mut fetch_args = args(&server.url(), &release.did, &tmp);
+        fetch_args.output = Some(PathBuf::from(format!("{}{suffix}", link.display())));
 
-    let err = fetch_model(&fetch_args)
-        .await
-        .expect_err("a symlink output must be refused");
-    assert!(err.to_string().contains("symlink"), "{err}");
-    assert!(
-        std::fs::read_dir(&target).unwrap().next().is_none(),
-        "nothing may be written through the link"
-    );
+        let err = fetch_model(&fetch_args)
+            .await
+            .expect_err("a symlink output must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "nothing may be written through the link ({suffix:?})"
+        );
+    }
 }
 
 #[tokio::test]
