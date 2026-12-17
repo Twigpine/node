@@ -1388,7 +1388,7 @@ fn replica_registration_path(owner: &str, repo: &str) -> String {
 ///
 /// Skipped when we have no public URL to advertise. Failures are logged and
 /// never affect the sync result. Reuses the worker's shared `client` with
-/// a 10s timeout per attempt, including any legacy resend.
+/// a 10s timeout.
 async fn register_replica_with_origin(
     client: &reqwest::Client,
     keypair: &Keypair,
@@ -3061,29 +3061,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_authority_replica_resend_gets_a_fresh_timeout() {
+    async fn peer_authority_replica_registration_is_not_resent_unbound() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (finished, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, mut attempts) = tokio::sync::mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/api/v1/repos/owner/repo/replicas",
             axum::routing::put(move |headers: axum::http::HeaderMap| {
-                let finished = finished.clone();
+                let seen = seen.clone();
                 async move {
                     let bound = headers["signature-input"]
                         .to_str()
                         .unwrap()
                         .contains("\"@authority\"");
-                    tokio::time::sleep(Duration::from_secs(6)).await;
-                    finished.send(bound).unwrap();
-                    if bound {
-                        (
-                            axum::http::StatusCode::BAD_REQUEST,
-                            r#"{"error":"signing_string_error","message":"missing component '@authority'"}"#,
-                        )
-                    } else {
-                        (axum::http::StatusCode::CREATED, "")
-                    }
+                    seen.send(bound).unwrap();
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        r#"{"error":"signing_string_error","message":"missing component '@authority'"}"#,
+                    )
                 }
             }),
         );
@@ -3100,9 +3095,8 @@ mod tests {
         .await;
 
         server.abort();
-        assert_eq!(attempts.try_recv(), Ok(true), "bound refusal completed");
-        assert_eq!(attempts.try_recv(), Ok(false), "legacy resend completed");
-        assert!(attempts.try_recv().is_err());
+        assert_eq!(attempts.try_recv(), Ok(true), "bound request sent");
+        assert!(attempts.try_recv().is_err(), "unbound resend sent");
     }
 
     #[tokio::test]
