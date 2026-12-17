@@ -1986,7 +1986,11 @@ fn refuse_bare_repo_layout<'a>(paths: impl IntoIterator<Item = &'a str>) -> Resu
 /// names the manifest text does not (Unicode normalization, 8.3 short
 /// names), so two spellings can share one directory; the real tree cannot
 /// disagree with itself.
-fn refuse_bare_repo_on_disk(dir: &Path) -> Result<()> {
+///
+/// `Ok(None)` means the tree is inert and `Ok(Some(_))` carries the layout
+/// refusal. `Err` means the walk itself failed: an I/O error says nothing
+/// about the layout, so callers must not treat it as a refusal.
+fn bare_repo_layout_on_disk(dir: &Path) -> Result<Option<anyhow::Error>> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
         for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
             let entry = entry?;
@@ -2001,7 +2005,7 @@ fn refuse_bare_repo_on_disk(dir: &Path) -> Result<()> {
     }
     let mut files = Vec::new();
     walk(dir, "", &mut files)?;
-    refuse_bare_repo_layout(files.iter().map(String::as_str))
+    Ok(refuse_bare_repo_layout(files.iter().map(String::as_str)).err())
 }
 
 /// Remove an output tree that was refused, keeping the refusal as the error
@@ -2285,16 +2289,27 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
             // A mid-fetch error keeps the files written so far (pre-existing
             // behavior), but a partial tree in a git-toxic layout must not
             // survive: the manifest scan cannot see filesystem aliasing, so
-            // check what is actually on disk before returning.
-            if refuse_bare_repo_on_disk(&out_dir).is_err() {
-                return Err(remove_refused_output(&out_dir, e));
+            // check what is actually on disk before returning. A failed walk
+            // is not a refusal: keep the tree and report the walk error.
+            match bare_repo_layout_on_disk(&out_dir) {
+                Ok(Some(refusal)) => return Err(remove_refused_output(&out_dir, refusal)),
+                Ok(None) => {}
+                Err(walk) => {
+                    return Err(e.context(format!(
+                        "checking the partial output for a git layout also failed: {walk:#}"
+                    )))
+                }
             }
             return Err(e);
         }
     };
 
-    if let Err(e) = refuse_bare_repo_on_disk(&out_dir) {
-        return Err(remove_refused_output(&out_dir, e));
+    match bare_repo_layout_on_disk(&out_dir) {
+        Ok(Some(refusal)) => return Err(remove_refused_output(&out_dir, refusal)),
+        Ok(None) => {}
+        // A walk failure is not a refusal: keep the verified output and
+        // report the I/O error.
+        Err(walk) => return Err(walk.context("checking the fetched output for a git layout")),
     }
 
     Ok(FetchReport {
@@ -2369,7 +2384,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"x").unwrap();
         }
-        assert!(refuse_bare_repo_on_disk(bad.path()).is_err());
+        let refused = bare_repo_layout_on_disk(bad.path()).unwrap();
+        assert!(refused.is_some());
+        assert!(refused.unwrap().to_string().contains("git repository"));
 
         let ok = tempfile::tempdir().unwrap();
         for f in ["HEAD", "a/objects/x", "b/refs/y", "README.md"] {
@@ -2377,7 +2394,43 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"x").unwrap();
         }
-        assert!(refuse_bare_repo_on_disk(ok.path()).is_ok());
+        assert!(bare_repo_layout_on_disk(ok.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn on_disk_walk_error_is_not_a_layout_refusal() {
+        // A walk I/O error says nothing about the layout, so callers must not
+        // remove the output or report a refusal for it.
+        let out = tempfile::tempdir().unwrap();
+        let locked = out.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("HEAD"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&locked).is_ok() {
+                // A privileged user can read it anyway: no walk failure.
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Without permission bits the walk cannot be made to fail here.
+            return;
+        }
+        let err = bare_repo_layout_on_disk(out.path()).unwrap_err();
+        assert!(!err.to_string().contains("git repository"), "{err}");
+        assert!(
+            out.path().exists(),
+            "a walk error must not remove the output"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]
@@ -2419,7 +2472,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"x").unwrap();
         }
-        let refusal = refuse_bare_repo_on_disk(&out).unwrap_err();
+        let refusal = bare_repo_layout_on_disk(&out)
+            .unwrap()
+            .expect("bare layout must be refused");
         let err = remove_refused_output(&out, refusal);
         assert!(err.to_string().contains("git repository"), "{err}");
         assert!(!out.exists(), "a refused output must not survive");
