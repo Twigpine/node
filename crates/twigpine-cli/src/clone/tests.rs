@@ -815,7 +815,7 @@ async fn recover_encrypted_blobs_skips_a_dot_segment_oid_and_keeps_going() {
     served.assert_async().await;
     assert_eq!(paths, vec!["secret/b.txt".to_string()]);
     assert!(
-        warnings().contains("could not fetch encrypted blob .: invalid URL dot segment"),
+        warnings().contains("could not fetch encrypted blob .: not a valid object id"),
         "{}",
         warnings()
     );
@@ -849,4 +849,68 @@ async fn recover_encrypted_blobs_presence_probe_does_not_lazy_fetch() {
         .unwrap();
     served.assert_async().await;
     assert_eq!(paths, vec!["secret/b.txt".to_string()]);
+}
+
+/// A node chooses every inventory OID. One that is not an object id, in
+/// particular an option-shaped one, must never reach `git cat-file` or the
+/// envelope route: it is skipped with a warning and the valid entry after it is
+/// still recovered.
+#[tokio::test]
+async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
+    use twigpine_core::encrypt::seal_blob;
+    use twigpine_core::identity::Keypair;
+
+    reset_warnings();
+    let (_td, dest, oid) = clone_missing_secret_blob();
+    let reader = Keypair::generate();
+    let envelope = seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap();
+    let bad = [
+        "--batch",
+        "-h",
+        "",
+        "abc123",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ];
+    let mut blobs: Vec<_> = bad.iter().map(|o| serde_json::json!({ "oid": o })).collect();
+    blobs.push(serde_json::json!({ "oid": oid }));
+
+    let mut server = mockito::Server::new_async().await;
+    let _inv = server
+        .mock("GET", "/api/v1/repos/alice/myrepo/encrypted-blobs")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "blobs": blobs }).to_string())
+        .create_async()
+        .await;
+    let valid_path = format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}");
+    let ok = server
+        .mock("GET", valid_path.as_str())
+        .with_status(200)
+        .with_body(envelope)
+        .expect(1)
+        .create_async()
+        .await;
+    let stray = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex("^/api/v1/repos/alice/myrepo/encrypted-blob/".into()),
+        )
+        .with_status(404)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+        .await
+        .unwrap();
+    assert_eq!(paths, vec!["secret/b.txt".to_string()]);
+    ok.assert_async().await;
+    stray.assert_async().await;
+    for o in bad.iter().filter(|o| !o.is_empty()) {
+        assert!(
+            warnings().contains(&format!("could not fetch encrypted blob {o}:")),
+            "{o:?} must be skipped with a warning: {}",
+            warnings()
+        );
+    }
 }
