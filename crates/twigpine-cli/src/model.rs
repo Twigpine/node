@@ -1931,7 +1931,7 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
 fn refuse_bare_repo_layout<'a>(
     entries: impl IntoIterator<Item = (&'a str, bool, bool)>,
 ) -> Result<()> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::path::Component;
 
     fn normal(c: Component<'_>) -> Option<std::borrow::Cow<'_, str>> {
@@ -1940,52 +1940,102 @@ fn refuse_bare_repo_layout<'a>(
             _ => None,
         }
     }
-    let entries: Vec<(&str, bool, bool)> = entries.into_iter().collect();
 
-    // A repository root must hold a HEAD file, so first find the directories
-    // that do. Prefixes are keyed by a rolling hash of their folded
-    // components and compared exactly only when the hash matches.
-    let mut head_dirs: HashMap<u64, HashSet<String>> = HashMap::new();
-    for (rel, is_dir, _) in &entries {
-        let mut hash = 0u64;
-        let mut prefix = String::new();
-        let mut comps = Path::new(rel).components().filter_map(normal).peekable();
-        while let Some(component) = comps.next() {
-            let name = fold_git_name(&component);
-            if comps.peek().is_none() {
-                if !is_dir && name == "head" {
-                    head_dirs.entry(hash).or_default().insert(prefix.clone());
-                }
-                break;
-            }
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(&name);
-            hash = edge_hash(hash, &name);
-        }
-    }
-    if head_dirs.is_empty() {
-        return Ok(());
-    }
-
-    // Second pass: the names that sit beside each candidate HEAD. Only
-    // candidate directories are indexed, so memory stays proportional to the
-    // paths that can actually form a repository, not to every component.
     #[derive(Default)]
     struct Beside {
         objects: bool,
         refs: bool,
         commondir: bool,
     }
-    let mut beside: HashMap<String, Beside> = head_dirs
-        .values()
-        .flatten()
-        .map(|prefix| (prefix.clone(), Beside::default()))
-        .collect();
-    for (rel, is_dir, is_exec) in &entries {
+
+    // Candidate HEAD parents form a trie: one node per path component, so a
+    // deep chain of candidates costs one node per component rather than one
+    // copy of every prefix. Children are keyed by the rolling hash of the
+    // folded name and compared exactly, so a collision costs work, never a
+    // wrong answer.
+    struct Dir {
+        name: String,
+        parent: usize,
+        depth: usize,
+        candidate: bool,
+        beside: Beside,
+    }
+
+    fn child_of(
+        dirs: &[Dir],
+        edges: &HashMap<(usize, u64), Vec<usize>>,
+        parent: usize,
+        hash: u64,
+        name: &str,
+    ) -> Option<usize> {
+        edges
+            .get(&(parent, hash))?
+            .iter()
+            .copied()
+            .find(|&child| dirs[child].name == name)
+    }
+
+    fn path_of(dirs: &[Dir], mut node: usize) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        while node != 0 {
+            parts.push(&dirs[node].name);
+            node = dirs[node].parent;
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
+    let entries: Vec<(&str, bool, bool)> = entries.into_iter().collect();
+    let mut dirs: Vec<Dir> = vec![Dir {
+        name: String::new(),
+        parent: usize::MAX,
+        depth: 0,
+        candidate: false,
+        beside: Beside::default(),
+    }];
+    let mut edges: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
+
+    // A repository root must hold a HEAD file, so first find the directories
+    // that do.
+    for (rel, is_dir, _) in &entries {
+        let mut node = 0usize;
         let mut hash = 0u64;
-        let mut stack: Vec<String> = Vec::new();
+        let mut comps = Path::new(rel).components().filter_map(normal).peekable();
+        while let Some(component) = comps.next() {
+            let name = fold_git_name(&component);
+            if comps.peek().is_none() {
+                if !is_dir && name == "head" {
+                    dirs[node].candidate = true;
+                }
+                break;
+            }
+            hash = edge_hash(hash, &name);
+            node = match child_of(&dirs, &edges, node, hash, &name) {
+                Some(child) => child,
+                None => {
+                    let child = dirs.len();
+                    let depth = dirs[node].depth + 1;
+                    dirs.push(Dir {
+                        name,
+                        parent: node,
+                        depth,
+                        candidate: false,
+                        beside: Beside::default(),
+                    });
+                    edges.entry((node, hash)).or_default().push(child);
+                    child
+                }
+            };
+        }
+    }
+    if !dirs.iter().any(|dir| dir.candidate) {
+        return Ok(());
+    }
+
+    // Second pass: the names that sit beside each candidate HEAD.
+    for (rel, is_dir, is_exec) in &entries {
+        let mut node = 0usize;
+        let mut hash = 0u64;
         let mut comps = Path::new(rel).components().filter_map(normal).peekable();
         while let Some(component) = comps.next() {
             let name = fold_git_name(&component);
@@ -1995,40 +2045,43 @@ fn refuse_bare_repo_layout<'a>(
             // an executable file is searchable.
             let component_is_dir = comps.peek().is_some() || *is_dir;
             let component_is_searchable = component_is_dir || *is_exec;
-            if let Some(prefixes) = head_dirs.get(&hash) {
-                let prefix = stack.join("/");
-                if prefixes.contains(&prefix) {
-                    let found = beside
-                        .get_mut(&prefix)
-                        .expect("every candidate is initialized");
-                    match name.as_str() {
-                        "objects" if component_is_searchable => found.objects = true,
-                        "refs" if component_is_searchable => found.refs = true,
-                        "commondir" => found.commondir = true,
-                        _ => {}
-                    }
+            if dirs[node].candidate {
+                let found = &mut dirs[node].beside;
+                match name.as_str() {
+                    "objects" if component_is_searchable => found.objects = true,
+                    "refs" if component_is_searchable => found.refs = true,
+                    "commondir" => found.commondir = true,
+                    _ => {}
                 }
             }
-            stack.push(name.clone());
             hash = edge_hash(hash, &name);
+            match child_of(&dirs, &edges, node, hash, &name) {
+                Some(child) => node = child,
+                None => break,
+            }
         }
     }
-    let mut refused: Vec<&String> = beside
+    let mut refused: Vec<usize> = dirs
         .iter()
-        .filter(|(_, found)| found.commondir || (found.objects && found.refs))
-        .map(|(prefix, _)| prefix)
+        .enumerate()
+        .filter(|(_, dir)| dir.beside.commondir || (dir.beside.objects && dir.beside.refs))
+        .map(|(index, _)| index)
         .collect();
-    // Deterministic message: the shallowest then lexicographically first.
-    refused.sort_by_key(|prefix| (prefix.matches('/').count(), (*prefix).clone()));
-    if let Some(prefix) = refused.first() {
-        let shown = if prefix.is_empty() {
-            "<output root>".to_string()
-        } else {
-            (*prefix).clone()
-        };
-        bail!("manifest paths under {shown:?} would make it a git repository");
+    if refused.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    // Deterministic message: the shallowest then lexicographically first.
+    let min_depth = refused.iter().map(|&index| dirs[index].depth).min();
+    refused.retain(|&index| Some(dirs[index].depth) == min_depth);
+    let mut paths: Vec<String> = refused.iter().map(|&index| path_of(&dirs, index)).collect();
+    paths.sort();
+    let prefix = &paths[0];
+    let shown = if prefix.is_empty() {
+        "<output root>".to_string()
+    } else {
+        prefix.clone()
+    };
+    bail!("manifest paths under {shown:?} would make it a git repository");
 }
 
 /// Chain one folded path component into a prefix hash (FNV-1a). Used only to
@@ -2668,6 +2721,33 @@ mod tests {
         // Two genuinely different directories stay accepted.
         let ok = ["caf\u{e9}/HEAD", "cafe/objects/x", "cafe/refs/y"];
         assert!(refuse_bare_repo_layout(ok.into_iter().map(|p| (p, false, false))).is_ok());
+    }
+
+    #[test]
+    fn bare_repo_layout_scans_a_deep_chain_of_candidates() {
+        // A manifest can put a HEAD file at every level of one chain, so every
+        // prefix is a candidate HEAD directory. Keeping a copy of each prefix
+        // there is quadratic in the manifest size; the candidate index is a
+        // trie instead. The deepest candidate is the only complete layout.
+        let depth = 512;
+        let mut chain = String::new();
+        let mut owned: Vec<String> = Vec::new();
+        for _ in 0..depth {
+            chain.push_str("a/");
+            owned.push(format!("{chain}HEAD"));
+        }
+        owned.push(format!("{chain}objects/x"));
+        owned.push(format!("{chain}refs/y"));
+        let entries: Vec<(&str, bool, bool)> = owned
+            .iter()
+            .map(|path| (path.as_str(), false, false))
+            .collect();
+        let err = refuse_bare_repo_layout(entries).unwrap_err();
+        let expected = vec!["a"; depth].join("/");
+        assert!(
+            err.to_string().contains(&format!("{expected:?}")),
+            "the deepest candidate is the only complete layout: {err}"
+        );
     }
 
     #[test]
