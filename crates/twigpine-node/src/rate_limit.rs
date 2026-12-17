@@ -662,6 +662,18 @@ impl TaskReadBrake {
     }
 }
 
+/// The per-IP query budget a `/graphql/ws` socket carries as session data.
+///
+/// `POST /graphql` spends one write-bucket slot per request in middleware. A
+/// socket upgrades once and then runs any number of operations, so the same
+/// bucket is debited per operation instead (#843). `key` is the client key the
+/// upgrade resolved.
+#[derive(Clone)]
+pub struct WsQueryBudget {
+    pub limiter: RateLimiter,
+    pub key: String,
+}
+
 /// Throttle the git push path by resolved client IP. The socket peer address is
 /// read from `ConnectInfo` (see `into_make_service_with_connect_info` in
 /// `main`). A missing peer resolves to the reserved unknown-peer bucket.
