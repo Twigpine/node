@@ -1866,15 +1866,19 @@ pub fn ls_tree_bounded(
 }
 
 /// Read `commit_id:file_path` as a blob, the git children bounded by
-/// `deadline`. `None` means the path is not in that commit's tree or is not a
-/// blob; any other git failure is an error.
+/// `deadline`, into an anonymous temp file returned rewound to the start. The
+/// blob goes to disk chunk by chunk, so memory does not grow with its size (#842).
+/// `None` means the path is not in that commit's tree or is not a blob; any other
+/// git failure, or a failure to spool, is an error.
 pub fn read_file_bounded(
     git_bin: &str,
     repo_path: &Path,
     commit_id: &str,
     file_path: &str,
     deadline: std::time::Instant,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<std::fs::File>> {
+    use std::io::{Seek, Write};
+
     let spec = format!("{commit_id}:{file_path}");
     let missing = |err: &[u8]| {
         let stderr = String::from_utf8_lossy(err);
@@ -1882,15 +1886,29 @@ pub fn read_file_bounded(
             || stderr.contains("invalid object name")
             || stderr.contains("exists on disk, but not in")
     };
-    let (status, out, err) = crate::git::visibility_pack::run_bounded_git_raw_isolated_https(
-        git_bin,
-        &["cat-file", "blob", &spec],
-        repo_path,
-        b"",
-        deadline,
-    )?;
+    let mut spool = tempfile::tempfile().context("failed to create blob spool file")?;
+    let mut spool_err: Option<std::io::Error> = None;
+    let (status, err, _stopped) =
+        crate::git::visibility_pack::run_bounded_git_streaming_isolated_https(
+            git_bin,
+            &["cat-file", "blob", &spec],
+            repo_path,
+            b"",
+            deadline,
+            &mut |chunk| match spool.write_all(chunk) {
+                Ok(()) => true,
+                Err(e) => {
+                    spool_err = Some(e);
+                    false
+                }
+            },
+        )?;
+    if let Some(e) = spool_err {
+        return Err(anyhow::Error::new(e).context("failed to spool blob"));
+    }
     if status.success() {
-        return Ok(Some(out));
+        spool.rewind().context("failed to rewind blob spool file")?;
+        return Ok(Some(spool));
     }
     if missing(&err) {
         return Ok(None);
@@ -4850,10 +4868,12 @@ mod tests {
         with_promisor_read_fixture(
             "git::store::tests::promisor_read_isolates_file_config",
             |mirror, _| {
-                let bytes =
+                let mut file =
                     super::read_file_bounded("git", mirror, "HEAD", "file.txt", far_deadline())
                         .expect("file read must ignore the operator config")
                         .expect("file must be fetched");
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
                 assert_eq!(bytes, b"promisor blob\n");
             },
         );
