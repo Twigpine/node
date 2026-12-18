@@ -500,6 +500,13 @@ async fn recover_encrypted_blobs(
     let mut recovered = Vec::new();
     for entry in body.blobs {
         let oid = entry.oid.as_str();
+        // The node chooses these strings, and an option-shaped one would reach
+        // git's argv. Only an object id may go further; anything else is skipped
+        // like any other unrecoverable blob.
+        if !twigpine_core::cid::is_hex_oid(oid) {
+            warn_skip(oid, "not a valid object id");
+            continue;
+        }
         // Skip if already present locally. GIT_NO_LAZY_FETCH keeps the probe from
         // asking the promisor for the blob we are about to recover.
         let mut catfile = Command::new("git");
@@ -510,8 +517,7 @@ async fn recover_encrypted_blobs(
         if present {
             continue;
         }
-        // The inventory's OIDs are not validated, so one bad entry is skipped
-        // like any other unreachable blob instead of ending the loop.
+        // A dot segment cannot occur in a hex OID, but the URL builder stays fallible.
         let segment = match path_segment(oid) {
             Ok(s) => s,
             Err(e) => {
