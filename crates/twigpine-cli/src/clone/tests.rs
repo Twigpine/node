@@ -291,6 +291,7 @@ fn sparse_clone_never_parses_a_remote_as_a_git_option() {
 /// silently putting the clone on an unborn branch. `--` cannot be the fix
 /// (after `checkout` it turns the name into a pathspec), so the name is refused.
 fn head_of(dest: &Path) -> String {
+    // allow-unbounded-git: test helper reading a local tempdir repo, no request or permit involved
     let out = Command::new("git")
         .args(["symbolic-ref", "HEAD"])
         .current_dir(dest)
