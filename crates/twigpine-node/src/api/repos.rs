@@ -1243,9 +1243,7 @@ pub async fn get_blob(
 
     // Guess content type
     let mime = match file_path.rsplit('.').next() {
-        Some("html") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js") => "application/javascript; charset=utf-8",
+        Some("html") | Some("css") | Some("js") => "text/plain; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("md") => "text/markdown; charset=utf-8",
         Some("rs") | Some("py") | Some("ts") | Some("sh") | Some("txt") | Some("toml")
@@ -1253,7 +1251,14 @@ pub async fn get_blob(
         _ => "application/octet-stream",
     };
 
-    Ok(([(header::CONTENT_TYPE, mime)], content).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        content,
+    )
+        .into_response())
 }
 
 /// GET /api/v1/repos/:owner/:repo/tree  (root listing)
