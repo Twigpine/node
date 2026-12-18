@@ -70,7 +70,7 @@ pub struct PeerResponse {
     pub reachable: bool,
 }
 
-pub(crate) const PUBLIC_HTTP_URL_REQUIREMENT: &str = "must be a public http(s) URL (no loopback, private, localhost, .localhost, .internal, or .local hosts)";
+pub(crate) const PUBLIC_HTTP_URL_REQUIREMENT: &str = "must be a public http(s) URL (no loopback, private, multicast, reserved, or IANA special-purpose IP literals, and no localhost, .localhost, .internal, or .local hosts)";
 
 /// Extract an IPv4 address embedded in an IPv6 literal across the transition
 /// formats that carry one: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible
@@ -2337,7 +2337,10 @@ mod tests {
         assert_eq!(error, "bad_request");
         assert_eq!(
             message,
-            "http_url must be a public http(s) URL (no loopback, private, localhost, .localhost, .internal, or .local hosts)"
+            format!(
+                "http_url {}",
+                crate::api::peers::PUBLIC_HTTP_URL_REQUIREMENT
+            )
         );
         assert!(
             snapshot(&state.db, &did).await.is_none(),
