@@ -5,6 +5,7 @@
 //! trusting nothing but the caller-supplied owner DID.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -448,6 +449,194 @@ async fn manifest_path_traversal_is_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("relative path"));
     assert!(!out.path().join("escape.txt").exists());
+}
+
+#[tokio::test]
+async fn manifest_git_dir_path_is_refused() {
+    let owner = Keypair::generate();
+    let mut release = build_release(&owner);
+    // Re-sign a manifest whose git file lands inside `.git` of the output.
+    let mut manifest: Manifest = serde_json::from_slice(&release.manifest_bytes).unwrap();
+    manifest.files[0].path = ".git/config".to_string();
+    release.manifest_bytes = manifest.to_bytes().unwrap();
+    release
+        .objects
+        .insert("bafy-manifest".to_string(), release.manifest_bytes.clone());
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let out = TempDir::new().unwrap();
+    let err = fetch_model(&args(&server.url(), &release.did, &out))
+        .await
+        .expect_err("git dir path must be refused");
+    assert!(
+        err.to_string().contains(".git directory"),
+        "git dir path must be refused: {err}"
+    );
+    // `args()` writes under `<tmp>/out`; assert there, and that the refusal
+    // happened before the output directory was even created.
+    let out_dir = out.path().join("out");
+    assert!(!out_dir.join(".git").exists());
+    assert!(
+        !out_dir.exists(),
+        "a refused manifest must not create the output directory"
+    );
+}
+
+#[tokio::test]
+async fn manifest_bare_repo_layout_is_refused() {
+    let owner = Keypair::generate();
+    let mut release = build_release(&owner);
+    // Each path is harmless alone; together git reads the output as a repository.
+    let mut manifest: Manifest = serde_json::from_slice(&release.manifest_bytes).unwrap();
+    let names = ["HEAD", "commondir"];
+    assert!(manifest.files.len() >= names.len());
+    for (f, n) in manifest.files.iter_mut().zip(names) {
+        f.path = n.to_string();
+    }
+    release.manifest_bytes = manifest.to_bytes().unwrap();
+    release
+        .objects
+        .insert("bafy-manifest".to_string(), release.manifest_bytes.clone());
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let out = TempDir::new().unwrap();
+    let err = fetch_model(&args(&server.url(), &release.did, &out))
+        .await
+        .expect_err("bare repo layout must be refused");
+    assert!(
+        err.to_string().contains("git repository"),
+        "bare repo layout must be refused: {err}"
+    );
+    let out_dir = out.path().join("out");
+    assert!(!out_dir.join("HEAD").exists());
+    assert!(
+        !out_dir.exists(),
+        "a refused manifest must not create the output directory"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_output_is_refused_before_any_write() {
+    let owner = Keypair::generate();
+    let release = build_release(&owner);
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // A trailing separator or `.` makes the OS follow the link, so the guard
+    // must probe the same path the writes resolve to.
+    for suffix in ["", "/", "/."] {
+        let mut fetch_args = args(&server.url(), &release.did, &tmp);
+        fetch_args.output = Some(PathBuf::from(format!("{}{suffix}", link.display())));
+
+        let err = fetch_model(&fetch_args)
+            .await
+            .expect_err("a symlink output must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "nothing may be written through the link ({suffix:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_git_layout_is_refused_and_the_output_is_removed() {
+    // The manifest scan cannot see a layout an outside writer creates while
+    // the fetch runs (the on-disk backstop exists for aliasing and for this).
+    // Plant one from the gateway handler, then assert fetch_model refuses it
+    // and removes the tree it wrote.
+    let owner = Keypair::generate();
+    let release = build_release(&owner);
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("out");
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/graphql")
+        .with_status(200)
+        .with_body(gql_page(&[("tx-good", 1000)]).to_string())
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/tx-good")
+        .with_status(200)
+        .with_body(anchor.to_string())
+        .create_async()
+        .await;
+    for (cid, bytes) in &release.objects {
+        // The Git-stored file's object is served with the side effect below.
+        if cid == "bafy-readme" {
+            continue;
+        }
+        server
+            .mock("GET", format!("/ipfs/{cid}").as_str())
+            .with_status(200)
+            .with_body(bytes.clone())
+            .create_async()
+            .await;
+    }
+    let plant = out_dir.clone();
+    server
+        .mock("GET", "/ipfs/bafy-readme")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            std::fs::create_dir_all(plant.join("objects")).unwrap();
+            std::fs::create_dir_all(plant.join("refs")).unwrap();
+            std::fs::write(plant.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            b"# tiny test model\n".to_vec()
+        })
+        .create_async()
+        .await;
+
+    let mut fetch_args = args(&server.url(), &release.did, &tmp);
+    fetch_args.output = Some(out_dir.clone());
+    let err = fetch_model(&fetch_args)
+        .await
+        .expect_err("a git layout written during the fetch must be refused");
+    assert!(err.to_string().contains("git repository"), "{err}");
+    assert!(!out_dir.exists(), "the refused output tree must be removed");
+}
+
+#[tokio::test]
+async fn late_git_dir_path_is_refused_before_any_write() {
+    let owner = Keypair::generate();
+    let mut release = build_release(&owner);
+    // The first manifest entry is benign and sorts first: a per-file check
+    // would write it before refusing the last entry.
+    let mut manifest: Manifest = serde_json::from_slice(&release.manifest_bytes).unwrap();
+    manifest.files[1].path = ".git/config".to_string();
+    release.manifest_bytes = manifest.to_bytes().unwrap();
+    release
+        .objects
+        .insert("bafy-manifest".to_string(), release.manifest_bytes.clone());
+    let rec_sha = sha256_hex(&release.rec_bytes);
+    let anchor = anchor_json(&release, &release.did, &release.signing, &rec_sha);
+    let server = serve(&[("tx-good", anchor)], &release.objects).await;
+
+    let out = TempDir::new().unwrap();
+    let err = fetch_model(&args(&server.url(), &release.did, &out))
+        .await
+        .expect_err("a late git dir path must be refused");
+    assert!(
+        err.to_string().contains(".git directory"),
+        "git dir path must be refused: {err}"
+    );
+    let out_dir = out.path().join("out");
+    assert!(!out_dir.join("README.md").exists());
+    assert!(!out_dir.exists());
 }
 
 #[tokio::test]

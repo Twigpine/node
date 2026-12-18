@@ -45,6 +45,7 @@ alloy = { version = "1", default-features = false, features = [
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 mockito = "1"
