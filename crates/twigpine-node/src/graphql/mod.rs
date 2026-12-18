@@ -188,6 +188,56 @@ impl async_graphql::extensions::Extension for TaskReadBrakeExtensionImpl {
     }
 }
 
+/// Spends one per-IP write-bucket slot for every operation a `/graphql/ws`
+/// socket runs, the cost `POST /graphql` already pays per request (#843). Only
+/// the WebSocket schema carries it: HTTP is charged in middleware. A socket
+/// without a [`crate::rate_limit::WsQueryBudget`] is refused rather than run
+/// unbudgeted.
+pub struct WsQueryBudgetExtension;
+
+impl async_graphql::extensions::ExtensionFactory for WsQueryBudgetExtension {
+    fn create(&self) -> Arc<dyn async_graphql::extensions::Extension> {
+        Arc::new(WsQueryBudgetExtensionImpl)
+    }
+}
+
+struct WsQueryBudgetExtensionImpl;
+
+#[async_trait]
+impl async_graphql::extensions::Extension for WsQueryBudgetExtensionImpl {
+    async fn prepare_request(
+        &self,
+        ctx: &async_graphql::extensions::ExtensionContext<'_>,
+        request: async_graphql::Request,
+        next: async_graphql::extensions::NextPrepareRequest<'_>,
+    ) -> async_graphql::ServerResult<async_graphql::Request> {
+        let allowed = match ctx
+            .session_data
+            .get(&std::any::TypeId::of::<crate::rate_limit::WsQueryBudget>())
+            .and_then(|d| d.downcast_ref::<crate::rate_limit::WsQueryBudget>())
+        {
+            // proven-key: `key` is resolved from the socket peer and trusted-proxy
+            // config by `graphql_ws_handler`, never read from a client message.
+            Some(budget) => budget.limiter.check(&budget.key).await,
+            None => false,
+        };
+        if !allowed {
+            let mut error = async_graphql::ServerError::new(
+                crate::rate_limit::RATE_LIMIT_MESSAGE.to_string(),
+                None,
+            );
+            let mut extensions = async_graphql::ErrorExtensionValues::default();
+            extensions.set(
+                "code",
+                twigpine_core::node_denial::NodeDenial::RateLimited.as_str(),
+            );
+            error.extensions = Some(extensions);
+            return Err(error);
+        }
+        next.run(ctx, request).await
+    }
+}
+
 pub fn build_schema(
     db: Arc<Db>,
     ref_update_tx: tokio::sync::broadcast::Sender<RefUpdateBroadcast>,
@@ -224,6 +274,7 @@ pub fn build_ws_schema(
     .data(task_event_tx)
     .data(task_cursor_key)
     .extension(TaskReadBrakeExtension)
+    .extension(WsQueryBudgetExtension)
     .finish()
 }
 
