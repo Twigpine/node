@@ -125,6 +125,17 @@ mod tests {
         (schema, ref_tx, task_tx)
     }
 
+    /// The socket handler attaches a budget to every connection; the WS schema
+    /// refuses operations on a session without one (#843).
+    fn budgeted_session() -> Arc<async_graphql::Data> {
+        let mut data = async_graphql::Data::default();
+        data.insert(crate::rate_limit::WsQueryBudget {
+            limiter: crate::rate_limit::RateLimiter::new(100, std::time::Duration::from_secs(60)),
+            key: "test".into(),
+        });
+        Arc::new(data)
+    }
+
     fn ref_event(repo: &str, seq: u8) -> RefUpdateBroadcast {
         RefUpdateBroadcast {
             repo: repo.into(),
@@ -191,8 +202,10 @@ mod tests {
     #[tokio::test]
     async fn ref_updates_surfaces_lag_error_and_recovers() {
         let (schema, ref_tx, _) = test_ws_schema(2);
-        let mut stream =
-            Box::pin(schema.execute_stream("subscription { refUpdates { repo newSha } }"));
+        let mut stream = Box::pin(schema.execute_stream_with_session_data(
+            "subscription { refUpdates { repo newSha } }",
+            budgeted_session(),
+        ));
 
         // Poll far enough to register the broadcast receiver.
         assert!(
@@ -247,8 +260,10 @@ mod tests {
     #[tokio::test]
     async fn task_events_surfaces_lag_error_and_recovers() {
         let (schema, _, task_tx) = test_ws_schema(2);
-        let mut stream =
-            Box::pin(schema.execute_stream("subscription { taskEvents { taskId newStatus } }"));
+        let mut stream = Box::pin(schema.execute_stream_with_session_data(
+            "subscription { taskEvents { taskId newStatus } }",
+            budgeted_session(),
+        ));
 
         assert!(
             tokio::time::timeout(Duration::from_millis(30), stream.next())
@@ -290,11 +305,13 @@ mod tests {
     #[tokio::test]
     async fn filtered_subscriptions_surface_lag_even_when_burst_is_for_other_targets() {
         let (schema, ref_tx, task_tx) = test_ws_schema(2);
-        let mut ref_stream = Box::pin(schema.execute_stream(
+        let mut ref_stream = Box::pin(schema.execute_stream_with_session_data(
             r#"subscription { refUpdates(repo: "owner/target") { repo newSha } }"#,
+            budgeted_session(),
         ));
-        let mut task_stream = Box::pin(schema.execute_stream(
+        let mut task_stream = Box::pin(schema.execute_stream_with_session_data(
             r#"subscription { taskEvents(taskId: "target") { taskId newStatus } }"#,
+            budgeted_session(),
         ));
 
         assert!(

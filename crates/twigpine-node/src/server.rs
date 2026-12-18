@@ -113,6 +113,10 @@ async fn graphql_ws_handler(
     if let Some(axum::Extension(did)) = auth {
         data.insert(did);
     }
+    data.insert(rate_limit::WsQueryBudget {
+        limiter: state.write_rate_limiter.clone(),
+        key: key.clone(),
+    });
     data.insert(rate_limit::TaskReadBrake {
         limiter: state.task_read_rate_limiter.clone(),
         key,
@@ -1635,6 +1639,127 @@ mod tests {
                 "operation {id} on the same WS connection must have a fresh field budget: {resp}"
             );
         }
+    }
+
+    async fn ws_budget_listener(
+        pool: PgPool,
+        write_budget: usize,
+    ) -> (std::net::SocketAddr, rate_limit::RateLimiter) {
+        let mut state = test_state(pool).await;
+        state.write_rate_limiter =
+            rate_limit::RateLimiter::new(write_budget, std::time::Duration::from_secs(60));
+        state.push_limiter_trust = rate_limit::TrustedProxy::None;
+        let limiter = state.write_rate_limiter.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (addr, limiter)
+    }
+
+    async fn ws_run_query(stream: &mut tokio::net::TcpStream, id: &str) -> String {
+        let query = format!(
+            r#"{{"id":"{id}","type":"subscribe","payload":{{"query":"query {{ __typename }}"}}}}"#
+        );
+        ws_send_text(stream, &query).await;
+        ws_recv_op_frames(stream, id).await.join("\n")
+    }
+
+    // #843: a query over /graphql/ws spends the same per-IP budget as a POST
+    // /graphql query (the write bucket), once per operation, not once per socket.
+    #[sqlx::test]
+    async fn graphql_ws_query_spends_the_http_query_budget(pool: PgPool) {
+        let (addr, _) = ws_budget_listener(pool, 1).await;
+        let mut stream = connect_ws(addr).await;
+        let first = ws_run_query(&mut stream, "1").await;
+        assert!(
+            first.contains("__typename") && !first.contains("rate_limited"),
+            "an under-budget query must run: {first}"
+        );
+        let second = ws_run_query(&mut stream, "2").await;
+        assert!(
+            second.contains("rate_limited") && !second.contains("QueryRoot"),
+            "a query past the budget must be denied over the socket: {second}"
+        );
+    }
+
+    // The budget is shared with HTTP: spending it elsewhere denies the socket.
+    #[sqlx::test]
+    async fn graphql_ws_query_is_denied_when_the_http_budget_is_spent(pool: PgPool) {
+        let (addr, limiter) = ws_budget_listener(pool, 1).await;
+        assert!(limiter.check("127.0.0.1").await);
+        let mut stream = connect_ws(addr).await;
+        let resp = ws_run_query(&mut stream, "1").await;
+        assert!(
+            resp.contains("rate_limited") && !resp.contains("QueryRoot"),
+            "an exhausted per-IP budget must deny the query over the socket: {resp}"
+        );
+    }
+
+    // One socket cannot run an unbounded number of operations on a bounded budget.
+    #[sqlx::test]
+    async fn graphql_ws_operations_on_one_socket_are_capped_by_the_budget(pool: PgPool) {
+        let (addr, _) = ws_budget_listener(pool, 3).await;
+        let mut stream = connect_ws(addr).await;
+        let mut ran = 0;
+        for i in 1..=10 {
+            let resp = ws_run_query(&mut stream, &i.to_string()).await;
+            if resp.contains("QueryRoot") {
+                ran += 1;
+            } else {
+                assert!(resp.contains("rate_limited"), "op {i}: {resp}");
+            }
+        }
+        assert_eq!(ran, 3, "ten operations on a budget of 3 must run exactly 3");
+    }
+
+    // A subscription start is an operation too, so it spends the budget.
+    #[sqlx::test]
+    async fn graphql_ws_subscription_start_spends_the_budget(pool: PgPool) {
+        let (addr, limiter) = ws_budget_listener(pool, 1).await;
+        assert!(limiter.check("127.0.0.1").await);
+        let mut stream = connect_ws(addr).await;
+        ws_send_text(
+            &mut stream,
+            r#"{"id":"s","type":"subscribe","payload":{"query":"subscription { refUpdates { repo newSha } }"}}"#,
+        )
+        .await;
+        let frames = ws_recv_op_frames(&mut stream, "s").await.join("\n");
+        assert!(frames.contains("rate_limited"), "{frames}");
+    }
+
+    // The budget is per client: another IP's spend does not deny this socket.
+    #[sqlx::test]
+    async fn graphql_ws_budget_is_keyed_per_client(pool: PgPool) {
+        let (addr, limiter) = ws_budget_listener(pool, 1).await;
+        assert!(limiter.check("198.51.100.9").await);
+        let mut stream = connect_ws(addr).await;
+        let resp = ws_run_query(&mut stream, "1").await;
+        assert!(resp.contains("QueryRoot"), "{resp}");
+    }
+
+    // A socket that somehow carries no budget is refused, never run free.
+    #[sqlx::test]
+    async fn graphql_ws_budget_missing_is_refused(pool: PgPool) {
+        let state = test_state(pool).await;
+        let schema = state.graphql_ws_schema.as_ref().clone();
+        // No `WsQueryBudget` in the session data: the missing-budget case.
+        let mut responses = schema.execute_stream_with_session_data(
+            async_graphql::Request::new("{ __typename }"),
+            std::sync::Arc::new(async_graphql::Data::default()),
+        );
+        let first = futures::StreamExt::next(&mut responses).await.unwrap();
+        assert!(
+            !first.errors.is_empty() && first.data == async_graphql::Value::Null,
+            "a socket with no budget data must be refused: {first:?}"
+        );
     }
 
     async fn connect_ws_signed(
