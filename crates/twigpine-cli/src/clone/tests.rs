@@ -286,6 +286,84 @@ fn sparse_clone_never_parses_a_remote_as_a_git_option() {
     assert_option_shaped_remote_is_a_repository(&["/secret/**".to_string()], None);
 }
 
+/// #851: the sparse arm runs `git checkout -q <branch>`. A name that begins
+/// with `-` is parsed as a checkout option, and `--orphan=<name>` exits 0 after
+/// silently putting the clone on an unborn branch. `--` cannot be the fix
+/// (after `checkout` it turns the name into a pathspec), so the name is refused.
+fn head_of(dest: &Path) -> String {
+    // allow-unbounded-git: test helper reading a local tempdir repo, no request or permit involved
+    let out = Command::new("git")
+        .args(["symbolic-ref", "HEAD"])
+        .current_dir(dest)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn sparse_clone_refuses_an_option_shaped_caller_branch() {
+    let (td, url) = bare_remote(&[("secret/b.txt", b"s\n"), ("a.txt", b"a\n")]);
+    let dest = td.path().join("dest");
+    let err = setup_partial_clone(
+        &dest,
+        &url,
+        &["/secret/**".to_string()],
+        &[],
+        Some("--orphan=pwn"),
+    )
+    .expect_err("an option-shaped branch must be refused, not run as a checkout option")
+    .to_string();
+    assert!(
+        err.contains("--orphan=pwn"),
+        "error names the branch: {err}"
+    );
+    assert_ne!(
+        head_of(&dest),
+        "refs/heads/pwn",
+        "the branch name was parsed as `git checkout --orphan`"
+    );
+}
+
+#[test]
+fn sparse_clone_refuses_an_option_shaped_remote_head() {
+    let (td, url) = bare_remote(&[("secret/b.txt", b"s\n"), ("a.txt", b"a\n")]);
+    let bare = td.path().join("bare.git");
+    g(&["update-ref", "refs/heads/--orphan=pwn", "HEAD"], &bare);
+    g(&["symbolic-ref", "HEAD", "refs/heads/--orphan=pwn"], &bare);
+    let dest = td.path().join("dest");
+    let err = setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None)
+        .expect_err("an option-shaped origin/HEAD must be refused")
+        .to_string();
+    assert!(
+        err.contains("--orphan=pwn"),
+        "error names the branch: {err}"
+    );
+    assert_ne!(
+        head_of(&dest),
+        "refs/heads/pwn",
+        "origin/HEAD was parsed as `git checkout --orphan`"
+    );
+}
+
+#[test]
+fn sparse_clone_still_checks_out_a_named_branch() {
+    let (td, url) = bare_remote(&[("secret/b.txt", b"s\n"), ("a.txt", b"a\n")]);
+    let bare = td.path().join("bare.git");
+    g(&["update-ref", "refs/heads/feature-x", "HEAD"], &bare);
+    let dest = td.path().join("dest");
+    setup_partial_clone(
+        &dest,
+        &url,
+        &["/secret/**".to_string()],
+        &[],
+        Some("feature-x"),
+    )
+    .unwrap();
+    assert_eq!(head_of(&dest), "refs/heads/feature-x");
+    assert!(dest.join("a.txt").exists());
+    assert!(!dest.join("secret/b.txt").exists());
+}
+
 #[test]
 fn sparse_patterns_subtree_and_exact() {
     assert_eq!(sparse_patterns("/secret/**"), vec!["/secret/".to_string()]);

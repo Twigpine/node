@@ -265,7 +265,10 @@ fn setup_partial_clone_node(
         .context("writing sparse-checkout spec")?;
 
     match branch {
-        Some(b) => git(dest, &["checkout", "-q", b], node)?,
+        Some(b) => {
+            reject_option_shaped_branch(b)?;
+            git(dest, &["checkout", "-q", b], node)?
+        }
         None => {
             // Read the default branch from the local `origin/HEAD` symref that
             // clone just set, instead of parsing `git remote show origin`, whose
@@ -287,8 +290,22 @@ fn setup_partial_clone_node(
                 .trim()
                 .strip_prefix("origin/")
                 .context("unexpected origin/HEAD format")?;
+            reject_option_shaped_branch(head)?;
             git(dest, &["checkout", "-q", head], node)?;
         }
+    }
+    Ok(())
+}
+
+/// Refuse a branch name git would parse as a `checkout` option (#851). `--`
+/// cannot guard this call: after `checkout` it makes the name a pathspec. Git
+/// never creates a branch whose name starts with `-`, so refusing one costs
+/// no valid input.
+fn reject_option_shaped_branch(branch: &str) -> Result<()> {
+    if branch.starts_with('-') {
+        bail!(
+            "refusing branch name {branch:?}: it begins with '-' and would be read as a git option"
+        );
     }
     Ok(())
 }
