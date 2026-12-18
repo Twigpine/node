@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn webhook_url_gate_allows_public_targets() {
         assert!(is_public_http_url("https://hooks.example.com/gitlawb"));
-        assert!(is_public_http_url("http://203.0.113.10:7545/"));
+        assert!(is_public_http_url("http://8.8.8.8:7545/"));
     }
 
     #[sqlx::test]
