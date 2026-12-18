@@ -27,6 +27,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 
 use twigpine_core::cid::sha256_hex;
 use twigpine_core::model::manifest::{
@@ -1831,7 +1832,10 @@ async fn rebuild_chunked(
     let blocks: HashMap<&str, &BlockEntry> =
         rec.blocks.iter().map(|b| (b.sha256.as_str(), b)).collect();
     let mut out = std::io::BufWriter::new(
-        std::fs::File::create(out_path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_path)
             .with_context(|| format!("create {}", out_path.display()))?,
     );
     let mut hasher = sha2::Sha256::new();
@@ -1903,7 +1907,308 @@ fn safe_output_path(base: &Path, rel: &str) -> Result<PathBuf> {
     if parts.is_empty() {
         bail!("manifest path is empty");
     }
+    // A `.git` component at any depth lets a release plant git config, hooks
+    // or a gitfile that makes a later git command in the output run
+    // publisher-chosen commands.
+    if parts.iter().any(|s| is_git_dir_name(&s.to_string_lossy())) {
+        bail!("manifest path {rel:?} names a .git directory");
+    }
     Ok(base.join(p))
+}
+
+/// Refuse a release whose paths, taken together, make some directory a bare
+/// git repository: a `HEAD` file beside `objects/` and `refs/` (or a
+/// `commondir` that relocates them). Git then reads that directory's
+/// `config`, so the per-path `.git` check alone does not keep the output
+/// inert.
+///
+/// Each item is a relative path, whether it is a directory, and whether git's
+/// `access(..., X_OK)` would accept it as a non-directory. The type matters
+/// for `HEAD`: git reads it as a file or a supported symlink, so a directory
+/// named `HEAD` is not a HEAD and must not refuse an otherwise benign
+/// release. `objects` and `refs` only need to be searchable, so an executable
+/// regular file completes the layout too.
+fn refuse_bare_repo_layout<'a>(
+    entries: impl IntoIterator<Item = (&'a str, bool, bool)>,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use std::path::Component;
+
+    fn normal(c: Component<'_>) -> Option<std::borrow::Cow<'_, str>> {
+        match c {
+            Component::Normal(s) => Some(s.to_string_lossy()),
+            _ => None,
+        }
+    }
+
+    #[derive(Default)]
+    struct Beside {
+        objects: bool,
+        refs: bool,
+        commondir: bool,
+    }
+
+    // Candidate HEAD parents form a trie: one node per path component, so a
+    // deep chain of candidates costs one node per component rather than one
+    // copy of every prefix. Children are keyed by the rolling hash of the
+    // folded name and compared exactly, so a collision costs work, never a
+    // wrong answer.
+    struct Dir {
+        name: String,
+        parent: usize,
+        depth: usize,
+        candidate: bool,
+        beside: Beside,
+    }
+
+    fn child_of(
+        dirs: &[Dir],
+        edges: &HashMap<(usize, u64), Vec<usize>>,
+        parent: usize,
+        hash: u64,
+        name: &str,
+    ) -> Option<usize> {
+        edges
+            .get(&(parent, hash))?
+            .iter()
+            .copied()
+            .find(|&child| dirs[child].name == name)
+    }
+
+    fn path_of(dirs: &[Dir], mut node: usize) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        while node != 0 {
+            parts.push(&dirs[node].name);
+            node = dirs[node].parent;
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
+    let entries: Vec<(&str, bool, bool)> = entries.into_iter().collect();
+    let mut dirs: Vec<Dir> = vec![Dir {
+        name: String::new(),
+        parent: usize::MAX,
+        depth: 0,
+        candidate: false,
+        beside: Beside::default(),
+    }];
+    let mut edges: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
+
+    // A repository root must hold a HEAD file, so first find the directories
+    // that do.
+    for (rel, is_dir, _) in &entries {
+        let mut node = 0usize;
+        let mut hash = 0u64;
+        let mut comps = Path::new(rel).components().filter_map(normal).peekable();
+        while let Some(component) = comps.next() {
+            let name = fold_git_name(&component);
+            if comps.peek().is_none() {
+                if !is_dir && name == "head" {
+                    dirs[node].candidate = true;
+                }
+                break;
+            }
+            hash = edge_hash(hash, &name);
+            node = match child_of(&dirs, &edges, node, hash, &name) {
+                Some(child) => child,
+                None => {
+                    let child = dirs.len();
+                    let depth = dirs[node].depth + 1;
+                    dirs.push(Dir {
+                        name,
+                        parent: node,
+                        depth,
+                        candidate: false,
+                        beside: Beside::default(),
+                    });
+                    edges.entry((node, hash)).or_default().push(child);
+                    child
+                }
+            };
+        }
+    }
+    if !dirs.iter().any(|dir| dir.candidate) {
+        return Ok(());
+    }
+
+    // Second pass: the names that sit beside each candidate HEAD.
+    for (rel, is_dir, is_exec) in &entries {
+        let mut node = 0usize;
+        let mut hash = 0u64;
+        let mut comps = Path::new(rel).components().filter_map(normal).peekable();
+        while let Some(component) = comps.next() {
+            let name = fold_git_name(&component);
+            // Intermediate components are directories whatever the entry is;
+            // only the last carries the entry's own type. Git checks
+            // `access(..., X_OK)` on `objects` and `refs`, so a directory or
+            // an executable file is searchable.
+            let component_is_dir = comps.peek().is_some() || *is_dir;
+            let component_is_searchable = component_is_dir || *is_exec;
+            if dirs[node].candidate {
+                let found = &mut dirs[node].beside;
+                match name.as_str() {
+                    "objects" if component_is_searchable => found.objects = true,
+                    "refs" if component_is_searchable => found.refs = true,
+                    "commondir" => found.commondir = true,
+                    _ => {}
+                }
+            }
+            hash = edge_hash(hash, &name);
+            match child_of(&dirs, &edges, node, hash, &name) {
+                Some(child) => node = child,
+                None => break,
+            }
+        }
+    }
+    let mut refused: Vec<usize> = dirs
+        .iter()
+        .enumerate()
+        .filter(|(_, dir)| dir.beside.commondir || (dir.beside.objects && dir.beside.refs))
+        .map(|(index, _)| index)
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    // Deterministic message: the shallowest then lexicographically first.
+    let min_depth = refused.iter().map(|&index| dirs[index].depth).min();
+    refused.retain(|&index| Some(dirs[index].depth) == min_depth);
+    let mut paths: Vec<String> = refused.iter().map(|&index| path_of(&dirs, index)).collect();
+    paths.sort();
+    let prefix = &paths[0];
+    let shown = if prefix.is_empty() {
+        "<output root>".to_string()
+    } else {
+        prefix.clone()
+    };
+    bail!("manifest paths under {shown:?} would make it a git repository");
+}
+
+/// Chain one folded path component into a prefix hash (FNV-1a). Used only to
+/// select candidates for exact comparison, so collisions cost work, never a
+/// wrong answer.
+fn edge_hash(parent: u64, name: &str) -> u64 {
+    let mut hash = parent ^ 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Separator, so ("ab", "c") and ("a", "bc") do not share a hash.
+    hash ^= 0x2f;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// The same layout check over what is actually on disk. Filesystems alias
+/// names the manifest text does not (Unicode normalization, 8.3 short
+/// names), so two spellings can share one directory; the real tree cannot
+/// disagree with itself.
+///
+/// `Ok(None)` means the tree is inert and `Ok(Some(_))` carries the layout
+/// refusal. `Err` means the walk itself failed: an I/O error says nothing
+/// about the layout, so callers must not treat it as a refusal.
+fn bare_repo_layout_on_disk(dir: &Path) -> Result<Option<anyhow::Error>> {
+    // A worklist, not recursion: a directory iterator holds its descriptor
+    // until it is dropped, so descending inside the loop keeps one descriptor
+    // per ancestor open and can exhaust the process limit on a deep tree that
+    // was written successfully. Each directory is read to the end before the
+    // next one is opened.
+    fn walk(dir: &Path, out: &mut Vec<(String, bool, bool)>) -> Result<()> {
+        let mut pending = vec![(dir.to_path_buf(), String::new())];
+        while let Some((dir, prefix)) = pending.pop() {
+            for entry in
+                std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))?
+            {
+                let entry = entry?;
+                let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                // Git stats entries, so a symlink to a directory counts as a
+                // directory. Descend only into real directories: following
+                // links in the walk could loop.
+                let real_dir = entry.file_type()?.is_dir();
+                // `DirEntry::metadata` does not follow links; git stats
+                // entries, so use a following metadata call for the type.
+                let followed = std::fs::metadata(entry.path()).ok();
+                let is_dir = real_dir || followed.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                // `objects` and `refs` only need to satisfy `access(X_OK)`:
+                // a directory always does, a file only when it is executable.
+                let is_exec = !is_dir
+                    && followed
+                        .as_ref()
+                        .map(entry_is_searchable_file)
+                        .unwrap_or(false);
+                if real_dir {
+                    pending.push((entry.path(), format!("{rel}/")));
+                }
+                // Directories are kept too: git only needs `objects` and
+                // `refs` to exist and be searchable, so an empty one still
+                // completes the layout.
+                out.push((rel, is_dir, is_exec));
+            }
+        }
+        Ok(())
+    }
+    let mut entries = Vec::new();
+    walk(dir, &mut entries)?;
+    Ok(refuse_bare_repo_layout(entries.iter().map(|(p, d, x)| (p.as_str(), *d, *x))).err())
+}
+
+/// Whether git's `access(..., X_OK)` would accept this non-directory entry.
+/// Unix requires an execute bit; platforms without one only test that the
+/// entry exists, so any file found there passes.
+#[cfg(unix)]
+fn entry_is_searchable_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn entry_is_searchable_file(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Remove an output tree that was refused, keeping the refusal as the error
+/// but reporting a failed removal too: a directory left in a refused layout
+/// can still be read as a repository by a later git command.
+fn remove_refused_output(out_dir: &Path, refusal: anyhow::Error) -> anyhow::Error {
+    match std::fs::remove_dir_all(out_dir) {
+        Ok(()) => refusal,
+        Err(cleanup) => refusal.context(format!(
+            "removing {} after the refusal failed ({cleanup}); it may still be \
+             read as a git repository",
+            out_dir.display()
+        )),
+    }
+}
+
+/// True for names git, or the filesystem under it, treats as `.git`: any
+/// case, trailing dots and spaces and NTFS stream suffixes (Windows), the
+/// `git~1` short name, and HFS+ ignorable code points (macOS).
+fn is_git_dir_name(name: &str) -> bool {
+    let folded = fold_git_name(name);
+    folded == ".git" || folded == "git~1"
+}
+
+/// Normalize a path component the way the filesystems under git compare it.
+fn fold_git_name(name: &str) -> String {
+    // Filesystems git runs on compare names under Unicode normalization
+    // (HFS+ writes NFD, APFS compares canonically), so two spellings of one
+    // name must fold together or the layout check sees two directories where
+    // the disk has one. NFC, not NFKC: compatibility folding would merge names
+    // the filesystem keeps distinct. Same choice as the node's visibility
+    // matcher.
+    let name: String = name.nfc().collect();
+    let name = name.split(':').next().unwrap_or("");
+    let folded: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(c,
+                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    // Upper then lower folds non-ASCII letters that case-fold to ASCII (U+017F).
+    folded
+        .trim_end_matches(['.', ' '])
+        .to_uppercase()
+        .to_lowercase()
 }
 
 /// Rebuild a published release from Arweave and IPFS, without the node
@@ -1978,6 +2283,55 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
 
     // The manifest verified: from here a broken object is a fetch failure
     // naming the object, not another candidate.
+    //
+    // Validate the output choice against the signed path set before any
+    // object download. The manifest byte cap does not bound the work a
+    // hostile signed manifest can ask for, and a path set that would plant
+    // git metadata must be refused without fetching its objects.
+    let out_dir = args.output.clone().unwrap_or_else(|| {
+        // `release_commit` is untrusted anchor text: truncate by chars so a
+        // multi-byte boundary cannot panic, like a raw byte slice would.
+        let short: String = anchor.release_commit.chars().take(8).collect();
+        PathBuf::from(format!("{name}-{short}"))
+    });
+    // `symlink_metadata` follows a trailing separator or `.`, so `link/` would
+    // pass a check on the raw path while every write goes through the link.
+    // Probe the path the way the OS resolves it.
+    let out_dir: PathBuf = out_dir.components().collect();
+    if out_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        // Writes would follow the link while a refused tree's cleanup only
+        // unlinks it, leaving the poisoned tree behind at the target.
+        bail!(
+            "output path {} is a symlink; pass the directory it points to",
+            out_dir.display()
+        );
+    }
+    if out_dir.exists() {
+        let non_empty = out_dir
+            .read_dir()
+            .with_context(|| format!("output path {} is not a directory", out_dir.display()))?
+            .next()
+            .is_some();
+        if non_empty {
+            bail!("output directory {} is not empty", out_dir.display());
+        }
+    }
+    let out_paths: Vec<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|f| safe_output_path(&out_dir, &f.path))
+        .collect::<Result<_>>()?;
+    refuse_bare_repo_layout(
+        manifest
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), false, false)),
+    )?;
+
     let rec = match &manifest.reconstruction {
         None => None,
         Some(rec_ref) => {
@@ -2034,22 +2388,6 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         bail!("block map has unknown schema {:?}", map.schema);
     }
 
-    let out_dir = args.output.clone().unwrap_or_else(|| {
-        // `release_commit` is untrusted anchor text: truncate by chars so a
-        // multi-byte boundary cannot panic, like a raw byte slice would.
-        let short: String = anchor.release_commit.chars().take(8).collect();
-        PathBuf::from(format!("{name}-{short}"))
-    });
-    if out_dir.exists() {
-        let non_empty = out_dir
-            .read_dir()
-            .with_context(|| format!("output path {} is not a directory", out_dir.display()))?
-            .next()
-            .is_some();
-        if non_empty {
-            bail!("output directory {} is not empty", out_dir.display());
-        }
-    }
     std::fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
 
     let rec_by_path: HashMap<&str, &FileEntry> = rec
@@ -2057,68 +2395,106 @@ pub async fn fetch_model(args: &FetchArgs) -> Result<FetchReport> {
         .map(|r| r.files.iter().map(|f| (f.path.as_str(), f)).collect())
         .unwrap_or_default();
     let mut cache = BlockCache::new();
-    let mut total = 0u64;
-    for file in &manifest.files {
-        let out_path = safe_output_path(&out_dir, &file.path)?;
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match file.storage {
-            StorageKind::Git => {
-                // Git-stored bytes are pinned by the block-map job under
-                // `files` keyed by manifest sha256; `blocks` is the fallback
-                // for maps written before that index existed.
-                let cid = map
-                    .files
-                    .get(&file.sha256)
-                    .or_else(|| map.blocks.get(&file.sha256))
-                    .with_context(|| {
+    let written: Result<u64> = async {
+        let mut total = 0u64;
+        for (file, out_path) in manifest.files.iter().zip(out_paths.iter()) {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match file.storage {
+                StorageKind::Git => {
+                    // Git-stored bytes are pinned by the block-map job under
+                    // `files` keyed by manifest sha256; `blocks` is the fallback
+                    // for maps written before that index existed.
+                    let cid = map
+                        .files
+                        .get(&file.sha256)
+                        .or_else(|| map.blocks.get(&file.sha256))
+                        .with_context(|| {
+                            format!(
+                                "{}: block map has no CID for file {}",
+                                file.path, file.sha256
+                            )
+                        })?;
+                    if !url_path_safe(cid) {
+                        bail!("{}: block map CID is not URL-safe", file.path);
+                    }
+                    let bytes = get_capped(
+                        &client,
+                        &format!("{ig}/ipfs/{cid}"),
+                        OBJECT_FETCH_CAP,
+                        &format!("file {}", file.path),
+                    )
+                    .await?;
+                    let got = sha256_hex(&bytes);
+                    if got != file.sha256 {
+                        bail!(
+                            "{}: fetched bytes hash to {got}, manifest declares {}",
+                            file.path,
+                            file.sha256
+                        );
+                    }
+                    // `create_new`: a file that appeared at this path after
+                    // the emptiness check is refused, not overwritten.
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(out_path)
+                        .with_context(|| format!("write {}", out_path.display()))?;
+                    f.write_all(&bytes)
+                        .with_context(|| format!("write {}", out_path.display()))?;
+                    total += bytes.len() as u64;
+                }
+                StorageKind::Chunked => {
+                    let entry = rec_by_path.get(file.path.as_str()).with_context(|| {
                         format!(
-                            "{}: block map has no CID for file {}",
-                            file.path, file.sha256
+                            "{}: reconstruction object has no entry for a manifest file",
+                            file.path
                         )
                     })?;
-                if !url_path_safe(cid) {
-                    bail!("{}: block map CID is not URL-safe", file.path);
+                    let rec = rec.as_ref().expect("chunked file implies reconstruction");
+                    let mut source = BlockSource {
+                        client: &client,
+                        ig,
+                        map: &map,
+                        cache: &mut cache,
+                    };
+                    total +=
+                        rebuild_chunked(&mut source, rec, entry, &file.sha256, file.size, out_path)
+                            .await?;
                 }
-                let bytes = get_capped(
-                    &client,
-                    &format!("{ig}/ipfs/{cid}"),
-                    OBJECT_FETCH_CAP,
-                    &format!("file {}", file.path),
-                )
-                .await?;
-                let got = sha256_hex(&bytes);
-                if got != file.sha256 {
-                    bail!(
-                        "{}: fetched bytes hash to {got}, manifest declares {}",
-                        file.path,
-                        file.sha256
-                    );
-                }
-                std::fs::write(&out_path, &bytes)
-                    .with_context(|| format!("write {}", out_path.display()))?;
-                total += bytes.len() as u64;
-            }
-            StorageKind::Chunked => {
-                let entry = rec_by_path.get(file.path.as_str()).with_context(|| {
-                    format!(
-                        "{}: reconstruction object has no entry for a manifest file",
-                        file.path
-                    )
-                })?;
-                let rec = rec.as_ref().expect("chunked file implies reconstruction");
-                let mut source = BlockSource {
-                    client: &client,
-                    ig,
-                    map: &map,
-                    cache: &mut cache,
-                };
-                total +=
-                    rebuild_chunked(&mut source, rec, entry, &file.sha256, file.size, &out_path)
-                        .await?;
             }
         }
+        Ok(total)
+    }
+    .await;
+    let total = match written {
+        Ok(total) => total,
+        Err(e) => {
+            // A mid-fetch error keeps the files written so far (pre-existing
+            // behavior), but a partial tree in a git-toxic layout must not
+            // survive: the manifest scan cannot see filesystem aliasing, so
+            // check what is actually on disk before returning. A failed walk
+            // is not a refusal: keep the tree and report the walk error.
+            match bare_repo_layout_on_disk(&out_dir) {
+                Ok(Some(refusal)) => return Err(remove_refused_output(&out_dir, refusal)),
+                Ok(None) => {}
+                Err(walk) => {
+                    return Err(e.context(format!(
+                        "checking the partial output for a git layout also failed: {walk:#}"
+                    )))
+                }
+            }
+            return Err(e);
+        }
+    };
+
+    match bare_repo_layout_on_disk(&out_dir) {
+        Ok(Some(refusal)) => return Err(remove_refused_output(&out_dir, refusal)),
+        Ok(None) => {}
+        // A walk failure is not a refusal: keep the verified output and
+        // report the I/O error.
+        Err(walk) => return Err(walk.context("checking the fetched output for a git layout")),
     }
 
     Ok(FetchReport {
@@ -2151,6 +2527,319 @@ async fn cmd_fetch(args: FetchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_repo_layout_is_refused_at_any_depth() {
+        let as_files = |v: &Vec<&'static str>| -> Vec<(&'static str, bool, bool)> {
+            v.iter().map(|p| (*p, false, false)).collect()
+        };
+        for bad in [
+            vec!["HEAD", "objects/x", "refs/heads/m", "config"],
+            vec!["sub/HEAD", "sub/objects/x", "sub/refs/heads/m"],
+            vec!["head", "Objects/x", "REFS/heads/m"],
+            vec!["HEAD", "commondir"],
+            vec!["a/b/HEAD", "a/b/commondir"],
+            vec!["sub//HEAD", "sub/objects/x", "sub/refs/y"],
+            vec!["sub/./HEAD", "sub/./commondir"],
+            vec!["sub/HEAD", "sub//objects/x", "sub/./refs/y"],
+            vec!["HEAD", "objectſ/x", "refſ/y"],
+        ] {
+            assert!(
+                refuse_bare_repo_layout(as_files(&bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        for ok in [
+            vec!["HEAD"],
+            vec!["HEAD", "objects/x"],
+            vec!["objects/x", "refs/heads/m"],
+            vec!["HEAD", "a/objects/x", "b/refs/y"],
+            vec!["README.md", "weights/model.bin"],
+            // Git requires `objects` and `refs` to be directories; regular
+            // files with those names do not make a repository.
+            vec!["HEAD", "objects", "refs"],
+        ] {
+            assert!(
+                refuse_bare_repo_layout(as_files(&ok)).is_ok(),
+                "{ok:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_repo_layout_needs_head_to_be_a_file() {
+        // Git reads HEAD as a file or a supported symlink: a directory named
+        // HEAD is not a repository's HEAD, so it must not refuse a release.
+        let dir_head = [
+            ("HEAD/notes.txt", false, false),
+            ("objects/x", false, false),
+            ("refs/y", false, false),
+        ];
+        assert!(refuse_bare_repo_layout(dir_head.into_iter()).is_ok());
+        let file_head = [
+            ("HEAD", false, false),
+            ("objects/x", false, false),
+            ("refs/y", false, false),
+        ];
+        assert!(refuse_bare_repo_layout(file_head.into_iter()).is_err());
+    }
+
+    #[test]
+    fn on_disk_bare_repo_layout_is_refused_and_benign_trees_pass() {
+        let bad = tempfile::tempdir().unwrap();
+        for f in ["sub/HEAD", "sub/objects/x", "sub/deep/refs/y", "sub/refs/z"] {
+            let path = bad.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let refused = bare_repo_layout_on_disk(bad.path()).unwrap();
+        assert!(refused.is_some());
+        assert!(refused.unwrap().to_string().contains("git repository"));
+
+        let ok = tempfile::tempdir().unwrap();
+        for f in ["HEAD", "a/objects/x", "b/refs/y", "README.md"] {
+            let path = ok.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        assert!(bare_repo_layout_on_disk(ok.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn on_disk_layout_counts_empty_dirs_and_ignores_a_head_directory() {
+        // Git only needs `objects` and `refs` to exist: empty ones still
+        // complete the layout, and the write loop can leave empty parents.
+        let empty_dirs = tempfile::tempdir().unwrap();
+        std::fs::write(empty_dirs.path().join("HEAD"), b"x").unwrap();
+        std::fs::create_dir(empty_dirs.path().join("objects")).unwrap();
+        std::fs::create_dir(empty_dirs.path().join("refs")).unwrap();
+        assert!(bare_repo_layout_on_disk(empty_dirs.path())
+            .unwrap()
+            .is_some());
+
+        // A directory named HEAD is not a Git HEAD file.
+        let dir_head = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir_head.path().join("HEAD")).unwrap();
+        std::fs::write(dir_head.path().join("HEAD/notes.txt"), b"x").unwrap();
+        std::fs::create_dir(dir_head.path().join("objects")).unwrap();
+        std::fs::create_dir(dir_head.path().join("refs")).unwrap();
+        assert!(bare_repo_layout_on_disk(dir_head.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn on_disk_layout_requires_objects_and_refs_to_be_searchable() {
+        // Git checks `access(..., X_OK)` on these entries: a directory is
+        // searchable, a plain file only where it is executable (or where the
+        // platform has no execute bit), and a symlink to a directory counts.
+        let files = tempfile::tempdir().unwrap();
+        std::fs::write(files.path().join("HEAD"), b"x").unwrap();
+        std::fs::write(files.path().join("objects"), b"x").unwrap();
+        std::fs::write(files.path().join("refs"), b"x").unwrap();
+        let refused = bare_repo_layout_on_disk(files.path()).unwrap();
+        #[cfg(unix)]
+        assert!(refused.is_none(), "non-executable files are not searchable");
+        #[cfg(not(unix))]
+        assert!(refused.is_some(), "without an execute bit any file passes");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // An executable regular file is accepted by `access(X_OK)`, so it
+            // completes the layout just like a directory.
+            let exec_files = tempfile::tempdir().unwrap();
+            std::fs::write(exec_files.path().join("HEAD"), b"x").unwrap();
+            for name in ["objects", "refs"] {
+                let path = exec_files.path().join(name);
+                std::fs::write(&path, b"x").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(bare_repo_layout_on_disk(exec_files.path())
+                .unwrap()
+                .is_some());
+
+            let linked = tempfile::tempdir().unwrap();
+            std::fs::write(linked.path().join("HEAD"), b"x").unwrap();
+            std::fs::create_dir(linked.path().join("objects-target")).unwrap();
+            std::fs::create_dir(linked.path().join("refs")).unwrap();
+            std::os::unix::fs::symlink(
+                linked.path().join("objects-target"),
+                linked.path().join("objects"),
+            )
+            .unwrap();
+            assert!(bare_repo_layout_on_disk(linked.path()).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn on_disk_walk_error_is_not_a_layout_refusal() {
+        // A walk I/O error says nothing about the layout, so callers must not
+        // remove the output or report a refusal for it.
+        let out = tempfile::tempdir().unwrap();
+        let locked = out.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("HEAD"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&locked).is_ok() {
+                // A privileged user can read it anyway: no walk failure.
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Without permission bits the walk cannot be made to fail here.
+            return;
+        }
+        let err = bare_repo_layout_on_disk(out.path()).unwrap_err();
+        assert!(!err.to_string().contains("git repository"), "{err}");
+        assert!(
+            out.path().exists(),
+            "a walk error must not remove the output"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn bare_repo_layout_folds_unicode_normalization() {
+        // macOS filesystems compare NFC and NFD spellings as one name, so the
+        // pre-write scan must see one directory where the disk will have one.
+        let paths = [
+            "caf\u{e9}/HEAD",
+            "cafe\u{301}/objects/x",
+            "cafe\u{301}/refs/y",
+        ];
+        let err =
+            refuse_bare_repo_layout(paths.into_iter().map(|p| (p, false, false))).unwrap_err();
+        assert!(err.to_string().contains("git repository"), "{err}");
+        // Two genuinely different directories stay accepted.
+        let ok = ["caf\u{e9}/HEAD", "cafe/objects/x", "cafe/refs/y"];
+        assert!(refuse_bare_repo_layout(ok.into_iter().map(|p| (p, false, false))).is_ok());
+    }
+
+    #[test]
+    fn bare_repo_layout_scans_a_deep_chain_of_candidates() {
+        // A manifest can put a HEAD file at every level of one chain, so every
+        // prefix is a candidate HEAD directory. Keeping a copy of each prefix
+        // there is quadratic in the manifest size; the candidate index is a
+        // trie instead. The deepest candidate is the only complete layout.
+        let depth = 512;
+        let mut chain = String::new();
+        let mut owned: Vec<String> = Vec::new();
+        for _ in 0..depth {
+            chain.push_str("a/");
+            owned.push(format!("{chain}HEAD"));
+        }
+        owned.push(format!("{chain}objects/x"));
+        owned.push(format!("{chain}refs/y"));
+        let entries: Vec<(&str, bool, bool)> = owned
+            .iter()
+            .map(|path| (path.as_str(), false, false))
+            .collect();
+        let err = refuse_bare_repo_layout(entries).unwrap_err();
+        let expected = vec!["a"; depth].join("/");
+        assert!(
+            err.to_string().contains(&format!("{expected:?}")),
+            "the deepest candidate is the only complete layout: {err}"
+        );
+    }
+
+    #[test]
+    fn bare_repo_layout_handles_deep_paths() {
+        // The manifest byte cap does not bound depth, so the scan must not
+        // clone every prefix: this path is ~8 KiB but has thousands of
+        // components.
+        let deep = format!("{}HEAD", "a/".repeat(4096));
+        let objects = format!("{}objects/x", "a/".repeat(4096));
+        let refs = format!("{}refs/y", "a/".repeat(4096));
+        assert!(refuse_bare_repo_layout(
+            [
+                (deep.as_str(), false, false),
+                (objects.as_str(), false, false),
+                (refs.as_str(), false, false)
+            ]
+            .into_iter()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refused_output_is_removed_and_a_failed_removal_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        for f in ["HEAD", "objects/x", "refs/y"] {
+            let path = out.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let refusal = bare_repo_layout_on_disk(&out)
+            .unwrap()
+            .expect("bare layout must be refused");
+        let err = remove_refused_output(&out, refusal);
+        assert!(err.to_string().contains("git repository"), "{err}");
+        assert!(!out.exists(), "a refused output must not survive");
+
+        // A removal that cannot succeed is reported, never swallowed: the
+        // caller must know the tree may still be read as a repository.
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let err = remove_refused_output(&file, anyhow::anyhow!("refused layout"));
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("refused layout"), "{rendered}");
+        assert!(
+            rendered.contains("after the refusal failed"),
+            "a failed cleanup must be surfaced: {rendered}"
+        );
+    }
+
+    #[test]
+    fn output_path_refuses_git_dir_components_and_keeps_git_named_files() {
+        let base = Path::new("/out");
+        for bad in [
+            ".git",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            ".Git/config",
+            "sub/.git",
+            "sub/.git/config",
+            ".git./config",
+            ".git /config",
+            ".git::$INDEX_ALLOCATION/config",
+            "git~1/config",
+            "GIT~1/config",
+            ".g\u{200c}it/config",
+            ".\u{feff}git/config",
+        ] {
+            assert!(
+                safe_output_path(base, bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        for ok in [
+            ".gitignore",
+            ".gitattributes",
+            ".github/workflows/x.yml",
+            "model.git/config",
+            "weights/.gitkeep",
+            "git/config",
+            "git~2/config",
+            "my.git",
+            "README.md",
+        ] {
+            assert_eq!(
+                safe_output_path(base, ok).unwrap(),
+                base.join(ok),
+                "{ok:?} must be accepted"
+            );
+        }
+    }
 
     #[test]
     fn remaining_url_encoding_model_gateway_rejects_dot_segment() {
