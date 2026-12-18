@@ -1243,9 +1243,7 @@ pub async fn get_blob(
 
     // Guess content type
     let mime = match file_path.rsplit('.').next() {
-        Some("html") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js") => "application/javascript; charset=utf-8",
+        Some("html") | Some("css") | Some("js") => "text/plain; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("md") => "text/markdown; charset=utf-8",
         Some("rs") | Some("py") | Some("ts") | Some("sh") | Some("txt") | Some("toml")
@@ -1270,6 +1268,7 @@ pub async fn get_blob(
         [
             (header::CONTENT_TYPE, mime.to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
         body,
     )

@@ -56,6 +56,11 @@ path = "tests/hf_api.rs"
 required-features = ["test-harness"]
 
 [[test]]
+name = "blob_content_security"
+path = "tests/blob_content_security.rs"
+required-features = ["test-harness"]
+
+[[test]]
 name = "model_hosting_e2e"
 path = "tests/model_hosting_e2e.rs"
 required-features = ["model-hosting-e2e"]

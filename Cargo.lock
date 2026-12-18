@@ -7318,6 +7318,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twigpine-core",
+ "unicode-normalization",
  "url",
  "urlencoding",
  "uuid",
