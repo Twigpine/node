@@ -2195,6 +2195,7 @@ mod completeness {
         // the owner scan dropping require_owner / require_repo_owner.
         read_marked.remove("authorize_repo_read");
         read_marked.remove("visibility_check");
+        read_marked.remove("retain_readable_tree_entries");
 
         // Non-vacuous floor: the tree has 41 read-gate-marked handlers today. If the
         // marker scan silently found far fewer, the orphan loop below would pass by
