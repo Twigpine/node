@@ -639,7 +639,7 @@ Use a dedicated low-balance operator wallet. Do not use a treasury wallet as the
 
 ## Building from source
 
-Requires Rust 1.91+.
+Requires Rust 1.94.1+.
 
 ```bash
 cargo build --release -p twigpine-node -p twigpine-cli -p git-remote-twigpine

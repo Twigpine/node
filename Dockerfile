@@ -4,7 +4,7 @@
 # Multi-arch (linux/amd64, linux/arm64), non-root runtime, HEALTHCHECK.
 
 # ── Build stage ─────────────────────────────────────────────────────────────
-FROM rust:1.91-bookworm AS builder
+FROM rust:1.94.1-bookworm AS builder
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
