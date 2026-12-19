@@ -19112,7 +19112,12 @@ mod tests {
         // walk now enumerates history with one `git log --all --raw`
         // (`object_paths`), so a successful re-key on the cloned path
         // emits it from the post-receive tail.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        //
+        // 60s is a liveness bound, not a latency bound: the tail is spawned
+        // above `release`, but under full-suite contention its first DB await
+        // and the git walk can take many seconds. Pre-fix the tail is never
+        // spawned, so a long deadline still discriminates.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !p2_logged(&log, "log --all --raw") {
             assert!(
                 std::time::Instant::now() < deadline,
