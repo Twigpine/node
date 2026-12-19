@@ -5,6 +5,7 @@
 //! `is_public` flag. It performs no I/O so it is exhaustively unit tested.
 
 use crate::db::{RepoRecord, VisibilityRule};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
@@ -21,8 +22,18 @@ pub enum Decision {
 /// NFKC: compatibility folding (ligatures, full-width forms) would merge paths
 /// the filesystem treats as distinct and over-withhold. Both sides of every
 /// comparison must pass through this, or the skew just moves.
-fn nfc(s: &str) -> String {
-    s.nfc().collect()
+///
+/// Borrows when the input is already NFC (the overwhelmingly common case:
+/// every ASCII path), so the matcher allocates only for genuinely
+/// non-NFC input. `visibility_check` runs once per path per rule during
+/// pack filtering, so an unconditional `collect` here was three
+/// allocations per rule per object.
+fn nfc(s: &str) -> Cow<'_, str> {
+    if unicode_normalization::is_nfc(s) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.nfc().collect())
+    }
 }
 
 /// True if `caller` is the repo owner. Uses [`crate::api::did_matches`] so the
@@ -45,6 +56,10 @@ fn glob_prefix(glob: &str) -> &str {
 
 /// Does `glob` match `path`? "/" matches everything; "/secret" matches
 /// "/secret" and any "/secret/..." descendant.
+///
+/// `path` must already be NFC-normalized: `visibility_check` normalizes it once
+/// per call rather than once per rule, since the matcher runs per object path
+/// during pack filtering.
 fn glob_matches(glob: &str, path: &str) -> bool {
     let prefix = glob_prefix(glob);
     if prefix == "/" {
@@ -53,8 +68,10 @@ fn glob_matches(glob: &str, path: &str) -> bool {
     // Compare in NFC so an NFC rule matches a canonically-equivalent NFD path
     // (and vice versa). Both sides normalized here — the single matcher seam.
     let prefix = nfc(prefix);
-    let path = nfc(path);
-    path == prefix || path.starts_with(&format!("{prefix}/"))
+    path == prefix.as_ref()
+        || path
+            .strip_prefix(prefix.as_ref())
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Specificity = length of the (normalized) match prefix; longer is more
@@ -86,9 +103,14 @@ pub fn visibility_check(
     // Most-specific matching rule wins. On equal specificity the last rule in
     // DB order is chosen; `list_visibility_rules` orders by `path_glob`, so this
     // is deterministic.
+    //
+    // The path is normalized ONCE per call, not once per rule: the matcher runs
+    // per object path during pack filtering, so normalizing inside the filter
+    // would redo identical work for every rule.
+    let path = nfc(path);
     let best = rules
         .iter()
-        .filter(|r| glob_matches(&r.path_glob, path))
+        .filter(|r| glob_matches(&r.path_glob, &path))
         .max_by_key(|r| specificity(&r.path_glob));
 
     match best {
