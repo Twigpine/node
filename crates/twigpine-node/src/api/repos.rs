@@ -19098,10 +19098,18 @@ mod tests {
             }
         }
         assert!(ran, "the push must reach receive-pack");
-        // Settle into the parked state. Whether the tail's walk has already started
-        // by now is immaterial: pre-fix no tail is ever spawned, because `release`
-        // never returns, so the marker below can only come from a spawn above it.
-        for _ in 0..5 {
+        // Wait until `release` is actually entered rather than settling for a
+        // fixed delay: the outcome commit between receive-pack and the tail
+        // spawn is unbounded, and dropping while it is still in flight would
+        // cancel the push before any tail existed, failing the marker below for
+        // the wrong reason. The tail is spawned above `release`, so reaching the
+        // gate proves the spawn already ran.
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.repo_store.pre_unlock_gate_reached() == 0 {
+            assert!(
+                std::time::Instant::now() < settle_deadline,
+                "the handler must reach release before the disconnect"
+            );
             let _ = tokio::time::timeout(std::time::Duration::from_millis(10), &mut fut).await;
         }
 
