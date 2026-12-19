@@ -286,6 +286,84 @@ fn sparse_clone_never_parses_a_remote_as_a_git_option() {
     assert_option_shaped_remote_is_a_repository(&["/secret/**".to_string()], None);
 }
 
+/// #851: the sparse arm runs `git checkout -q <branch>`. A name that begins
+/// with `-` is parsed as a checkout option, and `--orphan=<name>` exits 0 after
+/// silently putting the clone on an unborn branch. `--` cannot be the fix
+/// (after `checkout` it turns the name into a pathspec), so the name is refused.
+fn head_of(dest: &Path) -> String {
+    // allow-unbounded-git: test helper reading a local tempdir repo, no request or permit involved
+    let out = Command::new("git")
+        .args(["symbolic-ref", "HEAD"])
+        .current_dir(dest)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn sparse_clone_refuses_an_option_shaped_caller_branch() {
+    let (td, url) = bare_remote(&[("secret/b.txt", b"s\n"), ("a.txt", b"a\n")]);
+    let dest = td.path().join("dest");
+    let err = setup_partial_clone(
+        &dest,
+        &url,
+        &["/secret/**".to_string()],
+        &[],
+        Some("--orphan=pwn"),
+    )
+    .expect_err("an option-shaped branch must be refused, not run as a checkout option")
+    .to_string();
+    assert!(
+        err.contains("--orphan=pwn"),
+        "error names the branch: {err}"
+    );
+    assert_ne!(
+        head_of(&dest),
+        "refs/heads/pwn",
+        "the branch name was parsed as `git checkout --orphan`"
+    );
+}
+
+#[test]
+fn sparse_clone_refuses_an_option_shaped_remote_head() {
+    let (td, url) = bare_remote(&[("secret/b.txt", b"s\n"), ("a.txt", b"a\n")]);
+    let bare = td.path().join("bare.git");
+    g(&["update-ref", "refs/heads/--orphan=pwn", "HEAD"], &bare);
+    g(&["symbolic-ref", "HEAD", "refs/heads/--orphan=pwn"], &bare);
+    let dest = td.path().join("dest");
+    let err = setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None)
+        .expect_err("an option-shaped origin/HEAD must be refused")
+        .to_string();
+    assert!(
+        err.contains("--orphan=pwn"),
+        "error names the branch: {err}"
+    );
+    assert_ne!(
+        head_of(&dest),
+        "refs/heads/pwn",
+        "origin/HEAD was parsed as `git checkout --orphan`"
+    );
+}
+
+#[test]
+fn sparse_clone_still_checks_out_a_named_branch() {
+    let (td, url) = bare_remote(&[("secret/b.txt", b"s\n"), ("a.txt", b"a\n")]);
+    let bare = td.path().join("bare.git");
+    g(&["update-ref", "refs/heads/feature-x", "HEAD"], &bare);
+    let dest = td.path().join("dest");
+    setup_partial_clone(
+        &dest,
+        &url,
+        &["/secret/**".to_string()],
+        &[],
+        Some("feature-x"),
+    )
+    .unwrap();
+    assert_eq!(head_of(&dest), "refs/heads/feature-x");
+    assert!(dest.join("a.txt").exists());
+    assert!(!dest.join("secret/b.txt").exists());
+}
+
 #[test]
 fn sparse_patterns_subtree_and_exact() {
     assert_eq!(sparse_patterns("/secret/**"), vec!["/secret/".to_string()]);
@@ -815,7 +893,7 @@ async fn recover_encrypted_blobs_skips_a_dot_segment_oid_and_keeps_going() {
     served.assert_async().await;
     assert_eq!(paths, vec!["secret/b.txt".to_string()]);
     assert!(
-        warnings().contains("could not fetch encrypted blob .: invalid URL dot segment"),
+        warnings().contains("could not fetch encrypted blob .: not a valid object id"),
         "{}",
         warnings()
     );
@@ -849,4 +927,71 @@ async fn recover_encrypted_blobs_presence_probe_does_not_lazy_fetch() {
         .unwrap();
     served.assert_async().await;
     assert_eq!(paths, vec!["secret/b.txt".to_string()]);
+}
+
+/// A node chooses every inventory OID. One that is not an object id, in
+/// particular an option-shaped one, must never reach `git cat-file` or the
+/// envelope route: it is skipped with a warning and the valid entry after it is
+/// still recovered.
+#[tokio::test]
+async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
+    use twigpine_core::encrypt::seal_blob;
+    use twigpine_core::identity::Keypair;
+
+    reset_warnings();
+    let (_td, dest, oid) = clone_missing_secret_blob();
+    let reader = Keypair::generate();
+    let envelope = seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap();
+    let bad = [
+        "--batch",
+        "-h",
+        "",
+        "abc123",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ];
+    let mut blobs: Vec<_> = bad
+        .iter()
+        .map(|o| serde_json::json!({ "oid": o }))
+        .collect();
+    blobs.push(serde_json::json!({ "oid": oid }));
+
+    let mut server = mockito::Server::new_async().await;
+    let _inv = server
+        .mock("GET", "/api/v1/repos/alice/myrepo/encrypted-blobs")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "blobs": blobs }).to_string())
+        .create_async()
+        .await;
+    let valid_path = format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}");
+    let ok = server
+        .mock("GET", valid_path.as_str())
+        .with_status(200)
+        .with_body(envelope)
+        .expect(1)
+        .create_async()
+        .await;
+    let stray = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex("^/api/v1/repos/alice/myrepo/encrypted-blob/".into()),
+        )
+        .with_status(404)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+        .await
+        .unwrap();
+    assert_eq!(paths, vec!["secret/b.txt".to_string()]);
+    ok.assert_async().await;
+    stray.assert_async().await;
+    for o in bad.iter().filter(|o| !o.is_empty()) {
+        assert!(
+            warnings().contains(&format!("could not fetch encrypted blob {o}:")),
+            "{o:?} must be skipped with a warning: {}",
+            warnings()
+        );
+    }
 }

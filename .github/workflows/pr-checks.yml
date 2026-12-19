@@ -327,7 +327,7 @@ jobs:
       - name: cargo test (real-node deny harness)
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
-        run: cargo test --locked -p twigpine-node --features test-harness --lib --test deny_harness --test models_api
+        run: cargo test --locked -p twigpine-node --features test-harness --lib --test deny_harness --test models_api --test blob_content_security
 
       # Evidence capture for the intermittent pin fault-continuation flake.
       # Only runs when the suite above failed, and never masks that failure:

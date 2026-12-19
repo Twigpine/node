@@ -70,7 +70,7 @@ pub struct PeerResponse {
     pub reachable: bool,
 }
 
-pub(crate) const PUBLIC_HTTP_URL_REQUIREMENT: &str = "must be a public http(s) URL (no loopback, private, localhost, .localhost, .internal, or .local hosts)";
+pub(crate) const PUBLIC_HTTP_URL_REQUIREMENT: &str = "must be a public http(s) URL (no loopback, private, multicast, reserved, or IANA special-purpose IP literals, and no localhost, .localhost, .internal, or .local hosts)";
 
 /// Extract an IPv4 address embedded in an IPv6 literal across the transition
 /// formats that carry one: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible
@@ -216,6 +216,8 @@ pub(crate) fn mirror_upstream_ip_permitted(ip: std::net::IpAddr) -> bool {
 
 /// Whether a peer `http_url` is a public http(s) endpoint safe to register.
 /// Rejects non-http(s) schemes, loopback/unspecified/private/link-local IPs,
+/// multicast, reserved and IANA special-purpose IP literals (the same set the
+/// outbound DNS policy refuses),
 /// and `localhost` / `.localhost` / `.local` / `.internal` hostnames. Used at
 /// announce time and by the boot-time prune of already-poisoned rows.
 pub fn is_public_http_url(raw: &str) -> bool {
@@ -247,9 +249,11 @@ pub fn is_public_http_url(raw: &str) -> bool {
     // before parsing as an IP.
     let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
-        // IP literals share the single DNS/literal classification in
-        // `is_public_ip`; hostname-only rules stay local to this function.
-        return is_public_ip(ip);
+        // IP literals share the classifier the outbound DNS policy applies to
+        // every resolved answer, so a literal accepted here is never one the
+        // node's own egress policy would refuse; hostname-only rules stay
+        // local to this function.
+        return mirror_upstream_ip_permitted(ip);
     } else if !host.contains('.') {
         // A name with no dot at all. The `.local` / `.internal` rules above are
         // suffix checks, so a single label slips both, and the resolver decides
@@ -673,7 +677,7 @@ mod tests {
     fn accepts_public_https_and_http() {
         assert!(is_public_http_url("https://node.twigpine.com"));
         assert!(is_public_http_url("https://manila.gitlawb.com/"));
-        assert!(is_public_http_url("http://203.0.113.10:7545"));
+        assert!(is_public_http_url("http://8.8.8.8:7545"));
     }
 
     #[test]
@@ -730,6 +734,44 @@ mod tests {
     }
 
     #[test]
+    fn rejects_special_purpose_ipv4_and_v6_literals() {
+        // Ranges the outbound DNS policy (`mirror_upstream_ip_permitted`)
+        // refuses: a literal peer URL in one must be refused at announce time
+        // too, or the node requests it directly with no resolver in the way.
+        for bad in [
+            "http://224.0.0.1/",
+            "http://239.255.255.255:7545",
+            "http://240.0.0.1/",
+            "http://255.255.255.255/",
+            "http://192.0.0.8/",
+            "http://192.0.2.1/",
+            "http://192.88.99.1/",
+            "http://198.18.0.1/",
+            "http://198.19.255.255/",
+            "http://198.51.100.7/",
+            "http://203.0.113.10:7545",
+            "http://[ff02::1]/",
+            "http://[2001:db8::1]/",
+            "http://[2002:e000:1::]/",
+            "http://[::ffff:224.0.0.1]/",
+        ] {
+            assert!(!is_public_http_url(bad), "{bad:?} must be rejected");
+        }
+        // Neighbours just outside each refused range stay accepted.
+        for good in [
+            "http://223.255.255.255/",
+            "http://198.17.255.255/",
+            "http://198.20.0.1/",
+            "http://203.0.112.255/",
+            "http://203.0.114.1/",
+            "http://8.8.8.8/",
+            "http://[2606:4700::1111]/",
+        ] {
+            assert!(is_public_http_url(good), "{good:?} must be accepted");
+        }
+    }
+
+    #[test]
     fn rejects_dotless_single_label_hosts() {
         // `.local` and `.internal` are suffix checks, so a name with no dot at
         // all never matches one. A single-label name is completed by whatever
@@ -778,9 +820,9 @@ mod tests {
     fn accepts_6to4_and_nat64_wrapping_public_v4() {
         // Fold-and-recheck stays consistent with the mapped/compatible handling:
         // a transition address that wraps a public v4 is allowed, only the
-        // private/loopback-wrapping forms above are rejected. 203.0.113.10.
-        assert!(is_public_http_url("http://[2002:cb00:710a::]/"));
-        assert!(is_public_http_url("http://[64:ff9b::cb00:710a]/"));
+        // private/loopback-wrapping forms above are rejected. 8.8.8.8.
+        assert!(is_public_http_url("http://[2002:808:808::]/"));
+        assert!(is_public_http_url("http://[64:ff9b::808:808]/"));
     }
 
     #[test]
@@ -2295,7 +2337,10 @@ mod tests {
         assert_eq!(error, "bad_request");
         assert_eq!(
             message,
-            "http_url must be a public http(s) URL (no loopback, private, localhost, .localhost, .internal, or .local hosts)"
+            format!(
+                "http_url {}",
+                crate::api::peers::PUBLIC_HTTP_URL_REQUIREMENT
+            )
         );
         assert!(
             snapshot(&state.db, &did).await.is_none(),
