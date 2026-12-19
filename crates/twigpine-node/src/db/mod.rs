@@ -697,25 +697,6 @@ pub struct PendingRefTransition {
     pub git_target_kind: Option<String>,
 }
 
-/// #26 Split PR 1 — anchor handoff row, owned by PR 1, consumed by PR 2.
-///
-/// One row per landed occurrence `(request_id, ordinal)`. Tuple columns
-/// remain for lookup/indexing; idempotency is by occurrence id so a
-/// legitimate recurrence (`A->B`, `B->A`, `A->B`) yields three handoffs
-/// while retry of one occurrence remains a no-op.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct AnchorJobCompat {
-    pub id: String,
-    pub repo_id: String,
-    pub ref_name: String,
-    pub old_sha: String,
-    pub new_sha: String,
-    pub pusher_did: String,
-    pub created_at: String,
-    pub claimed_at: Option<String>,
-}
-
 /// #26 Split PR 1 — request-level durability row. One per `git
 /// receive-pack` call. Written in state `received` BEFORE
 /// `receive_pack_raw` runs, so a node crash between intent and the
