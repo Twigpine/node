@@ -19083,8 +19083,9 @@ mod tests {
 
         let mut fut = Box::pin(p2_push(&state, "z6p2tail", "t1"));
 
-        // Drive until receive-pack has run. Nothing between it and `release` awaits,
-        // so a future that stops completing after that point is parked on the gate.
+        // Drive until receive-pack has run. The outcome commit and `release` both
+        // await after it, so poll for the pre-unlock gate below rather than assuming
+        // a fixed point where the future is parked.
         let mut ran = false;
         for _ in 0..1000 {
             let step = tokio::time::timeout(std::time::Duration::from_millis(10), &mut fut).await;
@@ -19098,10 +19099,18 @@ mod tests {
             }
         }
         assert!(ran, "the push must reach receive-pack");
-        // Settle into the parked state. Whether the tail's walk has already started
-        // by now is immaterial: pre-fix no tail is ever spawned, because `release`
-        // never returns, so the marker below can only come from a spawn above it.
-        for _ in 0..5 {
+        // Wait until `release` is actually entered rather than settling for a
+        // fixed delay: the outcome commit between receive-pack and the tail
+        // spawn is unbounded, and dropping while it is still in flight would
+        // cancel the push before any tail existed, failing the marker below for
+        // the wrong reason. The tail is spawned above `release`, so reaching the
+        // gate proves the spawn already ran.
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.repo_store.pre_unlock_gate_reached() == 0 {
+            assert!(
+                std::time::Instant::now() < settle_deadline,
+                "the handler must reach release before the disconnect"
+            );
             let _ = tokio::time::timeout(std::time::Duration::from_millis(10), &mut fut).await;
         }
 
@@ -19112,7 +19121,12 @@ mod tests {
         // walk now enumerates history with one `git log --all --raw`
         // (`object_paths`), so a successful re-key on the cloned path
         // emits it from the post-receive tail.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        //
+        // 60s is a liveness bound, not a latency bound: the tail is spawned
+        // above `release`, but under full-suite contention its first DB await
+        // and the git walk can take many seconds. Pre-fix the tail is never
+        // spawned, so a long deadline still discriminates.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !p2_logged(&log, "log --all --raw") {
             assert!(
                 std::time::Instant::now() < deadline,

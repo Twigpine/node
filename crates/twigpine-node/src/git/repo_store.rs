@@ -114,6 +114,10 @@ pub struct RepoStore {
     /// `RepoWriteGuard::test_pre_unlock_gate`. Never set outside tests.
     #[cfg(test)]
     pre_unlock_gate: Option<Arc<tokio::sync::Notify>>,
+    /// Counts guards that reached the pre-unlock gate. See
+    /// [`RepoStore::pre_unlock_gate_reached`].
+    #[cfg(test)]
+    pre_unlock_gate_reached: Arc<std::sync::atomic::AtomicUsize>,
     /// Per store rather than a process global, so parallel tests do not see each
     /// other's uploads. See [`RepoStore::tigris_upload_site_reached`].
     #[cfg(test)]
@@ -255,6 +259,14 @@ impl RepoStore {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Test-only: how many write guards from this store have reached the
+    /// pre-unlock gate. See [`RepoWriteGuard::release`].
+    #[cfg(all(test, unix))]
+    pub fn pre_unlock_gate_reached(&self) -> usize {
+        self.pre_unlock_gate_reached
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn new(
         repos_dir: PathBuf,
         tigris: Option<RepoArchive>,
@@ -272,6 +284,8 @@ impl RepoStore {
             cold_downloads: ColdDownloadLocks::default(),
             #[cfg(test)]
             pre_unlock_gate: None,
+            #[cfg(test)]
+            pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -1117,6 +1131,8 @@ impl RepoStore {
             path_handed_out: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_pre_unlock_gate: self.pre_unlock_gate.clone(),
+            #[cfg(test)]
+            pre_unlock_gate_reached: Arc::clone(&self.pre_unlock_gate_reached),
             #[cfg(test)]
             upload_site_reached: Arc::clone(&self.upload_site_reached),
         };
@@ -2688,6 +2704,8 @@ pub struct RepoWriteGuard {
     #[cfg(test)]
     test_pre_unlock_gate: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
+    pre_unlock_gate_reached: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     upload_site_reached: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -3253,6 +3271,8 @@ impl RepoWriteGuard {
         // future mid-unlock (connection owned, not yet released).
         #[cfg(test)]
         if let Some(gate) = self.test_pre_unlock_gate.clone() {
+            self.pre_unlock_gate_reached
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             gate.notified().await;
         }
         // A lock-hold deadline already past is excluded by `hold_bounded`
@@ -4923,6 +4943,8 @@ pub(crate) mod tests {
             #[cfg(test)]
             test_pre_unlock_gate: None,
             #[cfg(test)]
+            pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         // Must complete without panic and issue no unlock.
@@ -5294,6 +5316,8 @@ pub(crate) mod tests {
             path_handed_out: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_pre_unlock_gate: None,
+            #[cfg(test)]
+            pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
@@ -11446,6 +11470,8 @@ pub(crate) mod tests {
             path_handed_out: Arc::new(AtomicBool::new(true)),
             #[cfg(test)]
             test_pre_unlock_gate: None,
+            #[cfg(test)]
+            pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
