@@ -19083,8 +19083,9 @@ mod tests {
 
         let mut fut = Box::pin(p2_push(&state, "z6p2tail", "t1"));
 
-        // Drive until receive-pack has run. Nothing between it and `release` awaits,
-        // so a future that stops completing after that point is parked on the gate.
+        // Drive until receive-pack has run. The outcome commit and `release` both
+        // await after it, so poll for the pre-unlock gate below rather than assuming
+        // a fixed point where the future is parked.
         let mut ran = false;
         for _ in 0..1000 {
             let step = tokio::time::timeout(std::time::Duration::from_millis(10), &mut fut).await;
