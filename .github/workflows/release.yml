@@ -137,7 +137,7 @@ jobs:
       # image happens to ship, so the lock this job writes comes off the same
       # stable channel the other cargo jobs use. Not a claim of identical
       # resolution: `stable` still moves between runs, and the MSRV gate
-      # checks this same lock on 1.91 (pr-checks.yml). It only removes the
+      # checks this same lock on 1.94.1 (pr-checks.yml). It only removes the
       # runner image as an undeclared input.
       - name: Install Rust toolchain
         if: ${{ steps.resolve.outputs.branch != '' }}

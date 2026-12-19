@@ -504,7 +504,7 @@ jobs:
         run: cargo audit
 
   msrv:
-    name: MSRV (Rust 1.91)
+    name: MSRV (Rust 1.94.1)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -515,10 +515,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Rust 1.91
-        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # 1.91
+      - name: Set up Rust 1.94.1
+        uses: dtolnay/rust-toolchain@eecf45b96324731e2a3f6b1c1978aed2ee5e57db # 1.94.1
         with:
-          toolchain: "1.91"
+          toolchain: "1.94.1"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
@@ -533,7 +533,7 @@ jobs:
     # Runs when the image's own inputs change: the Dockerfile, the manifests
     # its dependency layer copies, the lockfile, bootstrap-peers.json. A
     # source-only Rust change is already compiled by `build --release` (stable)
-    # and `MSRV` (1.91, the image's toolchain); push to main still runs this.
+    # and `MSRV` (1.94.1, the image's toolchain); push to main still runs this.
     needs: changes
     if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
