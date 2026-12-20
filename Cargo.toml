@@ -25,7 +25,7 @@ ignored-paths = ["crates/twigpine-node/tests/fixtures/git_shim.rs"]
 # (not `rust`) because the rust strategy unconditionally tries to rewrite this
 # virtual workspace root as a package manifest and errors out.
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.94.1"
 license = "MIT OR Apache-2.0"
 authors = ["Twigpine contributors"]
 repository = "https://github.com/Twigpine/node"
