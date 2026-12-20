@@ -1373,7 +1373,11 @@ pub(crate) async fn ingest_keygraft_log(
         );
     }
 
-    match crate::keygraft_log::accept_log(db, &record.envelopes).await {
+    // Witnessing is deliberately limited to direct HTTP publication for now:
+    // signing receipts for gossiped logs is a replication-policy decision
+    // (which peers' logs deserve this node's anchor, and how receipts
+    // themselves replicate) that the initial witness surface does not take on.
+    match crate::keygraft_log::accept_log(db, &record.envelopes, None).await {
         Ok(accepted) => KeygraftIngestOutcome::Accepted {
             new_records: accepted.new_records,
         },
@@ -11525,6 +11529,7 @@ mod tests {
         crate::keygraft_log::accept_log(
             middle_extra.db.as_ref(),
             std::slice::from_ref(&fixture.binding),
+            None,
         )
         .await
         .expect("the middle node must start with the canonical first-seen log");

@@ -9,13 +9,19 @@ use keygraft::record::Envelope;
 use keygraft::verify::{verify_log, VerifierConfig, VerifyOutput};
 use keygraft::ErrorCode;
 
-use crate::db::{Db, KeygraftLogRow};
+use crate::db::{Db, KeygraftLogRow, KeygraftWitnessReceiptRow};
+use crate::keygraft_witness::KeygraftWitness;
 
 pub(crate) struct AcceptedKeygraftLog {
     pub(crate) did: String,
     #[cfg(feature = "p2p")]
     pub(crate) new_records: usize,
     pub(crate) output: VerifyOutput,
+    /// Canonical receipt envelopes this node's witness key has issued for the
+    /// binding (`seq == 0`) and latest records, read back from storage after
+    /// the write so a resubmission returns the immutable first-seen receipt.
+    /// Empty when the node is not configured as a witness.
+    pub(crate) receipts: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -42,6 +48,7 @@ impl KeygraftAcceptError {
 pub(crate) async fn accept_log(
     db: &Db,
     envelopes: &[String],
+    witness: Option<&KeygraftWitness>,
 ) -> Result<AcceptedKeygraftLog, KeygraftAcceptError> {
     if envelopes.is_empty() || envelopes.len() > keygraft::verify::MAX_LOG_RECORDS {
         return Err(KeygraftAcceptError::BadLog(keygraft::Error::new(
@@ -141,6 +148,59 @@ pub(crate) async fn accept_log(
         .insert_rows(&did, &new_rows)
         .await
         .map_err(|err| KeygraftAcceptError::internal("storing keygraft log rows", err))?;
+
+    // Witness issuance happens inside the same transaction as the log write,
+    // so a receipt never exists for a log this node did not commit, and never
+    // for a log verification rejected (every error path above returns before
+    // this point). Only the two records `evaluate_receipts` anchors are
+    // signed: the binding (`seq == 0`) and the latest record. The timestamp
+    // is this node's own clock reading from verification time, never a
+    // record-supplied `created` field, because the receipt's whole value is
+    // proving the record was seen BEFORE a classical break.
+    let mut receipts = Vec::new();
+    if let Some(witness) = witness {
+        let first = &parsed[0];
+        let last = parsed.last().expect("non-empty log checked above");
+        let mut targets = vec![first];
+        if last.body.seq != first.body.seq {
+            targets.push(last);
+        }
+        let target_seqs: Vec<u64> = targets.iter().map(|e| e.body.seq).collect();
+        let witness_key = witness.public_key();
+        let existing = write
+            .receipts_for_seqs(&did, witness_key, &target_seqs)
+            .await
+            .map_err(|err| KeygraftAcceptError::internal("loading witness receipts", err))?;
+        for target in targets {
+            if existing.iter().any(|row| row.seq == target.body.seq) {
+                continue;
+            }
+            let receipt_json = witness
+                .sign_receipt(&did, target.body.seq, target.record_id().as_str(), now)
+                .map_err(|err| KeygraftAcceptError::internal("signing witness receipt", err))?;
+            write
+                .insert_receipt(
+                    &did,
+                    &KeygraftWitnessReceiptRow {
+                        seq: target.body.seq,
+                        record_id: target.record_id().as_str().to_owned(),
+                        witness_key: witness_key.to_owned(),
+                        receipt_time: now,
+                        receipt_json,
+                    },
+                )
+                .await
+                .map_err(|err| KeygraftAcceptError::internal("storing witness receipt", err))?;
+        }
+        receipts = write
+            .receipts_for_seqs(&did, witness_key, &target_seqs)
+            .await
+            .map_err(|err| KeygraftAcceptError::internal("reading back witness receipts", err))?
+            .into_iter()
+            .map(|row| row.receipt_json)
+            .collect();
+    }
+
     write
         .commit()
         .await
@@ -151,5 +211,6 @@ pub(crate) async fn accept_log(
         #[cfg(feature = "p2p")]
         new_records,
         output,
+        receipts,
     })
 }
