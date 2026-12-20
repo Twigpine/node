@@ -226,6 +226,17 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_P2P_KEY", default_value = DEFAULT_P2P_KEY_PATH)]
     pub p2p_key_path: String,
 
+    /// Path to a keygraft witness key file in the `keygraft-witness` JSON
+    /// format (`{"public": "ukS...", "secret_b64": "..."}`). When set, this
+    /// node signs ML-DSA-65 witness receipts for accepted keygraft identity
+    /// logs and serves them for pre-break anchoring. Never auto-generated:
+    /// the key IS the witness identity verifiers pin, so the operator opts in
+    /// explicitly and backs the file up. Startup fails if the file is missing,
+    /// malformed, group/other accessible, a symlink, not ML-DSA-65, or its
+    /// seed does not match the advertised public key.
+    #[arg(long, env = "TWIGPINE_KEYGRAFT_WITNESS_KEY")]
+    pub keygraft_witness_key: Option<PathBuf>,
+
     /// libp2p bootstrap multiaddrs (comma-separated)
     /// Example: /ip4/1.2.3.4/udp/7546/quic-v1/p2p/12D3KooW...
     #[arg(long, env = "TWIGPINE_P2P_BOOTSTRAP", value_delimiter = ',')]
