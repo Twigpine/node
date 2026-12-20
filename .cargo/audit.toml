@@ -21,12 +21,13 @@ ignore = [
     # (sqlx-mysql 0.8.6 requires rsa ^0.9). The planned postgres-only move to
     # sqlx 0.9 does not adopt rsa 0.10: there rsa is optional in sqlx-mysql
     # behind sqlx's `mysql-rsa` feature, so with our features it leaves
-    # Cargo.lock entirely. That upgrade needs Rust 1.94.0, above our 1.91 MSRV
-    # (verified 2026-12-09). REMOVE once Cargo.lock has no rsa below 0.10.0:
-    # `grep -A1 'name = "rsa"' Cargo.lock`. Revisit at once if sqlx 0.9+ is
-    # built with `mysql-rsa`, or any other path brings rsa into the build or
-    # lockfile at a vulnerable version, at which point it can become a real
-    # reachable advisory.
+    # Cargo.lock entirely. That upgrade needs Rust 1.94.0, which our 1.94.1
+    # MSRV now satisfies; the remaining blocker is the planned sqlx 0.9
+    # migration itself, not toolchain policy (verified 2026-12-09). REMOVE once
+    # Cargo.lock has no rsa below 0.10.0: `grep -A1 'name = "rsa"' Cargo.lock`.
+    # Revisit at once if sqlx 0.9+ is built with `mysql-rsa`, or any other path
+    # brings rsa into the build or lockfile at a vulnerable version, at which
+    # point it can become a real reachable advisory.
     "RUSTSEC-2023-0071", # rsa Marvin attack (no compatible fix; not linked)
 
     # lru 0.16.3 (use-after-free in pop()). Reachable via alloy. The
@@ -61,9 +62,10 @@ ignore = [
     # Exploiting it needs local timing observation of those signing operations.
     # The fix is crypto-bigint >=0.7.6, and no compatible dependent uses it:
     # every alloy-signer release (through 2.5.0) requires elliptic-curve ^0.13,
-    # and the locked aws-sigv4 1.6.0 still requires ^0.5.4 (1.6.4 is the first
-    # release on crypto-bigint 0.7). REMOVE only when Cargo.lock has no crypto-bigint
-    # below 0.7.6: `grep -A1 'name = "crypto-bigint"' Cargo.lock`.
+    # and the locked aws-sigv4 1.4.5 still requires ^0.5.4 (1.6.4 is the first
+    # release on crypto-bigint 0.7; that bump is a later dependency upgrade, not
+    # blocked by the 1.94.1 MSRV). REMOVE only when Cargo.lock has no
+    # crypto-bigint below 0.7.6: `grep -A1 'name = "crypto-bigint"' Cargo.lock`.
     "RUSTSEC-2026-0387", # crypto-bigint timing variability (no compatible fix)
 
     # libsqlite3-sys 0.30.1 (bundled SQLite WAL uninitialized-memory disclosure,
