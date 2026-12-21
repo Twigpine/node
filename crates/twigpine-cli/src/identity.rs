@@ -532,7 +532,8 @@ async fn publish_keygraft_log(node: &str, did: &str, envelopes: &[String]) -> Re
     })?;
     anyhow::ensure!(
         acked == did,
-        "node acknowledged the keygraft publish for {acked}, expected {did}"
+        "node acknowledged the keygraft publish for {}, expected {did}",
+        crate::http::sanitize_node_msg(acked)
     );
     Ok(())
 }
@@ -1048,15 +1049,28 @@ async fn fetch_keygraft_witness_key(node: &str) -> Result<String> {
     Ok(body.witness)
 }
 
-/// Fetch every witness receipt the node holds for `did`, as canonical envelope
-/// strings feedable directly to `verify_log`. A 404 means the node simply has
-/// no receipts for the DID, which is not an error: the verifier produces the
-/// authoritative anchoring failure when a threshold is configured.
-async fn fetch_keygraft_receipts(node: &str, did: &str) -> Result<Vec<String>> {
+/// Fetch witness receipts for `did`, narrowed to `seqs` when non-empty: the
+/// verifier only checks the binding and latest records, so asking for just
+/// those keeps the response small on a long-lived identity instead of letting
+/// an unbounded stored list trip the size cap. An empty `seqs` fetches every
+/// receipt the node holds.
+async fn fetch_keygraft_receipts(node: &str, did: &str, seqs: &[u64]) -> Result<Vec<String>> {
     let client = crate::http::NodeClient::new(crate::http::keygraft_chain_fetch_base(node)?, None);
     let segment = crate::http::path_segment(did)?;
+    let filter = if seqs.is_empty() {
+        String::new()
+    } else {
+        let list = seqs
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("?seq={list}")
+    };
     let resp = client
-        .get(&format!("/api/v1/identity/{segment}/keygraft/receipts"))
+        .get(&format!(
+            "/api/v1/identity/{segment}/keygraft/receipts{filter}"
+        ))
         .await
         .context("failed to fetch the keygraft witness receipts")?;
     let status = resp.status();
@@ -1317,9 +1331,11 @@ fn canonicalize_trusted_witnesses(entries: &[String]) -> Result<Vec<String>> {
     let mut witnesses = Vec::new();
     for entry in entries {
         let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+        anyhow::ensure!(
+            !trimmed.is_empty(),
+            "a blank trusted witness entry names no witness key; remove the empty \
+             --trusted-witness or the extra comma in TWIGPINE_TRUSTED_WITNESSES"
+        );
         let key = keygraft::keys::PublicKey::parse(trimmed)
             .with_context(|| format!("trusted witness key does not parse: {trimmed}"))?;
         let canonical = key.multibase().to_owned();
@@ -1448,12 +1464,25 @@ async fn cmd_verify(
         // passes; never echo it to the terminal raw.
         crate::http::sanitize_node_msg(&first.body.did)
     );
+    // The last record is the other one the verifier anchors, so its sequence
+    // is known before receipts are fetched and the request can be narrowed to
+    // exactly the two records that can be checked.
+    let last = keygraft::record::Envelope::parse(
+        envelopes
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("node returned an empty keygraft log"))?
+            .as_bytes(),
+    )
+    .map_err(keygraft_error)?;
+    let mut receipt_seqs = vec![first.body.seq, last.body.seq];
+    receipt_seqs.sort_unstable();
+    receipt_seqs.dedup();
     // Receipts are fetched only when they can be checked: with no threshold
     // the verifier ignores them, and the witness discovery endpoint is never
     // contacted, because trusting a key served by the receipt host itself
     // would anchor nothing independently.
     let receipts = if threshold > 0 {
-        fetch_keygraft_receipts(&node, &did).await?
+        fetch_keygraft_receipts(&node, &did, &receipt_seqs).await?
     } else {
         Vec::new()
     };
@@ -1466,13 +1495,6 @@ async fn cmd_verify(
     let output = verify_chain_with_receipts(&envelopes, &receipts, &config)
         .context("keygraft log failed verification")?;
 
-    let last = keygraft::record::Envelope::parse(
-        envelopes
-            .last()
-            .expect("verify_log rejects empty logs")
-            .as_bytes(),
-    )
-    .map_err(keygraft_error)?;
     let binding_id = first.record_id().as_str().to_owned();
     let latest_id = last.record_id().as_str().to_owned();
     let matched_receipts = if threshold > 0 {
@@ -3977,6 +3999,7 @@ mod tests {
             )
             .with_status(200)
             .with_body(serde_json::to_string(receipts).unwrap())
+            .match_query(mockito::Matcher::Any)
             .create_async()
             .await
     }
@@ -3988,12 +4011,18 @@ mod tests {
         let entries = vec![
             one.public.clone(),
             one.public.clone(),
-            String::new(),
-            "   ".to_owned(),
             format!("  {}  ", two.public),
         ];
         let witnesses = canonicalize_trusted_witnesses(&entries).unwrap();
-        assert_eq!(witnesses, vec![one.public, two.public]);
+        assert_eq!(witnesses, vec![one.public.clone(), two.public.clone()]);
+
+        for blank in [String::new(), "   ".to_owned()] {
+            let err = canonicalize_trusted_witnesses(&[one.public.clone(), blank]).unwrap_err();
+            assert!(
+                chain_text(&err).contains("blank trusted witness"),
+                "unexpected error: {err}"
+            );
+        }
 
         let err = canonicalize_trusted_witnesses(&["not-a-key".to_owned()]).unwrap_err();
         assert!(
@@ -4195,7 +4224,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let mock =
             mock_receipts_fetch(&mut server, &fixture.did, std::slice::from_ref(&receipt)).await;
-        let receipts = fetch_keygraft_receipts(&server.url(), &fixture.did)
+        let receipts = fetch_keygraft_receipts(&server.url(), &fixture.did, &[0])
             .await
             .unwrap();
         assert_eq!(receipts, vec![receipt]);
@@ -4212,9 +4241,10 @@ mod tests {
                 .as_str(),
             )
             .with_status(404)
+            .match_query(mockito::Matcher::Any)
             .create_async()
             .await;
-        let receipts = fetch_keygraft_receipts(&server.url(), &fixture.did)
+        let receipts = fetch_keygraft_receipts(&server.url(), &fixture.did, &[0])
             .await
             .unwrap();
         assert!(receipts.is_empty(), "404 means no receipts, not an error");
@@ -4234,15 +4264,44 @@ mod tests {
                 r#"["{}"]"#,
                 "z".repeat(MAX_RECEIPTS_RESPONSE_BYTES + 1)
             ))
+            .match_query(mockito::Matcher::Any)
             .create_async()
             .await;
-        let err = fetch_keygraft_receipts(&server.url(), &fixture.did)
+        let err = fetch_keygraft_receipts(&server.url(), &fixture.did, &[0])
             .await
             .unwrap_err();
         assert!(
             chain_text(&err).contains("exceeds") || chain_text(&err).contains("larger"),
             "an oversized receipts response must fail explicitly: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn receipts_fetch_narrows_the_request_to_the_requested_seqs() {
+        let fixture = binding_log_fixture();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock(
+                "GET",
+                format!(
+                    "/api/v1/identity/{}/keygraft/receipts",
+                    crate::http::path_segment(&fixture.did).unwrap()
+                )
+                .as_str(),
+            )
+            .match_query(mockito::Matcher::UrlEncoded(
+                "seq".to_owned(),
+                "0,7".to_owned(),
+            ))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let receipts = fetch_keygraft_receipts(&server.url(), &fixture.did, &[0, 7])
+            .await
+            .unwrap();
+        assert!(receipts.is_empty());
+        mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -4620,9 +4679,10 @@ mod tests {
             )
             .with_status(409)
             .with_body(r#"{"error":"conflict","message":"KG_FORK: keygraft log is forked"}"#)
+            .match_query(mockito::Matcher::Any)
             .create_async()
             .await;
-        let err = fetch_keygraft_receipts(&server.url(), &fixture.did)
+        let err = fetch_keygraft_receipts(&server.url(), &fixture.did, &[0])
             .await
             .unwrap_err();
         assert!(

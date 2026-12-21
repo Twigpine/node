@@ -3489,15 +3489,23 @@ impl Db {
     }
 
     /// Every witness receipt this node holds for a DID, in the order a verifier
-    /// consumes them. Unauthenticated verifiers pick the ones targeting the
-    /// binding and latest records; serving them all keeps the endpoint useful
-    /// as more witness software learns to aggregate.
-    pub async fn keygraft_witness_receipts(&self, did: &str) -> Result<Vec<String>> {
+    /// consumes them, optionally narrowed to specific record sequences.
+    /// Unauthenticated verifiers pick the ones targeting the binding and
+    /// latest records; serving them all by default keeps the endpoint useful
+    /// as more witness software learns to aggregate, while the `seqs` filter
+    /// lets a verifier avoid downloading an unbounded list.
+    pub async fn keygraft_witness_receipts(
+        &self,
+        did: &str,
+        seqs: Option<&[i64]>,
+    ) -> Result<Vec<String>> {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT receipt_json FROM keygraft_witness_receipts WHERE did = $1
+             AND ($2::bigint[] IS NULL OR seq = ANY($2))
              ORDER BY seq ASC, receipt_time ASC, witness_key ASC",
         )
         .bind(did)
+        .bind(seqs.map(<[i64]>::to_vec))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
