@@ -420,9 +420,16 @@ mod tests {
             let (public, secret_b64) = witness_file_keypair();
             let path = write_key_file(dir.path(), &public, &secret_b64, mode);
             if mode == 0o000 {
-                assert!(
-                    KeygraftWitness::load(&path).is_err(),
-                    "0000 is unreadable and must fail at open"
+                // Root (or CAP_DAC_OVERRIDE) reads a 0000 file regardless of
+                // the mode bits, so the expected outcome is whatever access
+                // the process actually has: a failed open without it, and a
+                // successful load with it (0000 has no group/other bits, which
+                // is all the loader's mode check rejects).
+                let readable = std::fs::File::open(&path).is_ok();
+                assert_eq!(
+                    KeygraftWitness::load(&path).is_ok(),
+                    readable,
+                    "0000 load outcome must match actual read access"
                 );
             } else {
                 KeygraftWitness::load(&path).unwrap_or_else(|err| {
