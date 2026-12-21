@@ -271,6 +271,7 @@ fn build_state(
         git_bin: "git".to_string(),
         block_store,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        keygraft_witness: None,
     }
 }
 

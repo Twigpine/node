@@ -3364,6 +3364,21 @@ const MIGRATIONS: &[Migration] = &[
             "ALTER TABLE receive_pack_requests ADD COLUMN IF NOT EXISTS archive_pending BOOLEAN NOT NULL DEFAULT FALSE",
         ],
     },
+    Migration {
+        version: 63,
+        name: "keygraft_witness_receipts",
+        stmts: &[
+            r#"CREATE TABLE IF NOT EXISTS keygraft_witness_receipts (
+                did TEXT NOT NULL,
+                seq BIGINT NOT NULL,
+                record_id TEXT NOT NULL,
+                witness_key TEXT NOT NULL,
+                receipt_time BIGINT NOT NULL,
+                receipt_json TEXT NOT NULL,
+                PRIMARY KEY (did, seq, witness_key)
+            )"#,
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -3427,6 +3442,18 @@ pub struct KeygraftLogRow {
     pub envelope_json: String,
 }
 
+/// One stored witness receipt, exactly as signed. Like the log rows, the
+/// canonical bytes are stored rather than reserialized so the receipt a
+/// verifier later checks is bit-identical to the one first issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeygraftWitnessReceiptRow {
+    pub seq: u64,
+    pub record_id: String,
+    pub witness_key: String,
+    pub receipt_time: u64,
+    pub receipt_json: String,
+}
+
 /// A per-DID keygraft write transaction. The advisory transaction lock makes
 /// verify-then-append atomic against another writer on any node sharing this
 /// database: the loser cannot validate against a stale prefix and then insert a
@@ -3462,6 +3489,21 @@ impl Db {
         .bind(did)
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// Every witness receipt this node holds for a DID, in the order a verifier
+    /// consumes them. Unauthenticated verifiers pick the ones targeting the
+    /// binding and latest records; serving them all keeps the endpoint useful
+    /// as more witness software learns to aggregate.
+    pub async fn keygraft_witness_receipts(&self, did: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT receipt_json FROM keygraft_witness_receipts WHERE did = $1
+             ORDER BY seq ASC, receipt_time ASC, witness_key ASC",
+        )
+        .bind(did)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 }
 
@@ -3536,6 +3578,73 @@ impl KeygraftWrite<'_> {
         )
         .bind(did)
         .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Stored receipts this node's witness key has issued for the given
+    /// sequence numbers, in `seqs` order of first appearance per target. The
+    /// publish path reads these back after writing so a resubmission returns
+    /// the immutable first-seen receipt rather than a freshly signed duplicate.
+    pub async fn receipts_for_seqs(
+        &mut self,
+        did: &str,
+        witness_key: &str,
+        seqs: &[u64],
+    ) -> Result<Vec<KeygraftWitnessReceiptRow>> {
+        let seqs_i64: Vec<i64> = seqs
+            .iter()
+            .map(|seq| i64::try_from(*seq).context("keygraft sequence exceeds i64"))
+            .collect::<Result<_>>()?;
+        let rows = sqlx::query(
+            "SELECT seq, record_id, witness_key, receipt_time, receipt_json
+             FROM keygraft_witness_receipts
+             WHERE did = $1 AND witness_key = $2 AND seq = ANY($3)
+             ORDER BY seq ASC",
+        )
+        .bind(did)
+        .bind(witness_key)
+        .bind(&seqs_i64)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let seq: i64 = row.try_get("seq")?;
+                let receipt_time: i64 = row.try_get("receipt_time")?;
+                Ok(KeygraftWitnessReceiptRow {
+                    seq: u64::try_from(seq).context("negative keygraft sequence in database")?,
+                    record_id: row.try_get("record_id")?,
+                    witness_key: row.try_get("witness_key")?,
+                    receipt_time: u64::try_from(receipt_time)
+                        .context("negative receipt time in database")?,
+                    receipt_json: row.try_get("receipt_json")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Persist a freshly signed receipt. `ON CONFLICT DO NOTHING` is the
+    /// immutability rule: the first receipt issued for a `(did, seq)` pair is
+    /// the anchoring evidence, and overwriting its timestamp would destroy the
+    /// pre-break proof it carries.
+    pub async fn insert_receipt(
+        &mut self,
+        did: &str,
+        receipt: &KeygraftWitnessReceiptRow,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO keygraft_witness_receipts
+                 (did, seq, record_id, witness_key, receipt_time, receipt_json)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (did, seq, witness_key) DO NOTHING",
+        )
+        .bind(did)
+        .bind(i64::try_from(receipt.seq).context("keygraft sequence exceeds i64")?)
+        .bind(&receipt.record_id)
+        .bind(&receipt.witness_key)
+        .bind(i64::try_from(receipt.receipt_time).context("receipt time exceeds i64")?)
+        .bind(&receipt.receipt_json)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -14076,6 +14185,10 @@ mod migration_tests {
         (
             62,
             "b014f4191aa9b8b799a6cbfde32a4fffd6532242e18c5cdcb850b0a38e37df0b",
+        ),
+        (
+            63,
+            "2619aca89dcce6de2ad3d205f057a96eaaaa61a8bb16ba9033460f8d1c18b697",
         ),
     ];
 

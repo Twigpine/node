@@ -48,7 +48,8 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
         );
     }
 
-    let accepted = match accept_log(&state.db, &envelopes).await {
+    let accepted = match accept_log(&state.db, &envelopes, state.keygraft_witness.as_deref()).await
+    {
         Ok(accepted) => accepted,
         Err(KeygraftAcceptError::BadLog(err)) => return verification_error(err),
         Err(KeygraftAcceptError::ShortLog) => {
@@ -79,16 +80,75 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
         }
     }
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "did": accepted.did,
-            "current_keys": accepted.output.current_keys().iter().map(|key| key.multibase()).collect::<Vec<_>>(),
-            "revoked": accepted.output.revoked(),
-            "anchored": accepted.output.anchored(),
-        })),
-    )
-        .into_response()
+    // `receipts` is present only when this node witnesses: an unconfigured
+    // deployment's response is byte-for-byte what it was before witnessing
+    // existed, and an empty vec never serializes as a meaningless empty key.
+    let mut body = json!({
+        "did": accepted.did,
+        "current_keys": accepted.output.current_keys().iter().map(|key| key.multibase()).collect::<Vec<_>>(),
+        "revoked": accepted.output.revoked(),
+        "anchored": accepted.output.anchored(),
+    });
+    if !accepted.receipts.is_empty() {
+        body["receipts"] = json!(accepted.receipts);
+    }
+
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// `GET /api/v1/identity/keygraft/witness`: the witness public key a verifier
+/// pins in `trusted_witnesses` to accept this node's receipts. 404 when the
+/// operator never configured a witness key, because there is nothing to pin.
+pub async fn get_keygraft_witness_key(State(state): State<AppState>) -> Response {
+    match &state.keygraft_witness {
+        Some(witness) => (
+            StatusCode::OK,
+            Json(json!({ "witness": witness.public_key() })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "witness_disabled",
+                "message": "this node does not have a keygraft witness key configured",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/v1/identity/{did}/keygraft/receipts`: every witness receipt this
+/// node holds for the DID, as canonical envelope strings consumable directly
+/// by `keygraft verify --receipts`. Forked DIDs fail closed exactly like the
+/// log endpoint: serving receipts for a forked identity would lend the
+/// witness's signature to one side of a split.
+pub async fn get_keygraft_receipts(
+    State(state): State<AppState>,
+    Path(did): Path<String>,
+) -> Response {
+    match state.db.keygraft_is_forked(&did).await {
+        Ok(true) => {
+            return keygraft_error(
+                StatusCode::CONFLICT,
+                "KG_FORK",
+                "keygraft identity is forked",
+            )
+        }
+        Ok(false) => {}
+        Err(err) => return internal_error("checking keygraft fork state", err),
+    }
+    match state.db.keygraft_witness_receipts(&did).await {
+        Ok(receipts) if receipts.is_empty() => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "not_found",
+                "message": "no keygraft witness receipts exist for this DID",
+            })),
+        )
+            .into_response(),
+        Ok(receipts) => (StatusCode::OK, Json(receipts)).into_response(),
+        Err(err) => internal_error("loading keygraft witness receipts", err),
+    }
 }
 
 pub async fn get_keygraft_log(State(state): State<AppState>, Path(did): Path<String>) -> Response {
@@ -769,6 +829,369 @@ mod tests {
 
         let response = app.oneshot(get_log(&did)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ── Witness receipt surface ─────────────────────────────────────────────
+
+    fn witness_key_for_test() -> std::sync::Arc<crate::keygraft_witness::KeygraftWitness> {
+        std::sync::Arc::new(crate::keygraft_witness::KeygraftWitness::generate_for_test())
+    }
+
+    async fn witness_app(
+        pool: sqlx::PgPool,
+    ) -> (
+        axum::Router,
+        std::sync::Arc<crate::keygraft_witness::KeygraftWitness>,
+    ) {
+        let witness = witness_key_for_test();
+        let mut state = crate::test_support::test_state(pool).await;
+        state.keygraft_witness = Some(witness.clone());
+        (crate::server::build_router(state), witness)
+    }
+
+    fn get_witness_key_request() -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/identity/keygraft/witness")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn get_receipts(did: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/identity/{did}/keygraft/receipts"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn receipt_count(pool: &sqlx::PgPool, did: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM keygraft_witness_receipts WHERE did = $1",
+        )
+        .bind(did)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn verify_with_receipts(
+        log: &[String],
+        receipts: &[String],
+        witness_public: &str,
+        cutoff: u64,
+        now: u64,
+    ) -> keygraft::verify::VerifyOutput {
+        let log_refs: Vec<&[u8]> = log.iter().map(|e| e.as_bytes()).collect();
+        let receipt_refs: Vec<&[u8]> = receipts.iter().map(|r| r.as_bytes()).collect();
+        keygraft::verify::verify_log(
+            &log_refs,
+            &receipt_refs,
+            None,
+            now,
+            &keygraft::verify::VerifierConfig {
+                classical_cutoff: Some(cutoff),
+                trusted_witnesses: vec![witness_public.to_owned()],
+                anchor_threshold: 1,
+                max_record_version: 1,
+            },
+            &AwsLcBackend,
+        )
+        .expect("log with valid receipts verifies")
+    }
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[sqlx::test]
+    async fn unconfigured_node_omits_the_witness_surface(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let app = crate::test_support::app(pool).await;
+
+        let response = app
+            .clone()
+            .oneshot(get_witness_key_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let error = crate::test_support::body_json(response).await;
+        assert_eq!(error["error"], "witness_disabled");
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        assert!(
+            body.get("receipts").is_none(),
+            "an unwitnessed node never emits a receipts key: {body}"
+        );
+
+        let response = app.oneshot(get_receipts(&fixture.did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[sqlx::test]
+    async fn witnessed_log_anchors_end_to_end(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let (app, witness) = witness_app(pool).await;
+
+        let response = app
+            .clone()
+            .oneshot(get_witness_key_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(body["witness"], witness.public_key());
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        let receipts = body["receipts"].as_array().expect("receipts present");
+        assert_eq!(receipts.len(), 1, "a bare binding anchors seq 0 only");
+        let first_receipt = receipts[0].as_str().unwrap().to_owned();
+        let parsed = keygraft::record::WitnessReceipt::parse(first_receipt.as_bytes()).unwrap();
+        assert_eq!(parsed.did, fixture.did);
+        assert_eq!(parsed.seq, 0);
+        assert_eq!(parsed.witness, witness.public_key());
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding, &fixture.rotation]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        let receipts = body["receipts"].as_array().unwrap();
+        assert_eq!(
+            receipts.len(),
+            2,
+            "rotation anchors the binding AND the latest record"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(get_receipts(&fixture.did))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let served: Vec<String> = {
+            let body = to_bytes(response.into_body(), 10 * 1024 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(served.len(), 2);
+
+        let log = vec![fixture.binding.clone(), fixture.rotation.clone()];
+        let output = verify_with_receipts(
+            &log,
+            &served,
+            witness.public_key(),
+            now_unix() + 100,
+            now_unix(),
+        );
+        assert!(
+            output.anchored(),
+            "the served receipts anchor the log under anchor_threshold 1"
+        );
+    }
+
+    #[sqlx::test]
+    async fn resubmission_returns_identical_receipt_bytes(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let (app, _witness) = witness_app(pool).await;
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        let first = crate::test_support::body_json(response).await["receipts"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        let second = crate::test_support::body_json(response).await["receipts"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(first, second, "resubmission returns the immutable receipt");
+
+        let response = app.oneshot(get_receipts(&fixture.did)).await.unwrap();
+        let served: Vec<String> = {
+            let body = to_bytes(response.into_body(), 10 * 1024 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(served.len(), 1, "no duplicate receipts accumulate");
+    }
+
+    #[sqlx::test]
+    async fn reposting_a_preexisting_log_mints_receipts_without_duplicating_rows(
+        pool: sqlx::PgPool,
+    ) {
+        let fixture = fixture();
+        let log = vec![fixture.binding.clone(), fixture.rotation.clone()];
+
+        let unwitnessed = crate::test_support::app(pool.clone()).await;
+        let response = unwitnessed
+            .oneshot(post_log(log.iter().map(String::as_str).collect()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(receipt_count(&pool, &fixture.did).await, 0);
+
+        let (app, witness) = witness_app(pool.clone()).await;
+        let response = app
+            .clone()
+            .oneshot(post_log(log.iter().map(String::as_str).collect()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        let receipts = body["receipts"].as_array().expect("receipts minted");
+        assert_eq!(receipts.len(), 2, "seq 0 and the latest record anchor");
+
+        let response = app.clone().oneshot(get_log(&fixture.did)).await.unwrap();
+        let stored: Vec<String> = {
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(stored, log, "no duplicate log rows were written");
+        assert_eq!(receipt_count(&pool, &fixture.did).await, 2);
+
+        let output = verify_with_receipts(
+            &log,
+            &receipts
+                .iter()
+                .map(|r| r.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            witness.public_key(),
+            now_unix() + 100,
+            now_unix(),
+        );
+        assert!(output.anchored());
+    }
+
+    #[sqlx::test]
+    async fn forked_identity_gets_no_rival_receipts_and_receipts_endpoint_conflicts(
+        pool: sqlx::PgPool,
+    ) {
+        let fixture = fixture();
+        let (app, _witness) = witness_app(pool.clone()).await;
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(receipt_count(&pool, &fixture.did).await, 1);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.rival_binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            receipt_count(&pool, &fixture.did).await,
+            1,
+            "the rival record never earns a receipt"
+        );
+
+        let response = app.oneshot(get_receipts(&fixture.did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let error = crate::test_support::body_json(response).await;
+        assert_eq!(error["error_code"], "KG_FORK");
+    }
+
+    #[sqlx::test]
+    async fn invalid_log_mints_no_receipts(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let (app, _witness) = witness_app(pool.clone()).await;
+
+        let marker = "\"sig\":\"";
+        let at = fixture.binding.find(marker).expect("sig entry present") + marker.len();
+        let mut corrupted = fixture.binding.clone();
+        let byte = corrupted.as_bytes()[at];
+        let replacement: u8 = if byte == b'A' { b'B' } else { b'A' };
+        corrupted.replace_range(at..at + 1, &(replacement as char).to_string());
+        assert_ne!(corrupted, fixture.binding);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&corrupted).is_ok(),
+            "the corruption must hit a signature byte, not the JSON structure, or the \
+             test passes on the parse-error path instead of verification failure"
+        );
+
+        let response = app.oneshot(post_log(vec![&corrupted])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            receipt_count(&pool, &fixture.did).await,
+            0,
+            "a rejected log leaves no witness rows"
+        );
+    }
+
+    #[sqlx::test]
+    async fn pre_cutoff_receipt_anchors_post_cutoff_verification(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let (app, witness) = witness_app(pool).await;
+
+        let minted_at = now_unix();
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        let receipts: Vec<String> = crate::test_support::body_json(response).await["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(receipts.len(), 1);
+
+        let log = vec![fixture.binding.clone()];
+        let output = verify_with_receipts(
+            &log,
+            &receipts,
+            witness.public_key(),
+            minted_at + 60,
+            minted_at + 120,
+        );
+        assert!(
+            output.anchored(),
+            "a pre-cutoff receipt anchors even when verified after the cutoff"
+        );
+    }
+
+    #[sqlx::test]
+    async fn witness_route_is_not_captured_by_the_did_parameter_route(pool: sqlx::PgPool) {
+        let (app, witness) = witness_app(pool).await;
+
+        let response = app.oneshot(get_witness_key_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(body["witness"], witness.public_key());
     }
 }
 
