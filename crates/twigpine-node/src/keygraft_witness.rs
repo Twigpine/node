@@ -54,9 +54,10 @@ impl KeygraftWitness {
     /// running unwitnessed or, worse, signing under a key that does not match
     /// the advertised public key.
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        let data = read_key_file(path)?;
-        let stored: StoredWitnessKey = serde_json::from_slice(&data)
+        let data = Zeroizing::new(read_key_file(path)?);
+        let mut stored: StoredWitnessKey = serde_json::from_slice(&data)
             .with_context(|| format!("parse witness key {}", path.display()))?;
+        let secret_b64 = Zeroizing::new(std::mem::take(&mut stored.secret_b64));
         let public = PublicKey::parse(&stored.public)
             .map_err(|err| anyhow::anyhow!("invalid witness public key: {err}"))?;
         if public.algorithm() != Algorithm::MlDsa65 {
@@ -65,9 +66,11 @@ impl KeygraftWitness {
                 public.algorithm().tag()
             );
         }
-        let secret = URL_SAFE_NO_PAD
-            .decode(&stored.secret_b64)
-            .context("decode witness secret_b64")?;
+        let secret = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(secret_b64.as_bytes())
+                .context("decode witness secret_b64")?,
+        );
         if secret.len() != 32 {
             anyhow::bail!(
                 "witness secret must be a 32-byte seed, got {} bytes",
@@ -83,10 +86,7 @@ impl KeygraftWitness {
                  rather than sign receipts a verifier cannot validate"
             );
         }
-        Ok(Self {
-            public,
-            secret: Zeroizing::new(secret),
-        })
+        Ok(Self { public, secret })
     }
 
     pub(crate) fn public_key(&self) -> &str {
