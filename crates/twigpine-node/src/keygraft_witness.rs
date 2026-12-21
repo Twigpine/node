@@ -22,7 +22,7 @@ use keygraft::crypto::aws_lc::AwsLcBackend;
 use keygraft::crypto::{signing_bytes, CryptoBackend, SignatureType};
 use keygraft::keys::PublicKey;
 use keygraft::registry::Algorithm;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Upper bound on the witness key file. The real file is two short fields of
 /// JSON; a larger file is a misconfiguration or a mistake, not a key.
@@ -42,10 +42,34 @@ impl std::fmt::Debug for KeygraftWitness {
     }
 }
 
+/// `secret_b64` wrapper that wipes its contents on drop. Field-level so the
+/// wipe also happens when deserialization fails partway through the struct
+/// (for example `secret_b64` present but `public` missing): the completed
+/// `StoredWitnessKey` is never constructed on that path, so wrapping the whole
+/// struct would leave the partially deserialized secret in an ordinary
+/// `String`.
+#[derive(Default)]
+struct SecretB64(String);
+
+impl Drop for SecretB64 {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretB64 {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::Deserialize::deserialize(deserializer).map(Self)
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct StoredWitnessKey {
     public: String,
-    secret_b64: String,
+    secret_b64: SecretB64,
 }
 
 impl KeygraftWitness {
@@ -54,10 +78,10 @@ impl KeygraftWitness {
     /// running unwitnessed or, worse, signing under a key that does not match
     /// the advertised public key.
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        let data = Zeroizing::new(read_key_file(path)?);
+        let data = read_key_file(path)?;
         let mut stored: StoredWitnessKey = serde_json::from_slice(&data)
             .with_context(|| format!("parse witness key {}", path.display()))?;
-        let secret_b64 = Zeroizing::new(std::mem::take(&mut stored.secret_b64));
+        let secret_b64 = Zeroizing::new(std::mem::take(&mut stored.secret_b64.0));
         let public = PublicKey::parse(&stored.public)
             .map_err(|err| anyhow::anyhow!("invalid witness public key: {err}"))?;
         if public.algorithm() != Algorithm::MlDsa65 {
@@ -145,7 +169,7 @@ impl KeygraftWitness {
 /// a bounded size. Opening with `O_NOFOLLOW` and then `fstat`ing the descriptor
 /// keeps the permission check on the same object the bytes came from.
 #[cfg(unix)]
-fn read_key_file(path: &Path) -> Result<Vec<u8>> {
+fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -180,7 +204,7 @@ fn read_key_file(path: &Path) -> Result<Vec<u8>> {
             mode
         );
     }
-    let mut data = Vec::new();
+    let mut data = Zeroizing::new(Vec::new());
     file.take(MAX_WITNESS_KEY_BYTES + 1)
         .read_to_end(&mut data)
         .with_context(|| format!("read witness key {}", path.display()))?;
@@ -195,12 +219,12 @@ fn read_key_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(unix))]
-fn read_key_file(path: &Path) -> Result<Vec<u8>> {
+fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
 
     let file = std::fs::File::open(path)
         .with_context(|| format!("open witness key {}", path.display()))?;
-    let mut data = Vec::new();
+    let mut data = Zeroizing::new(Vec::new());
     file.take(MAX_WITNESS_KEY_BYTES + 1)
         .read_to_end(&mut data)
         .with_context(|| format!("read witness key {}", path.display()))?;
