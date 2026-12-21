@@ -11,25 +11,6 @@
 
 [advisories]
 ignore = [
-    # rsa 0.9.10 (Marvin timing sidechannel). Present in Cargo.lock because sqlx
-    # resolves sqlx-mysql unconditionally, and sqlx-mysql depends on rsa. cargo
-    # audit scans the lockfile, so it flags rsa even though it is NOT linked into
-    # our binary: sqlx is built postgres-only (crates/twigpine-node/Cargo.toml),
-    # so the MySQL RSA auth path is never compiled and there is no RSA oracle to
-    # attack (`cargo tree -i rsa --target all` prints nothing). The upstream fix
-    # is rsa >= 0.10.0, which the current sqlx 0.8 graph cannot take
-    # (sqlx-mysql 0.8.6 requires rsa ^0.9). The planned postgres-only move to
-    # sqlx 0.9 does not adopt rsa 0.10: there rsa is optional in sqlx-mysql
-    # behind sqlx's `mysql-rsa` feature, so with our features it leaves
-    # Cargo.lock entirely. That upgrade needs Rust 1.94.0, which our 1.94.1
-    # MSRV now satisfies; the remaining blocker is the planned sqlx 0.9
-    # migration itself, not toolchain policy (verified 2026-12-09). REMOVE once
-    # Cargo.lock has no rsa below 0.10.0: `grep -A1 'name = "rsa"' Cargo.lock`.
-    # Revisit at once if sqlx 0.9+ is built with `mysql-rsa`, or any other path
-    # brings rsa into the build or lockfile at a vulnerable version, at which
-    # point it can become a real reachable advisory.
-    "RUSTSEC-2023-0071", # rsa Marvin attack (no compatible fix; not linked)
-
     # lru 0.16.3 (use-after-free in pop()). Reachable via alloy. The
     # lockfile holds only 0.16.3 — the aws-sdk-s3 path that once pulled
     # 0.12.5 no longer does. The RUSTSEC-2026-0253 advisory covers this
@@ -67,18 +48,6 @@ ignore = [
     # blocked by the 1.94.1 MSRV). REMOVE only when Cargo.lock has no
     # crypto-bigint below 0.7.6: `grep -A1 'name = "crypto-bigint"' Cargo.lock`.
     "RUSTSEC-2026-0387", # crypto-bigint timing variability (no compatible fix)
-
-    # libsqlite3-sys 0.30.1 (bundled SQLite WAL uninitialized-memory disclosure,
-    # CVE-2026-119375). Present in Cargo.lock because sqlx resolves sqlx-sqlite
-    # unconditionally; sqlx is built postgres-only
-    # (crates/twigpine-node/Cargo.toml), so sqlx-sqlite and its bundled SQLite C
-    # source are never compiled or linked (`cargo tree -i sqlx-sqlite` prints
-    # nothing) and there is no reachable WAL open to attack. The fix requires
-    # libsqlite3-sys >= 0.39, but sqlx-sqlite 0.8.6 pins ^0.30.1; a compatible
-    # bump needs a sqlx upgrade, not a lockfile refresh. REMOVE this ignore if
-    # sqlx is ever built with the `sqlite` feature or any other libsqlite3-sys
-    # consumer enters the build.
-    "RUSTSEC-2026-0459", # libsqlite3-sys bundled SQLite CVE (not linked in our build)
 
     # curve25519-dalek 4.1.3 (AVX-512 backend scalar-multiplication arithmetic
     # bug; RUSTSEC-2026-0620, upstream dalek-cryptography/curve25519-dalek#934).

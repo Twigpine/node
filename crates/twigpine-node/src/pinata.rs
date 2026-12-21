@@ -1493,9 +1493,9 @@ mod tests {
         table: &str,
     ) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
         let mut conn = pool.acquire().await.unwrap();
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;"
-        ))
+        )))
         .execute(&mut *conn)
         .await
         .unwrap();
