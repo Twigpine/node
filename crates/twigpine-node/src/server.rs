@@ -330,8 +330,16 @@ pub fn build_router(state: AppState) -> Router {
             post(keygraft::post_keygraft_log),
         )
         .route(
+            "/api/v1/identity/keygraft/witness",
+            get(keygraft::get_keygraft_witness_key),
+        )
+        .route(
             "/api/v1/identity/{did}/keygraft",
             get(keygraft::get_keygraft_log),
+        )
+        .route(
+            "/api/v1/identity/{did}/keygraft/receipts",
+            get(keygraft::get_keygraft_receipts),
         )
         .layer(DefaultBodyLimit::max(
             keygraft::MAX_KEYGRAFT_INPUT_BYTES + 1024,

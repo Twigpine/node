@@ -1876,6 +1876,7 @@ mod tests {
             git_bin: "git".to_string(),
             block_store: None,
             model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            keygraft_witness: None,
         }
     }
 

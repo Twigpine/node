@@ -23,6 +23,7 @@ mod identity_key;
 mod ipfs_pin;
 mod key_files;
 mod keygraft_log;
+mod keygraft_witness;
 #[cfg(feature = "metrics")]
 mod metrics;
 #[cfg(not(feature = "metrics"))]
@@ -180,6 +181,24 @@ pub async fn run() -> Result<()> {
 
     // Load or generate the node's identity keypair
     let keypair = Arc::new(load_or_create_keypair(&config)?);
+
+    // The keygraft witness identity is strictly opt-in: unset means the node
+    // never issues receipts. A configured but unusable key fails startup rather
+    // than silently running unwitnessed, since the operator who set the path
+    // expects anchored logs.
+    let keygraft_witness = match &config.keygraft_witness_key {
+        Some(path) => {
+            let witness = keygraft_witness::KeygraftWitness::load(path)
+                .with_context(|| format!("loading keygraft witness key {}", path.display()))?;
+            info!(
+                target: "twigpine_node",
+                witness = %witness.public_key(),
+                "keygraft witnessing enabled"
+            );
+            Some(Arc::new(witness))
+        }
+        None => None,
+    };
     // Sealing key for the legacy-scan continuation tokens, DERIVED from the identity
     // just loaded so it is the same key after a restart (see `derive_scan_token_key`).
     let scan_token_key = AppState::derive_scan_token_key(&keypair);
@@ -708,6 +727,7 @@ pub async fn run() -> Result<()> {
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(
             config.model_download_permits.max(1),
         )),
+        keygraft_witness,
     };
 
     // One-time re-encryption of any webhook HMAC secrets still resting as

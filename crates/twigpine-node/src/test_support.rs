@@ -180,6 +180,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         git_bin: "git".to_string(),
         block_store: None,
         model_download_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        keygraft_witness: None,
     }
 }
 

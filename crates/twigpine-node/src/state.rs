@@ -458,6 +458,12 @@ pub struct AppState {
     /// Acquirers DEFER (wait) when the pool is full; a download shed at
     /// admission would read as a spurious 503 to a resumable fetcher.
     pub model_download_semaphore: Arc<tokio::sync::Semaphore>,
+    /// The node's keygraft witness identity, when the operator configured one
+    /// (`TWIGPINE_KEYGRAFT_WITNESS_KEY`). `None` means the node issues no
+    /// receipts, answers 404 on the witness-key endpoint, and omits `receipts`
+    /// from the keygraft publish response, so unconfigured deployments see no
+    /// behavior change.
+    pub keygraft_witness: Option<Arc<crate::keygraft_witness::KeygraftWitness>>,
 }
 
 impl AppState {
