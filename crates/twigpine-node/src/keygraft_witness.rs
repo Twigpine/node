@@ -204,7 +204,10 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
             mode
         );
     }
-    let mut data = Zeroizing::new(Vec::new());
+    // Reserve the bounded read up front: `read_to_end` never has to grow, so
+    // the seed bytes are only ever held in one allocation that `Zeroizing`
+    // wipes, instead of copies left behind in freed ones.
+    let mut data = Zeroizing::new(Vec::with_capacity(MAX_WITNESS_KEY_BYTES as usize + 2));
     file.take(MAX_WITNESS_KEY_BYTES + 1)
         .read_to_end(&mut data)
         .with_context(|| format!("read witness key {}", path.display()))?;
@@ -224,7 +227,7 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 
     let file = std::fs::File::open(path)
         .with_context(|| format!("open witness key {}", path.display()))?;
-    let mut data = Zeroizing::new(Vec::new());
+    let mut data = Zeroizing::new(Vec::with_capacity(MAX_WITNESS_KEY_BYTES as usize + 2));
     file.take(MAX_WITNESS_KEY_BYTES + 1)
         .read_to_end(&mut data)
         .with_context(|| format!("read witness key {}", path.display()))?;
