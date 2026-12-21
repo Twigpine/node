@@ -121,6 +121,11 @@ pub enum IdentityCmd {
         node: String,
     },
     /// Verify a DID's published keygraft log and optional witness receipts
+    ///
+    /// Anchored means pinned witnesses signed the binding and the last record
+    /// the node served. It does not prove the log is the latest: a node can
+    /// withhold newer records, including a revocation. Compare the record
+    /// count and receipt times against another node when that matters.
     Verify {
         /// Root DID to verify (did:key:...)
         did: String,
@@ -1069,6 +1074,13 @@ async fn fetch_keygraft_receipts(node: &str, did: &str) -> Result<Vec<String>> {
     .await
 }
 
+/// Render a keygraft error for the terminal. Its Display carries the stable
+/// error code (KG_FORK, KG_NOT_ANCHORED, ...) but can also quote field names from
+/// the node's JSON, so it is untrusted text.
+fn keygraft_error(err: keygraft::error::Error) -> anyhow::Error {
+    anyhow::anyhow!(crate::http::sanitize_node_msg(&err.to_string()))
+}
+
 fn verify_chain_with_receipts(
     envelopes: &[String],
     receipts: &[String],
@@ -1090,10 +1102,8 @@ fn verify_chain_with_receipts(
         &AwsLcBackend,
     )
     .map_err(|err| {
-        // The keygraft Display already carries the stable error code
-        // (KG_FORK, KG_NOT_ANCHORED, ...), so the CLI surfaces it unchanged.
         let not_anchored = err.code() == keygraft::error::ErrorCode::NotAnchored;
-        let error = anyhow::Error::new(err);
+        let error = keygraft_error(err);
         if not_anchored {
             error.context(format!(
                 "both the binding (seq 0) and latest records need {} valid receipt(s) \
@@ -1343,12 +1353,11 @@ fn counted_receipts(
             && witnesses.contains(&parsed.witness)
             && (parsed.id == binding_id || parsed.id == latest_id)
         {
-            matched.push((
-                parsed.seq,
-                parsed.id.clone(),
-                parsed.witness.clone(),
-                parsed.time,
-            ));
+            let entry = (parsed.seq, parsed.id, parsed.witness, parsed.time);
+            // The node controls the list and can repeat a receipt.
+            if !matched.contains(&entry) {
+                matched.push(entry);
+            }
         }
     }
     matched
@@ -1403,6 +1412,12 @@ async fn cmd_verify(
 ) -> Result<()> {
     keygraft::keys::RootDid::parse(&did).context("the DID to verify does not parse")?;
     let witnesses = canonicalize_trusted_witnesses(&trusted_witnesses)?;
+    // Blank input is an unset variable or a failed command substitution, not a
+    // request to skip anchoring, which is what a zero threshold would do.
+    anyhow::ensure!(
+        trusted_witnesses.is_empty() || !witnesses.is_empty(),
+        "--trusted-witness or TWIGPINE_TRUSTED_WITNESSES was given but contains no witness key"
+    );
     let threshold = match anchor_threshold {
         Some(n) => n,
         None if !witnesses.is_empty() => 1,
@@ -1424,7 +1439,8 @@ async fn cmd_verify(
             .first()
             .ok_or_else(|| anyhow::anyhow!("node returned an empty keygraft log"))?
             .as_bytes(),
-    )?;
+    )
+    .map_err(keygraft_error)?;
     anyhow::ensure!(
         first.body.did == did,
         "the node served a keygraft log for {}, not the requested {did}",
@@ -1455,7 +1471,8 @@ async fn cmd_verify(
             .last()
             .expect("verify_log rejects empty logs")
             .as_bytes(),
-    )?;
+    )
+    .map_err(keygraft_error)?;
     let binding_id = first.record_id().as_str().to_owned();
     let latest_id = last.record_id().as_str().to_owned();
     let matched_receipts = if threshold > 0 {
@@ -1480,7 +1497,7 @@ async fn cmd_verify(
             anchor_threshold: threshold,
             matched_receipts: &matched_receipts,
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", crate::http::terminal_json(&report)?);
     } else {
         println!("✓ keygraft log verified");
         println!("  DID:          {did}");
@@ -4760,6 +4777,129 @@ mod tests {
             panic!("expected the verify subcommand");
         };
         assert_eq!(trusted_witnesses, vec![one.public, two.public]);
+    }
+
+    #[tokio::test]
+    async fn cmd_verify_refuses_witness_input_that_names_no_key() {
+        let fixture = binding_log_fixture();
+        for blank in [vec![String::new()], vec![" ".to_owned(), String::new()]] {
+            for threshold in [None, Some(0)] {
+                let mut server = mockito::Server::new_async().await;
+                let log = server
+                    .mock("GET", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                // An unset shell variable must not turn a pinned check into an
+                // unanchored success.
+                let err = cmd_verify(
+                    fixture.did.clone(),
+                    server.url(),
+                    blank.clone(),
+                    threshold,
+                    false,
+                )
+                .await
+                .expect_err("blank witness input must not verify unanchored");
+                assert!(
+                    chain_text(&err).contains("no witness key"),
+                    "unexpected error: {err:#}"
+                );
+                log.assert_async().await;
+            }
+        }
+    }
+
+    /// Rename one body field to a terminal escape, keeping the field count and
+    /// canonical key order so the parser reaches its unknown-field error.
+    fn rename_body_field_to_escape(envelope: &str, field: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(envelope).unwrap();
+        let body = value["body"].as_object_mut().unwrap();
+        let old = body.remove(field).expect("the fixture carries the field");
+        body.insert("\u{1b}[2JEVIL".to_owned(), old);
+        serde_json::to_string(&value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cmd_verify_sanitizes_keygraft_parse_errors() {
+        let mut fixture = binding_log_fixture();
+        rotate_log_fixture(&mut fixture);
+        let witness = witness_fixture();
+        let ids = record_ids(&fixture);
+        let receipt = sign_test_receipt(&witness, &fixture.did, 0, &ids[0], 1_700_000_000);
+        let hostile_first = rename_body_field_to_escape(&fixture.envelopes[0], "created");
+        let hostile_later = rename_body_field_to_escape(&fixture.envelopes[1], "created");
+        let hostile_receipt = rename_body_field_to_escape(&receipt, "time");
+        let good = &fixture.envelopes;
+
+        // The binding is parsed before verification; later records and
+        // receipts are parsed inside it.
+        for (log, receipts) in [
+            (vec![hostile_first], vec![receipt.clone()]),
+            (vec![good[0].clone(), hostile_later], vec![receipt.clone()]),
+            (good.clone(), vec![hostile_receipt]),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            mock_keygraft_fetch(&mut server, &fixture.did, &log).await;
+            mock_receipts_fetch(&mut server, &fixture.did, &receipts).await;
+            let err = cmd_verify(
+                fixture.did.clone(),
+                server.url(),
+                vec![witness.public.clone()],
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            let rendered = chain_text(&err);
+            assert!(
+                rendered.contains("KG_BAD_ENCODING") && rendered.contains("EVIL"),
+                "expected the unknown-field error path: {rendered:?}"
+            );
+            assert!(
+                !rendered.contains('\u{1b}') && !format!("{err:?}").contains('\u{1b}'),
+                "no raw escape may reach the terminal: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn counted_receipts_lists_a_repeated_receipt_once() {
+        let fixture = binding_log_fixture();
+        let one = witness_fixture();
+        let two = witness_fixture();
+        let ids = record_ids(&fixture);
+        let first = sign_test_receipt(&one, &fixture.did, 0, &ids[0], 1_700_000_000);
+        let second = sign_test_receipt(&two, &fixture.did, 0, &ids[0], 1_700_000_000);
+        let matched = counted_receipts(
+            &[first.clone(), second, first],
+            &fixture.did,
+            &[one.public.clone(), two.public.clone()],
+            &ids[0],
+            &ids[0],
+        );
+        let listed: Vec<&str> = matched.iter().map(|entry| entry.2.as_str()).collect();
+        assert_eq!(listed, vec![one.public.as_str(), two.public.as_str()]);
+    }
+
+    #[test]
+    fn verify_help_says_anchored_is_not_latest() {
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            _cmd: IdentityCmd,
+        }
+        use clap::CommandFactory;
+        let mut cli = TestCli::command();
+        let help = cli
+            .find_subcommand_mut("verify")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            help.contains("does not prove the log is the latest"),
+            "{help}"
+        );
     }
 }
 
