@@ -237,6 +237,20 @@ As with publishing, `TWIGPINE_ALLOW_INSECURE_HTTP=1` allows plaintext on a
 trusted private network. On plaintext, anyone on the path can impersonate the
 node, forge a publish acknowledgment, or cut a valid log back to an older tip.
 
+`twigpine identity verify <DID>` checks a published keygraft log. To also require
+witness receipts, pin witness keys with `--trusted-witness` or a comma-separated
+`TWIGPINE_TRUSTED_WITNESSES`. `--anchor-threshold` sets how many distinct pinned
+witnesses must have signed both the binding and the last record (default 1 when
+a witness is pinned). `twigpine identity witness-key` prints the key a node
+advertises; confirm it with the operator through another channel before pinning
+it. A verified log is not proven to be the latest, since a node can withhold
+newer records, including a revocation. Both commands follow the same HTTPS rule.
+
+```bash
+twigpine identity witness-key --node https://node.example.com
+twigpine identity verify did:key:z6Mk... --trusted-witness <WITNESS_KEY>
+```
+
 Revocation is an end-of-life operation, not a setup step: it is permanent and a
 revoked log cannot rotate again.
 

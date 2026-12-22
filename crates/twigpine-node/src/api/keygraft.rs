@@ -7,7 +7,7 @@
 //! transaction per DID.
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -117,15 +117,58 @@ pub async fn get_keygraft_witness_key(State(state): State<AppState>) -> Response
     }
 }
 
+/// Optional filters for the receipts endpoint. `seq` is a comma-separated
+/// list of record sequences; when omitted every stored receipt is served, so
+/// existing witness software keeps the unfiltered contract.
+#[derive(serde::Deserialize)]
+pub struct KeygraftReceiptsQuery {
+    seq: Option<String>,
+}
+
+/// Parse the optional `seq` filter. A blank value is rejected rather than
+/// treated as "all": a verifier that meant to narrow the response and sent an
+/// empty list should learn it did not, not silently download everything.
+fn parse_receipt_seqs(raw: Option<&str>) -> Result<Option<Vec<i64>>, &'static str> {
+    let Some(raw) = raw else { return Ok(None) };
+    // Bound admission before allocating: the log is capped at MAX_LOG_RECORDS,
+    // so a verifier can never need more sequences than that, and an unbounded
+    // list would be quadratic to dedupe and oversized to bind as a bigint[].
+    if raw.split(',').count() > MAX_LOG_RECORDS {
+        return Err("seq exceeds 1024 entries");
+    }
+    let mut seqs = Vec::new();
+    for part in raw.split(',') {
+        let seq: i64 = part
+            .trim()
+            .parse()
+            .map_err(|_| "seq must be a comma-separated list of non-negative integers")?;
+        if seq < 0 {
+            return Err("seq must be a comma-separated list of non-negative integers");
+        }
+        if !seqs.contains(&seq) {
+            seqs.push(seq);
+        }
+    }
+    Ok(Some(seqs))
+}
+
 /// `GET /api/v1/identity/{did}/keygraft/receipts`: every witness receipt this
 /// node holds for the DID, as canonical envelope strings consumable directly
-/// by `keygraft verify --receipts`. Forked DIDs fail closed exactly like the
+/// by `keygraft verify --receipts`. An optional `seq` query parameter (a
+/// comma-separated list) narrows the answer to those record sequences, which
+/// lets a verifier fetch only the binding and latest receipts it can check
+/// instead of an unbounded list. Forked DIDs fail closed exactly like the
 /// log endpoint: serving receipts for a forked identity would lend the
 /// witness's signature to one side of a split.
 pub async fn get_keygraft_receipts(
     State(state): State<AppState>,
     Path(did): Path<String>,
+    Query(query): Query<KeygraftReceiptsQuery>,
 ) -> Response {
+    let seqs = match parse_receipt_seqs(query.seq.as_deref()) {
+        Ok(seqs) => seqs,
+        Err(message) => return keygraft_error(StatusCode::BAD_REQUEST, "KG_BAD_ENCODING", message),
+    };
     match state.db.keygraft_is_forked(&did).await {
         Ok(true) => {
             return keygraft_error(
@@ -137,8 +180,14 @@ pub async fn get_keygraft_receipts(
         Ok(false) => {}
         Err(err) => return internal_error("checking keygraft fork state", err),
     }
-    match state.db.keygraft_witness_receipts(&did).await {
-        Ok(receipts) if receipts.is_empty() => (
+    match state
+        .db
+        .keygraft_witness_receipts(&did, seqs.as_deref())
+        .await
+    {
+        // A filtered miss is an empty answer, not "this DID has no receipts":
+        // the caller asked for specific sequences and none matched.
+        Ok(receipts) if receipts.is_empty() && seqs.is_none() => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "error": "not_found",
@@ -865,6 +914,16 @@ mod tests {
             .unwrap()
     }
 
+    fn get_receipts_filtered(did: &str, seq: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/v1/identity/{did}/keygraft/receipts?seq={seq}"
+            ))
+            .body(Body::empty())
+            .unwrap()
+    }
+
     async fn receipt_count(pool: &sqlx::PgPool, did: &str) -> i64 {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM keygraft_witness_receipts WHERE did = $1",
@@ -979,6 +1038,59 @@ mod tests {
             2,
             "rotation anchors the binding AND the latest record"
         );
+
+        // The seq filter returns only the requested record's receipts and
+        // keeps the unfiltered default intact for other consumers.
+        let filtered: Vec<String> = {
+            let response = app
+                .clone()
+                .oneshot(get_receipts_filtered(&fixture.did, "1"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 10 * 1024 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            keygraft::record::WitnessReceipt::parse(filtered[0].as_bytes())
+                .unwrap()
+                .seq,
+            1
+        );
+        let response = app
+            .clone()
+            .oneshot(get_receipts_filtered(&fixture.did, "7"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a filtered miss is an empty answer, not the unfiltered 404"
+        );
+        let response = app
+            .clone()
+            .oneshot(get_receipts_filtered(&fixture.did, "not-a-seq"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // An overlong seq list is refused at admission, before the handler
+        // allocates the vector or binds it as a bigint[].
+        let overlong = (0..=keygraft::verify::MAX_LOG_RECORDS as i64)
+            .map(|seq| seq.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let response = app
+            .clone()
+            .oneshot(get_receipts_filtered(&fixture.did, &overlong))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = crate::test_support::body_json(response).await;
+        assert_eq!(error["error_code"], "KG_BAD_ENCODING");
 
         let response = app
             .clone()
