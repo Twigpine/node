@@ -26,6 +26,8 @@ clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 reqwest = { workspace = true }
 http = "1"
+http-body = "1"
+bytes = "1"
 uuid = { workspace = true }
 url = { workspace = true }
 percent-encoding = { workspace = true }

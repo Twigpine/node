@@ -2621,4 +2621,43 @@ mod tests {
              node's whole answer, got: {told}"
         );
     }
+
+    /// The same broken body when the request is signed: the client looks inside a
+    /// 500 before `cmd_get` does, and must not lose the status or the text there.
+    #[tokio::test]
+    async fn test_cmd_get_signed_reports_partial_text_and_the_unfinished_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        reset_diag();
+        let keystore = seed_keystore();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 4096];
+            let _ = sock.read(&mut scratch).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+                      Content-Length: 512\r\nConnection: close\r\n\r\n\
+                      {\"error\":\"boom\",\"message\":\"half a sen",
+                )
+                .await;
+            let _ = sock.flush().await;
+        });
+
+        let err = cmd_get(
+            "bafkreisignedpartial".to_string(),
+            format!("http://{addr}"),
+            Some(keystore.path().to_path_buf()),
+            None,
+        )
+        .await
+        .expect_err("a 500 is an error whatever became of its body");
+        let told = told(&err);
+
+        for part in ["500", "half a sen", "could not be read in full"] {
+            assert!(told.contains(part), "missing {part:?}, got: {told}");
+        }
+    }
 }

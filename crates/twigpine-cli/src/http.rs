@@ -87,24 +87,56 @@ fn with_signature(req: reqwest::RequestBuilder, signed: SignedHeaders) -> reqwes
         .header("Signature", signed.signature)
 }
 
+/// The part of a body that arrived, then the error that ended the read.
+struct CutBody {
+    arrived: Option<bytes::Bytes>,
+    error: Option<reqwest::Error>,
+}
+
+impl http_body::Body for CutBody {
+    type Data = bytes::Bytes;
+    type Error = reqwest::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
+    {
+        let next = match self.arrived.take() {
+            Some(bytes) => Some(Ok(http_body::Frame::data(bytes))),
+            None => self.error.take().map(Err),
+        };
+        std::task::Poll::Ready(next)
+    }
+}
+
 /// `resp`, or `None` when it is a node refusing the `@authority` binding
 /// ([`refuses_authority_binding`]). The body is read for any status that can mean
 /// that, whatever it declares for `Content-Length` (a chunked refusal has none),
 /// and only up to [`DENIAL_BODY_CAP`] off the stream. A body that was read goes
 /// back into the returned response with the status and headers, so the caller
 /// parses the answer as the node sent it. A body that hit the cap is not a
-/// refusal, and the caller's own capped read sees the same cut prefix.
-async fn unless_authority_refused(
-    mut resp: reqwest::Response,
-) -> reqwest::Result<Option<reqwest::Response>> {
+/// refusal, and the caller's own capped read sees the same cut prefix. Neither is
+/// a body whose read failed: the caller gets the status, the part that arrived
+/// and then the same read error, as if it had read the body itself.
+async fn unless_authority_refused(mut resp: reqwest::Response) -> Option<reqwest::Response> {
     let status = resp.status();
     if !may_refuse_authority_binding(status.as_u16()) {
-        return Ok(Some(resp));
+        return Some(resp);
     }
     let (version, headers) = (resp.version(), resp.headers().clone());
     let mut body: Vec<u8> = Vec::new();
     let mut capped = false;
-    while let Some(chunk) = resp.chunk().await? {
+    let mut error = None;
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        };
         let room = DENIAL_BODY_CAP - body.len();
         body.extend_from_slice(&chunk[..chunk.len().min(room)]);
         if body.len() >= DENIAL_BODY_CAP {
@@ -112,14 +144,21 @@ async fn unless_authority_refused(
             break;
         }
     }
-    if !capped && refuses_authority_binding(status.as_u16(), &body) {
-        return Ok(None);
+    if !capped && error.is_none() && refuses_authority_binding(status.as_u16(), &body) {
+        return None;
     }
+    let body = match error {
+        None => reqwest::Body::from(body),
+        Some(error) => reqwest::Body::wrap(CutBody {
+            arrived: Some(body.into()),
+            error: Some(error),
+        }),
+    };
     let mut rebuilt = http::Response::new(body);
     *rebuilt.status_mut() = status;
     *rebuilt.version_mut() = version;
     *rebuilt.headers_mut() = headers;
-    Ok(Some(rebuilt.into()))
+    Some(rebuilt.into())
 }
 
 /// Whether `url` would send a signed request off this machine in cleartext.
@@ -696,7 +735,7 @@ impl NodeClient {
             };
             if let Ok(signed) = bound {
                 let resp = with_signature(build(), signed).send().await?;
-                match unless_authority_refused(resp).await? {
+                match unless_authority_refused(resp).await {
                     Some(resp) => return Ok(resp),
                     None => {
                         tracing::debug!(
@@ -1840,6 +1879,84 @@ mod tests {
         assert_eq!(capped.bytes.len(), DENIAL_BODY_CAP);
         assert!(capped.truncated);
         bound.assert_async().await;
+    }
+
+    /// Answer every request with `status` and `body` under a `Content-Length` that
+    /// promises more, then close. Returns the address and the request count.
+    async fn spawn_cut_body_listener(
+        status: u16,
+        body: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                // Read the whole request (`{}` or no body): closing with unread
+                // bytes can reset the connection and lose the reply.
+                let mut request = Vec::new();
+                while !(request.ends_with(b"\r\n\r\n") || request.ends_with(b"\r\n\r\n{}")) {
+                    let mut chunk = [0u8; 4096];
+                    match sock.read(&mut chunk).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} Error\r\nX-Request-Id: abc\r\nContent-Length: 512\r\n\r\n{body}"
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        (addr, hits)
+    }
+
+    /// The client reads these statuses' bodies itself to look for a binding
+    /// refusal. A body that breaks off must still reach the caller as the node's
+    /// answer: status, headers, the text that arrived, and the failed read.
+    #[tokio::test]
+    async fn a_cut_error_body_keeps_the_status_and_the_failed_read_when_signed() {
+        for status in [400, 401, 500] {
+            for body in ["", "half a sen"] {
+                let (addr, hits) = spawn_cut_body_listener(status, body).await;
+                let client = NodeClient::new(format!("http://{addr}"), Some(test_keypair()));
+                let resp = client
+                    .get_signed("/api/v1/x")
+                    .await
+                    .unwrap_or_else(|e| panic!("{status} {body:?} lost the answer: {e:#}"));
+                assert_eq!(resp.status(), status);
+                assert_eq!(resp.headers()["x-request-id"], "abc");
+                let read = read_body_capped(resp, 8192).await;
+                assert_eq!(read.text, body, "{status}");
+                assert!(
+                    read.read_failed,
+                    "{status} {body:?} must not read as complete"
+                );
+                assert!(!read.truncated, "{status} {body:?}");
+                assert_eq!(hits.load(Ordering::SeqCst), 1, "{status} {body:?}");
+            }
+        }
+    }
+
+    /// An unfinished answer is not taken for a refusal, even when the part that
+    /// arrived parses as one, so a write is never sent twice on its account.
+    #[tokio::test]
+    async fn a_cut_refusal_is_not_resent() {
+        let refusal = r#"{"error":"signature_authority_unconfigured","message":"no authority"}"#;
+        assert!(refuses_authority_binding(500, refusal.as_bytes()));
+        let (addr, hits) = spawn_cut_body_listener(500, refusal).await;
+        let client = NodeClient::new(format!("http://{addr}"), Some(test_keypair()));
+        let resp = client.post("/api/v1/repos", b"{}").await.unwrap();
+        assert_eq!(resp.status(), 500);
+        assert!(read_body_capped(resp, 8192).await.read_failed);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
