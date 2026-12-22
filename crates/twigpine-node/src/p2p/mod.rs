@@ -6247,7 +6247,7 @@ mod tests {
     }
 
     async fn count(pool: &PgPool, table: &str) -> i64 {
-        sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
             .fetch_one(pool)
             .await
             .expect("count rows")
@@ -10959,7 +10959,7 @@ mod tests {
             name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
             "generated test database name must be a safe Postgres identifier"
         );
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(admin)
             .await
             .expect("create additional keygraft gossip test database");
@@ -10978,10 +10978,10 @@ mod tests {
 
     async fn drop_additional_keygraft_db(admin: &PgPool, extra: AdditionalKeygraftDb) {
         extra.pool.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
             extra.name
-        ))
+        )))
         .execute(admin)
         .await
         .expect("drop additional keygraft gossip test database");

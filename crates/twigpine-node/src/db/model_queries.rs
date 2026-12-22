@@ -128,12 +128,12 @@ impl Db {
         ttl_secs: u64,
     ) -> Result<ModelSession> {
         let id = hex::encode(rand::random::<[u8; 32]>());
-        let row = sqlx::query_as::<_, SessionTuple>(&format!(
+        let row = sqlx::query_as::<_, SessionTuple>(sqlx::AssertSqlSafe(format!(
             "INSERT INTO model_upload_sessions
                  (id, owner_did, repo_id, created_at, expires_at, bytes_received, state)
              VALUES ($1, $2, $3, $4, $5, 0, 'open')
              RETURNING {SESSION_COLS}"
-        ))
+        )))
         .bind(&id)
         .bind(owner_did)
         .bind(repo_id)
@@ -145,9 +145,9 @@ impl Db {
     }
 
     pub async fn model_load_session(&self, id: &str) -> Result<Option<ModelSession>> {
-        let row = sqlx::query_as::<_, SessionTuple>(&format!(
+        let row = sqlx::query_as::<_, SessionTuple>(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLS} FROM model_upload_sessions WHERE id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -177,7 +177,7 @@ impl Db {
             .bind(MODEL_ADMIT_LOCK)
             .execute(&mut *tx)
             .await?;
-        let row = sqlx::query_as::<_, SessionTuple>(&format!(
+        let row = sqlx::query_as::<_, SessionTuple>(sqlx::AssertSqlSafe(format!(
             "UPDATE model_upload_sessions s
              SET bytes_received = s.bytes_received + $1,
                  expires_at = $2
@@ -196,7 +196,7 @@ impl Db {
                      ), 0)
                    + $1 <= $6
              RETURNING {SESSION_COLS}"
-        ))
+        )))
         .bind(claimed)
         .bind(ts_from_now(ttl_secs as i64))
         .bind(session_id)
@@ -355,9 +355,9 @@ impl Db {
     }
 
     pub async fn model_release_by_digest(&self, digest: &str) -> Result<Option<ModelRelease>> {
-        let row = sqlx::query_as::<_, ReleaseTuple>(&format!(
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
             "SELECT {RELEASE_COLS} FROM model_releases WHERE claim_request_digest = $1"
-        ))
+        )))
         .bind(digest)
         .fetch_optional(&self.pool)
         .await?;
@@ -369,10 +369,10 @@ impl Db {
         repo_id: &str,
         commit: &str,
     ) -> Result<Option<ModelRelease>> {
-        let row = sqlx::query_as::<_, ReleaseTuple>(&format!(
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
             "SELECT {RELEASE_COLS} FROM model_releases
              WHERE repo_id = $1 AND commit_sha = $2"
-        ))
+        )))
         .bind(repo_id)
         .bind(commit)
         .fetch_optional(&self.pool)
@@ -407,9 +407,9 @@ impl Db {
     }
 
     pub async fn model_release_by_id(&self, id: i64) -> Result<Option<ModelRelease>> {
-        let row = sqlx::query_as::<_, ReleaseTuple>(&format!(
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
             "SELECT {RELEASE_COLS} FROM model_releases WHERE id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -439,13 +439,15 @@ impl Db {
         tx: &mut Transaction<'_, Postgres>,
         digest: &str,
     ) -> Result<Option<ModelRelease>> {
-        Ok(sqlx::query_as::<_, ReleaseTuple>(&format!(
-            "SELECT {RELEASE_COLS} FROM model_releases WHERE claim_request_digest = $1"
-        ))
-        .bind(digest)
-        .fetch_optional(&mut **tx)
-        .await?
-        .map(Into::into))
+        Ok(
+            sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
+                "SELECT {RELEASE_COLS} FROM model_releases WHERE claim_request_digest = $1"
+            )))
+            .bind(digest)
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(Into::into),
+        )
     }
 
     pub async fn model_tx_release_by_commit(
@@ -454,15 +456,17 @@ impl Db {
         repo_id: &str,
         commit: &str,
     ) -> Result<Option<ModelRelease>> {
-        Ok(sqlx::query_as::<_, ReleaseTuple>(&format!(
-            "SELECT {RELEASE_COLS} FROM model_releases
+        Ok(
+            sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
+                "SELECT {RELEASE_COLS} FROM model_releases
              WHERE repo_id = $1 AND commit_sha = $2"
-        ))
-        .bind(repo_id)
-        .bind(commit)
-        .fetch_optional(&mut **tx)
-        .await?
-        .map(Into::into))
+            )))
+            .bind(repo_id)
+            .bind(commit)
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(Into::into),
+        )
     }
 
     /// Lock and return the present subset of `shas` (`FOR UPDATE` so a
@@ -626,14 +630,14 @@ impl Db {
         reconstruction_sha256: Option<&str>,
         claim: &ClaimPersist,
     ) -> Result<ModelRelease> {
-        let row = sqlx::query_as::<_, ReleaseTuple>(&format!(
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
             "INSERT INTO model_releases
                  (repo_id, commit_sha, branch, publisher_did, state, manifest_sha256,
                   reconstruction_sha256, claim_signature, claim_signature_input,
                   claim_signing_string, claim_body, claim_request_digest, created_at)
              VALUES ($1,$2,$3,$4,'verifying',$5,$6,$7,$8,$9,$10,$11,$12)
              RETURNING {RELEASE_COLS}"
-        ))
+        )))
         .bind(repo_id)
         .bind(commit)
         .bind(branch)
@@ -1051,11 +1055,11 @@ impl Db {
         repo_id: &str,
         branch: &str,
     ) -> Result<Option<ModelRelease>> {
-        let row = sqlx::query_as::<_, ReleaseTuple>(&format!(
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
             "SELECT {RELEASE_COLS} FROM model_releases
              WHERE repo_id = $1 AND branch = $2 AND state = 'published'
              ORDER BY id DESC LIMIT 1"
-        ))
+        )))
         .bind(repo_id)
         .bind(branch)
         .fetch_optional(&self.pool)
@@ -1067,11 +1071,11 @@ impl Db {
     /// Only an existence check: HF default-release resolution is
     /// `release_for_rev(.., "main")`, which is branch-scoped.
     pub async fn model_release_newest(&self, repo_id: &str) -> Result<Option<ModelRelease>> {
-        let row = sqlx::query_as::<_, ReleaseTuple>(&format!(
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
             "SELECT {RELEASE_COLS} FROM model_releases
              WHERE repo_id = $1 AND state = 'published'
              ORDER BY id DESC LIMIT 1"
-        ))
+        )))
         .bind(repo_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -1238,16 +1242,17 @@ impl Db {
         kind: &str,
         pred: &str,
     ) -> Result<(i64, i64)> {
-        let (pending, failed): (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
-            "SELECT COUNT(*) FILTER (WHERE state = 'pending'),
+        let (pending, failed): (Option<i64>, Option<i64>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FILTER (WHERE state = 'pending'),
                     COUNT(*) FILTER (WHERE state = 'failed')
              FROM model_durability_jobs
              WHERE release_id = $1 AND kind {pred} $2",
-        ))
-        .bind(release_id)
-        .bind(kind)
-        .fetch_one(&self.pool)
-        .await?;
+            )))
+            .bind(release_id)
+            .bind(kind)
+            .fetch_one(&self.pool)
+            .await?;
         Ok((pending.unwrap_or(0), failed.unwrap_or(0)))
     }
 

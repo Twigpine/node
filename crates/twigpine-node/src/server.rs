@@ -2097,10 +2097,12 @@ mod tests {
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         );
-        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"CREATE DATABASE "{db_name}""#
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
             .unwrap()
             .database(&db_name);
@@ -2144,10 +2146,12 @@ mod tests {
         let replayed_on_b = graphql_task_count(&pool_b, &delegator_did).await;
 
         pool_b.close().await;
-        sqlx::query(&format!(r#"DROP DATABASE "{db_b}" WITH (FORCE)"#))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"DROP DATABASE "{db_b}" WITH (FORCE)"#
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         assert_eq!(
             replayed_on_b, 0,
             "a signature the client made for node A must not execute on node B"

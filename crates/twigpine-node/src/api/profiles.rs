@@ -573,20 +573,24 @@ mod tests {
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         );
-        sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"CREATE DATABASE "{db_name}""#
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
             .unwrap()
             .database(&db_name);
         let pool = sqlx::PgPool::connect_with(opts).await.unwrap();
         profile_pin_loopback_body(pool.clone()).await;
         pool.close().await;
-        sqlx::query(&format!(r#"DROP DATABASE "{db_name}" WITH (FORCE)"#))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"DROP DATABASE "{db_name}" WITH (FORCE)"#
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "ipfs")]

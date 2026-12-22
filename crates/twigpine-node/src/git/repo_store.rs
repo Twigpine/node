@@ -5175,7 +5175,7 @@ pub(crate) mod tests {
         let _ = guard.release(true).await;
 
         let key = advisory_lock_key("did_key_z6MkU3Rel", "leak-check");
-        let held: (i64,) = sqlx::query_as(&advisory_locks_held(key))
+        let held: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(advisory_locks_held(key)))
             .fetch_one(&pool)
             .await
             .unwrap();
