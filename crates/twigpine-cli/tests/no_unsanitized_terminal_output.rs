@@ -1235,15 +1235,68 @@ fn scan_range(
 
             // 0. A parameter of a wire error type is tainted in the body.
             if ident == "fn" {
-                if let Some(open) = find_first_char_outside_strings(&src[after_ident..], b'(') {
-                    let open = after_ident + open;
+                // Skip the function name and any generic parameters first: a
+                // bound like `Fn(u8)` holds a `(` that is not the parameter
+                // list, and a `>` after `-` closes a return type, not a bound.
+                let mut search = skip_ws(&src, after_ident);
+                if let Some((_, name_end)) = parse_ident(&src, search) {
+                    search = skip_ws(&src, name_end);
+                    if bytes.get(search) == Some(&b'<') {
+                        let mut depth = 0usize;
+                        while search < n {
+                            match bytes[search] {
+                                b'<' => depth += 1,
+                                b'>' if search == 0 || bytes[search - 1] != b'-' => {
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        search += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            search += 1;
+                        }
+                    }
+                }
+                if let Some(open) = find_first_char_outside_strings(&src[search..], b'(') {
+                    let open = search + open;
                     if let Some(close) = find_matching_delim(&src, open, b'(', b')') {
                         for part in split_top_level_commas(&src[open + 1..close]) {
                             if let Some((name, ty)) = part.split_once(':') {
                                 if WIRE_ERROR_TYPES.iter().any(|t| ty.contains(t)) {
-                                    pending_taint.push(name.trim().to_string());
+                                    // `mut err` and `&err` bind `err`.
+                                    let binding = name
+                                        .trim()
+                                        .trim_start_matches('&')
+                                        .split_whitespace()
+                                        .rfind(|w| !matches!(*w, "mut" | "ref"))
+                                        .unwrap_or("");
+                                    pending_taint.push(binding.to_string());
                                 }
                             }
+                        }
+                        // A parameter list without a body (fn pointer type,
+                        // trait method) must not taint the next function.
+                        let mut m = close + 1;
+                        let mut has_body = false;
+                        while m < n {
+                            if let Some(after) = skip_literal_at(&src, m) {
+                                m = after;
+                                continue;
+                            }
+                            match bytes[m] {
+                                b'{' => {
+                                    has_body = true;
+                                    break;
+                                }
+                                b';' => break,
+                                _ => {}
+                            }
+                            m += 1;
+                        }
+                        if !has_body {
+                            pending_taint.clear();
                         }
                         i = close + 1;
                         continue;
@@ -1495,6 +1548,21 @@ fn scan_range(
                                 snippet,
                             };
                             check_macro_call(&at, inner, &tainted, fns, &mut findings);
+                            // `ensure!` and `anyhow!` are new to the macro list:
+                            // keep scanning inside them so output nested in an
+                            // executable argument (`ensure!({ eprintln!(..); .. }, ..)`)
+                            // is still caught, as it was before.
+                            if matches!(ident, "ensure" | "anyhow") {
+                                findings.extend(scan_range(
+                                    file_name,
+                                    &src,
+                                    open + 1,
+                                    close,
+                                    macros,
+                                    fns,
+                                    scopes.clone(),
+                                ));
+                            }
                             i = close + 1;
                             continue;
                         }
@@ -2567,4 +2635,47 @@ fn wrap(err: keygraft::error::Error, what: &str) -> anyhow::Error {
     let hits = scan_source("error.rs", error);
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(detail_names(&hits, "err"), "{hits:?}");
+
+    // Output nested in an `ensure!` condition or `anyhow!` expression is still
+    // scanned; adding the macro must not hide what the walk used to see.
+    let nested = r#"
+fn check(v: &Value) -> Result<()> {
+    let wire = v["x"].as_str().unwrap();
+    ensure!({ eprintln!("{wire}"); true }, "ok");
+    let _ = anyhow!({ eprintln!("{wire}"); "failure" });
+    Ok(())
+}
+"#;
+    let hits = scan_source("nested.rs", nested);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().all(|f| f.macro_name == "eprintln"), "{hits:?}");
+
+    // A generic parameter can hold a `(` (`Fn(u8)`); the parameter list starts
+    // after the `<...>` group.
+    let generic = r#"
+fn wrap<F: Fn(u8)>(err: keygraft::error::Error, g: F) -> anyhow::Error {
+    let _ = g;
+    anyhow!("wrap failed: {err}")
+}
+"#;
+    assert!(detail_names(&scan_source("generic.rs", generic), "err"));
+
+    // A bodyless declaration's parameter taint does not leak into the next
+    // function.
+    let leak = r#"
+type Handler = fn(err: keygraft::error::Error);
+
+fn show(err: &str) {
+    println!("{err}");
+}
+"#;
+    assert!(scan_source("leak.rs", leak).is_empty());
+
+    // `mut` and `&` are not part of the binding name.
+    let binding = r#"
+fn wrap(&mut err: &keygraft::error::Error) -> anyhow::Error {
+    anyhow!("wrap failed: {err}")
+}
+"#;
+    assert!(detail_names(&scan_source("binding.rs", binding), "err"));
 }
