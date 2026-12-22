@@ -2432,7 +2432,13 @@ fn reverting_sanitization_in_error_macros_trips_the_gate() {
     collect_production_sources(&src, &src, &mut paths);
     let sources: Vec<String> = paths
         .iter()
-        .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+        .map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                // Anchors below span lines and are written with `\n`; a Windows
+                // checkout has CRLF, and line endings are irrelevant to the scan.
+                .replace("\r\n", "\n")
+        })
         .collect();
 
     for (what, needle, reverted, macro_name) in [
