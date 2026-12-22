@@ -1079,7 +1079,7 @@ mod tests {
 
         // An overlong seq list is refused at admission, before the handler
         // allocates the vector or binds it as a bigint[].
-        let overlong = (0..=MAX_LOG_RECORDS as i64)
+        let overlong = (0..=keygraft::verify::MAX_LOG_RECORDS as i64)
             .map(|seq| seq.to_string())
             .collect::<Vec<_>>()
             .join(",");
