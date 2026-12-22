@@ -1,8 +1,8 @@
 //! Completeness gate for #605 (terminal output sanitization), proven
 //! load-bearing by reverting real fixes in memory and watching the scan go red.
 //!
-//! Every `println!`, `eprintln!`, `print!`, `eprint!`, `bail!`, and `writeln!`
-//! in the production code under `crates/twigpine-cli/src`, nested modules
+//! Every `println!`, `eprintln!`, `print!`, `eprint!`, `bail!`, `anyhow!`,
+//! `ensure!`, and `writeln!` in the production code under `crates/twigpine-cli/src`, nested modules
 //! included, is scanned. [`collect_production_sources`] walks the tree and skips
 //! test-only files (`tests.rs`, `tests/`), and [`blank_cfg_test_items`] blanks
 //! each `#[cfg(test)]` item in place, so a test helper in the middle of a file
@@ -73,7 +73,17 @@ impl Fns {
 }
 
 /// Terminal output macros scanned across `crates/twigpine-cli/src/*.rs`.
-const OUTPUT_MACROS: &[&str] = &["println", "eprintln", "print", "eprint", "bail", "writeln"];
+const OUTPUT_MACROS: &[&str] = &[
+    "println", "eprintln", "print", "eprint", "bail", "anyhow", "ensure", "writeln",
+];
+
+/// String fields of a parsed keygraft record. `Envelope::parse` checks only that
+/// they are strings, so a node can put any text in them.
+const WIRE_RECORD_FIELDS: &[&str] = &["did", "prev", "next", "recovery", "keys"];
+
+/// Error types whose `Display` can quote node JSON. A parameter of one of these
+/// types is wire data in the function that takes it.
+const WIRE_ERROR_TYPES: &[&str] = &["keygraft::error::Error"];
 
 struct AllowEntry {
     file: &'static str,
@@ -111,6 +121,12 @@ const ALLOWLIST: &[AllowEntry] = &[
         snippet: "bail!(\"git_refs failed ({status})\")",
         detail: "interpolates unsanitized wire variable `status`",
         _reason: "`status` is the reqwest::StatusCode of the info/refs response; its Display is the numeric code plus a canonical reason from a static table, so no node-supplied text reaches the message. The taint comes only from the request path, which passes the MCP `name` argument through path_segment",
+    },
+    AllowEntry {
+        file: "mcp.rs",
+        snippet: "anyhow!(did_resolve_failure_message(",
+        detail: "passes unsanitized wire variable",
+        _reason: "`did_str` is the MCP caller's own `did` argument, not node data, and the error returns to that caller inside a JSON-RPC response, where serde_json escapes control characters",
     },
 ];
 
@@ -480,6 +496,9 @@ fn is_wire_string_source(expr: &str, fns: &Fns) -> bool {
     if expr.contains("read_body_capped") || expr.contains(".text().await") {
         return true;
     }
+    if reads_wire_record_field(expr) {
+        return true;
+    }
     if expr.contains("].as_str()") || expr.contains(".as_str()") {
         // Distinguish JSON field extraction (`v["k"].as_str()`,
         // `v.get("k").and_then(|x| x.as_str())`, `filter_map(|v| v.as_str())`)
@@ -493,6 +512,16 @@ fn is_wire_string_source(expr: &str, fns: &Fns) -> bool {
         }
     }
     false
+}
+
+/// True if `expr` reads one of [`WIRE_RECORD_FIELDS`] through `.body`, on one
+/// line or split across a method chain.
+fn reads_wire_record_field(expr: &str) -> bool {
+    let compact: String = expr.split_whitespace().collect();
+    compact.match_indices(".body.").any(|(at, m)| {
+        parse_ident(&compact, at + m.len())
+            .is_some_and(|(field, _)| WIRE_RECORD_FIELDS.contains(&field))
+    })
 }
 
 /// True if `expr` is a numeric or boolean projection (not a string derived
@@ -1204,6 +1233,77 @@ fn scan_range(
         if is_ident_start(b) && (i == 0 || !is_ident_char(bytes[i - 1])) {
             let (ident, after_ident) = parse_ident(&src, i).unwrap();
 
+            // 0. A parameter of a wire error type is tainted in the body.
+            if ident == "fn" {
+                // Skip the function name and any generic parameters first: a
+                // bound like `Fn(u8)` holds a `(` that is not the parameter
+                // list, and a `>` after `-` closes a return type, not a bound.
+                let mut search = skip_ws(&src, after_ident);
+                if let Some((_, name_end)) = parse_ident(&src, search) {
+                    search = skip_ws(&src, name_end);
+                    if bytes.get(search) == Some(&b'<') {
+                        let mut depth = 0usize;
+                        while search < n {
+                            match bytes[search] {
+                                b'<' => depth += 1,
+                                b'>' if search == 0 || bytes[search - 1] != b'-' => {
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        search += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            search += 1;
+                        }
+                    }
+                }
+                if let Some(open) = find_first_char_outside_strings(&src[search..], b'(') {
+                    let open = search + open;
+                    if let Some(close) = find_matching_delim(&src, open, b'(', b')') {
+                        for part in split_top_level_commas(&src[open + 1..close]) {
+                            if let Some((name, ty)) = part.split_once(':') {
+                                if WIRE_ERROR_TYPES.iter().any(|t| ty.contains(t)) {
+                                    // `mut err` and `&err` bind `err`.
+                                    let binding = name
+                                        .trim()
+                                        .trim_start_matches('&')
+                                        .split_whitespace()
+                                        .rfind(|w| !matches!(*w, "mut" | "ref"))
+                                        .unwrap_or("");
+                                    pending_taint.push(binding.to_string());
+                                }
+                            }
+                        }
+                        // A parameter list without a body (fn pointer type,
+                        // trait method) must not taint the next function.
+                        let mut m = close + 1;
+                        let mut has_body = false;
+                        while m < n {
+                            if let Some(after) = skip_literal_at(&src, m) {
+                                m = after;
+                                continue;
+                            }
+                            match bytes[m] {
+                                b'{' => {
+                                    has_body = true;
+                                    break;
+                                }
+                                b';' => break,
+                                _ => {}
+                            }
+                            m += 1;
+                        }
+                        if !has_body {
+                            pending_taint.clear();
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+
             // 1. Check for `let [mut] <var> [: <ty>] = <rhs>;`
             if ident == "let" {
                 let mut pos = skip_ws(&src, after_ident);
@@ -1448,6 +1548,21 @@ fn scan_range(
                                 snippet,
                             };
                             check_macro_call(&at, inner, &tainted, fns, &mut findings);
+                            // `ensure!` and `anyhow!` are new to the macro list:
+                            // keep scanning inside them so output nested in an
+                            // executable argument (`ensure!({ eprintln!(..); .. }, ..)`)
+                            // is still caught, as it was before.
+                            if matches!(ident, "ensure" | "anyhow") {
+                                findings.extend(scan_range(
+                                    file_name,
+                                    &src,
+                                    open + 1,
+                                    close,
+                                    macros,
+                                    fns,
+                                    scopes.clone(),
+                                ));
+                            }
                             i = close + 1;
                             continue;
                         }
@@ -1567,10 +1682,29 @@ fn check_macro_call(
     findings: &mut Vec<Finding>,
 ) {
     let mut parts = split_top_level_commas(inner);
-    if at.macro_name == "writeln" && !parts.is_empty() {
+    // `writeln!` starts with the writer and `ensure!` with its condition;
+    // neither is printed.
+    if matches!(at.macro_name.as_str(), "writeln" | "ensure") && !parts.is_empty() {
         parts.remove(0);
     }
+    // `bail!(msg)`, `anyhow!(msg)` and `ensure!(cond, msg)` print an expression.
+    if let [expr] = parts[..] {
+        if matches!(at.macro_name.as_str(), "bail" | "anyhow" | "ensure")
+            && !is_string_literal(expr)
+        {
+            check_printed_expr(at, expr, tainted, fns, findings);
+            return;
+        }
+    }
     check_format_args(at, &parts, tainted, fns, findings);
+}
+
+/// True if `expr` is a string literal, raw strings included.
+fn is_string_literal(expr: &str) -> bool {
+    let t = expr.trim();
+    t.starts_with('"')
+        || t.strip_prefix('r')
+            .is_some_and(|rest| rest.trim_start_matches('#').starts_with('"'))
 }
 
 /// Check a format string and its arguments (`parts[0]` is the format string).
@@ -2353,4 +2487,195 @@ fn show(v: &Value) {
         ),
         ["tests", "fixture", "other"]
     );
+}
+
+/// Error text reaches the terminal when `main` prints the returned error, so
+/// reverting a sanitizer inside `anyhow!` or `ensure!` must fail the scan too.
+/// Each site is found by its text, not its file name, so moving one between
+/// modules does not break this test.
+#[test]
+fn reverting_sanitization_in_error_macros_trips_the_gate() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = Vec::new();
+    collect_production_sources(&src, &src, &mut paths);
+    let sources: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                // Anchors below span lines and are written with `\n`; a Windows
+                // checkout has CRLF, and line endings are irrelevant to the scan.
+                .replace("\r\n", "\n")
+        })
+        .collect();
+
+    for (what, needle, reverted, macro_name) in [
+        (
+            "publish acknowledgment DID",
+            "crate::http::sanitize_node_msg(acked)",
+            "acked",
+            "ensure",
+        ),
+        (
+            "fetch denial message",
+            "\"node refused the {what} ({status}): {}\",\n        crate::http::sanitize_node_msg(&message)",
+            "\"node refused the {what} ({status}): {}\",\n        message",
+            "anyhow",
+        ),
+        (
+            "served log DID",
+            "crate::http::sanitize_node_msg(&first.body.did)",
+            "first.body.did",
+            "ensure",
+        ),
+        (
+            "keygraft error text",
+            "anyhow::anyhow!(crate::http::sanitize_node_msg(&err.to_string()))",
+            "anyhow::anyhow!(err.to_string())",
+            "anyhow",
+        ),
+    ] {
+        let holders: Vec<&String> = sources.iter().filter(|s| s.contains(needle)).collect();
+        assert_eq!(holders.len(), 1, "{what}: anchor drifted");
+        let shipped = scan_source("shipped.rs", holders[0]).len();
+        let hits = scan_source("mutant.rs", &holders[0].replacen(needle, reverted, 1));
+        assert_eq!(
+            hits.len(),
+            shipped + 1,
+            "reverting the {what} sanitizer was not caught: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|f| f.macro_name == macro_name),
+            "{what}: {hits:?}"
+        );
+    }
+}
+
+/// The rules for error macros, one in-memory source per pattern.
+#[test]
+fn scanner_rules_cover_error_macros() {
+    // Only the message of an `ensure!` is printed, never its condition.
+    let ensure = r#"
+fn check(v: &Value, want: &str) -> Result<()> {
+    let got = v["did"].as_str().unwrap_or("?");
+    anyhow::ensure!(got == want);
+    anyhow::ensure!(got == want, "wrong DID, expected {want}");
+    anyhow::ensure!(got == want, "wrong DID: {}", sanitize_node_msg(got));
+    anyhow::ensure!(got == want, "wrong DID: {got}");
+    ensure!(got == want, "wrong DID: {}", got);
+    Ok(())
+}
+"#;
+    let lines: Vec<usize> = scan_source("ensure.rs", ensure)
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(lines, [7, 8]);
+
+    // A message given as a bare expression, not a format string.
+    let bare = r#"
+fn check(v: &Value) -> Result<()> {
+    let why = v["why"].as_str().unwrap_or("?").to_string();
+    if v["a"].is_null() {
+        bail!(sanitize_node_msg(&why));
+    }
+    if v["b"].is_null() {
+        bail!(why);
+    }
+    ensure!(v["c"].is_null(), why);
+    Err(anyhow!(why))
+}
+"#;
+    let lines: Vec<usize> = scan_source("bare.rs", bare)
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(lines, [8, 10, 11]);
+
+    // A raw string is still a format string.
+    let raw = r##"
+fn check(v: &Value) -> Error {
+    let why = v["why"].as_str().unwrap_or("?");
+    anyhow!(r#"node said "{why}""#)
+}
+"##;
+    assert!(detail_names(&scan_source("raw.rs", raw), "why"));
+
+    // Strings inside a parsed keygraft record are the node's; its numbers are not
+    // text, and a longer field name is a different field.
+    let record = r#"
+fn check(raw: &str) -> Result<()> {
+    let first = keygraft::record::Envelope::parse(raw.as_bytes())?;
+    println!("{}", first.body.did);
+    println!("{}", sanitize_node_msg(&first.body.did));
+    println!("{} of {}", first.body.seq, first.body.keys_total);
+    let did = keygraft::record::Envelope::parse(raw.as_bytes())?
+        .body
+        .did;
+    println!("{did}");
+    Ok(())
+}
+"#;
+    let lines: Vec<usize> = scan_source("record.rs", record)
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(lines, [4, 10]);
+
+    // A keygraft error can quote the JSON it rejected; other parameters of the
+    // same function stay local.
+    let error = r#"
+fn wrap(err: keygraft::error::Error, what: &str) -> anyhow::Error {
+    if what.is_empty() {
+        return anyhow!("{what}: {}", sanitize_node_msg(&err.to_string()));
+    }
+    anyhow!("{what}: {err}")
+}
+"#;
+    let hits = scan_source("error.rs", error);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(detail_names(&hits, "err"), "{hits:?}");
+
+    // Output nested in an `ensure!` condition or `anyhow!` expression is still
+    // scanned; adding the macro must not hide what the walk used to see.
+    let nested = r#"
+fn check(v: &Value) -> Result<()> {
+    let wire = v["x"].as_str().unwrap();
+    ensure!({ eprintln!("{wire}"); true }, "ok");
+    let _ = anyhow!({ eprintln!("{wire}"); "failure" });
+    Ok(())
+}
+"#;
+    let hits = scan_source("nested.rs", nested);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits.iter().all(|f| f.macro_name == "eprintln"), "{hits:?}");
+
+    // A generic parameter can hold a `(` (`Fn(u8)`); the parameter list starts
+    // after the `<...>` group.
+    let generic = r#"
+fn wrap<F: Fn(u8)>(err: keygraft::error::Error, g: F) -> anyhow::Error {
+    let _ = g;
+    anyhow!("wrap failed: {err}")
+}
+"#;
+    assert!(detail_names(&scan_source("generic.rs", generic), "err"));
+
+    // A bodyless declaration's parameter taint does not leak into the next
+    // function.
+    let leak = r#"
+type Handler = fn(err: keygraft::error::Error);
+
+fn show(err: &str) {
+    println!("{err}");
+}
+"#;
+    assert!(scan_source("leak.rs", leak).is_empty());
+
+    // `mut` and `&` are not part of the binding name.
+    let binding = r#"
+fn wrap(&mut err: &keygraft::error::Error) -> anyhow::Error {
+    anyhow!("wrap failed: {err}")
+}
+"#;
+    assert!(detail_names(&scan_source("binding.rs", binding), "err"));
 }
