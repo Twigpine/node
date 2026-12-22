@@ -130,6 +130,12 @@ pub struct KeygraftReceiptsQuery {
 /// empty list should learn it did not, not silently download everything.
 fn parse_receipt_seqs(raw: Option<&str>) -> Result<Option<Vec<i64>>, &'static str> {
     let Some(raw) = raw else { return Ok(None) };
+    // Bound admission before allocating: the log is capped at MAX_LOG_RECORDS,
+    // so a verifier can never need more sequences than that, and an unbounded
+    // list would be quadratic to dedupe and oversized to bind as a bigint[].
+    if raw.split(',').count() > MAX_LOG_RECORDS {
+        return Err("seq exceeds 1024 entries");
+    }
     let mut seqs = Vec::new();
     for part in raw.split(',') {
         let seq: i64 = part
@@ -1070,6 +1076,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // An overlong seq list is refused at admission, before the handler
+        // allocates the vector or binds it as a bigint[].
+        let overlong = (0..=MAX_LOG_RECORDS as i64)
+            .map(|seq| seq.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let response = app
+            .clone()
+            .oneshot(get_receipts_filtered(&fixture.did, &overlong))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = crate::test_support::body_json(response).await;
+        assert_eq!(error["error_code"], "KG_BAD_ENCODING");
 
         let response = app
             .clone()
