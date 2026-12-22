@@ -144,6 +144,8 @@ pub enum IdentityCmd {
         trusted_witnesses: Vec<String>,
         /// Minimum distinct trusted witnesses required for both binding and latest
         /// records (defaults to 1 when --trusted-witness is given, else 0)
+        ///
+        /// An explicit 0 skips the receipt check even when --trusted-witness is given.
         #[arg(long)]
         anchor_threshold: Option<usize>,
         /// Print machine-readable JSON output
