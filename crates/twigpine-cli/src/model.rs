@@ -614,6 +614,42 @@ fn release_pathspec(scan: &Scan, stage_gitignore: bool) -> Vec<u8> {
     spec
 }
 
+// ── release metadata ────────────────────────────────────────────────────────
+
+/// The release metadata sits at fixed paths inside the checkout, and a cloned
+/// repository controls what is there: a symlink at the directory or at either
+/// file would send the write outside the checkout.
+fn refuse_symlinked_release_metadata(root: &Path) -> Result<()> {
+    for rel in [
+        ".twigpine",
+        ".twigpine/model-release.json",
+        ".twigpine/model-release.sig",
+    ] {
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("{rel} is a symlink; refusing to write through it")
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("stat {rel}")),
+        }
+    }
+    Ok(())
+}
+
+/// Create or overwrite `path`, failing on unix when its last component is a
+/// symlink instead of writing to the target.
+fn write_no_follow(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)?.write_all(contents)
+}
+
 // ── .gitignore managed block ────────────────────────────────────────────────
 
 /// Insert or replace the managed block so it lists exactly `paths`; an empty
@@ -907,6 +943,9 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
     let root = repo_root()?;
     let git_dir = git_dir(&root)?;
     let _publish_lock = acquire_publish_lock(&git_dir)?;
+    // Before anything is uploaded: a release that cannot write its metadata
+    // must not leave permanent blocks behind.
+    refuse_symlinked_release_metadata(&root)?;
     let (remote_name, owner, name) = detect_remote(&root)?;
     let branch = match &args.branch {
         Some(b) => b.clone(),
@@ -1259,18 +1298,21 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
     let manifest_bytes = manifest
         .to_bytes()
         .map_err(|e| anyhow::anyhow!("manifest serialize failed: {e}"))?;
+    // Again: the uploads above can run long enough for the tree to change.
+    refuse_symlinked_release_metadata(&root)?;
     let twigpine_dir = root.join(".twigpine");
     std::fs::create_dir_all(&twigpine_dir)?;
-    std::fs::write(twigpine_dir.join("model-release.json"), &manifest_bytes)?;
-    std::fs::write(
-        twigpine_dir.join("model-release.sig"),
+    write_no_follow(&twigpine_dir.join("model-release.json"), &manifest_bytes)?;
+    write_no_follow(
+        &twigpine_dir.join("model-release.sig"),
         format!(
             "{}\n",
             manifest::sign(
                 &ed25519_dalek::SigningKey::from_bytes(&kp.to_seed()),
                 &manifest_bytes,
             )
-        ),
+        )
+        .as_bytes(),
     )?;
     stage_unfiltered(&root, &index_path, ".twigpine/model-release.json")?;
     stage_unfiltered(&root, &index_path, ".twigpine/model-release.sig")?;
@@ -2867,6 +2909,20 @@ mod tests {
         assert_eq!(classify(THR, false, false, false, THR), Class::Chunked);
         assert_eq!(classify(THR, false, true, true, THR), Class::Chunked);
         assert_eq!(classify(THR, false, true, false, THR), Class::Ignored);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_no_follow_leaves_a_symlink_target_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_no_follow(&link, b"new").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        write_no_follow(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
     }
 
     #[test]
