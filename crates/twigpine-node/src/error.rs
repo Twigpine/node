@@ -618,7 +618,10 @@ mod tests {
     ) {
         let sql =
             format!("DO $$ BEGIN RAISE EXCEPTION 'server detail' USING ERRCODE = '{code}'; END $$");
-        let err = sqlx::query(&sql).execute(pool).await.unwrap_err();
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(pool)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.as_database_error()
                 .and_then(|err| err.code())

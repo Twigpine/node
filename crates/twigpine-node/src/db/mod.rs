@@ -1527,12 +1527,15 @@ impl Db {
             // partially mutated.
             let mut tx = sqlx::Acquire::begin(&mut *conn).await?;
             for stmt in m.stmts {
-                sqlx::query(stmt).execute(&mut *tx).await.with_context(|| {
-                    format!(
-                        "migration v{} ({}) failed on statement: {}",
-                        m.version, m.name, stmt
-                    )
-                })?;
+                sqlx::query(sqlx::AssertSqlSafe(*stmt))
+                    .execute(&mut *tx)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "migration v{} ({}) failed on statement: {}",
+                            m.version, m.name, stmt
+                        )
+                    })?;
             }
             sqlx::query(
                 "INSERT INTO schema_migrations (version, name, applied_at)
@@ -4030,7 +4033,7 @@ impl Db {
                 WHERE id = $1 OR disk_path = $2 OR (({OWNER_KEY_CASE_SQL}) = $3 AND name = $4)
             )"
         );
-        Ok(sqlx::query_scalar(&sql)
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&repo.id)
             .bind(&repo.disk_path)
             .bind(normalize_owner_key(&repo.owner_did))
@@ -4266,7 +4269,7 @@ impl Db {
         // distinct — the old LIKE '%:' || $1 || '%' was too broad (issue #124 P2).
         let owner_key = normalize_owner_key(owner_did);
         let sql = canonical_repo_sql(REPO_RECORD_COLUMNS, "$1", "$2");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(owner_key)
             .bind(name)
             .fetch_optional(&self.pool)
@@ -4307,7 +4310,7 @@ impl Db {
              FROM ({canonical}) AS repo
              WHERE NOT repo.read_quarantined"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(normalize_owner_key(owner_did))
             .bind(name)
             .fetch_optional(executor)
@@ -4669,7 +4672,7 @@ impl Db {
              ORDER BY d.updated_at DESC, d.id ASC",
             Self::dedup_cte()
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(owner_key)
             .fetch_all(&self.pool)
             .await?;
@@ -4697,7 +4700,7 @@ impl Db {
              ORDER BY d.updated_at DESC",
             Self::dedup_cte()
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(None::<&str>)
             .fetch_all(&self.pool)
             .await?;
@@ -4723,7 +4726,7 @@ impl Db {
                )",
             Self::dedup_cte()
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(None::<&str>)
             .bind(ROOT_GLOB_SQL_REGEX)
             .fetch_one(&self.pool)
@@ -4750,7 +4753,7 @@ impl Db {
             return Ok(Vec::new());
         }
         let sql = Self::scoped_dedup_sql();
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(repo_ids)
             .fetch_all(&self.pool)
             .await?;
@@ -4778,7 +4781,7 @@ impl Db {
              LIMIT $3",
             Self::dedup_cte()
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(None::<&str>)
             .bind(cursor)
             .bind(limit)
@@ -4830,7 +4833,7 @@ impl Db {
             root_join = root_rule_join_sql(),
             root_read = root_read_predicate_sql("$2", "$3"),
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(None::<&str>)
             .bind(caller.map(normalize_owner_key))
             .bind(caller)
@@ -4858,7 +4861,7 @@ impl Db {
         if names.is_empty() {
             return Ok(out);
         }
-        let rows = sqlx::query(&Self::ref_update_gate_by_names_sql())
+        let rows = sqlx::query(sqlx::AssertSqlSafe(Self::ref_update_gate_by_names_sql()))
             .bind(names)
             .fetch_all(&self.pool)
             .await?;
@@ -4889,7 +4892,9 @@ impl Db {
             "SELECT COUNT(DISTINCT ({key}, name)) AS cnt FROM repos",
             key = OWNER_KEY_CASE_SQL
         );
-        let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_one(&self.pool)
+            .await?;
         Ok(row.get::<i64, _>("cnt"))
     }
 
@@ -4916,7 +4921,7 @@ impl Db {
              FROM repos WHERE {key} = $1 ORDER BY id",
             key = OWNER_KEY_CASE_SQL
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(normalize_owner_key(owner_did))
             .fetch_all(&self.pool)
             .await?;
@@ -4960,7 +4965,7 @@ impl Db {
         // canonical repo would expose a same-slug public mirror through `get_repo`
         // under a weaker read policy.
         if !id.contains('/') {
-            let other_canonical_exists: bool = sqlx::query_scalar(&format!(
+            let other_canonical_exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS(
                      SELECT 1 FROM repos
                      WHERE id <> $1
@@ -4968,7 +4973,7 @@ impl Db {
                        AND ({OWNER_KEY_CASE_SQL}) = $2
                        AND name = $3
                  )"
-            ))
+            )))
             .bind(id)
             .bind(owner_key)
             .bind(&name)
@@ -4976,18 +4981,19 @@ impl Db {
             .await?;
 
             if !other_canonical_exists {
-                let mirror_siblings: Vec<String> = sqlx::query_scalar(&format!(
-                    "SELECT id FROM repos
+                let mirror_siblings: Vec<String> =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT id FROM repos
                      WHERE id <> $1
                        AND position('/' in id) > 0
                        AND ({OWNER_KEY_CASE_SQL}) = $2
                        AND name = $3"
-                ))
-                .bind(id)
-                .bind(owner_key)
-                .bind(&name)
-                .fetch_all(&mut *tx)
-                .await?;
+                    )))
+                    .bind(id)
+                    .bind(owner_key)
+                    .bind(&name)
+                    .fetch_all(&mut *tx)
+                    .await?;
 
                 if !mirror_siblings.is_empty() {
                     let canonical_rules: Vec<(String, String, String, String, String)> =
@@ -5074,9 +5080,9 @@ impl Db {
         // Grandchildren first: PR reviews/comments key on pr_id, so delete them
         // before the parent PRs vanish.
         for table in ["pr_reviews", "pr_comments"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE pr_id IN (SELECT id FROM pull_requests WHERE repo_id = $1)"
-            ))
+            )))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -5099,10 +5105,12 @@ impl Db {
             "status_claims",
             "repo_push_events",
         ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE repo_id = $1"))
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE repo_id = $1"
+            )))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         }
 
         // Children keyed on the derived `owner_short/name` slug rather than the id.
@@ -5118,10 +5126,10 @@ impl Db {
         // slug, so this is no longer a bare point-in-time read a mirror upsert can slip
         // past (closing the old KTD4 residual: the concurrent inserter is peer sync,
         // not an operator, so the window was never operator-scoped).
-        let sibling_exists: bool = sqlx::query_scalar(&format!(
+        let sibling_exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM repos WHERE id <> $1 AND {key} || '/' || name = $2)",
             key = OWNER_KEY_CASE_SQL
-        ))
+        )))
         .bind(id)
         .bind(&slug)
         .fetch_one(&mut *tx)
@@ -5134,10 +5142,12 @@ impl Db {
                 "received_ref_updates",
                 "arweave_anchors",
             ] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE ({repo_key}) = $1"))
-                    .bind(&slug)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE ({repo_key}) = $1"
+                )))
+                .bind(&slug)
+                .execute(&mut *tx)
+                .await?;
             }
         }
         // NOTE: `bounties` (financial: amount/wallet/tx_hash) and `issue_comments`
@@ -5174,12 +5184,12 @@ impl Db {
         // repo. It's a rare purge, so a seq scan on `bounties` (the normalizer is not
         // index-backed) is fine.
         if !sibling_exists {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE bounties SET status = 'purged'
                  WHERE {key} = $1 AND repo_name = $2
                    AND status IN ('open', 'claimed', 'submitted')",
                 key = owner_key_case_sql("repo_owner")
-            ))
+            )))
             .bind(normalize_owner_key(&owner_did))
             .bind(&name)
             .execute(&mut *tx)
@@ -5675,7 +5685,7 @@ impl Db {
              FROM branch_cids WHERE ({key}) = $1 ORDER BY ref_name",
             key = repo_slug_case_sql("repo")
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(normalize_repo_slug(repo))
             .fetch_all(&self.pool)
             .await?;
@@ -5766,13 +5776,13 @@ impl Db {
         limit: i64,
     ) -> Result<Vec<MirrorVisibilityTarget>> {
         let id_predicate = if exact { "r.id = $1" } else { "r.id > $1" };
-        Ok(sqlx::query_as(&format!(
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT r.id, r.created_at, r.origin_node_did, p.http_url,
                     statement_timestamp() AS requested_at
              FROM repos r JOIN peers p ON p.did = r.origin_node_did
              WHERE {id_predicate} AND r.origin_node_did IS NOT NULL AND strpos(r.id, '/') > 0
              ORDER BY r.id LIMIT $2"
-        ))
+        )))
         .bind(id)
         .bind(limit)
         .fetch_all(&self.pool)
@@ -5850,7 +5860,7 @@ impl Db {
              )",
             key = OWNER_KEY_CASE_SQL
         );
-        Ok(sqlx::query_scalar(&sql)
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(canonical_sync_owner)
             .bind(repo_name)
             .fetch_one(&self.pool)
@@ -6087,7 +6097,7 @@ impl Db {
             target = target_repo("repo"),
             sq_target = target_repo("sq.repo"),
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(limit)
             .bind(&attempt_ts)
             .fetch_all(&self.pool)
@@ -6558,7 +6568,7 @@ impl Db {
                AND pull_requests.status = 'open'"
         );
 
-        let mut q = sqlx::query(&sql).bind(repo_id);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(repo_id);
         for (branch, sha) in updates {
             q = q.bind(branch).bind(sha);
         }
@@ -6846,7 +6856,7 @@ fn status_claim_insert<'a>(
     sql: &'a str,
     claim: &'a StatusClaim,
 ) -> sqlx::query::Query<'a, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&claim.id)
         .bind(&claim.repo_id)
         .bind(&claim.commit_sha)
@@ -6983,9 +6993,9 @@ impl Db {
     ) -> Result<ClaimInsert> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SET LOCAL lock_timeout = '{PUSH_LOCK_TIMEOUT_MS}ms'"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
 
@@ -9560,7 +9570,9 @@ impl Db {
              WHERE repo_id = $1{seek}
              ORDER BY issued_at DESC, id DESC LIMIT $2",
         );
-        let mut query = sqlx::query(&sql).bind(repo_id).bind(limit.max(1));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(repo_id)
+            .bind(limit.max(1));
         if let Some(cert) = before {
             query = query.bind(&cert.issued_at).bind(&cert.id);
         }
@@ -10990,7 +11002,7 @@ impl Db {
             root_join = root_rule_join_sql(),
             root_read = root_read_predicate_sql("$1", "$2"),
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(normalize_owner_key(caller))
             .bind(caller)
             .fetch_all(&self.pool)
@@ -11416,9 +11428,9 @@ impl Db {
 
         // First statement of the transaction, so it bounds the lock waits below
         // and nothing else: `SET LOCAL` reverts at commit or rollback.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SET LOCAL lock_timeout = '{PUSH_LOCK_TIMEOUT_MS}ms'"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
 
@@ -11429,7 +11441,7 @@ impl Db {
                 .await?;
         }
 
-        let mut q = sqlx::query(sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for e in events {
             q = q
                 .bind(&e.id)
@@ -11539,7 +11551,7 @@ impl Db {
              ORDER BY seq ASC LIMIT ${limit_param}"
         );
 
-        let mut q = sqlx::query(&sql).bind(repo_id.to_string());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(repo_id.to_string());
         if let Some(seq) = after {
             q = q.bind(seq);
         }
@@ -11681,7 +11693,7 @@ impl Db {
                  created_at ASC, id ASC",
             );
 
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for key in &unique_keys {
                 if let Some((owner_part, name)) = key.split_once('\0') {
                     q = q.bind(owner_part).bind(name);
@@ -11767,7 +11779,7 @@ impl Db {
             n + 1
         );
 
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(r) = repo {
             q = q.bind(normalize_repo_slug(r));
         }
@@ -11854,7 +11866,7 @@ impl Db {
         // row (and the reverse), matching `did_matches` on the read path.
         let assignee_key = assignee_did.map(normalize_owner_key);
         let sql = list_tasks_keyset_sql(status.is_some(), assignee_key.is_some(), after.is_some());
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(status) = status {
             q = q.bind(status);
         }
@@ -12105,7 +12117,7 @@ impl Db {
             root_join = root_rule_join_sql(),
             root_read = root_read_predicate_sql("$2", "$3"),
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(repo.map(normalize_repo_slug))
             .bind(normalize_owner_key(caller))
             .bind(caller)
@@ -12297,10 +12309,12 @@ mod mirror_state_tests {
             "mirror_transition_phase",
             "mirror_updated_at",
         ] {
-            sqlx::query(&format!("ALTER TABLE repos DROP COLUMN {column}"))
-                .execute(&db.pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE repos DROP COLUMN {column}"
+            )))
+            .execute(&db.pool)
+            .await
+            .unwrap();
         }
         sqlx::query("DELETE FROM schema_migrations WHERE version IN (30, 31)")
             .execute(&db.pool)
@@ -13574,7 +13588,7 @@ impl Db {
         }
         sql.push_str(&format!(" ORDER BY created_at DESC, id DESC LIMIT ${idx}"));
 
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for b in &binds {
             q = q.bind(b);
         }
@@ -13711,7 +13725,7 @@ impl Db {
             Self::anonymous_bounty_cte("status IN ('open', 'claimed', 'completed')"),
             claimant_case = BOUNTY_CLAIMANT_CASE_SQL,
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(ROOT_GLOB_SQL_REGEX)
             .bind(limit)
             .fetch_all(&self.pool)
@@ -13747,7 +13761,7 @@ impl Db {
              FROM visible_bounties",
             Self::anonymous_bounty_cte("status = 'completed' AND claimant_did = ANY($2::text[])"),
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(ROOT_GLOB_SQL_REGEX)
             .bind(&claimants)
             .fetch_one(&self.pool)
@@ -13872,7 +13886,7 @@ impl Db {
              WHERE ({key}) = $1",
             key = PROFILE_DID_CASE_SQL
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(did_key)
             .fetch_optional(&self.pool)
             .await?;
@@ -13898,7 +13912,7 @@ impl Db {
             "UPDATE agent_profiles SET profile_cid = $1, updated_at = $2 WHERE ({key}) = $3",
             key = PROFILE_DID_CASE_SQL
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(cid)
             .bind(Utc::now().to_rfc3339())
             .bind(did_key)
@@ -16267,7 +16281,7 @@ mod migration_tests {
             "idx_ref_updates_received_keyset",
             "idx_ref_updates_repo_received_keyset",
         ] {
-            sqlx::query(&format!("DROP INDEX IF EXISTS {index}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
                 .execute(&db.pool)
                 .await
                 .unwrap();
@@ -18015,7 +18029,7 @@ mod migration_tests {
         db.migrate().await.unwrap();
 
         for table in MODEL_TABLES.iter().rev() {
-            sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
                 .execute(&db.pool)
                 .await
                 .unwrap();
@@ -18624,7 +18638,7 @@ mod dedup_db_tests {
         assert_eq!(removed, 1, "parent repo row deleted");
 
         async fn count(db: &Db, sql: &str, arg: &str) -> i64 {
-            sqlx::query_scalar::<_, i64>(sql)
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
                 .bind(arg)
                 .fetch_one(db.pool())
                 .await
@@ -18756,7 +18770,7 @@ mod dedup_db_tests {
         assert_eq!(removed, 1, "the empty canonical row is deleted");
 
         async fn count(db: &Db, sql: &str, arg: &str) -> i64 {
-            sqlx::query_scalar::<_, i64>(sql)
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
                 .bind(arg)
                 .fetch_one(db.pool())
                 .await
@@ -18936,7 +18950,7 @@ mod dedup_db_tests {
         assert_eq!(removed, 1, "the empty canonical target row is purged");
 
         async fn count(db: &Db, sql: &str, arg: &str) -> i64 {
-            sqlx::query_scalar::<_, i64>(sql)
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
                 .bind(arg)
                 .fetch_one(db.pool())
                 .await
@@ -19360,10 +19374,11 @@ mod dedup_db_tests {
             "received_ref_updates",
             "arweave_anchors",
         ] {
-            let remaining: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+            let remaining: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
             assert_eq!(
                 remaining, 0,
                 "full-DID row in {table} must be deleted by purge"
@@ -20543,7 +20558,10 @@ mod dedup_db_tests {
             key = super::OWNER_KEY_CASE_SQL
         );
 
-        let rows: Vec<(String, String)> = sqlx::query_as(&sql).fetch_all(&pool).await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
 
         assert_eq!(
             rows.len(),
@@ -20587,7 +20605,10 @@ mod dedup_db_tests {
             key = super::PROFILE_DID_CASE_SQL
         );
 
-        let rows: Vec<(String, String)> = sqlx::query_as(&sql).fetch_all(&pool).await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
 
         assert_eq!(
             rows.len(),
@@ -20631,7 +20652,10 @@ mod dedup_db_tests {
             key = super::ASSIGNEE_DID_CASE_SQL
         );
 
-        let rows: Vec<(String, String)> = sqlx::query_as(&sql).fetch_all(&pool).await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
 
         assert_eq!(
             rows.len(),
@@ -20743,7 +20767,7 @@ mod list_tasks_keyset_plan_tests {
             "EXPLAIN (FORMAT JSON) {}",
             list_tasks_keyset_sql(has_status, has_assignee, has_after)
         );
-        let mut q = sqlx::query_scalar::<_, Value>(&sql);
+        let mut q = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(status) = status {
             q = q.bind(status);
         }
@@ -20935,7 +20959,10 @@ mod scoped_repo_lookup_plan_tests {
             "PREPARE scoped_repo_plan(text[]) AS {}",
             Db::scoped_dedup_sql()
         );
-        sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         let explained = sqlx::query_scalar::<_, Value>(
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE scoped_repo_plan(ARRAY['repo-plan-1']::text[])"
         )
@@ -20995,7 +21022,7 @@ mod scoped_repo_lookup_plan_tests {
             } else {
                 "force_custom_plan"
             };
-            sqlx::query(&format!("SET plan_cache_mode = {mode}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}")))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
@@ -21003,7 +21030,10 @@ mod scoped_repo_lookup_plan_tests {
                 "PREPARE gate_plan(text[]) AS {}",
                 Db::ref_update_gate_by_names_sql()
             );
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
             for name_count in [1usize, 128] {
                 let names = (1..=name_count)
                     .map(|i| format!("'repo-name-{i}'"))
@@ -21012,10 +21042,11 @@ mod scoped_repo_lookup_plan_tests {
                 let execute = format!(
                     "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE gate_plan(ARRAY[{names}]::text[])"
                 );
-                let explained = sqlx::query_scalar::<_, Value>(&execute)
-                    .fetch_one(&mut *conn)
-                    .await
-                    .unwrap();
+                let explained =
+                    sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(execute.as_str()))
+                        .fetch_one(&mut *conn)
+                        .await
+                        .unwrap();
                 let plan = explained
                     .as_array()
                     .and_then(|a| a.first())
