@@ -2125,6 +2125,10 @@ mod tests {
     async fn test_cmd_get_reports_a_body_that_could_not_be_read() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        // Anonymous even on a machine that has an identity in the default folder.
+        let no_identity = tempfile::TempDir::new().unwrap();
+        let _env =
+            crate::identity::test_env::set_key(Some(no_identity.path().join("identity.pem")));
         reset_diag();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2584,6 +2588,10 @@ mod tests {
     async fn test_cmd_get_reports_partial_text_and_the_unfinished_read() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        // Anonymous even on a machine that has an identity in the default folder.
+        let no_identity = tempfile::TempDir::new().unwrap();
+        let _env =
+            crate::identity::test_env::set_key(Some(no_identity.path().join("identity.pem")));
         reset_diag();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

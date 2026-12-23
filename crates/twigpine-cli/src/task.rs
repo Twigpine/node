@@ -1715,6 +1715,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_view_task_not_found() {
+        // Anonymous even on a machine that has an identity in the default folder.
+        let no_identity = tempfile::TempDir::new().unwrap();
+        let _env =
+            crate::identity::test_env::set_key(Some(no_identity.path().join("identity.pem")));
         let mut server = mockito::Server::new_async().await;
 
         let _m = server
