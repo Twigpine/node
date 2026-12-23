@@ -3764,29 +3764,39 @@ fn canonical_repo_sql(columns: &str, owner_key: &str, name: &str) -> String {
     )
 }
 
+/// Collect every root rule's reader list, not just the lexicographically last
+/// one. A legacy database can hold several spellings of the root scope ("/",
+/// "/**", "", "/*"), and `visibility_check` requires the caller to be listed by
+/// all of them; selecting one rule here would let the others overrule it.
 fn root_rule_join_sql() -> String {
     format!(
         "LEFT JOIN LATERAL (
-             SELECT reader_dids FROM visibility_rules v
+             SELECT array_agg(reader_dids) AS reader_dids_list FROM visibility_rules v
              WHERE v.repo_id = d.id AND v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
-             ORDER BY v.path_glob DESC LIMIT 1
-         ) root_rule ON TRUE"
+         ) root_rules ON TRUE"
     )
 }
 
+/// The `/` decision as SQL: the owner, or a caller every root rule admits. One
+/// inadmissible rule (unreadable reader list, caller missing, non-string
+/// member) denies, matching `visibility::visibility_check`.
 fn root_read_predicate_sql(owner_key: &str, caller: &str) -> String {
     format!(
         "(
              ({owner_key}::text IS NOT NULL AND ({repo_owner_key}) = {owner_key}::text)
-             OR CASE WHEN root_rule.reader_dids IS NULL THEN d.is_public
-                WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN FALSE
-                WHEN jsonb_typeof(root_rule.reader_dids::jsonb) = 'array' THEN
-                    COALESCE(root_rule.reader_dids::jsonb ? {caller}::text, FALSE)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
-                        WHERE jsonb_typeof(reader) <> 'string'
-                    )
-                ELSE FALSE END
+             OR CASE WHEN root_rules.reader_dids_list IS NULL THEN d.is_public
+                ELSE NOT EXISTS (
+                    SELECT 1 FROM unnest(root_rules.reader_dids_list) AS root_rule(reader_dids)
+                    WHERE CASE
+                        WHEN NOT pg_input_is_valid(root_rule.reader_dids, 'jsonb') THEN TRUE
+                        WHEN jsonb_typeof(root_rule.reader_dids::jsonb) IS DISTINCT FROM 'array' THEN TRUE
+                        WHEN NOT COALESCE(root_rule.reader_dids::jsonb ? {caller}::text, FALSE) THEN TRUE
+                        ELSE EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(root_rule.reader_dids::jsonb) reader
+                            WHERE jsonb_typeof(reader) <> 'string'
+                        )
+                    END
+                ) END
          )",
         repo_owner_key = owner_key_case_sql("d.owner_did"),
     )
@@ -13185,7 +13195,8 @@ impl Db {
             .bind(repo_id)
             .execute(&mut *tx)
             .await?;
-        Self::delete_rules_in_scope(&mut tx, repo_id, path_glob).await?;
+        let globs = Self::rules_in_scope(&mut tx, repo_id, path_glob).await?;
+        Self::delete_globs(&mut tx, repo_id, &globs).await?;
         sqlx::query(
             "INSERT INTO visibility_rules
                  (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
@@ -13209,23 +13220,34 @@ impl Db {
         Ok(())
     }
 
-    /// Delete every rule covering the same paths as `path_glob`, however it is
-    /// spelled. The caller must hold the repo row lock.
-    async fn delete_rules_in_scope(
+    /// Every stored spelling of `path_glob`'s scope, sorted so a caller that
+    /// touches only one acts on a deterministic row. The caller must hold the
+    /// repo row lock.
+    async fn rules_in_scope(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         repo_id: &str,
         path_glob: &str,
-    ) -> Result<u64> {
+    ) -> Result<Vec<String>> {
         let mut globs: Vec<String> =
             sqlx::query_scalar("SELECT path_glob FROM visibility_rules WHERE repo_id = $1")
                 .bind(repo_id)
                 .fetch_all(&mut **tx)
                 .await?;
         globs.retain(|glob| crate::visibility::same_scope(glob, path_glob));
+        globs.sort();
+        Ok(globs)
+    }
+
+    /// Delete the given spellings. The caller must hold the repo row lock.
+    async fn delete_globs(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        repo_id: &str,
+        globs: &[String],
+    ) -> Result<u64> {
         let deleted =
             sqlx::query("DELETE FROM visibility_rules WHERE repo_id = $1 AND path_glob = ANY($2)")
                 .bind(repo_id)
-                .bind(&globs)
+                .bind(globs)
                 .execute(&mut **tx)
                 .await?;
         Ok(deleted.rows_affected())
@@ -13254,7 +13276,14 @@ impl Db {
                 .await?
                 .rows_affected();
         if deleted == 0 && crate::api::visibility::validate_path_glob(path_glob).is_ok() {
-            deleted = Self::delete_rules_in_scope(&mut tx, repo_id, path_glob).await?;
+            // Exactly one equivalent spelling, never all of them: a legacy
+            // database can hold several, and removing one must leave the rest
+            // in force (the documented removal contract, and what the exact
+            // branch above does too).
+            let globs = Self::rules_in_scope(&mut tx, repo_id, path_glob).await?;
+            if let Some(first) = globs.first() {
+                deleted = Self::delete_globs(&mut tx, repo_id, std::slice::from_ref(first)).await?;
+            }
         }
         if deleted > 0 {
             sqlx::query("UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = $1")
@@ -22322,6 +22351,38 @@ mod icaptcha_quarantine_tests {
             .await
             .unwrap();
         assert_eq!(globs().await, ["/s"]);
+    }
+
+    /// A removal by a spelling that is not stored takes one equivalent rule,
+    /// never every one: the documented contract leaves the others in force.
+    #[sqlx::test]
+    async fn fallback_removal_takes_one_equivalent_spelling(pool: PgPool) {
+        let db = db(pool).await;
+        db.upsert_mirror_repo("z6owner", "fallback", "/srv/fallback", None, false)
+            .await
+            .unwrap();
+        let repo_id = "z6owner/fallback";
+        for glob in ["/caf\u{e9}", "/cafe\u{301}"] {
+            sqlx::query(
+                "INSERT INTO visibility_rules
+                     (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+                 VALUES ($1, $2, $1, 'b', '[]', 'did:key:zO', '2026-01-01T00:00:00Z')",
+            )
+            .bind(glob)
+            .bind(repo_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        // Neither stored spelling is the exact request, so the fallback runs.
+        db.remove_visibility_rule(repo_id, "/caf\u{e9}/**")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.list_visibility_rules(repo_id).await.unwrap().len(),
+            1,
+            "one removal must leave the other rule in force"
+        );
     }
 
     /// The matcher compares paths in NFC, so NFC and NFD name one scope.
