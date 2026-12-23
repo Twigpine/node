@@ -13162,9 +13162,13 @@ impl Db {
 // ── Path-scoped Visibility ────────────────────────────────────────────────────
 
 impl Db {
-    /// Set or replace a visibility rule and bump the repo's policy epoch
+    /// Set the visibility rule for a scope and bump the repo's policy epoch
     /// atomically. A sweep reading the rule after it commits must see the new
     /// epoch; the two are never visible from different transactions.
+    ///
+    /// Any other spelling of the same scope is replaced. The epoch bump comes
+    /// first because it locks the repo row, so two overlapping calls cannot
+    /// each miss the other's spelling.
     pub async fn set_visibility_rule(
         &self,
         repo_id: &str,
@@ -13177,6 +13181,11 @@ impl Db {
         let now = Utc::now().to_rfc3339();
         let readers = serde_json::to_string(reader_dids).unwrap_or_else(|_| "[]".to_string());
         let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = $1")
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
+        Self::delete_rules_in_scope(&mut tx, repo_id, path_glob).await?;
         sqlx::query(
             "INSERT INTO visibility_rules
                  (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
@@ -13196,27 +13205,58 @@ impl Db {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = $1")
-            .bind(repo_id)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(())
     }
 
+    /// Delete every rule covering the same paths as `path_glob`, however it is
+    /// spelled. The caller must hold the repo row lock.
+    async fn delete_rules_in_scope(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        repo_id: &str,
+        path_glob: &str,
+    ) -> Result<u64> {
+        let mut globs: Vec<String> =
+            sqlx::query_scalar("SELECT path_glob FROM visibility_rules WHERE repo_id = $1")
+                .bind(repo_id)
+                .fetch_all(&mut **tx)
+                .await?;
+        globs.retain(|glob| crate::visibility::same_scope(glob, path_glob));
+        let deleted =
+            sqlx::query("DELETE FROM visibility_rules WHERE repo_id = $1 AND path_glob = ANY($2)")
+                .bind(repo_id)
+                .bind(&globs)
+                .execute(&mut **tx)
+                .await?;
+        Ok(deleted.rows_affected())
+    }
+
     /// Remove a visibility rule and bump the repo's policy epoch atomically.
+    /// If no rule has this exact spelling, one covering the same scope is
+    /// removed instead. An older database can hold both, and then the other one
+    /// stays, so tidying up a duplicate does not open the path. A malformed glob
+    /// only ever matches exactly: the matcher reads "" and "**" as "/", so
+    /// removing by scope would make a private repo public.
     /// A delete that matches zero rows is not a write: the epoch bump is
     /// skipped so a typo'd or double-deleted glob cannot abort in-flight
     /// fenced batches for unchanged policy (mirrors `set_repo_quarantine`).
     pub async fn remove_visibility_rule(&self, repo_id: &str, path_glob: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let deleted =
+        sqlx::query("SELECT 1 FROM repos WHERE id = $1 FOR UPDATE")
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
+        let mut deleted =
             sqlx::query("DELETE FROM visibility_rules WHERE repo_id = $1 AND path_glob = $2")
                 .bind(repo_id)
                 .bind(path_glob)
                 .execute(&mut *tx)
-                .await?;
-        if deleted.rows_affected() > 0 {
+                .await?
+                .rows_affected();
+        if deleted == 0 && crate::api::visibility::validate_path_glob(path_glob).is_ok() {
+            deleted = Self::delete_rules_in_scope(&mut tx, repo_id, path_glob).await?;
+        }
+        if deleted > 0 {
             sqlx::query("UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = $1")
                 .bind(repo_id)
                 .execute(&mut *tx)
@@ -22213,6 +22253,99 @@ mod icaptcha_quarantine_tests {
         );
         assert!(!db.is_repo_quarantined("z6owner/good").await.unwrap());
         assert!(db.list_quarantined_repo_ids().await.unwrap().is_empty());
+    }
+
+    /// Overlapping requests that spell one scope differently must not both
+    /// survive.
+    #[sqlx::test]
+    async fn concurrent_spellings_of_one_scope_leave_one_rule(pool: PgPool) {
+        let db = db(pool).await;
+        db.upsert_mirror_repo("z6owner", "scope", "/srv/scope", None, false)
+            .await
+            .unwrap();
+        let repo_id = "z6owner/scope";
+        let owner = "did:key:zScopeOwner";
+        let epoch = db.repo_policy_epoch(repo_id).await.unwrap();
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                db.set_visibility_rule(repo_id, "/s", super::VisibilityMode::B, &[], owner),
+                db.set_visibility_rule(repo_id, "/s/**", super::VisibilityMode::B, &[], owner),
+            );
+            a.unwrap();
+            b.unwrap();
+            let rules = db.list_visibility_rules(repo_id).await.unwrap();
+            assert_eq!(rules.len(), 1, "round {round}: {rules:?}");
+            db.remove_visibility_rule(repo_id, "/s").await.unwrap();
+            assert!(db.list_visibility_rules(repo_id).await.unwrap().is_empty());
+        }
+        assert_eq!(db.repo_policy_epoch(repo_id).await.unwrap(), epoch + 60);
+    }
+
+    /// Databases from before one rule per scope can hold both spellings.
+    #[sqlx::test]
+    async fn stored_duplicate_spellings_are_removed_singly_and_replaced_together(pool: PgPool) {
+        let db = db(pool).await;
+        db.upsert_mirror_repo("z6owner", "dup", "/srv/dup", None, false)
+            .await
+            .unwrap();
+        let repo_id = "z6owner/dup";
+        let duplicate = || async {
+            for glob in ["/s", "/s/**"] {
+                sqlx::query(
+                    "INSERT INTO visibility_rules
+                         (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+                     VALUES ($1, $2, $1, 'b', '[]', 'did:key:zO', '2026-01-01T00:00:00Z')
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(glob)
+                .bind(repo_id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            }
+        };
+        let globs = || async {
+            let rules = db.list_visibility_rules(repo_id).await.unwrap();
+            rules.into_iter().map(|r| r.path_glob).collect::<Vec<_>>()
+        };
+        duplicate().await;
+        db.remove_visibility_rule(repo_id, "/s").await.unwrap();
+        assert_eq!(
+            globs().await,
+            ["/s/**"],
+            "tidying up must not open the path"
+        );
+
+        duplicate().await;
+        assert_eq!(globs().await.len(), 2);
+        db.set_visibility_rule(repo_id, "/s", super::VisibilityMode::B, &[], "did:key:zO")
+            .await
+            .unwrap();
+        assert_eq!(globs().await, ["/s"]);
+    }
+
+    /// The matcher compares paths in NFC, so NFC and NFD name one scope.
+    #[sqlx::test]
+    async fn unicode_spellings_of_one_scope_leave_one_rule(pool: PgPool) {
+        let db = db(pool).await;
+        db.upsert_mirror_repo("z6owner", "nfc", "/srv/nfc", None, false)
+            .await
+            .unwrap();
+        let repo_id = "z6owner/nfc";
+        for glob in ["/caf\u{e9}/**", "/cafe\u{301}", "/cafe"] {
+            db.set_visibility_rule(repo_id, glob, super::VisibilityMode::B, &[], "did:key:zO")
+                .await
+                .unwrap();
+        }
+        let mut globs: Vec<String> = db
+            .list_visibility_rules(repo_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path_glob)
+            .collect();
+        globs.sort();
+        assert_eq!(globs, ["/cafe", "/cafe\u{301}"]);
     }
 
     /// `remove_visibility_rule` bumps `policy_epoch` only when it actually

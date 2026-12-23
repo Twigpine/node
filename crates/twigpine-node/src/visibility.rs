@@ -80,6 +80,12 @@ fn specificity(glob: &str) -> usize {
     nfc(glob_prefix(glob)).len()
 }
 
+/// Whether two globs cover exactly the same paths, e.g. "/secret" and
+/// "/secret/**".
+pub(crate) fn same_scope(a: &str, b: &str) -> bool {
+    nfc(glob_prefix(a)) == nfc(glob_prefix(b))
+}
+
 /// Decide whether `caller` (None = anonymous) may read `path` in a repo.
 /// `path` is "/" for a whole-repo clone/fetch.
 ///
@@ -100,9 +106,9 @@ pub fn visibility_check(
         }
     }
 
-    // Most-specific matching rule wins. On equal specificity the last rule in
-    // DB order is chosen; `list_visibility_rules` orders by `path_glob`, so this
-    // is deterministic.
+    // Most-specific matching rule wins. `set_visibility_rule` keeps one rule per
+    // scope, but older databases can hold two spellings of one scope. Those tie,
+    // and the caller must be listed by each of them.
     //
     // The path is normalized ONCE per call, not once per rule: the matcher runs
     // per object path during pack filtering, so normalizing inside the filter
@@ -118,9 +124,12 @@ pub fn visibility_check(
             // Phase 1 treats every matching rule as an allow-list keyed by
             // `reader_dids`. `rule.mode` (A vs B) is stored from day one but not
             // acted on here; it governs replication behavior in Phases 2-3.
-            let allowed = caller
-                .map(|c| rule.reader_dids.iter().any(|d| d == c))
-                .unwrap_or(false);
+            let allowed = caller.is_some_and(|c| {
+                rules
+                    .iter()
+                    .filter(|r| same_scope(&r.path_glob, &rule.path_glob))
+                    .all(|r| r.reader_dids.iter().any(|d| d == c))
+            });
             if allowed {
                 Decision::Allow
             } else {
@@ -659,6 +668,33 @@ mod tests {
             visibility_check(&rules, true, OWNER, None, "/"),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn duplicate_spellings_of_one_scope_grant_only_common_readers() {
+        // Older databases can hold both spellings. Neither may overrule the other.
+        const BOTH: &str = "did:key:z6MkBoth";
+        const ONE: &str = "did:key:z6MkOne";
+        for (wide, narrow) in [
+            ("/secret/**", "/secret"),
+            ("/secret", "/secret/**"),
+            ("/caf\u{e9}", "/cafe\u{301}"),
+        ] {
+            let path = format!("{}/a", glob_prefix(wide));
+            let wide = rule(wide, VisibilityMode::B, &[BOTH, ONE]);
+            let narrow = rule(narrow, VisibilityMode::B, &[BOTH]);
+            for mut rules in [
+                vec![wide.clone(), narrow.clone()],
+                vec![narrow.clone(), wide.clone()],
+            ] {
+                // A broader rule must still not take part in the decision.
+                rules.insert(0, rule("/", VisibilityMode::B, &[]));
+                let check = |c| visibility_check(&rules, true, "did:key:z6MkOwner", c, &path);
+                assert_eq!(check(Some(BOTH)), Decision::Allow, "{path}");
+                assert_eq!(check(Some(ONE)), Decision::Deny, "{path}");
+                assert_eq!(check(None), Decision::Deny, "{path}");
+            }
+        }
     }
 
     #[test]
