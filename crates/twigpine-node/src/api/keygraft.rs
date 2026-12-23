@@ -55,7 +55,7 @@ pub async fn post_keygraft_log(State(state): State<AppState>, body: Bytes) -> Re
         Err(KeygraftAcceptError::ShortLog) => {
             return keygraft_error(
                 StatusCode::BAD_REQUEST,
-                "KG_BAD_CHAIN",
+                "KG_STALE",
                 "submitted log is shorter than the stored log",
             )
         }
@@ -662,6 +662,38 @@ mod tests {
         );
         let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(error["error_code"], "KG_FORK");
+    }
+
+    #[sqlx::test]
+    async fn log_missing_stored_records_is_rejected_as_stale(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let app = crate::test_support::app(pool).await;
+        let full = vec![fixture.binding.as_str(), fixture.rotation.as_str()];
+        let response = app.clone().oneshot(post_log(full.clone())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error_code"], "KG_STALE");
+        assert_eq!(
+            error["message"],
+            "submitted log is shorter than the stored log"
+        );
+
+        // Neither the stored log nor the fork state changed.
+        let response = app.clone().oneshot(get_log(&fixture.did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let stored: Vec<String> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored, full);
+        let response = app.oneshot(post_log(full)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[cfg(feature = "p2p")]

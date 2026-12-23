@@ -11287,6 +11287,33 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn keygraft_gossip_log_missing_stored_records_is_rejected(pool: PgPool) {
+        let fixture = keygraft_gossip_fixture();
+        let db = ingest_db(&pool).await;
+        let canonical = keygraft_gossip_bytes(
+            &fixture.did,
+            vec![fixture.binding.clone(), fixture.rotation.clone()],
+        );
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &canonical, &PeerId::random()).await;
+        assert_eq!(outcome, KeygraftIngestOutcome::Accepted { new_records: 2 });
+
+        let short = keygraft_gossip_bytes(&fixture.did, vec![fixture.binding.clone()]);
+        let outcome =
+            ingest_keygraft_log(&db, &IngestLimiters::new(), &short, &PeerId::random()).await;
+
+        assert_eq!(
+            outcome,
+            KeygraftIngestOutcome::Rejected(
+                "submitted log is shorter than the stored log".to_owned()
+            )
+        );
+        assert!(!db.keygraft_is_forked(&fixture.did).await.unwrap());
+        let rows = db.keygraft_log_rows(&fixture.did).await.unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[sqlx::test]
     async fn keygraft_gossip_invalid_rival_is_rejected_without_marking_fork(pool: PgPool) {
         let fixture = keygraft_gossip_fixture();
         let db = ingest_db(&pool).await;

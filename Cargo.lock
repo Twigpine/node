@@ -4250,9 +4250,9 @@ dependencies = [
 
 [[package]]
 name = "keygraft"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d17e781f405e2d6727ee7ec9f10a7fd7e2cbd0841b9d9a79b0e0cae4fbd0b962"
+checksum = "6240fe09c92dff31525b84f9b8e3a0281bb9c36de42d78aecb5194c6c243126b"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

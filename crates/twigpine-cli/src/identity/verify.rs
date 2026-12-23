@@ -89,17 +89,18 @@ fn canonicalize_trusted_witnesses(entries: &[String]) -> Result<Vec<String>> {
 }
 
 /// Receipts the verifier itself could count, for display only. keygraft's
-/// evaluator skips a receipt whose did is not the log's root or whose sig key
-/// does not match the claimed witness, and reaching this point means every
-/// receipt passing those gates carried a valid signature (an invalid one
-/// hard-fails verification). Without the same gates here a hostile node could
+/// evaluator skips a receipt whose did is not the log's root, whose seq and id
+/// are not those of the binding or latest record, or whose sig key does not
+/// match the claimed witness. Reaching this point means every receipt passing
+/// those gates carried a valid signature (an invalid one hard-fails
+/// verification). Without the same gates here a hostile node could
 /// print endorsement lines naming pinned witnesses that never signed anything.
 fn counted_receipts(
     receipts: &[String],
     did: &str,
     witnesses: &[String],
-    binding_id: &str,
-    latest_id: &str,
+    binding: (u64, &str),
+    latest: (u64, &str),
 ) -> Vec<(u64, String, String, u64)> {
     let mut matched = Vec::new();
     for receipt in receipts {
@@ -109,7 +110,7 @@ fn counted_receipts(
         if parsed.did == did
             && parsed.sig.key == parsed.witness
             && witnesses.contains(&parsed.witness)
-            && (parsed.id == binding_id || parsed.id == latest_id)
+            && [binding, latest].contains(&(parsed.seq, parsed.id.as_str()))
         {
             let entry = (parsed.seq, parsed.id, parsed.witness, parsed.time);
             // The node controls the list and can repeat a receipt.
@@ -240,7 +241,13 @@ pub(super) async fn cmd_verify(
     let binding_id = first.record_id().as_str().to_owned();
     let latest_id = last.record_id().as_str().to_owned();
     let matched_receipts = if threshold > 0 {
-        counted_receipts(&receipts, &did, &witnesses, &binding_id, &latest_id)
+        counted_receipts(
+            &receipts,
+            &did,
+            &witnesses,
+            (first.body.seq, &binding_id),
+            (last.body.seq, &latest_id),
+        )
     } else {
         Vec::new()
     };

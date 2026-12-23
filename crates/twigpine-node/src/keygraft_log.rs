@@ -102,6 +102,9 @@ pub(crate) async fn accept_log(
             })?;
             return Err(KeygraftAcceptError::Fork(err.message().to_owned()));
         }
+        // `verify_log` checks for forks first, so a shorter rival log is still
+        // reported as fork evidence and only an unbroken prefix lands here.
+        Err(err) if err.code() == ErrorCode::Stale => return Err(KeygraftAcceptError::ShortLog),
         Err(err) => return Err(KeygraftAcceptError::BadLog(err)),
     };
 
@@ -134,14 +137,6 @@ pub(crate) async fn accept_log(
         }
     }
 
-    // Only now is a short submission refused. Verifying it first lets a valid
-    // shorter rival expose the fork at the overlapping sequence instead of
-    // laundering that evidence into a length error, while an unbroken prefix
-    // still rolls back without touching the stored log.
-    if envelopes.len() < stored.len() {
-        return Err(KeygraftAcceptError::ShortLog);
-    }
-
     #[cfg(feature = "p2p")]
     let new_records = new_rows.len();
     write
@@ -152,8 +147,8 @@ pub(crate) async fn accept_log(
     // Witness issuance happens inside the same transaction as the log write,
     // so a receipt never exists for a log this node did not commit, and never
     // for a log verification rejected (every error path above returns before
-    // this point). Only the two records `evaluate_receipts` anchors are
-    // signed: the binding (`seq == 0`) and the latest record. The timestamp
+    // this point). Only the two records that anchor a log are signed:
+    // the binding (`seq == 0`) and the latest record. The timestamp
     // is this node's own clock reading from verification time, never a
     // record-supplied `created` field, because the receipt's whole value is
     // proving the record was seen BEFORE a classical break.
