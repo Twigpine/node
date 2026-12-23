@@ -43,7 +43,7 @@ fn require_owner(record: &crate::db::RepoRecord, caller: &str) -> Result<()> {
 /// silently misconfigure access (an empty glob behaves like "/", and a glob
 /// without a leading "/" never matches a real repo path). The accepted forms
 /// match what `visibility_check` understands: "/", "/prefix", or "/prefix/**".
-fn validate_path_glob(path_glob: &str) -> Result<()> {
+pub(crate) fn validate_path_glob(path_glob: &str) -> Result<()> {
     if !path_glob.starts_with('/') {
         return Err(AppError::BadRequest("path_glob must start with '/'".into()));
     }

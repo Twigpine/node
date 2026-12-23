@@ -158,7 +158,7 @@ mod repo_read_tests {
             .db
             .set_visibility_rule(
                 &record.id,
-                "/secret/**",
+                "/secret/shared/**",
                 VisibilityMode::B,
                 &[reader.into()],
                 owner,
@@ -173,10 +173,10 @@ mod repo_read_tests {
 
         for (caller, path, allowed) in [
             (None, "/", true),
-            (None, "/secret/file", false),
-            (Some(reader), "/secret/file", true),
-            (Some(short), "/secret/file", true),
-            (Some("did:web:zGateOwner"), "/secret/file", false),
+            (None, "/secret/shared/file", false),
+            (Some(reader), "/secret/shared/file", true),
+            (Some(short), "/secret/shared/file", true),
+            (Some("did:web:zGateOwner"), "/secret/shared/file", false),
         ] {
             let before = authorize_repo_read_sequential(&state, short, name, caller, path).await;
             let after = authorize_repo_read(&state, short, name, caller, path).await;

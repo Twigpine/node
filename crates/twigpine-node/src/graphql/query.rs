@@ -672,6 +672,8 @@ mod tests {
             ("root-reader", false),
             ("subtree", true),
             ("root-tie", true),
+            ("root-tie-reverse", true),
+            ("root-tie-empty", true),
             ("odd-star", true),
             ("malformed-readers", true),
             ("non-array-readers", true),
@@ -707,6 +709,32 @@ mod tests {
             db.set_visibility_rule(id, glob, VisibilityMode::B, &readers, OWNER)
                 .await
                 .unwrap();
+        }
+        // The typed setter now keeps one rule per scope, so a legacy tie has to
+        // be seeded directly. `root-tie` holds "/" [reader] beside "/**" [], and
+        // `root-tie-reverse` lists the reader only under "/**": the shared gate
+        // must deny the reader in both, never let the last rule win.
+        // `root-tie-empty` is the root scope spelled "" beside "/**".
+        for (id, glob, readers) in [
+            ("root-tie", "/", vec![reader.to_owned()]),
+            ("root-tie-reverse", "/", vec![]),
+            ("root-tie-reverse", "/**", vec![reader.to_owned()]),
+            ("root-tie-empty", "", vec![reader.to_owned()]),
+            ("root-tie-empty", "/**", vec![]),
+        ] {
+            sqlx::query(
+                "INSERT INTO visibility_rules
+                     (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+                 VALUES ($1, $2, $3, 'b', $4, $5, '2026-01-01T00:00:00Z')",
+            )
+            .bind(format!("{id}:{glob}"))
+            .bind(id)
+            .bind(glob)
+            .bind(serde_json::to_string(&readers).unwrap())
+            .bind(OWNER)
+            .execute(db.pool())
+            .await
+            .unwrap();
         }
         // The typed setter cannot create malformed JSON, but existing TEXT rows
         // can contain it. Such a rule must deny this repo, not abort the page.

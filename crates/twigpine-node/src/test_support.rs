@@ -26927,6 +26927,90 @@ mod tests {
             }
         }
 
+        /// `/x` and `/x/**` cover the same paths, so the owner's latest rule
+        /// must decide whichever way it is written.
+        #[sqlx::test]
+        async fn a_rule_replaces_the_other_spelling_of_its_scope(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let [owner, reader] = [(); 2].map(|()| Keypair::generate());
+            for (name, first, second) in [
+                ("a", "/secret.txt/**", "/secret.txt"),
+                ("b", "/secret.txt", "/secret.txt/**"),
+            ] {
+                env.seed(&owner, name).await;
+                let uri = format!("{}/visibility", base(&owner, name));
+                let blob = format!("{}/blob/secret.txt", base(&owner, name));
+                let set = |glob: &str, readers: Vec<String>| json!({"path_glob": glob, "mode": "b", "reader_dids": readers});
+                // Neither of these is the same scope, so both must survive.
+                for other in ["/secret.txt/sub", "/secret.tx"] {
+                    env.ok(&owner, "PUT", &uri, set(other, vec![])).await;
+                }
+
+                env.ok(&owner, "PUT", &uri, set(first, vec![did(&reader)]))
+                    .await;
+                assert_eq!(
+                    env.call(Some(&reader), "GET", &blob, json!({})).await.0,
+                    200
+                );
+                env.ok(&owner, "PUT", &uri, set(second, vec![])).await;
+                assert_eq!(
+                    env.call(Some(&reader), "GET", &blob, json!({})).await.0,
+                    404,
+                    "{second} must withdraw what {first} granted"
+                );
+                env.ok(&owner, "PUT", &uri, set(first, vec![did(&reader)]))
+                    .await;
+                assert_eq!(
+                    env.call(Some(&reader), "GET", &blob, json!({})).await.0,
+                    200,
+                    "{first} must grant again after {second}"
+                );
+
+                let globs = || async {
+                    let (_, body) = env.call(Some(&owner), "GET", &uri, json!({})).await;
+                    let mut globs: Vec<String> = body["rules"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|r| r["path_glob"].as_str().unwrap().to_string())
+                        .collect();
+                    globs.sort();
+                    globs
+                };
+                let mut expected = vec!["/secret.tx", first, "/secret.txt/sub"];
+                expected.sort();
+                assert_eq!(globs().await, expected);
+
+                // Removing works by scope too, and leaves the neighbours alone.
+                let body = json!({"path_glob": second});
+                let (status, reply) = env.call(Some(&owner), "DELETE", &uri, body).await;
+                assert_eq!(status, 200, "{reply}");
+                assert_eq!(globs().await, ["/secret.tx", "/secret.txt/sub"]);
+                assert_eq!(env.call(None, "GET", &blob, json!({})).await.0, 200);
+            }
+        }
+
+        /// The matcher reads several malformed globs as "/". Removing one must
+        /// not remove the rule that keeps the repo private.
+        #[sqlx::test]
+        async fn removing_a_malformed_glob_keeps_the_rules(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let owner = Keypair::generate();
+            env.seed(&owner, "src").await;
+            let repo = base(&owner, "src");
+            let uri = format!("{repo}/visibility");
+            let subtree = json!({"path_glob": "/secret", "mode": "b", "reader_dids": []});
+            env.ok(&owner, "PUT", &uri, subtree).await;
+            env.make_private(&owner, "src", &[]).await;
+            for glob in ["", "**", "//", "/**", "//**", "/secret/", "/secret**"] {
+                let body = json!({"path_glob": glob});
+                env.call(Some(&owner), "DELETE", &uri, body).await;
+                let (_, rules) = env.call(Some(&owner), "GET", &uri, json!({})).await;
+                assert_eq!(rules["count"], 2, "removing {glob:?}: {rules}");
+                assert_eq!(env.call(None, "GET", &repo, json!({})).await.0, 404);
+            }
+        }
+
         #[sqlx::test]
         async fn fork_of_a_private_repo_keeps_its_root_rule(pool: PgPool) {
             let env = Env::new(pool).await;
