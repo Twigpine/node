@@ -6583,6 +6583,11 @@ pub async fn fork_repo(
                     .repo_store
                     .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
                     .await;
+                // The forker lost access while the clone ran. Same answer as the
+                // read gate above, so the change is not disclosed.
+                if e.is::<crate::db::ForkSourceDenied>() {
+                    return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
+                }
                 return Err(e.into());
             }
             Err(lookup_err) => {

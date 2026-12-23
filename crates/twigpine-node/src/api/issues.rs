@@ -315,7 +315,7 @@ pub async fn create_issue_comment(
         created_at: Utc::now().to_rfc3339(),
     };
 
-    state.db.create_issue_comment(&comment).await?;
+    state.db.create_issue_comment(&record.id, &comment).await?;
     Ok((StatusCode::CREATED, Json(comment)))
 }
 
@@ -348,7 +348,7 @@ pub async fn list_issue_comments(
     .await?
     .ok_or_else(|| AppError::RepoNotFound(format!("issue {issue_id} not found")))?;
 
-    let comments = state.db.list_issue_comments(&full_id).await?;
+    let comments = state.db.list_issue_comments(&record.id, &full_id).await?;
     Ok(Json(serde_json::json!({ "comments": comments })))
 }
 
@@ -1999,6 +1999,11 @@ exec git "$@"
             .await
         }
 
+        async fn saved_comments(state: &AppState, issue: &str) -> Vec<IssueComment> {
+            let repo = state.db.get_repo(OWNER, REPO).await.unwrap().unwrap();
+            state.db.list_issue_comments(&repo.id, issue).await.unwrap()
+        }
+
         #[sqlx::test]
         async fn slow_create_git_leaves_the_runtime_responsive(pool: PgPool) {
             let (state, live, disk) = slow_git(&pool, "hash-object").await;
@@ -2019,7 +2024,7 @@ exec git "$@"
             std::fs::write(disk.path().join("probe"), []).unwrap();
             let (status, Json(saved)) = write.await.unwrap().expect("create comment");
             assert_eq!(status, StatusCode::CREATED);
-            let comments = state.db.list_issue_comments(ISSUE).await.unwrap();
+            let comments = saved_comments(&state, ISSUE).await;
             assert_eq!(comments.len(), 1);
             assert_eq!(comments[0].id, saved.id);
 
@@ -2028,12 +2033,7 @@ exec git "$@"
                 comment(state.clone(), missing).await,
                 Err(AppError::NotFound(_))
             ));
-            assert!(state
-                .db
-                .list_issue_comments(missing)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(saved_comments(&state, missing).await.is_empty());
         }
 
         #[sqlx::test]
@@ -2180,12 +2180,7 @@ exec git "$@"
                     .expect("the Git lookup deadline must bound the comment request");
             assert!(matches!(result, Err(AppError::Timeout(_))));
             assert!(disk.path().join("started").exists());
-            assert!(state
-                .db
-                .list_issue_comments(ISSUE)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(saved_comments(&state, ISSUE).await.is_empty());
         }
     }
 

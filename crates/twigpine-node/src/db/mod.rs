@@ -3379,6 +3379,14 @@ const MIGRATIONS: &[Migration] = &[
             )"#,
         ],
     },
+    Migration {
+        version: 64,
+        name: "issue_comments_repo_id",
+        // A fork carries its source's issue ids, so an issue id alone does not say
+        // which repo a comment belongs to. Existing rows stay NULL: issues live in
+        // git refs, so SQL cannot tell which repo they were written against.
+        stmts: &["ALTER TABLE issue_comments ADD COLUMN IF NOT EXISTS repo_id TEXT"],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -4007,7 +4015,20 @@ mod normalize_owner_key_tests {
     }
 }
 
+/// The forker may not read all of the source at the moment the fork would land.
+#[derive(Debug, thiserror::Error)]
+#[error("fork source is not readable by the forker")]
+pub(crate) struct ForkSourceDenied;
+
 impl Db {
+    /// Insert a repo row. A fork also takes a copy of its source's visibility
+    /// rules in the same transaction, so it never serves anyone a path the source
+    /// would refuse them.
+    ///
+    /// The policy is read here rather than taken from the caller because the clone
+    /// that precedes this can run for minutes. The share lock on the source row
+    /// waits out a concurrent rule or quarantine write. A forker who may no longer
+    /// read the whole source, or a source that is gone, is [`ForkSourceDenied`].
     pub async fn create_repo(&self, repo: &RepoRecord) -> Result<()> {
         let slug = format!("{}/{}", normalize_owner_key(&repo.owner_did), repo.name);
         let mut tx = self.pool.begin().await?;
@@ -4030,6 +4051,53 @@ impl Db {
         .bind(&repo.machine_id)
         .execute(&mut *tx)
         .await?;
+        if let Some(source_id) = &repo.forked_from {
+            let source = sqlx::query(
+                "SELECT owner_did, is_public, read_quarantined FROM repos WHERE id = $1 FOR SHARE",
+            )
+            .bind(source_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ForkSourceDenied)?;
+            let rules: Vec<VisibilityRule> = sqlx::query_as::<_, StoredVisibilityRule>(
+                "SELECT id, repo_id, path_glob, mode, reader_dids, created_by, created_at
+                 FROM visibility_rules WHERE repo_id = $1 ORDER BY path_glob",
+            )
+            .bind(source_id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(VisibilityRule::from)
+            .collect();
+
+            let source_owner: String = source.try_get("owner_did")?;
+            let is_public: bool = source.try_get("is_public")?;
+            let forker = Some(repo.owner_did.as_str());
+            if source.try_get("read_quarantined")?
+                || !crate::visibility::listable_at_root(&rules, is_public, &source_owner, forker)
+                || !crate::visibility::withheld_globs(&rules, is_public, &source_owner, forker)
+                    .is_empty()
+            {
+                return Err(ForkSourceDenied.into());
+            }
+
+            for rule in &rules {
+                sqlx::query(
+                    "INSERT INTO visibility_rules
+                         (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&repo.id)
+                .bind(&rule.path_glob)
+                .bind(rule.mode.as_str())
+                .bind(serde_json::to_string(&rule.reader_dids)?)
+                .bind(&repo.owner_did)
+                .bind(repo.created_at.to_rfc3339())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -5107,6 +5175,7 @@ impl Db {
             "repo_stars",
             "repo_replicas",
             "repo_labels",
+            "issue_comments",
             "visibility_rules",
             "encrypted_blobs",
             "repo_icaptcha_proofs",
@@ -5159,9 +5228,9 @@ impl Db {
             }
         }
         // NOTE: `bounties` (financial: amount/wallet/tx_hash) and `issue_comments`
-        // (no issues table to map issue_id → repo) are deliberately NOT cascaded
-        // here — dropping money records or unmappable rows on a repo delete would
-        // be wrong. They are left intact by design.
+        // rows with a NULL repo_id (written before v64, not attributable to a repo)
+        // are deliberately NOT cascaded here — dropping money records or unmappable
+        // rows on a repo delete would be wrong. They are left intact by design.
         //
         // But bounties key on (repo_owner, repo_name), not an immutable repo id, so
         // an untouched OPEN bounty would silently re-attach to a same-name repo the
@@ -6707,27 +6776,43 @@ impl Db {
         Ok(comments)
     }
 
-    pub async fn create_issue_comment(&self, comment: &IssueComment) -> Result<()> {
+    pub async fn create_issue_comment(&self, repo_id: &str, comment: &IssueComment) -> Result<()> {
         sqlx::query(
-            "INSERT INTO issue_comments (id,issue_id,author_did,body,created_at)
-             VALUES ($1,$2,$3,$4,$5)",
+            "INSERT INTO issue_comments (id,issue_id,author_did,body,created_at,repo_id)
+             VALUES ($1,$2,$3,$4,$5,$6)",
         )
         .bind(&comment.id)
         .bind(&comment.issue_id)
         .bind(&comment.author_did)
         .bind(&comment.body)
         .bind(&comment.created_at)
+        .bind(repo_id)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    pub async fn list_issue_comments(&self, issue_id: &str) -> Result<Vec<IssueComment>> {
+    /// Comments made on `issue_id` in `repo_id`. Rows from before v64 name no
+    /// repo, so they are not served on a repo whose issue ids came from elsewhere:
+    /// a fork copies its source's, and a mirror (slash-form id) takes whatever
+    /// its peer sends.
+    pub async fn list_issue_comments(
+        &self,
+        repo_id: &str,
+        issue_id: &str,
+    ) -> Result<Vec<IssueComment>> {
         let rows = sqlx::query(
             "SELECT id,issue_id,author_did,body,created_at
-             FROM issue_comments WHERE issue_id=$1 ORDER BY created_at ASC",
+             FROM issue_comments
+             WHERE issue_id=$1
+               AND (repo_id=$2
+                    OR (repo_id IS NULL
+                        AND EXISTS (SELECT 1 FROM repos
+                                    WHERE id=$2 AND forked_from IS NULL AND id NOT LIKE '%/%')))
+             ORDER BY created_at ASC",
         )
         .bind(issue_id)
+        .bind(repo_id)
         .fetch_all(&self.pool)
         .await?;
         let mut comments = Vec::new();
@@ -14198,6 +14283,10 @@ mod migration_tests {
             63,
             "2619aca89dcce6de2ad3d205f057a96eaaaa61a8bb16ba9033460f8d1c18b697",
         ),
+        (
+            64,
+            "8fd19b5521bb70ea345bce6eb9679420f35e586b6905c6a2d65413ae4a50978e",
+        ),
     ];
 
     #[test]
@@ -18635,6 +18724,14 @@ mod dedup_db_tests {
         .await
         .unwrap();
         sqlx::query(
+            "INSERT INTO issue_comments (id, issue_id, author_did, body, created_at, repo_id)
+             VALUES ('ic1', 'i', 'a', 'b', '2026-01-01T00:00:00Z', 'rid-cascade'),
+                    ('ic2', 'i', 'a', 'b', '2026-01-01T00:00:00Z', NULL)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO repo_push_events (id, repo_id, ref_name, after_sha, created_at)
              VALUES ('pe1', 'rid-cascade', 'refs/heads/main', 'abc', '2026-01-01T00:00:00Z')",
         )
@@ -18682,7 +18779,17 @@ mod dedup_db_tests {
             0,
             "PR grandchild (pr_reviews) must be deleted with its parent PR"
         );
-        for table in ["status_claims", "repo_push_events"] {
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM issue_comments WHERE issue_id=$1",
+                "i"
+            )
+            .await,
+            1,
+            "only the comment that names no repo survives"
+        );
+        for table in ["status_claims", "repo_push_events", "issue_comments"] {
             assert_eq!(
                 count(
                     &db,
@@ -18694,6 +18801,138 @@ mod dedup_db_tests {
                 "repo_id-keyed child ({table}) must be deleted"
             );
         }
+    }
+
+    fn fork_of(source: &RepoRecord, id: &str) -> RepoRecord {
+        RepoRecord {
+            forked_from: Some(source.id.clone()),
+            ..rec(
+                id,
+                "did:key:z6MkForkRuleForker",
+                id,
+                "d",
+                "2026-01-02T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+            )
+        }
+    }
+
+    /// The fork is judged by, and copies, the rules as they stand at insert time,
+    /// including one whose transaction is still open when the insert starts.
+    #[sqlx::test]
+    async fn create_repo_waits_for_and_copies_concurrent_rules(pool: PgPool) {
+        let db = std::sync::Arc::new(db(pool.clone()).await);
+        let at = "2026-01-01T00:00:00Z";
+        let source = rec("src", "did:key:z6MkForkRuleOwner", "src", "d", at, at);
+        db.create_repo(&source).await.unwrap();
+        let fork = fork_of(&source, "copy");
+        let readers = vec![fork.owner_did.clone(), "did:key:zReader".to_string()];
+        db.set_visibility_rule(
+            "src",
+            "/docs/**",
+            crate::db::VisibilityMode::B,
+            &readers,
+            "o",
+        )
+        .await
+        .unwrap();
+
+        // The two statements `set_visibility_rule` runs, held open.
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO visibility_rules
+                 (id, repo_id, path_glob, mode, reader_dids, created_by, created_at)
+             VALUES ('r', 'src', '/', 'a', $1, 'o', $2)",
+        )
+        .bind(serde_json::to_string(&readers).unwrap())
+        .bind(at)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE repos SET policy_epoch = policy_epoch + 1 WHERE id = 'src'")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        let insert = tokio::spawn({
+            let db = db.clone();
+            async move { db.create_repo(&fork).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !insert.is_finished(),
+            "the fork must wait for the rule write"
+        );
+        writer.commit().await.unwrap();
+        insert.await.unwrap().unwrap();
+
+        let rules = db.list_visibility_rules("copy").await.unwrap();
+        let got: Vec<_> = rules
+            .iter()
+            .map(|r| (r.path_glob.as_str(), r.mode, &r.reader_dids))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("/", crate::db::VisibilityMode::A, &readers),
+                ("/docs/**", crate::db::VisibilityMode::B, &readers),
+            ]
+        );
+    }
+
+    /// Every way a forker can lose the source before the row lands.
+    #[sqlx::test]
+    async fn create_repo_refuses_a_fork_of_an_unreadable_source(pool: PgPool) {
+        let db = db(pool).await;
+        let at = "2026-01-01T00:00:00Z";
+        for case in ["root", "subtree", "quarantined", "deleted"] {
+            let source = rec(case, "did:key:z6MkForkRuleOwner", case, "d", at, at);
+            db.create_repo(&source).await.unwrap();
+            match case {
+                "root" => db
+                    .set_visibility_rule(case, "/", crate::db::VisibilityMode::A, &[], "o")
+                    .await
+                    .unwrap(),
+                "subtree" => db
+                    .set_visibility_rule(case, "/secret/**", crate::db::VisibilityMode::B, &[], "o")
+                    .await
+                    .unwrap(),
+                "quarantined" => {
+                    db.set_repo_quarantine(case, true).await.unwrap();
+                }
+                _ => {
+                    db.delete_repo_by_id(case).await.unwrap();
+                }
+            }
+            let fork = fork_of(&source, &format!("{case}-copy"));
+            let err = db.create_repo(&fork).await.expect_err(case);
+            assert!(err.is::<super::ForkSourceDenied>(), "{case}: {err:#}");
+            assert!(
+                db.get_repo_by_id(&fork.id).await.unwrap().is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    /// Upgrading a node that already holds comments keeps them, unattributed.
+    #[sqlx::test]
+    async fn migration_v64_keeps_existing_issue_comments(pool: PgPool) {
+        let db = db(pool).await;
+        for stmt in [
+            "ALTER TABLE issue_comments DROP COLUMN repo_id",
+            "DELETE FROM schema_migrations WHERE version = 64",
+            "INSERT INTO issue_comments (id, issue_id, author_did, body, created_at)
+             VALUES ('old', 'i', 'a', 'b', '2026-01-01T00:00:00Z')",
+        ] {
+            sqlx::query(stmt).execute(db.pool()).await.unwrap();
+        }
+        db.migrate().await.unwrap();
+        let repo_id: Option<String> =
+            sqlx::query_scalar("SELECT repo_id FROM issue_comments WHERE id = 'old'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(repo_id, None);
     }
 
     /// U4 gate-raise (INV-9 same-method slug collision): a canonical `did:key:zX`
