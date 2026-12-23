@@ -21457,13 +21457,20 @@ mod tests {
         let origin = seed_private_repo(owner, "shared");
         let mut fork = seed_repo(other_method, "shared");
         fork.disk_path = "/tmp/parity-fork".into();
-        fork.forked_from = Some(origin.id.clone());
         let restricted = seed_repo(owner, "restricted");
         let subtree = seed_repo(owner, "subtree");
         let unrelated = seed_repo(owner, "no-bounties");
         for repo in [&origin, &fork, &restricted, &subtree, &unrelated] {
             db.create_repo(repo).await.unwrap();
         }
+        // Set directly: `create_repo` refuses a fork whose owner cannot read the
+        // source, and this fixture needs a public fork of a private repo.
+        sqlx::query("UPDATE repos SET forked_from = $1 WHERE id = $2")
+            .bind(&origin.id)
+            .bind(&fork.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
         for (repo, glob) in [
             (&restricted, "///****"),
             (&subtree, "/private/**"),
@@ -26970,6 +26977,99 @@ mod tests {
             assert_eq!(env.call(Some(&owner), "GET", &blob, json!({})).await.0, 200);
         }
 
+        /// A reader named on a subtree may fork, but the copy must withhold that
+        /// subtree from everyone the source withholds it from.
+        #[sqlx::test]
+        async fn fork_keeps_the_source_subtree_rules(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let [owner, forker, reader, stranger] = [(); 4].map(|()| Keypair::generate());
+            env.seed(&owner, "src").await;
+            env.ok(
+                &owner,
+                "PUT",
+                &format!("{}/visibility", base(&owner, "src")),
+                json!({
+                    "path_glob": "/secret.txt", "mode": "b",
+                    "reader_dids": [did(&forker), did(&reader)],
+                }),
+            )
+            .await;
+            env.fork(&forker, &owner, "src", "copy").await;
+
+            let blob = format!("{}/blob/secret.txt", base(&forker, "copy"));
+            for (caller, want) in [
+                (None, 404),
+                (Some(&stranger), 404),
+                (Some(&reader), 200),
+                (Some(&forker), 200),
+            ] {
+                assert_eq!(env.call(caller, "GET", &blob, json!({})).await.0, want);
+            }
+            // The root was public on the source and stays so.
+            let root = base(&forker, "copy");
+            assert_eq!(env.call(None, "GET", &root, json!({})).await.0, 200);
+        }
+
+        /// Access withdrawn while the clone runs: the request answers like any
+        /// other unreadable repo and leaves nothing behind.
+        #[cfg(unix)]
+        #[sqlx::test]
+        async fn fork_is_refused_when_access_is_withdrawn_during_the_clone(pool: PgPool) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut env = Env::new(pool).await;
+            let [owner, forker] = [(); 2].map(|()| Keypair::generate());
+            env.seed(&owner, "src").await;
+            let gate = tempfile::TempDir::new().unwrap();
+            let shim = gate.path().join("git-shim");
+            std::fs::write(
+                &shim,
+                r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = clone ]; then
+  : > "$dir/started"
+  while [ ! -e "$dir/release" ]; do sleep 0.02; done
+fi
+exec git "$@"
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            env.state.git_bin = shim.to_str().unwrap().to_string();
+
+            let uri = format!("{}/fork", base(&owner, "src"));
+            let fork = env.call(Some(&forker), "POST", &uri, json!({"name": "copy"}));
+            let withdraw = async {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while !gate.path().join("started").exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the clone must start");
+                env.make_private(&owner, "src", &[]).await;
+                std::fs::write(gate.path().join("release"), []).unwrap();
+            };
+            let ((status, body), ()) = tokio::join!(fork, withdraw);
+            assert_eq!(status, 404, "{body}");
+
+            // Same bytes as a caller who never had access.
+            let denied = env
+                .call(Some(&forker), "POST", &uri, json!({"name": "copy"}))
+                .await;
+            assert_eq!((status, body), denied);
+            let short = did(&forker);
+            assert!(env
+                .state
+                .db
+                .get_repo(&short, "copy")
+                .await
+                .unwrap()
+                .is_none());
+            let clone = crate::git::store::repo_disk_path(env.dir.path(), &did(&forker), "copy");
+            assert!(!clone.exists(), "the refused clone must be removed");
+        }
+
         #[sqlx::test]
         async fn fork_of_a_public_repo_stays_public(pool: PgPool) {
             let env = Env::new(pool).await;
@@ -27000,9 +27100,9 @@ mod tests {
         }
 
         /// Rows written before comments recorded their repo cannot be attributed,
-        /// so only a repo that is not a fork serves them.
+        /// so a repo whose issue refs were copied from elsewhere must not serve them.
         #[sqlx::test]
-        async fn unattributed_comments_are_not_served_through_a_fork(pool: PgPool) {
+        async fn unattributed_comments_are_not_served_through_a_fork_or_mirror(pool: PgPool) {
             let env = Env::new(pool.clone()).await;
             let [owner, forker] = [(); 2].map(|()| Keypair::generate());
             env.seed(&owner, "src").await;
@@ -27017,6 +27117,21 @@ mod tests {
             .unwrap();
             assert_eq!(env.anon_comments(&owner, "src").await, ["LEGACY"]);
             assert!(env.anon_comments(&forker, "copy").await.is_empty());
+
+            // A mirror's issue refs come from the peer, which picks the ids.
+            let peer = Keypair::generate();
+            let peer_did = did(&peer);
+            let short = crate::db::normalize_owner_key(&peer_did);
+            let path = crate::git::store::repo_disk_path(env.dir.path(), short, "mirrored");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::git::store::init_bare(&path).unwrap();
+            crate::git::issues::create_issue(&path, ISSUE, "{}").unwrap();
+            env.state
+                .db
+                .upsert_mirror_repo(short, "mirrored", path.to_str().unwrap(), None, false)
+                .await
+                .unwrap();
+            assert!(env.anon_comments(&peer, "mirrored").await.is_empty());
         }
     }
 }
