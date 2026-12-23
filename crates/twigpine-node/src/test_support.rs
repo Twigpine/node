@@ -19400,11 +19400,8 @@ mod tests {
         std::fs::create_dir_all(repo_dir.parent().unwrap()).unwrap();
         crate::git::store::init_bare(&repo_dir).unwrap();
         let _repo_guard = DirGuard(repo_dir.clone());
-        state
-            .db
-            .create_repo(&seed_private_repo(owner, "secret-repo"))
-            .await
-            .unwrap();
+        let repo = seed_private_repo(owner, "secret-repo");
+        state.db.create_repo(&repo).await.unwrap();
 
         let issue_id = "real-issue-comment-120";
         let issue_json = serde_json::json!({
@@ -19423,7 +19420,11 @@ mod tests {
             body: "a comment".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
-        state.db.create_issue_comment(&comment).await.unwrap();
+        state
+            .db
+            .create_issue_comment(&repo.id, &comment)
+            .await
+            .unwrap();
 
         let router = || {
             Router::new()
@@ -19460,11 +19461,8 @@ mod tests {
         std::fs::create_dir_all(repo_dir.parent().unwrap()).unwrap();
         let _repo_guard = DirGuard(repo_dir.clone());
         crate::git::store::init_bare(&repo_dir).unwrap();
-        state
-            .db
-            .create_repo(&seed_private_repo(owner, "secret-repo"))
-            .await
-            .unwrap();
+        let repo = seed_private_repo(owner, "secret-repo");
+        state.db.create_repo(&repo).await.unwrap();
 
         let issue_id = "real-issue-comment-120";
         let issue_json = serde_json::json!({
@@ -19483,7 +19481,11 @@ mod tests {
             body: "a comment".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
-        state.db.create_issue_comment(&comment).await.unwrap();
+        state
+            .db
+            .create_issue_comment(&repo.id, &comment)
+            .await
+            .unwrap();
 
         let router = || {
             Router::new()
@@ -20560,11 +20562,8 @@ mod tests {
         std::fs::create_dir_all(repo_dir_b.parent().unwrap()).unwrap();
         crate::git::store::init_bare(&repo_dir_b).unwrap();
         let _guard_b = DirGuard(repo_dir_b.clone());
-        state
-            .db
-            .create_repo(&seed_private_repo(owner, "repo-b"))
-            .await
-            .unwrap();
+        let repo = seed_private_repo(owner, "repo-b");
+        state.db.create_repo(&repo).await.unwrap();
 
         let issue_id = "idor-issue-120";
         let issue_json = serde_json::json!({
@@ -20583,7 +20582,11 @@ mod tests {
             body: "a comment".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
-        state.db.create_issue_comment(&comment).await.unwrap();
+        state
+            .db
+            .create_issue_comment(&repo.id, &comment)
+            .await
+            .unwrap();
 
         let router = || {
             Router::new()
@@ -24675,8 +24678,19 @@ mod tests {
             assert_eq!(replay.status(), StatusCode::CONFLICT);
             assert_eq!(error_code(replay).await, "signature_replayed");
             assert_eq!(ledger_rows(&pool).await, 1);
+            let repo = state
+                .db
+                .get_repo(&owner, "replay-ledger")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                state.db.list_issue_comments(ISSUE_ID).await.unwrap().len(),
+                state
+                    .db
+                    .list_issue_comments(&repo.id, ISSUE_ID)
+                    .await
+                    .unwrap()
+                    .len(),
                 1,
                 "the replay must not have written a second comment"
             );
@@ -26746,5 +26760,263 @@ mod tests {
             src.contains("let resolve_routes = Router::new()"),
             "the resolve route must live on its own braked sub-router"
         );
+    }
+
+    /// Content that is private on one repo must not become readable through a
+    /// fork of it. Driven through the real router with signed requests.
+    mod fork_privacy {
+        use super::*;
+        use serde_json::{json, Value};
+
+        const ISSUE: &str = "3f1c2b4a-1111-4222-8333-444455556666";
+
+        struct Env {
+            state: AppState,
+            dir: tempfile::TempDir,
+        }
+
+        fn did(kp: &Keypair) -> String {
+            kp.did().to_string()
+        }
+
+        fn base(kp: &Keypair, name: &str) -> String {
+            let did = did(kp);
+            format!(
+                "/api/v1/repos/{}/{name}",
+                crate::db::normalize_owner_key(&did)
+            )
+        }
+
+        fn git(dir: &std::path::Path, args: &[&str]) {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        impl Env {
+            async fn new(pool: PgPool) -> Self {
+                let dir = tempfile::TempDir::new().unwrap();
+                let root = dir.path().to_path_buf();
+                let mut state =
+                    test_state_with(pool.clone(), |cfg| cfg.repos_dir = root.clone()).await;
+                state.repo_store = crate::git::repo_store::RepoStore::for_testing(root, pool);
+                Self { state, dir }
+            }
+
+            async fn call(
+                &self,
+                kp: Option<&Keypair>,
+                method: &str,
+                uri: &str,
+                body: Value,
+            ) -> (u16, Value) {
+                let bytes = if method == "GET" {
+                    Vec::new()
+                } else {
+                    serde_json::to_vec(&body).unwrap()
+                };
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json");
+                if let Some(kp) = kp {
+                    let signed = twigpine_core::http_sig::sign_request(kp, method, uri, &bytes);
+                    req = req
+                        .header("content-digest", signed.content_digest)
+                        .header("signature-input", signed.signature_input)
+                        .header("signature", signed.signature);
+                }
+                let resp = crate::server::build_router(self.state.clone())
+                    .oneshot(req.body(Body::from(bytes)).unwrap())
+                    .await
+                    .unwrap();
+                let (status, bytes) = status_and_bytes(resp).await;
+                let body = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+                (status.as_u16(), body)
+            }
+
+            async fn ok(&self, kp: &Keypair, method: &str, uri: &str, body: Value) {
+                let (status, body) = self.call(Some(kp), method, uri, body).await;
+                assert_eq!(status, 201, "{method} {uri}: {body}");
+            }
+
+            /// A public repo holding `secret.txt` and one issue.
+            async fn seed(&self, owner: &Keypair, name: &str) {
+                self.ok(
+                    owner,
+                    "POST",
+                    "/api/v1/repos",
+                    json!({"name": name, "is_public": true}),
+                )
+                .await;
+                let bare = crate::git::store::repo_disk_path(self.dir.path(), &did(owner), name);
+                let work = tempfile::TempDir::new().unwrap();
+                git(work.path(), &["init", "-q", "-b", "main"]);
+                std::fs::write(work.path().join("secret.txt"), "TOPSECRET").unwrap();
+                git(work.path(), &["add", "."]);
+                git(work.path(), &["commit", "-qm", "seed"]);
+                git(
+                    work.path(),
+                    &["push", "-q", bare.to_str().unwrap(), "main:main"],
+                );
+                let issue = json!({
+                    "id": ISSUE, "title": "t", "body": "b", "author": did(owner),
+                    "created_at": "2026-01-01T00:00:00Z", "status": "open",
+                });
+                crate::git::issues::create_issue(&bare, ISSUE, &issue.to_string()).unwrap();
+            }
+
+            async fn make_private(&self, owner: &Keypair, name: &str, readers: &[&Keypair]) {
+                let readers: Vec<String> = readers.iter().map(|kp| did(kp)).collect();
+                self.ok(
+                    owner,
+                    "PUT",
+                    &format!("{}/visibility", base(owner, name)),
+                    json!({"path_glob": "/", "mode": "a", "reader_dids": readers}),
+                )
+                .await;
+            }
+
+            async fn fork(&self, forker: &Keypair, owner: &Keypair, name: &str, copy: &str) {
+                self.ok(
+                    forker,
+                    "POST",
+                    &format!("{}/fork", base(owner, name)),
+                    json!({"name": copy}),
+                )
+                .await;
+            }
+
+            async fn comment(&self, kp: &Keypair, owner: &Keypair, name: &str, body: &str) {
+                self.ok(
+                    kp,
+                    "POST",
+                    &format!("{}/issues/{ISSUE}/comments", base(owner, name)),
+                    json!({"body": body}),
+                )
+                .await;
+            }
+
+            /// Bodies of the issue's comments as an anonymous caller sees them.
+            async fn anon_comments(&self, owner: &Keypair, name: &str) -> Vec<String> {
+                let uri = format!("{}/issues/{ISSUE}/comments", base(owner, name));
+                let (status, body) = self.call(None, "GET", &uri, json!({})).await;
+                assert_eq!(status, 200, "{uri}: {body}");
+                body["comments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c["body"].as_str().unwrap().to_string())
+                    .collect()
+            }
+        }
+
+        #[sqlx::test]
+        async fn fork_of_a_private_repo_keeps_its_root_rule(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let [owner, forker, reader, stranger] = [(); 4].map(|()| Keypair::generate());
+            env.seed(&owner, "src").await;
+            env.make_private(&owner, "src", &[&forker, &reader]).await;
+            env.fork(&forker, &owner, "src", "copy").await;
+
+            let copy = base(&forker, "copy");
+            for uri in [
+                copy.clone(),
+                format!("{copy}/blob/secret.txt"),
+                format!("{copy}/issues"),
+                format!(
+                    "/{}/copy.git/info/refs?service=git-upload-pack",
+                    crate::db::normalize_owner_key(&did(&forker))
+                ),
+            ] {
+                assert_eq!(
+                    env.call(None, "GET", &uri, json!({})).await.0,
+                    404,
+                    "anonymous {uri}"
+                );
+            }
+            let blob = format!("{copy}/blob/secret.txt");
+            assert_eq!(
+                env.call(Some(&stranger), "GET", &blob, json!({})).await.0,
+                404
+            );
+            // The rule is inherited, not replaced by "owner only".
+            for kp in [&forker, &reader] {
+                assert_eq!(env.call(Some(kp), "GET", &blob, json!({})).await.0, 200);
+            }
+            let (status, listing) = env.call(None, "GET", "/api/v1/repos", json!({})).await;
+            assert_eq!(status, 200);
+            assert!(!listing.to_string().contains("copy"), "{listing}");
+        }
+
+        #[sqlx::test]
+        async fn owner_forking_their_own_private_repo_keeps_it_private(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let owner = Keypair::generate();
+            env.seed(&owner, "src").await;
+            env.make_private(&owner, "src", &[]).await;
+            env.fork(&owner, &owner, "src", "copy").await;
+            let blob = format!("{}/blob/secret.txt", base(&owner, "copy"));
+            assert_eq!(env.call(None, "GET", &blob, json!({})).await.0, 404);
+            assert_eq!(env.call(Some(&owner), "GET", &blob, json!({})).await.0, 200);
+        }
+
+        #[sqlx::test]
+        async fn fork_of_a_public_repo_stays_public(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let [owner, forker] = [(); 2].map(|()| Keypair::generate());
+            env.seed(&owner, "src").await;
+            env.fork(&forker, &owner, "src", "copy").await;
+            let blob = format!("{}/blob/secret.txt", base(&forker, "copy"));
+            assert_eq!(env.call(None, "GET", &blob, json!({})).await.0, 200);
+        }
+
+        #[sqlx::test]
+        async fn comments_stay_on_the_repo_they_were_made_on(pool: PgPool) {
+            let env = Env::new(pool).await;
+            let [owner, forker, other] = [(); 3].map(|()| Keypair::generate());
+            env.seed(&owner, "src").await;
+            env.fork(&forker, &owner, "src", "copy").await;
+            // Not a fork: an unrelated repo that carries a ref for the same issue id.
+            env.seed(&other, "planted").await;
+
+            env.comment(&owner, &owner, "src", "on source").await;
+            env.comment(&forker, &forker, "copy", "on fork").await;
+            assert_eq!(env.anon_comments(&owner, "src").await, ["on source"]);
+
+            env.make_private(&owner, "src", &[]).await;
+            env.comment(&owner, &owner, "src", "PRIVATE").await;
+            assert_eq!(env.anon_comments(&forker, "copy").await, ["on fork"]);
+            assert!(env.anon_comments(&other, "planted").await.is_empty());
+        }
+
+        /// Rows written before comments recorded their repo cannot be attributed,
+        /// so only a repo that is not a fork serves them.
+        #[sqlx::test]
+        async fn unattributed_comments_are_not_served_through_a_fork(pool: PgPool) {
+            let env = Env::new(pool.clone()).await;
+            let [owner, forker] = [(); 2].map(|()| Keypair::generate());
+            env.seed(&owner, "src").await;
+            env.fork(&forker, &owner, "src", "copy").await;
+            sqlx::query(
+                "INSERT INTO issue_comments (id, issue_id, author_did, body, created_at)
+                 VALUES ('old', $1, 'a', 'LEGACY', '2026-01-01T00:00:00Z')",
+            )
+            .bind(ISSUE)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(env.anon_comments(&owner, "src").await, ["LEGACY"]);
+            assert!(env.anon_comments(&forker, "copy").await.is_empty());
+        }
     }
 }
