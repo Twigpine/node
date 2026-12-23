@@ -309,8 +309,8 @@ fn counted_receipts_excludes_receipts_the_verifier_would_skip() {
         &[valid, mismatched, wrong_did],
         &fixture.did,
         &witnesses,
-        &ids[0],
-        &ids[0],
+        (0, &ids[0]),
+        (0, &ids[0]),
     );
     assert_eq!(matched.len(), 1, "only the genuine receipt may be listed");
     assert_eq!(matched[0].2, pinned.public);
@@ -771,6 +771,44 @@ async fn cmd_verify_sanitizes_keygraft_parse_errors() {
 }
 
 #[test]
+fn counted_receipts_excludes_a_forged_receipt_with_the_wrong_seq() {
+    let mut fixture = binding_log_fixture();
+    revoke_log_fixture(&mut fixture);
+    let witness = witness_fixture();
+    let absent = witness_fixture();
+    let ids = record_ids(&fixture);
+    let witnesses = vec![witness.public.clone(), absent.public.clone()];
+    let mut receipts = vec![
+        sign_test_receipt(&witness, &fixture.did, 0, &ids[0], 1_700_000_000),
+        sign_test_receipt(&witness, &fixture.did, 1, &ids[1], 1_700_000_000),
+    ];
+    // The verifier skips a receipt whose seq is not the record's before it
+    // checks the signature, so these reach the listing unverified. They use
+    // each other's seq, which on its own is a sequence the log does have.
+    for (seq, id) in [(1, &ids[0]), (0, &ids[1]), (7, &ids[0])] {
+        let mut forged =
+            sign_test_receipt(&absent, &fixture.did, seq, id, 1_700_000_000).into_bytes();
+        let n = forged.len();
+        forged[n - 20] = if forged[n - 20] == b'A' { b'B' } else { b'A' };
+        receipts.push(String::from_utf8(forged).unwrap());
+    }
+    let config = witness_config(witnesses.clone(), 1);
+    let output = verify_chain_with_receipts(&fixture.envelopes, &receipts, &config).unwrap();
+    assert!(output.anchored());
+
+    let matched = counted_receipts(
+        &receipts,
+        &fixture.did,
+        &witnesses,
+        (0, &ids[0]),
+        (1, &ids[1]),
+    );
+    let listed: Vec<_> = matched.iter().map(|m| (m.0, m.2.as_str())).collect();
+    let genuine = witness.public.as_str();
+    assert_eq!(listed, vec![(0, genuine), (1, genuine)]);
+}
+
+#[test]
 fn counted_receipts_lists_a_repeated_receipt_once() {
     let fixture = binding_log_fixture();
     let one = witness_fixture();
@@ -782,8 +820,8 @@ fn counted_receipts_lists_a_repeated_receipt_once() {
         &[first.clone(), second, first],
         &fixture.did,
         &[one.public.clone(), two.public.clone()],
-        &ids[0],
-        &ids[0],
+        (0, &ids[0]),
+        (0, &ids[0]),
     );
     let listed: Vec<&str> = matched.iter().map(|entry| entry.2.as_str()).collect();
     assert_eq!(listed, vec![one.public.as_str(), two.public.as_str()]);
