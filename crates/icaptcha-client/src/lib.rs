@@ -14,6 +14,7 @@
 //! directly; `twigpine` (async) calls it via `tokio::task::spawn_blocking`.
 
 use std::io::Read;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -40,6 +41,11 @@ const MAX_ERR_CHARS: usize = 500;
 /// Cap on a successful response body. A challenge or a proof is a few KB at most;
 /// the service is not trusted to keep it that way.
 const MAX_BODY_BYTES: u64 = 64 * 1024;
+
+/// Deadline for one request, response body included. It is set on each request
+/// because a blocking client's own timeout restarts on every `Read` of the body,
+/// so a service that trickles bytes could hold the caller far past it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Parse a successful JSON response, refusing a body over [`MAX_BODY_BYTES`]
 /// without reading the rest of it. `what` names the response in errors.
@@ -357,21 +363,22 @@ pub type Solver<'a> = dyn Fn(&Challenge) -> Option<String> + 'a;
 /// (anagram/logic/LLM); pass `None` to fall back to an interactive stdin prompt.
 pub fn obtain_proof(cfg: &IcaptchaCfg, solver: Option<&Solver>) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build iCaptcha http client")?;
-    obtain_proof_with(&client, cfg, solver, interactive_prompt)
+    obtain_proof_with(&client, REQUEST_TIMEOUT, cfg, solver, interactive_prompt)
 }
 
-/// [`obtain_proof`] with the HTTP client and the last-resort prompt supplied by
-/// the caller, so tests can run it without proxy env or a terminal.
+/// [`obtain_proof`] with the HTTP client, the per-request deadline and the
+/// last-resort prompt supplied by the caller, so tests can run it without proxy
+/// env, a long wait or a terminal.
 fn obtain_proof_with(
     client: &reqwest::blocking::Client,
+    timeout: Duration,
     cfg: &IcaptchaCfg,
     solver: Option<&Solver>,
     prompt: impl Fn(&Challenge) -> Option<String>,
 ) -> Result<String> {
-    let mut challenge = request_challenge(client, cfg)?;
+    let mut challenge = request_challenge(client, timeout, cfg)?;
     for _ in 0..MAX_ROUNDS {
         let answer = solvers::solve(&challenge.kind, &challenge.prompt)
             .or_else(|| solver.and_then(|s| s(&challenge)))
@@ -401,7 +408,14 @@ fn obtain_proof_with(
             None => None,
         };
 
-        match submit_answer(client, cfg, &challenge.token, &answer, pow_nonce.as_deref())? {
+        match submit_answer(
+            client,
+            timeout,
+            cfg,
+            &challenge.token,
+            &answer,
+            pow_nonce.as_deref(),
+        )? {
             AnswerResult::Passed { proof } => return Ok(proof),
             AnswerResult::Continue { challenge: next } => challenge = next,
             AnswerResult::Failed { reason } => {
@@ -412,14 +426,18 @@ fn obtain_proof_with(
     bail!("iCaptcha not solved within {MAX_ROUNDS} rounds")
 }
 
-fn request_challenge(client: &reqwest::blocking::Client, cfg: &IcaptchaCfg) -> Result<Challenge> {
+fn request_challenge(
+    client: &reqwest::blocking::Client,
+    timeout: Duration,
+    cfg: &IcaptchaCfg,
+) -> Result<Challenge> {
     let url = format!("{}/v1/challenge", cfg.url.trim_end_matches('/'));
     let body = json!({
         "requesterId": cfg.did,
         "requiredLevel": cfg.level,
         "types": SOLVABLE_TYPES,
     });
-    let mut req = client.post(&url).json(&body);
+    let mut req = client.post(&url).timeout(timeout).json(&body);
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
@@ -434,6 +452,7 @@ fn request_challenge(client: &reqwest::blocking::Client, cfg: &IcaptchaCfg) -> R
 
 fn submit_answer(
     client: &reqwest::blocking::Client,
+    timeout: Duration,
     cfg: &IcaptchaCfg,
     token: &str,
     answer: &str,
@@ -444,7 +463,7 @@ fn submit_answer(
     if let Some(nonce) = pow_nonce {
         body["powNonce"] = json!(nonce);
     }
-    let mut req = client.post(&url).json(&body);
+    let mut req = client.post(&url).timeout(timeout).json(&body);
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
@@ -814,7 +833,7 @@ mod tests {
             .build()
             .expect("direct client");
         let no_prompt = |_: &Challenge| None;
-        let err = obtain_proof_with(&direct, &cfg, None, no_prompt)
+        let err = obtain_proof_with(&direct, REQUEST_TIMEOUT, &cfg, None, no_prompt)
             .expect_err("riddle challenge must fail")
             .to_string();
         assert!(!err.contains('\x1b'), "ESC leaked in kind error: {err:?}");
@@ -851,7 +870,7 @@ mod tests {
             level: 1,
             api_key: None,
         };
-        let pow_err = obtain_proof_with(&direct, &pow_cfg, None, no_prompt)
+        let pow_err = obtain_proof_with(&direct, REQUEST_TIMEOUT, &pow_cfg, None, no_prompt)
             .expect_err("unknown pow algorithm must fail")
             .to_string();
         assert!(
@@ -873,7 +892,6 @@ mod tests {
     fn direct_client() -> reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("direct client")
     }
@@ -960,7 +978,13 @@ mod tests {
             ("answer", vec![CHALLENGE_JSON, PASSED_JSON]),
         ] {
             let (url, server) = serve(replies, HUGE);
-            let result = obtain_proof_with(&direct_client(), &cfg_for(url), None, |_| None);
+            let result = obtain_proof_with(
+                &direct_client(),
+                REQUEST_TIMEOUT,
+                &cfg_for(url),
+                None,
+                |_| None,
+            );
             let sent = server.join().expect("server thread");
             assert!(
                 sent < HUGE / 2,
@@ -983,8 +1007,14 @@ mod tests {
             ],
             0,
         );
-        let err = obtain_proof_with(&direct_client(), &cfg_for(url), None, |_| None)
-            .expect_err("unknown status must fail");
+        let err = obtain_proof_with(
+            &direct_client(),
+            REQUEST_TIMEOUT,
+            &cfg_for(url),
+            None,
+            |_| None,
+        )
+        .expect_err("unknown status must fail");
         server.join().expect("server thread");
         // The whole chain, which is what `main` returning an error prints.
         let shown = format!("{err:#}");
@@ -997,12 +1027,66 @@ mod tests {
         );
     }
 
+    /// A body that trickles in must hit one deadline for the whole request, not
+    /// restart the clock on every byte.
+    #[test]
+    fn a_trickled_body_hits_the_request_deadline() {
+        use std::io::Write;
+        for (endpoint, status, first) in [
+            ("challenge", "200 OK", None),
+            ("answer", "200 OK", Some(CHALLENGE_JSON)),
+            ("challenge", "503 Service Unavailable", None),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let server = std::thread::spawn(move || {
+                if let Some(reply) = first {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    read_request(&mut stream);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .expect("write reply");
+                }
+                let (mut stream, _) = listener.accept().expect("accept");
+                read_request(&mut stream);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: 4000\r\n\r\n");
+                // Every gap is well inside the deadline; the whole body is not.
+                for _ in 0..40 {
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let started = std::time::Instant::now();
+            let deadline = Duration::from_millis(500);
+            let result =
+                obtain_proof_with(&direct_client(), deadline, &cfg_for(url), None, |_| None);
+            let took = started.elapsed();
+            server.join().expect("server thread");
+            assert!(result.is_err());
+            assert!(
+                took < Duration::from_secs(2),
+                "{endpoint} {status}: a trickled body held the client for {took:?}"
+            );
+        }
+    }
+
     #[test]
     fn success_body_cap_is_exact() {
         let fits = MAX_BODY_BYTES as usize - PASSED_JSON.len();
         for (padding, ok) in [(0, true), (fits, true), (fits + 1, false)] {
             let (url, server) = serve(vec![CHALLENGE_JSON, PASSED_JSON], padding);
-            let result = obtain_proof_with(&direct_client(), &cfg_for(url), None, |_| None);
+            let result = obtain_proof_with(
+                &direct_client(),
+                REQUEST_TIMEOUT,
+                &cfg_for(url),
+                None,
+                |_| None,
+            );
             server.join().expect("server thread");
             assert_eq!(result.is_ok(), ok, "padding {padding}: {result:?}");
         }
@@ -1024,9 +1108,15 @@ mod tests {
             .with_body(PASSED_JSON)
             .expect(0)
             .create();
-        let err = obtain_proof_with(&direct_client(), &cfg_for(server.url()), None, |_| None)
-            .expect_err("difficulty above the ceiling must fail")
-            .to_string();
+        let err = obtain_proof_with(
+            &direct_client(),
+            REQUEST_TIMEOUT,
+            &cfg_for(server.url()),
+            None,
+            |_| None,
+        )
+        .expect_err("difficulty above the ceiling must fail")
+        .to_string();
         assert!(
             err.contains("difficulty 25") && err.contains("at most 24"),
             "unexpected error: {err:?}"
