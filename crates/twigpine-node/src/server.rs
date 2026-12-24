@@ -256,7 +256,17 @@ pub fn build_router(state: AppState) -> Router {
     };
 
     let graphql_http = Router::new()
-        .route("/graphql", get(graphql_playground).post(graphql_handler))
+        // `GraphQLRequest` reads the raw body to its end, past axum's default
+        // limit, so the POST carries its own bound for unsigned callers.
+        .route(
+            "/graphql",
+            post(graphql_handler)
+                .route_layer(middleware::from_fn_with_state(
+                    auth::SignatureBodyLimit::standard(),
+                    auth::limit_body,
+                ))
+                .get(graphql_playground),
+        )
         // Attach the verified DID when a signature is present. The write brake
         // counts every /graphql request because it cannot tell a query POST from
         // a mutation POST. WebSocket upgrades have their own budget below.
@@ -2010,6 +2020,122 @@ mod tests {
         let signed =
             twigpine_core::http_sig::sign_request(keypair, "POST", "/graphql", body.as_bytes());
         build_graphql_request(body, Some(&signed))
+    }
+
+    /// A chunked `POST /graphql` body of `total` bytes, and a count of the bytes
+    /// the server pulled from it.
+    fn counted_graphql_request(
+        headers: &[(&str, &str)],
+        prefix: &str,
+        total: usize,
+    ) -> (
+        Request<Body>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let read = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = read.clone();
+        let padding = bytes::Bytes::from(vec![b' '; 64 * 1024]);
+        let first = bytes::Bytes::from(prefix.to_string());
+        let mut left = total - first.len();
+        let chunks = std::iter::once(first).chain(std::iter::from_fn(move || {
+            let n = left.min(padding.len());
+            left -= n;
+            (n > 0).then(|| padding.slice(..n))
+        }));
+        let body = Body::from_stream(futures::stream::iter(chunks.map(move |chunk| {
+            counter.fetch_add(chunk.len(), Ordering::SeqCst);
+            Ok::<_, std::io::Error>(chunk)
+        })));
+        let mut builder = Request::builder().method("POST").uri("/graphql");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(body).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.10:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        (req, read)
+    }
+
+    /// The GraphQL extractor reads the raw body to its end and never consults
+    /// axum's `DefaultBodyLimit`, so an unsigned caller needs its own bound. The
+    /// byte count matters as much as the status: a limit checked after the read
+    /// would return the same 413 having buffered everything.
+    #[tokio::test]
+    async fn graphql_post_refuses_an_oversized_body_from_every_caller() {
+        let json = ("content-type", "application/json");
+        let multipart = ("content-type", "multipart/form-data; boundary=b");
+        let query = r#"{"query":"{ __typename }"}"#;
+        let part = "--b\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n";
+        let understated = [json, ("content-length", "26")];
+        let signature = [json, ("signature-input", "sig1=()")];
+        for (name, headers, prefix) in [
+            ("unsigned json", &[json][..], query),
+            ("unsigned, no content type", &[][..], query),
+            ("unsigned multipart", &[multipart][..], part),
+            ("unsigned, understated length", &understated[..], query),
+            ("signature headers", &signature[..], query),
+        ] {
+            let app = build_router(crate::test_support::test_state_lazy());
+            let (req, read) = counted_graphql_request(headers, prefix, 4 * SIGNED_BODY_LIMIT);
+            let response = app.oneshot(req).await.unwrap();
+            let read = read.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "{name}: status after reading {read} bytes"
+            );
+            assert!(
+                read <= SIGNED_BODY_LIMIT + 64 * 1024,
+                "{name}: read {read} bytes past the {SIGNED_BODY_LIMIT}-byte limit"
+            );
+            assert_eq!(read_graphql_json(response).await["error"], "body_too_large");
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_post_unsigned_body_limit_is_inclusive() {
+        for (total, expected) in [
+            (SIGNED_BODY_LIMIT, axum::http::StatusCode::OK),
+            (
+                SIGNED_BODY_LIMIT + 1,
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let app = build_router(crate::test_support::test_state_lazy());
+            let (req, _) = counted_graphql_request(
+                &[("content-type", "application/json")],
+                r#"{"query":"{ __typename }"}"#,
+                total,
+            );
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{total} bytes");
+            if expected == axum::http::StatusCode::OK {
+                let body = read_graphql_json(response).await;
+                assert_eq!(body["data"]["__typename"], "QueryRoot", "{body}");
+            }
+        }
+    }
+
+    /// A stalled unsigned sender is dropped at the same deadline as a signed one.
+    #[tokio::test(start_paused = true)]
+    async fn graphql_post_times_out_a_stalled_unsigned_body() {
+        let app = build_router(crate::test_support::test_state_lazy());
+        let mut req = build_graphql_request("", None);
+        *req.body_mut() = Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let response = tokio::time::timeout(SIGNED_BODY_READ_TIMEOUT * 2, app.oneshot(req))
+            .await
+            .expect("a stalled unsigned body must not hold the request open")
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            read_graphql_json(response).await["error"],
+            "body_read_timeout"
+        );
     }
 
     async fn read_graphql_json(response: axum::response::Response) -> serde_json::Value {

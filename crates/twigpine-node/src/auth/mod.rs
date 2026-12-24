@@ -453,6 +453,71 @@ pub async fn require_signature(
     verify_signature(limit, request, next).await
 }
 
+/// Collect a request body under `limit`, or return the refusal to send.
+async fn read_bounded_body(
+    limit: SignatureBodyLimit,
+    body: Body,
+) -> Result<bytes::Bytes, Response> {
+    match tokio::time::timeout(
+        limit.read_timeout,
+        http_body_util::Limited::new(body, limit.max_bytes).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        // Over the limit: a distinct status from the 401 an unsigned request gets
+        // and the 400 below, so a client can tell "too big" from "not authenticated"
+        // and from "your body did not arrive".
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "body_too_large",
+                "message": format!(
+                    "request body exceeds the {}-byte limit for this route",
+                    limit.max_bytes
+                ),
+            })),
+        )
+            .into_response()),
+        Ok(Err(_)) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unreadable_body", "message": "could not read request body" })),
+        )
+            .into_response()),
+        // Deadline elapsed before the body finished arriving: distinct from 413
+        // (too big), 401 (not authenticated), and 400 (stream error). Dropping
+        // the `Limited` collector releases any buffered chunks and stops polling.
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            Json(json!({
+                "error": "body_read_timeout",
+                "message": "request body did not finish arriving before the read deadline",
+            })),
+        )
+            .into_response()),
+    }
+}
+
+/// Apply `limit` to every caller of a route whose extractor reads the raw body.
+///
+/// axum's `DefaultBodyLimit` binds only extractors that consult it, and
+/// [`optional_signature`] bounds only requests carrying signature headers, so
+/// neither stops an unsigned body on such a route.
+pub async fn limit_body(
+    State(limit): State<SignatureBodyLimit>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    match read_bounded_body(limit, body).await {
+        Ok(bytes) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+        Err(response) => response,
+    }
+}
+
 /// The signature check itself, shared by [`require_signature`] and the optional
 /// variant. `limit` bounds the pre-auth buffer size and read duration; see
 /// [`SignatureBodyLimit`].
@@ -471,51 +536,10 @@ async fn verify_signature(limit: SignatureBodyLimit, request: Request, next: Nex
     // `tokio::time::timeout` caps total wall-clock collection time so a stalled
     // or trickled sender cannot hold the buffer or worker open indefinitely.
     let (parts, body) = request.into_parts();
-    let body_bytes =
-        match tokio::time::timeout(
-            limit.read_timeout,
-            http_body_util::Limited::new(body, limit.max_bytes).collect(),
-        )
-        .await
-        {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            // Over the limit: a distinct status from the 401 an unsigned request gets
-            // and the 400 below, so a client can tell "too big" from "not authenticated"
-            // and from "your body did not arrive".
-            Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(json!({
-                        "error": "body_too_large",
-                        "message": format!(
-                            "request body exceeds the {}-byte limit for this route",
-                            limit.max_bytes
-                        ),
-                    })),
-                )
-                    .into_response()
-            }
-            Ok(Err(_)) => return (
-                StatusCode::BAD_REQUEST,
-                Json(
-                    json!({ "error": "unreadable_body", "message": "could not read request body" }),
-                ),
-            )
-                .into_response(),
-            // Deadline elapsed before the body finished arriving: distinct from 413
-            // (too big), 401 (not authenticated), and 400 (stream error). Dropping
-            // the `Limited` collector releases any buffered chunks and stops polling.
-            Err(_) => {
-                return (
-                    StatusCode::REQUEST_TIMEOUT,
-                    Json(json!({
-                        "error": "body_read_timeout",
-                        "message": "request body did not finish arriving before the read deadline",
-                    })),
-                )
-                    .into_response()
-            }
-        };
+    let body_bytes = match read_bounded_body(limit, body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
 
     let sig_input = parts
         .headers
