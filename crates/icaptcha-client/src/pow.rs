@@ -77,9 +77,9 @@ pub fn solve(pow: &PowChallenge) -> Option<String> {
         );
         return None;
     }
-    if pow.difficulty == 0 {
-        return Some("0".to_string());
-    }
+    // No special case for difficulty 0: the loop's first nonce already clears
+    // a zero-bit target, and returning a literal nonce here reads to CodeQL as
+    // hard-coded cryptographic material.
     let mut prefix = Sha256::new();
     prefix.update(pow.challenge.as_bytes());
     prefix.update(b":");
