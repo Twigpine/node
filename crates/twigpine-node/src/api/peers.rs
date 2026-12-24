@@ -8,16 +8,22 @@
 //!   POST /api/v1/peers/announce        — announce yourself (signed)
 //!   GET  /api/v1/peers/{did}/ping      — check if a peer is reachable
 //!   POST /api/v1/sync/notify           — receive push notification from a peer node
-//!   POST /api/v1/sync/trigger          — manually pull all repos from known peers
+//!   POST /api/v1/sync/trigger          — queue syncs of the repos reachable peers list
 
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use twigpine_core::did::Did;
 
+use crate::api::repos::{
+    fetch_peer_repo_page, PeerPageError, MAX_FEDERATED_PEERS, MAX_FEDERATED_PEER_REPOS,
+};
 use crate::auth::AuthenticatedDid;
-use crate::db::{PeerWriteAuthority, PeerWriteDenied};
+use crate::db::{PeerRecord, PeerWriteAuthority, PeerWriteDenied};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
@@ -378,84 +384,139 @@ pub async fn announce(
     ))
 }
 
+const SYNC_TRIGGER_PEER_CONCURRENCY: usize = 8;
+const SYNC_TRIGGER_PAGE_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_TRIGGER_PEER_TIMEOUT: Duration = Duration::from_secs(12);
+/// Under the CLI's 30s request timeout, so the caller still gets the counts.
+const SYNC_TRIGGER_DEADLINE: Duration = Duration::from_secs(25);
+const SYNC_TRIGGER_MAX_PAGES: usize =
+    crate::db::MAX_TRIGGER_PENDING_PER_PEER as usize / MAX_FEDERATED_PEER_REPOS;
+
+/// Counters shared by the concurrent per-peer pulls. They live outside the pulls
+/// so work finished before a timeout is still reported.
+#[derive(Default)]
+struct SyncTriggerTally {
+    peers_reached: AtomicU64,
+    enqueued: AtomicU64,
+    truncated: AtomicBool,
+}
+
 /// POST /api/v1/sync/trigger
 ///
-/// Manually trigger a full sync pull from all reachable peers. Fetches each
-/// peer's repo list over HTTP and enqueues any repos we don't have or are
-/// behind on into the sync_queue. This is the HTTP fallback when Gossipsub
-/// p2p is not yet connected.
+/// Queue a sync of the repos listed by each reachable peer. This is the HTTP
+/// fallback when Gossipsub p2p is not yet connected.
+///
+/// The peers choose what they return and identities are free to create, so every
+/// dimension is bounded: peers contacted, pages, bytes and time per peer, total
+/// time, and the pending backlog (`Db::enqueue_trigger_syncs`). `truncated` in
+/// the response means something was left out; a later call can pick it up once
+/// the worker has drained part of the queue.
 pub async fn trigger_sync(State(state): State<AppState>) -> Result<Json<serde_json::Value>> {
-    let peers = state.db.list_peers().await?;
-    let client = &state.http_client;
-    let mut enqueued = 0u32;
-    let mut peers_reached = 0u32;
-
-    for peer in &peers {
-        if peer.http_url.is_empty() {
-            continue;
-        }
-        let url = format!("{}/api/v1/repos", peer.http_url.trim_end_matches('/'));
-        // 30s with the body read inside the timeout: 5s only covered the
-        // response headers, so canonical nodes serving large unpaginated repo
-        // lists (and transpacific round trips) aborted mid-body.
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let resp = client.get(&url).send().await?;
-            if !resp.status().is_success() {
-                return Err(anyhow::anyhow!("peer returned status {}", resp.status()));
-            }
-            let repos: Vec<serde_json::Value> = resp.json().await?;
-            Ok::<_, anyhow::Error>(repos)
-        })
-        .await;
-
-        let repos = match result {
-            Ok(Ok(repos)) => {
-                peers_reached += 1;
-                repos
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(peer = %peer.did, err = %e, "trigger_sync: peer fetch failed");
-                continue;
-            }
-            Err(_) => {
-                tracing::warn!(peer = %peer.did, "trigger_sync: peer timed out");
-                continue;
-            }
-        };
-
-        for repo in repos {
-            let repo_slug = match (
-                repo.get("owner_did").and_then(|v| v.as_str()),
-                repo.get("name").and_then(|v| v.as_str()),
-            ) {
-                (Some(owner), Some(name)) => {
-                    // Use short owner (did:key-only normalization) matching DB convention
-                    let short = crate::db::normalize_owner_key(owner);
-                    format!("{short}/{name}")
-                }
-                _ => continue,
-            };
-            let _ = state
-                .db
-                .enqueue_sync(
-                    &repo_slug,
-                    &peer.did,
-                    "refs/heads/main",
-                    "0000000000000000000000000000000000000000",
-                    None,
-                    None,
-                )
-                .await;
-            enqueued += 1;
-        }
+    let mut peers = state
+        .db
+        .list_federation_peers(MAX_FEDERATED_PEERS as i64 + 1)
+        .await?;
+    let tally = SyncTriggerTally::default();
+    if peers.len() > MAX_FEDERATED_PEERS {
+        peers.truncate(MAX_FEDERATED_PEERS);
+        tally.truncated.store(true, Ordering::Relaxed);
     }
+    pull_from_peers(&state, &peers, &tally, SYNC_TRIGGER_DEADLINE).await;
 
     Ok(Json(serde_json::json!({
         "status": "ok",
-        "peers_reached": peers_reached,
-        "repos_enqueued": enqueued,
+        "peers_reached": tally.peers_reached.load(Ordering::Relaxed),
+        "repos_enqueued": tally.enqueued.load(Ordering::Relaxed),
+        "truncated": tally.truncated.load(Ordering::Relaxed),
         "message": "sync items enqueued — worker will process within 30s",
     })))
+}
+
+async fn pull_from_peers(
+    state: &AppState,
+    peers: &[PeerRecord],
+    tally: &SyncTriggerTally,
+    deadline: Duration,
+) {
+    let pulls =
+        stream::iter(peers).for_each_concurrent(SYNC_TRIGGER_PEER_CONCURRENCY, |peer| async move {
+            let pull = queue_peer_repos(state, peer, tally);
+            if tokio::time::timeout(SYNC_TRIGGER_PEER_TIMEOUT, pull)
+                .await
+                .is_err()
+            {
+                tracing::warn!(peer = %peer.did, "trigger_sync: peer timed out");
+                tally.truncated.store(true, Ordering::Relaxed);
+            }
+        });
+    if tokio::time::timeout(deadline, pulls).await.is_err() {
+        tracing::warn!("trigger_sync: deadline exceeded");
+        tally.truncated.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Page through one peer's repo list, queueing each page as it arrives.
+async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTriggerTally) {
+    let base = peer.http_url.trim_end_matches('/');
+    let mut reached = false;
+    for page_index in 0..SYNC_TRIGGER_MAX_PAGES {
+        let url = format!(
+            "{base}/api/v1/repos?limit={MAX_FEDERATED_PEER_REPOS}&offset={}",
+            page_index * MAX_FEDERATED_PEER_REPOS
+        );
+        let fetch = fetch_peer_repo_page(&state.http_client, &url);
+        let page = match tokio::time::timeout(SYNC_TRIGGER_PAGE_TIMEOUT, fetch).await {
+            Ok(Ok(page)) => page,
+            // One repo with a huge description can push a page over the byte cap,
+            // so skip that page instead of losing every repo listed after it.
+            Ok(Err(PeerPageError::TooLarge)) => {
+                tracing::warn!(peer = %peer.did, page_index, "trigger_sync: skipped oversized page");
+                tally.truncated.store(true, Ordering::Relaxed);
+                continue;
+            }
+            Ok(Err(PeerPageError::Failed)) | Err(_) => {
+                tracing::warn!(peer = %peer.did, page_index, "trigger_sync: peer fetch failed");
+                tally.truncated.store(true, Ordering::Relaxed);
+                return;
+            }
+        };
+        if !reached {
+            reached = true;
+            tally.peers_reached.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let slugs: Vec<String> = page
+            .repos
+            .iter()
+            .filter_map(|repo| {
+                let owner = repo.get("owner_did")?.as_str()?;
+                let name = repo.get("name")?.as_str()?;
+                Some(format!("{}/{name}", crate::db::normalize_owner_key(owner)))
+            })
+            .collect();
+        match state.db.enqueue_trigger_syncs(&peer.did, &slugs).await {
+            Ok(outcome) => {
+                tally
+                    .enqueued
+                    .fetch_add(outcome.enqueued, Ordering::Relaxed);
+                if outcome.omitted > 0 {
+                    tracing::warn!(peer = %peer.did, "trigger_sync: sync backlog is full");
+                    tally.truncated.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(peer = %peer.did, %err, "trigger_sync: enqueue failed");
+                tally.truncated.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        if page.repos.len() < MAX_FEDERATED_PEER_REPOS {
+            return;
+        }
+    }
+    // The last page allowed was full or skipped, so the peer may list more.
+    tally.truncated.store(true, Ordering::Relaxed);
 }
 
 /// POST /api/v1/sync/notify
@@ -1052,6 +1113,381 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
+    }
+
+    // ── trigger: bounded peer reads and a bounded backlog (#880) ──────────────
+
+    /// Call the handler the route mounts and return its JSON body.
+    async fn trigger(state: &AppState) -> serde_json::Value {
+        super::trigger_sync(axum::extract::State(state.clone()))
+            .await
+            .expect("trigger must not fail on peer behavior")
+            .0
+    }
+
+    async fn pending_rows(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue WHERE status = 'pending'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn repo_rows(range: std::ops::Range<usize>) -> String {
+        let rows: Vec<_> = range
+            .map(|n| serde_json::json!({"owner_did": "did:key:z6Mkfoo", "name": format!("r{n}")}))
+            .collect();
+        serde_json::to_string(&rows).unwrap()
+    }
+
+    /// A repo-list stub holding `total` repos that honors `limit` and `offset`
+    /// the way `list_repos` does. Without `limit` it returns every row.
+    async fn paged_peer(total: usize) -> (mockito::ServerGuard, mockito::Mock) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/v1/repos")
+            .match_query(mockito::Matcher::Any)
+            .with_header("x-total-count", &total.to_string())
+            .with_body_from_request(move |req| {
+                let url = url::Url::parse(&format!("http://p{}", req.path_and_query())).unwrap();
+                let arg = |key: &str| {
+                    url.query_pairs()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.parse::<usize>().unwrap())
+                };
+                let start = arg("offset").unwrap_or(0).min(total);
+                let end = arg("limit").map_or(total, |l| (start + l).min(total));
+                repo_rows(start..end).into_bytes()
+            })
+            .expect_at_least(0)
+            .create_async()
+            .await;
+        (server, mock)
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_refuses_an_oversized_peer_body(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let body = serde_json::json!([{
+            "owner_did": "did:key:z6Mkfoo",
+            "name": "big",
+            "description": "x".repeat(512 * 1024),
+        }]);
+        let _mock = server
+            .mock("GET", "/api/v1/repos")
+            .match_query(mockito::Matcher::Any)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkBig", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 0, "oversized body was consumed");
+        assert_eq!(body["peers_reached"], 0);
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_repeat_does_not_grow_the_backlog(pool: PgPool) {
+        let (server, _mock) = paged_peer(3).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkRepeat", &server.url(), true).await;
+
+        assert_eq!(trigger(&state).await["repos_enqueued"], 3);
+        let second = trigger(&state).await;
+        assert_eq!(
+            pending_rows(&pool).await,
+            3,
+            "repeat trigger grew the queue"
+        );
+        assert_eq!(second["repos_enqueued"], 0);
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_bounds_one_peers_backlog(pool: PgPool) {
+        // Twice the per-peer bound: a peer claiming more repos than that must
+        // not get a row for each.
+        let (server, _mock) = paged_peer(10_000).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkFlood", &server.url(), true).await;
+
+        trigger(&state).await;
+        let pending = pending_rows(&pool).await;
+        assert!(pending <= 5_000, "one peer queued {pending} rows");
+    }
+
+    /// Mock one 200-row page of a peer's repo list.
+    async fn mock_page(
+        server: &mut mockito::ServerGuard,
+        offset: usize,
+        status: usize,
+        body: String,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", "/api/v1/repos")
+            .match_query(mockito::Matcher::Exact(format!(
+                "limit=200&offset={offset}"
+            )))
+            .with_status(status)
+            .with_body(body)
+            .create_async()
+            .await
+    }
+
+    /// Fill the queue with `n` distinct pending targets for `node_did`.
+    async fn seed_pending(pool: &PgPool, node_did: &str, n: i64) {
+        sqlx::query(
+            "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, status, enqueued_at)
+             SELECT $1 || n, 'z6Mkseed/s' || n, $1, 'refs/heads/main', repeat('0', 40),
+                    'pending', '2026-01-01T00:00:00Z'
+             FROM generate_series(1, $2) n",
+        )
+        .bind(node_did)
+        .bind(n)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_reads_past_the_first_page(pool: PgPool) {
+        let (server, _mock) = paged_peer(450).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkPaged", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 450);
+        assert_eq!(body["repos_enqueued"], 450);
+        assert_eq!(body["peers_reached"], 1);
+        assert_eq!(body["truncated"], false, "nothing was left out: {body}");
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_oversized_page_does_not_hide_later_pages(pool: PgPool) {
+        // One user's repo with a huge description must not cost the peer every
+        // repo listed after it.
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_page(&mut server, 0, 200, repo_rows(0..200)).await;
+        let _big = mock_page(&mut server, 200, 200, "x".repeat(512 * 1024 + 1)).await;
+        let _last = mock_page(&mut server, 400, 200, repo_rows(400..410)).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkPoison", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 210);
+        assert_eq!(body["truncated"], true, "the skipped page must be reported");
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_failed_page_ends_that_peer_and_keeps_earlier_pages(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_page(&mut server, 0, 200, repo_rows(0..200)).await;
+        let _failed = mock_page(&mut server, 200, 500, "[]".into()).await;
+        let after = mock_page(&mut server, 400, 200, repo_rows(400..410))
+            .await
+            .expect(0);
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkFails", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 200);
+        assert_eq!(body["peers_reached"], 1);
+        assert_eq!(body["truncated"], true);
+        after.assert_async().await;
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_reports_a_failing_peer_as_not_reached(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let _down = mock_page(&mut server, 0, 503, repo_rows(0..3)).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkDown", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(body["peers_reached"], 0);
+        assert_eq!(body["repos_enqueued"], 0);
+        assert_eq!(body["truncated"], true);
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_skips_unreachable_peers(pool: PgPool) {
+        let (server, _mock) = paged_peer(3).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkGone", &server.url(), false).await;
+
+        trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_bounds_the_peers_it_contacts(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/v1/repos")
+            .match_query(mockito::Matcher::Any)
+            .with_body("[]")
+            .expect(200)
+            .create_async()
+            .await;
+        let state = test_state(pool.clone()).await;
+        sqlx::query("INSERT INTO peers (did, http_url, last_ping_ok, announced_at) SELECT 'did:key:z6Mk' || n, $1, TRUE, '2026-01-01T00:00:00Z' FROM generate_series(1, 202) n")
+            .bind(server.url())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let body = trigger(&state).await;
+        assert_eq!(body["peers_reached"], 200);
+        assert_eq!(body["truncated"], true);
+        mock.assert_async().await;
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_drops_malformed_rows(pool: PgPool) {
+        let mut server = mockito::Server::new_async().await;
+        let rows = serde_json::json!([
+            {"owner_did": "did:key:z6Mkfoo", "name": "ok"},
+            {"owner_did": "did:key:z6Mkfoo", "name": "../../etc"},
+            {"owner_did": "did:key:z6Mkfoo", "name": "x".repeat(4096)},
+            {"owner_did": "", "name": "noowner"},
+            {"owner_did": "did:key:z6Mkfoo"},
+            {"owner_did": 7, "name": "typed"},
+            {"owner_did": "did:key:z6Mkfoo", "name": "ok"},
+        ]);
+        let _page = mock_page(&mut server, 0, 200, rows.to_string()).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkOdd", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        let queued: Vec<String> = sqlx::query_scalar("SELECT repo FROM sync_queue")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, ["z6Mkfoo/ok"]);
+        assert_eq!(body["repos_enqueued"], 1, "only stored rows are counted");
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_stops_at_the_overall_backlog_bound(pool: PgPool) {
+        let (server, _mock) = paged_peer(3).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkLate", &server.url(), true).await;
+        seed_pending(&pool, "did:key:z6MkOther", 19_998).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 20_000);
+        assert_eq!(body["repos_enqueued"], 2);
+        assert_eq!(body["truncated"], true);
+    }
+
+    /// A peer that accepts connections and never answers.
+    async fn hanging_peer() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        (url, held)
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_hanging_peers_do_not_block_a_healthy_one(pool: PgPool) {
+        let (server, _mock) = paged_peer(3).await;
+        let (hung, _held) = hanging_peer().await;
+        let state = test_state(pool.clone()).await;
+        for n in 0..3 {
+            seed_ping_peer_row(&pool, &format!("did:key:z6MkHung{n}"), &hung, true).await;
+        }
+        seed_ping_peer_row(&pool, "did:key:z6MkFine", &server.url(), true).await;
+
+        let started = std::time::Instant::now();
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 3);
+        assert_eq!(body["peers_reached"], 1);
+        assert_eq!(body["truncated"], true);
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "three hanging peers must share one page timeout, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_overall_deadline_keeps_finished_work(pool: PgPool) {
+        let (server, _mock) = paged_peer(3).await;
+        let (hung, _held) = hanging_peer().await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkHung", &hung, true).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkFine", &server.url(), true).await;
+        let peers = state.db.list_federation_peers(10).await.unwrap();
+
+        let tally = super::SyncTriggerTally::default();
+        let pulls = super::pull_from_peers(&state, &peers, &tally, Duration::from_secs(2));
+        tokio::time::timeout(Duration::from_secs(4), pulls)
+            .await
+            .expect("the deadline must end the pull before the page timeout does");
+        assert_eq!(pending_rows(&pool).await, 3);
+        assert_eq!(tally.enqueued.into_inner(), 3);
+        assert!(tally.truncated.into_inner());
+    }
+
+    #[sqlx::test]
+    async fn concurrent_sync_triggers_respect_the_per_peer_bound(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let did = "did:key:z6MkRace";
+        seed_pending(&pool, did, crate::db::MAX_TRIGGER_PENDING_PER_PEER - 1).await;
+        let page =
+            |tag: &str| -> Vec<String> { (0..200).map(|n| format!("z6Mkfoo/{tag}{n}")).collect() };
+        let pages: Vec<_> = ["a", "b", "c", "d"].map(page).into();
+        let results =
+            futures::future::join_all(pages.iter().map(|p| state.db.enqueue_trigger_syncs(did, p)))
+                .await;
+        let enqueued: u64 = results.into_iter().map(|r| r.unwrap().enqueued).sum();
+        assert_eq!(enqueued, 1);
+        // A full peer does not use up another peer's room.
+        let other = state
+            .db
+            .enqueue_trigger_syncs("did:key:z6MkRoomy", &pages[0])
+            .await
+            .unwrap();
+        assert_eq!((other.enqueued, other.omitted), (200, 0));
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_requeues_a_settled_repo(pool: PgPool) {
+        // Only a pending row suppresses a new one, or the fallback would sync
+        // each repo once and never again.
+        let (server, _mock) = paged_peer(1).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkAgain", &server.url(), true).await;
+        trigger(&state).await;
+        sqlx::query("UPDATE sync_queue SET status = 'done'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(trigger(&state).await["repos_enqueued"], 1);
+    }
+
+    #[sqlx::test]
+    async fn trigger_enqueue_waits_for_the_repo_slug_lock(pool: PgPool) {
+        // `delete_repo_by_id` holds this lock across its cascade.
+        let state = test_state(pool.clone()).await;
+        let mut purge = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('z6Mkfoo/r1', 0))")
+            .execute(&mut *purge)
+            .await
+            .unwrap();
+        let db = state.db.clone();
+        let enqueue = tokio::spawn(async move {
+            let slugs = ["z6Mkfoo/r0", "z6Mkfoo/r1"].map(String::from);
+            db.enqueue_trigger_syncs("did:key:z6MkPurge", &slugs).await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!enqueue.is_finished(), "enqueue ignored the slug lock");
+        purge.commit().await.unwrap();
+        assert_eq!(enqueue.await.unwrap().unwrap().enqueued, 2);
     }
 
     // ── notify: braked, but signature behavior unchanged ──────────────────────

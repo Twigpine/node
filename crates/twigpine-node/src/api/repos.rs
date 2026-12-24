@@ -36,7 +36,7 @@ const FEDERATED_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const FEDERATED_AGGREGATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const MAX_FEDERATED_PEERS: usize = 200;
 const MAX_FEDERATED_PEER_BYTES: usize = 512 * 1024;
-const MAX_FEDERATED_PEER_REPOS: usize = 200;
+pub(crate) const MAX_FEDERATED_PEER_REPOS: usize = 200;
 const MAX_FEDERATED_REPOS: usize = 1_000;
 const MAX_FEDERATED_REPO_JSON_BYTES: usize = 2 * 1024 * 1024;
 // The aggregate byte budget counts serialized repo values and separators. Keep
@@ -5761,9 +5761,18 @@ struct FederatedPeerRepos {
     truncated: bool,
 }
 
-struct FederatedPeerPage {
-    repos: Vec<serde_json::Value>,
+pub(crate) struct FederatedPeerPage {
+    pub(crate) repos: Vec<serde_json::Value>,
     truncated: bool,
+}
+
+/// Why a peer's repo-list page was not read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerPageError {
+    /// The body is over `MAX_FEDERATED_PEER_BYTES`. The peer is answering, so a
+    /// paging caller can go on to the next page.
+    TooLarge,
+    Failed,
 }
 
 struct BoundedFederatedPeerRows(Vec<serde_json::Value>, bool);
@@ -5856,13 +5865,28 @@ async fn fetch_federated_peer_repos(
     client: &reqwest::Client,
     url: &str,
 ) -> Option<FederatedPeerPage> {
-    let mut response = client.get(url).send().await.ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|len| len > MAX_FEDERATED_PEER_BYTES as u64)
+    fetch_peer_repo_page(client, url).await.ok()
+}
+
+/// Read one page of a peer's repo list, holding at most
+/// `MAX_FEDERATED_PEER_BYTES` of body and `MAX_FEDERATED_PEER_REPOS` rows.
+pub(crate) async fn fetch_peer_repo_page(
+    client: &reqwest::Client,
+    url: &str,
+) -> std::result::Result<FederatedPeerPage, PeerPageError> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| PeerPageError::Failed)?;
+    if !response.status().is_success() {
+        return Err(PeerPageError::Failed);
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_FEDERATED_PEER_BYTES as u64)
     {
-        return None;
+        return Err(PeerPageError::TooLarge);
     }
     let total = response
         .headers()
@@ -5876,16 +5900,17 @@ async fn fetch_federated_peer_repos(
         .unwrap_or(0)
         .min(MAX_FEDERATED_PEER_BYTES);
     let mut body = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| PeerPageError::Failed)? {
         if body.len().saturating_add(chunk.len()) > MAX_FEDERATED_PEER_BYTES {
-            return None;
+            return Err(PeerPageError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
 
-    let BoundedFederatedPeerRows(repos, overflow) = serde_json::from_slice(&body).ok()?;
+    let BoundedFederatedPeerRows(repos, overflow) =
+        serde_json::from_slice(&body).map_err(|_| PeerPageError::Failed)?;
     let truncated = overflow || total.is_some_and(|total| total > repos.len() as u64);
-    Some(FederatedPeerPage { repos, truncated })
+    Ok(FederatedPeerPage { repos, truncated })
 }
 
 fn enrich_federated_repo(

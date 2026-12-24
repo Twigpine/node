@@ -1121,6 +1121,21 @@ fn validate_received_ref_update(update: &ReceivedRefUpdate) -> Result<(), String
     Ok(())
 }
 
+/// Most distinct pending `(repo, node_did)` targets `/sync/trigger` will leave
+/// queued for one peer. The largest known node listed 3,435 repos in December
+/// 2026, and a smaller cap would keep its older repos out of the fallback.
+pub(crate) const MAX_TRIGGER_PENDING_PER_PEER: i64 = 5_000;
+/// The same bound over all peers, because peer identities are free to create.
+pub(crate) const MAX_TRIGGER_PENDING_TOTAL: i64 = 20_000;
+
+/// What `Db::enqueue_trigger_syncs` did with a page of repos.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TriggerEnqueue {
+    pub enqueued: u64,
+    /// Targets left out because a pending bound was reached.
+    pub omitted: u64,
+}
+
 /// Defense in depth for the queue half of the same ingest. The row feed and
 /// the queue are separate writes, so validating only `insert_ref_update` would
 /// leave a future caller able to store the same attacker-controlled bytes here.
@@ -6042,6 +6057,98 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Queue a whole-repo sync from `node_did` for each slug, for the
+    /// `/sync/trigger` fallback.
+    ///
+    /// Unlike `enqueue_sync`, which keeps a row per ref update, a trigger row
+    /// carries no ref information, so a target that already has a pending row is
+    /// skipped. New targets stop at `MAX_TRIGGER_PENDING_PER_PEER` and
+    /// `MAX_TRIGGER_PENDING_TOTAL`, counted over pending rows from every
+    /// transport. Slugs that fail `validate_sync_queue_write` are dropped.
+    pub(crate) async fn enqueue_trigger_syncs(
+        &self,
+        node_did: &str,
+        slugs: &[String],
+    ) -> Result<TriggerEnqueue> {
+        const REF_NAME: &str = "refs/heads/main";
+        const NEW_SHA: &str = "0000000000000000000000000000000000000000";
+        // Concurrent triggers must not both count the backlog before either
+        // inserts. Waiting here holds no pool connection. Another process on the
+        // same database is not covered and can overshoot by the pages in flight.
+        static BACKLOG_CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        // Sorted, so two processes taking the slug locks below cannot deadlock.
+        let slugs: Vec<String> = slugs
+            .iter()
+            .filter(|s| {
+                validate_sync_queue_write(s, node_did, REF_NAME, NEW_SHA, None, None).is_ok()
+            })
+            .map(|s| normalize_repo_slug(s))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if slugs.is_empty() {
+            return Ok(TriggerEnqueue {
+                enqueued: 0,
+                omitted: 0,
+            });
+        }
+        let ids: Vec<String> = slugs.iter().map(|_| Uuid::new_v4().to_string()).collect();
+
+        let _serialized = BACKLOG_CHECK.lock().await;
+        let mut tx = self.pool.begin().await?;
+        // The same per-slug locks `enqueue_sync` takes, for the same reason: the
+        // purge in `delete_repo_by_id` must not interleave with this insert.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(slug, 0))
+             FROM unnest($1::text[]) AS slug",
+        )
+        .bind(&slugs)
+        .execute(&mut *tx)
+        .await?;
+        let (enqueued, wanted): (i64, i64) = sqlx::query_as(
+            "WITH targets AS (
+                 SELECT DISTINCT repo, node_did FROM sync_queue WHERE status = 'pending'
+             ),
+             room AS (
+                 SELECT GREATEST(0, LEAST(
+                     $6 - COUNT(*) FILTER (WHERE node_did = $1),
+                     $7 - COUNT(*)
+                 )) AS n
+                 FROM targets
+             ),
+             fresh AS (
+                 SELECT c.id, c.slug
+                 FROM unnest($2::text[], $3::text[]) AS c(id, slug)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM targets t WHERE t.node_did = $1 AND t.repo = c.slug
+                 )
+             ),
+             inserted AS (
+                 INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, status, enqueued_at)
+                 SELECT id, slug, $1, $4, $5, 'pending', $8 FROM fresh
+                 LIMIT (SELECT n FROM room)
+                 RETURNING 1
+             )
+             SELECT (SELECT COUNT(*) FROM inserted), (SELECT COUNT(*) FROM fresh)",
+        )
+        .bind(node_did)
+        .bind(&ids)
+        .bind(&slugs)
+        .bind(REF_NAME)
+        .bind(NEW_SHA)
+        .bind(MAX_TRIGGER_PENDING_PER_PEER)
+        .bind(MAX_TRIGGER_PENDING_TOTAL)
+        .bind(Utc::now().to_rfc3339())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(TriggerEnqueue {
+            enqueued: enqueued as u64,
+            omitted: (wanted - enqueued) as u64,
+        })
     }
 
     /// Take up to `limit` pending syncs — the least recently attempted ones —
