@@ -14,6 +14,7 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use futures::stream::{self, StreamExt};
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -412,15 +413,8 @@ struct SyncTriggerTally {
 /// the response means something was left out; a later call can pick it up once
 /// the worker has drained part of the queue.
 pub async fn trigger_sync(State(state): State<AppState>) -> Result<Json<serde_json::Value>> {
-    let mut peers = state
-        .db
-        .list_federation_peers(MAX_FEDERATED_PEERS as i64 + 1)
-        .await?;
     let tally = SyncTriggerTally::default();
-    if peers.len() > MAX_FEDERATED_PEERS {
-        peers.truncate(MAX_FEDERATED_PEERS);
-        tally.truncated.store(true, Ordering::Relaxed);
-    }
+    let peers = peers_to_contact(&state, &tally).await?;
     pull_from_peers(&state, &peers, &tally, SYNC_TRIGGER_DEADLINE).await;
 
     Ok(Json(serde_json::json!({
@@ -430,6 +424,23 @@ pub async fn trigger_sync(State(state): State<AppState>) -> Result<Json<serde_js
         "truncated": tally.truncated.load(Ordering::Relaxed),
         "message": "sync items enqueued — worker will process within 30s",
     })))
+}
+
+/// Up to `MAX_FEDERATED_PEERS` reachable peers in random order. The deadline and
+/// the overall backlog bound serve whoever comes first, and the stored order
+/// follows `last_seen`, so a fixed order would let the same slow or greedy peers
+/// use up every call.
+async fn peers_to_contact(state: &AppState, tally: &SyncTriggerTally) -> Result<Vec<PeerRecord>> {
+    let mut peers = state
+        .db
+        .list_federation_peers(MAX_FEDERATED_PEERS as i64 + 1)
+        .await?;
+    if peers.len() > MAX_FEDERATED_PEERS {
+        peers.truncate(MAX_FEDERATED_PEERS);
+        tally.truncated.store(true, Ordering::Relaxed);
+    }
+    peers.shuffle(&mut rand::thread_rng());
+    Ok(peers)
 }
 
 async fn pull_from_peers(
@@ -1187,6 +1198,29 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn sync_trigger_refuses_an_oversized_chunked_body(pool: PgPool) {
+        // No content-length, so only the running total can refuse it.
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/api/v1/repos")
+            .match_query(mockito::Matcher::Any)
+            .with_chunked_body(|w| {
+                w.write_all(br#"[{"owner_did":"did:key:z6Mkfoo","name":"big","description":""#)?;
+                for _ in 0..600 {
+                    w.write_all(&[b'x'; 1024])?;
+                }
+                w.write_all(br#""}]"#)
+            })
+            .create_async()
+            .await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkChunk", &server.url(), true).await;
+
+        trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 0, "oversized body was consumed");
+    }
+
+    #[sqlx::test]
     async fn sync_trigger_repeat_does_not_grow_the_backlog(pool: PgPool) {
         let (server, _mock) = paged_peer(3).await;
         let state = test_state(pool.clone()).await;
@@ -1339,6 +1373,26 @@ mod tests {
         assert_eq!(body["peers_reached"], 200);
         assert_eq!(body["truncated"], true);
         mock.assert_async().await;
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_contacts_peers_in_random_order(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        for n in 0..50 {
+            seed_ping_peer_row(&pool, &format!("did:key:z6Mk{n}"), "http://p", true).await;
+        }
+        let stored = state.db.list_federation_peers(200).await.unwrap();
+        let contacted = super::peers_to_contact(&state, &Default::default())
+            .await
+            .unwrap();
+        let dids = |peers: &[crate::db::PeerRecord]| -> Vec<String> {
+            peers.iter().map(|p| p.did.clone()).collect()
+        };
+        let (mut stored, mut contacted) = (dids(&stored), dids(&contacted));
+        assert_ne!(stored, contacted, "peers were contacted in stored order");
+        stored.sort();
+        contacted.sort();
+        assert_eq!(stored, contacted, "the shuffle must not lose a peer");
     }
 
     #[sqlx::test]
