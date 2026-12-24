@@ -37,6 +37,32 @@ pub const PROOF_HEADER: &str = "x-icaptcha-proof";
 const MAX_ERR_BYTES: u64 = 4096;
 const MAX_ERR_CHARS: usize = 500;
 
+/// Cap on a successful response body. A challenge or a proof is a few KB at most;
+/// the service is not trusted to keep it that way.
+const MAX_BODY_BYTES: u64 = 64 * 1024;
+
+/// Parse a successful JSON response, refusing a body over [`MAX_BODY_BYTES`]
+/// without reading the rest of it. `what` names the response in errors.
+fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    what: &str,
+) -> Result<T> {
+    let mut buf = Vec::new();
+    resp.take(MAX_BODY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read iCaptcha {what}"))?;
+    if buf.len() as u64 > MAX_BODY_BYTES {
+        bail!("iCaptcha {what} is larger than {MAX_BODY_BYTES} bytes");
+    }
+    // serde quotes the offending input in its message, so it is service text too.
+    serde_json::from_slice(&buf).map_err(|e| {
+        anyhow!(
+            "parse iCaptcha {what}: {}",
+            sanitize_excerpt(&e.to_string())
+        )
+    })
+}
+
 /// Read a bounded error body and return a control-char-stripped, length-capped
 /// single-line excerpt safe to print to a terminal.
 fn error_excerpt(resp: reqwest::blocking::Response) -> String {
@@ -365,9 +391,11 @@ fn obtain_proof_with(
         let pow_nonce = match &challenge.pow {
             Some(p) => Some(pow::solve(p).ok_or_else(|| {
                 anyhow!(
-                    "cannot solve iCaptcha proof-of-work (algorithm '{}', difficulty {})",
+                    "cannot solve iCaptcha proof-of-work (algorithm '{}', difficulty {}; \
+                     this client accepts at most {})",
                     sanitize_excerpt(&p.algorithm),
-                    p.difficulty
+                    p.difficulty,
+                    pow::MAX_DIFFICULTY
                 )
             })?),
             None => None,
@@ -401,7 +429,7 @@ fn request_challenge(client: &reqwest::blocking::Client, cfg: &IcaptchaCfg) -> R
         let text = error_excerpt(resp);
         bail!("iCaptcha challenge request failed ({status}): {text}");
     }
-    resp.json::<Challenge>().context("parse iCaptcha challenge")
+    read_json(resp, "challenge")
 }
 
 fn submit_answer(
@@ -426,8 +454,7 @@ fn submit_answer(
         let text = error_excerpt(resp);
         bail!("iCaptcha answer request failed ({status}): {text}");
     }
-    resp.json::<AnswerResult>()
-        .context("parse iCaptcha answer result")
+    read_json(resp, "answer result")
 }
 
 fn interactive_prompt_io<R: std::io::BufRead, W: std::io::Write>(
@@ -839,6 +866,172 @@ mod tests {
             pow_err.contains("bogus[2Jalg"),
             "unexpected pow error: {pow_err:?}"
         );
+    }
+
+    // ── Bounds on what the service can make this client read or compute ────
+
+    fn direct_client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("direct client")
+    }
+
+    fn cfg_for(url: String) -> IcaptchaCfg {
+        IcaptchaCfg {
+            url,
+            did: "did:key:zTEST".into(),
+            level: 1,
+            api_key: None,
+        }
+    }
+
+    const CHALLENGE_JSON: &str = r#"{"challengeId":"c1","type":"arithmetic","difficulty":1,"prompt":"What is 2 + 2?","token":"tok-1"}"#;
+    const PASSED_JSON: &str = r#"{"status":"passed","proof":"proof-1"}"#;
+
+    /// Read one HTTP request, headers and body, off `stream`.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).expect("read request");
+            assert!(n > 0, "request ended early");
+            seen.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len: usize = text[..end]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .expect("content-length");
+                if seen.len() >= end + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Serve `replies` in order, one connection each. The last reply is followed
+    /// by `padding` bytes of JSON whitespace, so the document stays valid at any
+    /// length. Returns the padding bytes the client let the server send.
+    fn serve(
+        replies: Vec<&'static str>,
+        padding: usize,
+    ) -> (String, std::thread::JoinHandle<usize>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let last = replies.len() - 1;
+            let mut sent = 0;
+            for (i, reply) in replies.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().expect("accept");
+                read_request(&mut stream);
+                let pad = if i == last { padding } else { 0 };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}",
+                    reply.len() + pad
+                )
+                .expect("write reply");
+                let chunk = [b' '; 16 * 1024];
+                while i == last && sent < pad {
+                    let n = chunk.len().min(pad - sent);
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+            sent
+        });
+        (url, handle)
+    }
+
+    /// Far more than the socket buffers hold, so a client that stops reading is
+    /// told apart from one that reads everything and checks the size afterwards.
+    const HUGE: usize = 64 * 1024 * 1024;
+
+    #[test]
+    fn oversized_success_bodies_are_refused_without_being_read() {
+        for (endpoint, replies) in [
+            ("challenge", vec![CHALLENGE_JSON]),
+            ("answer", vec![CHALLENGE_JSON, PASSED_JSON]),
+        ] {
+            let (url, server) = serve(replies, HUGE);
+            let result = obtain_proof_with(&direct_client(), &cfg_for(url), None, |_| None);
+            let sent = server.join().expect("server thread");
+            assert!(
+                sent < HUGE / 2,
+                "{endpoint}: client read an oversized body ({sent} bytes sent)"
+            );
+            let err = result.expect_err("oversized body must fail").to_string();
+            assert!(
+                err.contains(endpoint) && err.contains("larger than"),
+                "{endpoint}: unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_error_does_not_carry_raw_response_text() {
+        let (url, server) = serve(
+            vec![
+                CHALLENGE_JSON,
+                r#"{"status":"\u001b[2J\u202espoof","proof":"p"}"#,
+            ],
+            0,
+        );
+        let err = obtain_proof_with(&direct_client(), &cfg_for(url), None, |_| None)
+            .expect_err("unknown status must fail");
+        server.join().expect("server thread");
+        // The whole chain, which is what `main` returning an error prints.
+        let shown = format!("{err:#}");
+        assert!(shown.contains("spoof"), "vector lost: {shown:?}");
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c.is_control() || twigpine_core::sanitize::is_bidi_format(c)),
+            "raw response text in error: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn success_body_cap_is_exact() {
+        let fits = MAX_BODY_BYTES as usize - PASSED_JSON.len();
+        for (padding, ok) in [(0, true), (fits, true), (fits + 1, false)] {
+            let (url, server) = serve(vec![CHALLENGE_JSON, PASSED_JSON], padding);
+            let result = obtain_proof_with(&direct_client(), &cfg_for(url), None, |_| None);
+            server.join().expect("server thread");
+            assert_eq!(result.is_ok(), ok, "padding {padding}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn excessive_pow_difficulty_fails_before_any_answer_is_sent() {
+        let mut server = mockito::Server::new();
+        // sha256("c2580320:0") has 25 leading zero bits, so without a ceiling
+        // this is solved at once and submitted.
+        let _challenge = server
+            .mock("POST", "/v1/challenge")
+            .with_body(
+                r#"{"challengeId":"c2580320","type":"arithmetic","difficulty":1,"prompt":"What is 2 + 2?","token":"t","pow":{"algorithm":"sha256-leading-zero-bits","challenge":"c2580320","difficulty":25}}"#,
+            )
+            .create();
+        let answer = server
+            .mock("POST", "/v1/answer")
+            .with_body(PASSED_JSON)
+            .expect(0)
+            .create();
+        let err = obtain_proof_with(&direct_client(), &cfg_for(server.url()), None, |_| None)
+            .expect_err("difficulty above the ceiling must fail")
+            .to_string();
+        assert!(
+            err.contains("difficulty 25") && err.contains("at most 24"),
+            "unexpected error: {err:?}"
+        );
+        answer.assert();
     }
 
     // ── P2: never talk to (or hand a key to) an untrusted node-chosen URL ──
