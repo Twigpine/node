@@ -554,13 +554,13 @@ async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTrigg
                     .fetch_add(outcome.enqueued, Ordering::Relaxed);
                 if outcome.omitted > 0 {
                     tracing::warn!(peer = %peer.did, "trigger_sync: sync backlog is full");
-                    tally.truncated.store(true, Ordering::Relaxed);
+                    truncate();
                     return;
                 }
             }
             Err(err) => {
                 tracing::warn!(peer = %peer.did, %err, "trigger_sync: enqueue failed");
-                tally.truncated.store(true, Ordering::Relaxed);
+                truncate();
                 return;
             }
         }

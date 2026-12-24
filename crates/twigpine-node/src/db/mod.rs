@@ -1121,8 +1121,9 @@ fn validate_received_ref_update(update: &ReceivedRefUpdate) -> Result<(), String
     Ok(())
 }
 
-/// Most pending trigger rows `/sync/trigger` will leave queued for one peer. The largest known node listed 3,435 repos in December
-/// 2026, and a smaller cap would keep its older repos out of the fallback.
+/// Most pending trigger rows `/sync/trigger` will leave queued for one peer.
+/// The largest known node listed 3,435 repos in December 2026, and a smaller cap
+/// would keep part of its list out of a single call.
 pub(crate) const MAX_TRIGGER_PENDING_PER_PEER: i64 = 5_000;
 /// The same bound over all peers, because peer identities are free to create.
 pub(crate) const MAX_TRIGGER_PENDING_TOTAL: i64 = 20_000;
