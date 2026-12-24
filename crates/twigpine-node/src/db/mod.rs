@@ -3462,6 +3462,14 @@ pub struct KeygraftWitnessReceiptRow {
     pub receipt_json: String,
 }
 
+/// Result of a snapshot-atomic keygraft read that checks `keygraft_fork_state`
+/// and loads rows in a single PostgreSQL statement so a concurrent fork cannot
+/// land between the check and the read.
+pub enum KeygraftSnapshotRead<T> {
+    Forked,
+    Ok(T),
+}
+
 /// A per-DID keygraft write transaction. The advisory transaction lock makes
 /// verify-then-append atomic against another writer on any node sharing this
 /// database: the loser cannot validate against a stale prefix and then insert a
@@ -3490,6 +3498,49 @@ impl Db {
         rows.into_iter().map(keygraft_row).collect()
     }
 
+    /// Stored log rows for a DID, checked against `keygraft_fork_state` in one
+    /// SQL statement so the fork check and row read share a single snapshot.
+    pub async fn keygraft_log_rows_if_unforked(
+        &self,
+        did: &str,
+    ) -> Result<KeygraftSnapshotRead<Vec<KeygraftLogRow>>> {
+        let rows = sqlx::query(
+            "WITH fork AS (
+                 SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1) AS forked
+             )
+             SELECT fork.forked, l.seq, l.record_id, l.envelope_json
+             FROM fork
+             LEFT JOIN keygraft_logs l
+               ON NOT fork.forked
+              AND l.did = $1
+             ORDER BY l.seq ASC",
+        )
+        .bind(did)
+        .fetch_all(&self.pool)
+        .await?;
+
+        if rows
+            .first()
+            .map(|row| row.try_get::<bool, _>("forked"))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(KeygraftSnapshotRead::Forked);
+        }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(seq) = row.try_get::<Option<i64>, _>("seq")? {
+                out.push(KeygraftLogRow {
+                    seq: u64::try_from(seq).context("negative keygraft sequence in database")?,
+                    record_id: row.try_get("record_id")?,
+                    envelope_json: row.try_get("envelope_json")?,
+                });
+            }
+        }
+        Ok(KeygraftSnapshotRead::Ok(out))
+    }
+
     pub async fn keygraft_is_forked(&self, did: &str) -> Result<bool> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1)",
@@ -3505,21 +3556,47 @@ impl Db {
     /// latest records; serving them all by default keeps the endpoint useful
     /// as more witness software learns to aggregate, while the `seqs` filter
     /// lets a verifier avoid downloading an unbounded list.
+    ///
+    /// Checks `keygraft_fork_state` in the same SQL statement so a concurrent
+    /// fork cannot commit between the fork check and the receipt read.
     pub async fn keygraft_witness_receipts(
         &self,
         did: &str,
         seqs: Option<&[i64]>,
-    ) -> Result<Vec<String>> {
-        let rows = sqlx::query_scalar::<_, String>(
-            "SELECT receipt_json FROM keygraft_witness_receipts WHERE did = $1
-             AND ($2::bigint[] IS NULL OR seq = ANY($2))
-             ORDER BY seq ASC, receipt_time ASC, witness_key ASC",
+    ) -> Result<KeygraftSnapshotRead<Vec<String>>> {
+        let rows = sqlx::query(
+            "WITH fork AS (
+                 SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1) AS forked
+             )
+             SELECT fork.forked, r.receipt_json
+             FROM fork
+             LEFT JOIN keygraft_witness_receipts r
+               ON NOT fork.forked
+              AND r.did = $1
+              AND ($2::bigint[] IS NULL OR r.seq = ANY($2))
+             ORDER BY r.seq ASC, r.receipt_time ASC, r.witness_key ASC",
         )
         .bind(did)
         .bind(seqs.map(<[i64]>::to_vec))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows)
+
+        if rows
+            .first()
+            .map(|row| row.try_get::<bool, _>("forked"))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(KeygraftSnapshotRead::Forked);
+        }
+
+        let mut receipts = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(receipt_json) = row.try_get::<Option<String>, _>("receipt_json")? {
+                receipts.push(receipt_json);
+            }
+        }
+        Ok(KeygraftSnapshotRead::Ok(receipts))
     }
 }
 
