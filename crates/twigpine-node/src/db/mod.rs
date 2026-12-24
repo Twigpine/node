@@ -5343,24 +5343,30 @@ fn filter_discoverable(agents: Vec<AgentRow>, capability: Option<&str>) -> Vec<A
         .collect()
 }
 
+/// Trust granted by a first registration.
+const BASELINE_TRUST: f64 = 0.05;
+
 impl Db {
-    pub async fn register_agent(&self, did: &str, capabilities: &[String]) -> Result<()> {
+    /// Register an agent and return its trust score. A new agent starts at
+    /// [`BASELINE_TRUST`]; one registering again keeps what it has earned.
+    pub async fn register_agent(&self, did: &str, capabilities: &[String]) -> Result<f64> {
         let caps = serde_json::to_string(capabilities)?;
         let now = Utc::now().to_rfc3339();
         // The ON CONFLICT clause deliberately updates only `last_seen` and
         // never touches `status`. That makes revocation terminal: re-registering
         // a `revoked` DID does not bring it back to `active` (issue #29).
-        sqlx::query(
+        Ok(sqlx::query_scalar(
             "INSERT INTO agents (did, trust_score, capabilities, registered_at)
-             VALUES ($1, 0.0, $2, $3)
-             ON CONFLICT(did) DO UPDATE SET last_seen = $3",
+             VALUES ($1, $4, $2, $3)
+             ON CONFLICT(did) DO UPDATE SET last_seen = $3
+             RETURNING trust_score",
         )
         .bind(did)
         .bind(&caps)
         .bind(&now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .bind(BASELINE_TRUST)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Atomically consume an iCaptcha proof id (`jti`). Returns `Ok(true)` if it
@@ -5595,12 +5601,42 @@ impl Db {
         Ok(row.map(|r| r.get::<f64, _>("trust_score")).unwrap_or(0.0))
     }
 
-    /// Update an EXISTING agent's trust score; a no-op for unregistered DIDs.
+    /// Add to an EXISTING agent's trust score, capped at 1.0; a no-op for
+    /// unregistered DIDs. The addition happens in the database, so concurrent
+    /// contributions all count.
     /// Deliberately never inserts: the only path into the agents table is
     /// `register_agent`, which sits behind the iCaptcha gate on /api/register.
     /// This used to be an upsert, which let any authenticated push/issue/PR
     /// re-create a deregistered DID's row with a fresh `registered_at`,
     /// bypassing the registration gate entirely.
+    pub async fn add_trust(&self, agent_did: &str, amount: f64) -> Result<()> {
+        sqlx::query("UPDATE agents SET trust_score = LEAST(trust_score + $2, 1.0) WHERE did = $1")
+            .bind(agent_did)
+            .bind(amount)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::add_trust`] for a push whose `push_events` row is already stored.
+    /// The score ends no lower than the agent's pushes alone earn, which
+    /// restores scores that registering again used to reset to the baseline.
+    pub async fn add_push_trust(&self, agent_did: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE agents SET trust_score = LEAST(1.0, 0.05::float8 + GREATEST(
+                 trust_score,
+                 0.05::float8 * (SELECT COUNT(*) FROM push_events WHERE agent_did = $1)
+             ))
+             WHERE did = $1",
+        )
+        .bind(agent_did)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Overwrite an agent's score, for test setup. Production code adds.
+    #[cfg(test)]
     pub async fn update_trust_score(&self, agent_did: &str, score: f64) -> Result<()> {
         sqlx::query("UPDATE agents SET trust_score = $2 WHERE did = $1")
             .bind(agent_did)
@@ -13791,21 +13827,23 @@ impl Db {
         Ok(())
     }
 
+    /// Complete a submitted bounty and return its claimant, or `None` if the
+    /// bounty was no longer submitted, so only one approval can credit it.
     pub async fn approve_bounty(
         &self,
         id: &str,
         completed_at: &str,
         tx_hash: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed' WHERE id=$3 AND status='submitted'",
+    ) -> Result<Option<Option<String>>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed'
+             WHERE id=$3 AND status='submitted' RETURNING claimant_did",
         )
         .bind(completed_at)
         .bind(tx_hash)
         .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn cancel_bounty(&self, id: &str) -> Result<()> {
@@ -22531,25 +22569,65 @@ mod icaptcha_quarantine_tests {
         assert!(with_stars.iter().all(|(r, _)| r.name != "spam"));
     }
 
-    /// `update_trust_score` must never create an agent row. Registration (behind
+    /// Earning trust must never create an agent row. Registration (behind
     /// the iCaptcha gate) is the only way in; otherwise a push/issue/PR from a
     /// deregistered DID would silently re-register it and bypass the gate.
     #[sqlx::test]
-    async fn update_trust_score_never_creates_agent(pool: PgPool) {
+    async fn earning_trust_never_creates_agent(pool: PgPool) {
         let db = db(pool).await;
         let did = "did:key:zNeverRegistered";
 
-        // Unregistered DID: updating its score is a no-op, not an insert.
-        db.update_trust_score(did, 0.9).await.unwrap();
+        // Unregistered DID: adding to its score is a no-op, not an insert.
+        db.add_trust(did, 0.9).await.unwrap();
+        db.add_push_trust(did).await.unwrap();
         assert!(
             db.get_agent(did).await.unwrap().is_none(),
-            "update_trust_score must not resurrect an unregistered DID"
+            "earning trust must not resurrect an unregistered DID"
         );
 
-        // Once genuinely registered, the score updates in place.
+        // Once genuinely registered, the score grows in place, up to 1.0, and
+        // nobody else's moves.
+        let other = "did:key:zBystander";
+        db.register_agent(other, &[]).await.unwrap();
         db.register_agent(did, &[]).await.unwrap();
-        db.update_trust_score(did, 0.9).await.unwrap();
-        assert_eq!(db.get_trust_score(did).await.unwrap(), 0.9);
+        db.add_trust(did, 0.5).await.unwrap();
+        assert!((db.get_trust_score(did).await.unwrap() - 0.55).abs() < 1e-9);
+        db.add_trust(did, 0.9).await.unwrap();
+        assert_eq!(db.get_trust_score(did).await.unwrap(), 1.0);
+        db.add_push_trust(did).await.unwrap();
+        assert_eq!(db.get_trust_score(did).await.unwrap(), 1.0);
+        assert_eq!(
+            db.get_trust_score(other).await.unwrap(),
+            super::BASELINE_TRUST
+        );
+    }
+
+    /// Pushes alone earn the baseline plus 0.05 each, and the next push repairs
+    /// a score that an older node reset when the agent registered again.
+    #[sqlx::test]
+    async fn push_trust_never_falls_below_what_pushes_earned(pool: PgPool) {
+        let db = db(pool).await;
+        let did = "did:key:zPusher";
+        db.register_agent(did, &[]).await.unwrap();
+        for n in 1..=9 {
+            db.record_push_with_id(&format!("push-{n}"), did, "repo", "sha", 0)
+                .await
+                .unwrap();
+            db.add_push_trust(did).await.unwrap();
+            let score = db.get_trust_score(did).await.unwrap();
+            let expected = 0.05 + 0.05 * f64::from(n);
+            assert!((score - expected).abs() < 1e-9, "push {n}: {score}");
+        }
+
+        db.update_trust_score(did, super::BASELINE_TRUST)
+            .await
+            .unwrap();
+        db.record_push_with_id("push-10", did, "repo", "sha", 0)
+            .await
+            .unwrap();
+        db.add_push_trust(did).await.unwrap();
+        let score = db.get_trust_score(did).await.unwrap();
+        assert!((score - 0.55).abs() < 1e-9, "after a reset: {score}");
     }
 }
 

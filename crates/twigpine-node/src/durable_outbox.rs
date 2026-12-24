@@ -1337,24 +1337,14 @@ async fn run_effect_bundle(
     //    the request), and ONLY when this pass actually created the push
     //    event row. A drain retry after a cert/anchor failure re-enters
     //    with the row already present (`record_push_with_id` → false);
-    //    bumping then would rewrite `agents.trust_score` with no new
-    //    push event, clobbering scores written by other owners
-    //    (registration, issues, bounties, PR merges). A crash between
-    //    insert and bump loses only this informational write — the next
-    //    push recomputes it.
+    //    bumping then would count one push twice. A crash between insert
+    //    and bump can lose this informational 0.05.
     //
     //    MUTATION (RED): drop the `push_event_created` gate and
     //    `trust_bump_gated_on_new_push_event_row` fails: the retry pass
-    //    overwrites 0.9 with the push-count-derived 0.10.
+    //    raises 0.9 to 0.95.
     if push_event_created {
-        if let Ok(push_count) = state.db.get_push_count(&req.pusher_did).await {
-            // 0.05 base (from registration) + 0.05 per push, capped at 1.0
-            let new_score = (push_count as f64 * 0.05 + 0.05).min(1.0);
-            let _ = state
-                .db
-                .update_trust_score(&req.pusher_did, new_score)
-                .await;
-        }
+        let _ = state.db.add_push_trust(&req.pusher_did).await;
     }
 
     // 7a. Commit-status surfaces: the stored pull-request heads and the
@@ -5631,12 +5621,10 @@ mod drain_tests {
     // `record_push_with_id` no-ops on `ON CONFLICT (id) DO NOTHING`, so a
     // drain retry after a cert/anchor failure re-enters `run_effect_bundle`
     // with the request's push event already recorded. The retry must not
-    // recompute `agents.trust_score` from a push count that did not change:
-    // other writers (registration, issues, bounties, PRs) own their own
-    // scores, and a recomputed clobber loses them without a new push.
+    // count that push a second time.
     //
     // MUTATION (RED): drop the `push_event_created` gate around the bump
-    // and pass 2 overwrites 0.9 with 0.05 × 1 + 0.05 = 0.10.
+    // and pass 2 raises 0.9 to 0.95.
     #[sqlx::test]
     async fn trust_bump_gated_on_new_push_event_row(pool: sqlx::PgPool) {
         let state = crate::test_support::test_state(pool).await;
@@ -5645,6 +5633,13 @@ mod drain_tests {
         state
             .db
             .register_agent("did:key:z6pusher", &[])
+            .await
+            .unwrap();
+        // Trust earned from bounties, issues and pull requests before the
+        // first push.
+        state
+            .db
+            .update_trust_score("did:key:z6pusher", 0.6)
             .await
             .unwrap();
 
@@ -5685,8 +5680,8 @@ mod drain_tests {
         let ok_ref_names: std::collections::HashSet<String> =
             ["refs/heads/main".to_string()].into_iter().collect();
 
-        // Pass 1 records the push event (count 0 → 1) and lands the
-        // informational bump: 0.05 registration base + 0.05 × 1 push.
+        // Pass 1 records the push event (count 0 → 1) and adds 0.05 to the
+        // trust already earned.
         run_effect_bundle(
             &state,
             &req,
@@ -5705,8 +5700,8 @@ mod drain_tests {
         );
         let score = state.db.get_trust_score("did:key:z6pusher").await.unwrap();
         assert!(
-            (score - 0.1).abs() < 1e-9,
-            "pass 1 bumped trust to the push-derived score, got {score}"
+            (score - 0.65).abs() < 1e-9,
+            "a first push must add to earned trust, got {score}"
         );
 
         // Another writer raises the score the way issues, bounties, and

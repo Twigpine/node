@@ -138,12 +138,9 @@ pub async fn create_issue(
 
     create_result.map_err(|e| AppError::Git(e.to_string()))?;
 
-    // Bump trust score for the issue author — increment current score by 0.05
-    // (avoids the push_count=0 stuck-at-0.05 bug for agents who only file issues)
+    // Bump trust score for the issue author
     if let Some(ref author_did) = issue.author {
-        let current = state.db.get_trust_score(author_did).await.unwrap_or(0.05);
-        let new_score = (current + 0.05).min(1.0);
-        let _ = state.db.update_trust_score(author_did, new_score).await;
+        let _ = state.db.add_trust(author_did, 0.05).await;
     }
 
     Ok((StatusCode::CREATED, Json(issue)))
