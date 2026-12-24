@@ -936,7 +936,7 @@ mod tests {
                 )
                 .expect("write reply");
                 let chunk = [b' '; 16 * 1024];
-                while i == last && sent < pad {
+                while sent < pad {
                     let n = chunk.len().min(pad - sent);
                     if stream.write_all(&chunk[..n]).is_err() {
                         break;
