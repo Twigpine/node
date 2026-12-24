@@ -1301,17 +1301,17 @@ async fn run_effect_bundle(
         state.db.confirm_archive_publication(request_id).await?;
     }
 
-    // 6. Push event — written once, for the request. The live and
-    //    recovery paths produce the same id because both key on
-    //    `(request_id, accepted_ordinal)`.
+    // 6. Push event and the trust it earns, in one transaction serialized per
+    //    agent. The live and recovery paths produce the same id because both
+    //    key on `(request_id, accepted_ordinal)`.
     let push_event_id = crate::db::push_event_id_for(&req.id, accepted_ordinal);
     let accepted_ref = children.iter().find(|c| c.ordinal == accepted_ordinal);
     let commit_hash = accepted_ref
         .map(|c| c.new_sha.clone())
         .unwrap_or_else(|| chrono::Utc::now().timestamp().to_string());
-    let push_event_created = match state
+    if let Err(e) = state
         .db
-        .record_push_with_id(
+        .record_push_and_credit(
             &push_event_id,
             &req.pusher_did,
             &req.repo_id,
@@ -1320,32 +1320,23 @@ async fn run_effect_bundle(
         )
         .await
     {
-        Ok(created) => created,
-        Err(e) => {
-            tracing::warn!(
-                err = %e,
-                request_id = %request_id,
-                "apply_request_effects: push event insert failed; request left for drain retry"
-            );
-            return Ok(EffectsOutcome::Retry {
-                last_error: format!("push event: {e}"),
-            });
-        }
-    };
-
-    // 7. Trust score bump — best-effort (a failure here does NOT retry
-    //    the request), and ONLY when this pass actually created the push
-    //    event row. A drain retry after a cert/anchor failure re-enters
-    //    with the row already present (`record_push_with_id` → false);
-    //    bumping then would count one push twice. A crash between insert
-    //    and bump can lose this informational 0.05.
+        tracing::warn!(
+            err = %e,
+            request_id = %request_id,
+            "apply_request_effects: push event insert failed; request left for drain retry"
+        );
+        return Ok(EffectsOutcome::Retry {
+            last_error: format!("push event: {e}"),
+        });
+    }
+    //    The credit is gated on this pass actually creating the event row. A
+    //    drain retry after a cert/anchor failure re-enters with the row already
+    //    present, so the insert is a no-op and trust is not counted twice.
     //
-    //    MUTATION (RED): drop the `push_event_created` gate and
+    //    MUTATION (RED): drop the `created` gate in
+    //    `record_push_and_credit` and
     //    `trust_bump_gated_on_new_push_event_row` fails: the retry pass
     //    raises 0.9 to 0.95.
-    if push_event_created {
-        let _ = state.db.add_push_trust(&req.pusher_did).await;
-    }
 
     // 7a. Commit-status surfaces: the stored pull-request heads and the
     //     catch-up poll feed are durable accounting like everything else
