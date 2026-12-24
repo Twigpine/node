@@ -1695,6 +1695,16 @@ mod tests {
         let state = test_state(pool.clone()).await;
         let did = "did:key:z6MkRace";
         seed_pending(&pool, did, crate::db::MAX_TRIGGER_PENDING_PER_PEER - 1).await;
+        // Hold each insert open before it commits, so that calls which do not wait
+        // for each other are sure to count the same backlog.
+        for sql in [
+            "CREATE FUNCTION hold_insert() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NULL; END $$",
+            "CREATE TRIGGER hold_insert AFTER INSERT ON sync_queue
+             FOR EACH STATEMENT EXECUTE FUNCTION hold_insert()",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
         let page =
             |tag: &str| -> Vec<String> { (0..200).map(|n| format!("z6Mkfoo/{tag}{n}")).collect() };
         let pages: Vec<_> = ["a", "b", "c", "d"].map(page).into();
