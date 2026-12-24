@@ -1121,12 +1121,18 @@ fn validate_received_ref_update(update: &ReceivedRefUpdate) -> Result<(), String
     Ok(())
 }
 
-/// Most distinct pending `(repo, node_did)` targets `/sync/trigger` will leave
-/// queued for one peer. The largest known node listed 3,435 repos in December
+/// Most pending trigger rows `/sync/trigger` will leave queued for one peer. The largest known node listed 3,435 repos in December
 /// 2026, and a smaller cap would keep its older repos out of the fallback.
 pub(crate) const MAX_TRIGGER_PENDING_PER_PEER: i64 = 5_000;
 /// The same bound over all peers, because peer identities are free to create.
 pub(crate) const MAX_TRIGGER_PENDING_TOTAL: i64 = 20_000;
+/// Id prefix of the rows `/sync/trigger` queues. The bounds above count only
+/// these. A notify can claim any ref and sha, but never chooses the row id.
+const TRIGGER_ROW_ID_PREFIX: &str = "trigger-";
+/// Age at which a trigger row the worker has tried and not finished is given up.
+/// The worker retries an unreachable peer forever, and such rows would otherwise
+/// hold the bounds above for good.
+const TRIGGER_ROW_MAX_AGE_HOURS: i64 = 24;
 
 /// What `Db::enqueue_trigger_syncs` did with a page of repos.
 #[derive(Debug, PartialEq, Eq)]
@@ -3846,6 +3852,19 @@ async fn lock_repo_slug(conn: &mut sqlx::PgConnection, slug: &str) -> Result<()>
     Ok(())
 }
 
+/// `lock_repo_slug` for many slugs in one round trip. Locks are taken in the
+/// order given, so callers pass sorted slugs to avoid deadlocking each other.
+async fn lock_repo_slugs(conn: &mut sqlx::PgConnection, slugs: &[String]) -> Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(slug, 0))
+         FROM unnest($1::text[]) AS slug",
+    )
+    .bind(slugs)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Normalize an `owner/name` slug to the exact string `delete_repo_by_id` builds its
 /// advisory-lock key from: `normalize_owner_key(owner)/name`, splitting at the first
 /// `/` (owners never contain `/`; DID owners use `:`). Writers that receive the slug
@@ -6063,10 +6082,10 @@ impl Db {
     /// `/sync/trigger` fallback.
     ///
     /// Unlike `enqueue_sync`, which keeps a row per ref update, a trigger row
-    /// carries no ref information, so a target that already has a pending row is
-    /// skipped. New targets stop at `MAX_TRIGGER_PENDING_PER_PEER` and
-    /// `MAX_TRIGGER_PENDING_TOTAL`, counted over pending rows from every
-    /// transport. Slugs that fail `validate_sync_queue_write` are dropped.
+    /// carries no ref information, so a target with a pending row from any
+    /// transport is skipped. New rows stop at `MAX_TRIGGER_PENDING_PER_PEER` and
+    /// `MAX_TRIGGER_PENDING_TOTAL`, which count pending trigger rows only.
+    /// Slugs that fail `validate_sync_queue_write` are dropped.
     pub(crate) async fn enqueue_trigger_syncs(
         &self,
         node_did: &str,
@@ -6095,35 +6114,31 @@ impl Db {
                 omitted: 0,
             });
         }
-        let ids: Vec<String> = slugs.iter().map(|_| Uuid::new_v4().to_string()).collect();
+        let ids: Vec<String> = slugs
+            .iter()
+            .map(|_| format!("{TRIGGER_ROW_ID_PREFIX}{}", Uuid::new_v4()))
+            .collect();
 
         let _serialized = BACKLOG_CHECK.lock().await;
         let mut tx = self.pool.begin().await?;
         // The same per-slug locks `enqueue_sync` takes, for the same reason: the
         // purge in `delete_repo_by_id` must not interleave with this insert.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended(slug, 0))
-             FROM unnest($1::text[]) AS slug",
-        )
-        .bind(&slugs)
-        .execute(&mut *tx)
-        .await?;
+        lock_repo_slugs(&mut tx, &slugs).await?;
         let (enqueued, wanted): (i64, i64) = sqlx::query_as(
-            "WITH targets AS (
-                 SELECT DISTINCT repo, node_did FROM sync_queue WHERE status = 'pending'
-             ),
-             room AS (
+            "WITH room AS (
                  SELECT GREATEST(0, LEAST(
                      $6 - COUNT(*) FILTER (WHERE node_did = $1),
                      $7 - COUNT(*)
                  )) AS n
-                 FROM targets
+                 FROM sync_queue
+                 WHERE status = 'pending' AND starts_with(id, $9)
              ),
              fresh AS (
                  SELECT c.id, c.slug
                  FROM unnest($2::text[], $3::text[]) AS c(id, slug)
                  WHERE NOT EXISTS (
-                     SELECT 1 FROM targets t WHERE t.node_did = $1 AND t.repo = c.slug
+                     SELECT 1 FROM sync_queue q
+                     WHERE q.status = 'pending' AND q.node_did = $1 AND q.repo = c.slug
                  )
              ),
              inserted AS (
@@ -6142,6 +6157,7 @@ impl Db {
         .bind(MAX_TRIGGER_PENDING_PER_PEER)
         .bind(MAX_TRIGGER_PENDING_TOTAL)
         .bind(Utc::now().to_rfc3339())
+        .bind(TRIGGER_ROW_ID_PREFIX)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -6149,6 +6165,24 @@ impl Db {
             enqueued: enqueued as u64,
             omitted: (wanted - enqueued) as u64,
         })
+    }
+
+    /// Fail the trigger rows that were tried and are still pending after
+    /// `TRIGGER_ROW_MAX_AGE_HOURS`. A later trigger can queue the repo again.
+    pub(crate) async fn retire_stale_trigger_syncs(&self) -> Result<u64> {
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::hours(TRIGGER_ROW_MAX_AGE_HOURS);
+        let retired = sqlx::query(
+            "UPDATE sync_queue SET status = 'failed', processed_at = $1
+             WHERE status = 'pending' AND starts_with(id, $2)
+               AND attempted_at IS NOT NULL AND enqueued_at < $3",
+        )
+        .bind(now.to_rfc3339())
+        .bind(TRIGGER_ROW_ID_PREFIX)
+        .bind(cutoff.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(retired.rows_affected())
     }
 
     /// Take up to `limit` pending syncs — the least recently attempted ones —
@@ -10035,9 +10069,9 @@ impl Db {
         // failed probes. Do not build a new consumer on this flag as if it
         // were attacker-resistant.
         //
-        // Only the federated repo fan-out in api/repos.rs gates on this flag.
-        // Four consumers act on a repointed http_url regardless of it (sync.rs's
-        // origin resolve, the post-receive notify fan-out, trigger_sync, and the
+        // The federated repo fan-out in api/repos.rs and trigger_sync gate on this
+        // flag. Three consumers act on a repointed http_url regardless of it
+        // (sync.rs's origin resolve, the post-receive notify fan-out, and the
         // public resolve route), and two read surfaces republish it as
         // `reachable` (api/resolve.rs, api/peers.rs), which is where a reset
         // becomes externally visible. So this bounds the automatic inheritance
@@ -10132,6 +10166,29 @@ impl Db {
              FROM peers WHERE last_ping_ok = TRUE AND http_url <> '' ORDER BY last_seen DESC NULLS LAST, did LIMIT $1",
         )
         .bind(limit.clamp(0, crate::api::repos::MAX_FEDERATED_PEERS as i64 + 1))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PeerRecord {
+                did: r.get("did"),
+                http_url: r.get("http_url"),
+                last_seen: r.get("last_seen"),
+                last_ping_ok: r.get::<bool, _>("last_ping_ok"),
+                announced_at: r.get("announced_at"),
+            })
+            .collect())
+    }
+
+    /// Up to `limit` reachable peers chosen at random and in random order.
+    /// `list_federation_peers` cuts by `last_seen`, which a peer controls by
+    /// announcing, so enough fresh identities could keep others out for good.
+    pub(crate) async fn sample_reachable_peers(&self, limit: i64) -> Result<Vec<PeerRecord>> {
+        let rows = sqlx::query(
+            "SELECT did, http_url, last_seen, last_ping_ok, announced_at
+             FROM peers WHERE last_ping_ok = TRUE AND http_url <> '' ORDER BY random() LIMIT $1",
+        )
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows

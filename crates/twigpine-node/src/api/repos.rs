@@ -5763,6 +5763,8 @@ struct FederatedPeerRepos {
 
 pub(crate) struct FederatedPeerPage {
     pub(crate) repos: Vec<serde_json::Value>,
+    /// The peer's `X-Total-Count`: how many repos it says it lists over all pages.
+    pub(crate) total: Option<u64>,
     truncated: bool,
 }
 
@@ -5770,7 +5772,7 @@ pub(crate) struct FederatedPeerPage {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PeerPageError {
     /// The body is over `MAX_FEDERATED_PEER_BYTES`. The peer is answering, so a
-    /// paging caller can go on to the next page.
+    /// paging caller can ask again for fewer rows.
     TooLarge,
     Failed,
 }
@@ -5910,7 +5912,11 @@ pub(crate) async fn fetch_peer_repo_page(
     let BoundedFederatedPeerRows(repos, overflow) =
         serde_json::from_slice(&body).map_err(|_| PeerPageError::Failed)?;
     let truncated = overflow || total.is_some_and(|total| total > repos.len() as u64);
-    Ok(FederatedPeerPage { repos, truncated })
+    Ok(FederatedPeerPage {
+        repos,
+        total,
+        truncated,
+    })
 }
 
 fn enrich_federated_repo(
