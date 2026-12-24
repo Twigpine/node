@@ -908,6 +908,33 @@ mod tests {
     const CHALLENGE_JSON: &str = r#"{"challengeId":"c1","type":"arithmetic","difficulty":1,"prompt":"What is 2 + 2?","token":"tok-1"}"#;
     const PASSED_JSON: &str = r#"{"status":"passed","proof":"proof-1"}"#;
 
+    /// Accept one connection within a deadline. A client that fails before it
+    /// connects would otherwise leave the server thread blocked in `accept`,
+    /// and `join` would hang instead of reporting the failure.
+    fn accept_with_deadline(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        use std::time::Instant;
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the client made no connection before the deadline"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
     /// Read one HTTP request, headers and body, off `stream`.
     fn read_request(stream: &mut std::net::TcpStream) {
         let mut seen = Vec::new();
@@ -944,7 +971,7 @@ mod tests {
             let last = replies.len() - 1;
             let mut sent = 0;
             for (i, reply) in replies.into_iter().enumerate() {
-                let (mut stream, _) = listener.accept().expect("accept");
+                let mut stream = accept_with_deadline(&listener);
                 read_request(&mut stream);
                 let pad = if i == last { padding } else { 0 };
                 write!(
@@ -1041,7 +1068,7 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().expect("addr"));
             let server = std::thread::spawn(move || {
                 if let Some(reply) = first {
-                    let (mut stream, _) = listener.accept().expect("accept");
+                    let mut stream = accept_with_deadline(&listener);
                     read_request(&mut stream);
                     write!(
                         stream,
@@ -1050,7 +1077,7 @@ mod tests {
                     )
                     .expect("write reply");
                 }
-                let (mut stream, _) = listener.accept().expect("accept");
+                let mut stream = accept_with_deadline(&listener);
                 read_request(&mut stream);
                 let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: 4000\r\n\r\n");
                 // Every gap is well inside the deadline; the whole body is not.
