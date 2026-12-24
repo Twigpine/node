@@ -5655,10 +5655,10 @@ impl Db {
     /// top of the same repair floor: the score gains one push too many. The
     /// lock is keyed on the agent, held to commit, and only pushes take it.
     ///
-    /// Event and credit commit together: if the credit fails the request is
-    /// retried, the id makes the insert a no-op, and the credit is applied on
-    /// the retry (unlike a best-effort bump after a committed insert, which
-    /// could silently lose the 0.05).
+    /// Event and credit commit together: if the credit fails the transaction
+    /// rolls back, so the retry inserts the event again and applies the credit
+    /// once, and both commit together (unlike a best-effort bump after a
+    /// committed insert, which could silently lose the 0.05).
     pub async fn record_push_and_credit(
         &self,
         id: &str,
@@ -22687,8 +22687,7 @@ mod icaptcha_quarantine_tests {
     /// The per-agent advisory lock is what serializes concurrent pushes: while
     /// another transaction holds it, a push must wait instead of crediting in
     /// parallel. This is the deterministic RED for the double-credit race:
-    /// without the lock in `record_push_and_credit`, the spawned call finishes
-    /// while the test still holds it.
+    /// without the lock in `record_push_and_credit`, no wait is ever observed.
     #[sqlx::test]
     async fn push_credit_waits_for_the_per_agent_lock(pool: PgPool) {
         let db = db(pool.clone()).await;
@@ -22708,7 +22707,33 @@ mod icaptcha_quarantine_tests {
                 .record_push_and_credit("push-while-locked", did, "repo", "sha", 0)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        // Observe the push actually blocked on this agent's advisory lock in
+        // pg_locks instead of trusting a fixed sleep: a slow start would let a
+        // lock-less implementation pass the "not finished" check.
+        let key = format!("push-trust:{did}");
+        let mut observed_wait = false;
+        for _ in 0..100 {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH k AS (SELECT hashtextextended($1, 0) AS v)
+                 SELECT COUNT(*) FROM pg_locks, k
+                 WHERE locktype = 'advisory' AND objsubid = 1 AND NOT granted
+                   AND classid = ((k.v >> 32) & 4294967295)::oid
+                   AND objid = (k.v & 4294967295)::oid",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                observed_wait = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            observed_wait,
+            "a push must wait for the per-agent credit lock"
+        );
         assert!(
             !pushed.is_finished(),
             "a push must wait for the per-agent credit lock"
