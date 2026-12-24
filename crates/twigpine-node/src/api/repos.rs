@@ -5765,6 +5765,10 @@ pub(crate) struct FederatedPeerPage {
     pub(crate) repos: Vec<serde_json::Value>,
     /// The peer's `X-Total-Count`: how many repos it says it lists over all pages.
     pub(crate) total: Option<u64>,
+    /// The peer sent more rows than the reader keeps. Unlike `truncated`, this
+    /// does not fire for an ordinary multi-page response, so a paging caller
+    /// can report it without marking every page a truncation.
+    pub(crate) row_overflow: bool,
     truncated: bool,
 }
 
@@ -5772,8 +5776,13 @@ pub(crate) struct FederatedPeerPage {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PeerPageError {
     /// The body is over `MAX_FEDERATED_PEER_BYTES`. The peer is answering, so a
-    /// paging caller can ask again for fewer rows.
-    TooLarge,
+    /// paging caller can ask again for fewer rows. Carries the peer's
+    /// `X-Total-Count` when it sent one: the page was too large to read, but the
+    /// header still says how many pages the list has, so a caller can schedule
+    /// the rest before it has read a single row.
+    TooLarge {
+        total: Option<u64>,
+    },
     Failed,
 }
 
@@ -5884,17 +5893,19 @@ pub(crate) async fn fetch_peer_repo_page(
     if !response.status().is_success() {
         return Err(PeerPageError::Failed);
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_FEDERATED_PEER_BYTES as u64)
-    {
-        return Err(PeerPageError::TooLarge);
-    }
+    // Read the total before the size checks: even a page too large to keep
+    // still tells a paging caller how many pages the peer has.
     let total = response
         .headers()
         .get("x-total-count")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok());
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_FEDERATED_PEER_BYTES as u64)
+    {
+        return Err(PeerPageError::TooLarge { total });
+    }
 
     let capacity = response
         .content_length()
@@ -5904,7 +5915,7 @@ pub(crate) async fn fetch_peer_repo_page(
     let mut body = Vec::with_capacity(capacity);
     while let Some(chunk) = response.chunk().await.map_err(|_| PeerPageError::Failed)? {
         if body.len().saturating_add(chunk.len()) > MAX_FEDERATED_PEER_BYTES {
-            return Err(PeerPageError::TooLarge);
+            return Err(PeerPageError::TooLarge { total });
         }
         body.extend_from_slice(&chunk);
     }
@@ -5915,6 +5926,7 @@ pub(crate) async fn fetch_peer_repo_page(
     Ok(FederatedPeerPage {
         repos,
         total,
+        row_overflow: overflow,
         truncated,
     })
 }

@@ -6125,7 +6125,12 @@ impl Db {
         // The same per-slug locks `enqueue_sync` takes, for the same reason: the
         // purge in `delete_repo_by_id` must not interleave with this insert.
         lock_repo_slugs(&mut tx, &slugs).await?;
-        let (enqueued, wanted): (i64, i64) = sqlx::query_as(
+        // Compare the stored spelling in its canonical form too: rows written
+        // before the write-side choke point can carry `did:key:<id>/name`, and a
+        // plain `q.repo = c.slug` would let a second pending row for the same
+        // repo through, spending the peer's backlog room twice.
+        let pending_repo = repo_slug_case_sql("q.repo");
+        let (enqueued, wanted): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH room AS (
                  SELECT GREATEST(0, LEAST(
                      $6 - COUNT(*) FILTER (WHERE node_did = $1),
@@ -6139,7 +6144,7 @@ impl Db {
                  FROM unnest($2::text[], $3::text[]) AS c(id, slug)
                  WHERE NOT EXISTS (
                      SELECT 1 FROM sync_queue q
-                     WHERE q.status = 'pending' AND q.node_did = $1 AND q.repo = c.slug
+                     WHERE q.status = 'pending' AND q.node_did = $1 AND {pending_repo} = c.slug
                  )
              ),
              inserted AS (
@@ -6148,8 +6153,8 @@ impl Db {
                  LIMIT (SELECT n FROM room)
                  RETURNING 1
              )
-             SELECT (SELECT COUNT(*) FROM inserted), (SELECT COUNT(*) FROM fresh)",
-        )
+             SELECT (SELECT COUNT(*) FROM inserted), (SELECT COUNT(*) FROM fresh)"
+        )))
         .bind(node_did)
         .bind(&ids)
         .bind(&slugs)
