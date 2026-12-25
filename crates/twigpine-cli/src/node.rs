@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use twigpine_core::identity::Keypair;
 
 use crate::http::{
-    decode_success_json, path_segment, read_json, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+    decode_success_json, path_segment, read_json, sanitize_node_msg, total_count, NodeClient,
+    API_JSON_BODY_CAP,
 };
 use crate::identity::load_keypair_from_dir;
 use crate::node_stake;
@@ -220,13 +221,20 @@ pub async fn run(args: NodeArgs) -> Result<()> {
 
 /// Attempt a GET and parse JSON; returns None on any error or non-2xx status.
 async fn try_get_json(client: &NodeClient, path: &str) -> Option<Value> {
+    Some(try_get_json_counted(client, path).await?.0)
+}
+
+/// `try_get_json` plus the full row count, for a listing that returns one page.
+async fn try_get_json_counted(client: &NodeClient, path: &str) -> Option<(Value, Option<u64>)> {
     let resp = client.get(path).await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    decode_success_json(resp, path, API_JSON_BODY_CAP)
+    let total = total_count(&resp);
+    let body = decode_success_json(resp, path, API_JSON_BODY_CAP)
         .await
-        .ok()
+        .ok()?;
+    Some((body, total))
 }
 
 /// Outcome of fetching the IPFS pins panel for `twigpine node status`.
@@ -348,7 +356,7 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
     // Peers/repos/p2p/events stay anonymous; only pins is signed.
     let (peers_val, repos_val, p2p_val, events_val, pins_panel) = tokio::join!(
         try_get_json(&client, "/api/v1/peers"),
-        try_get_json(&client, "/api/v1/repos"),
+        try_get_json_counted(&client, "/api/v1/repos"),
         try_get_json(&client, "/api/v1/p2p/info"),
         try_get_json(&client, "/api/v1/events/ref-updates?limit=5"),
         fetch_pins(&node, pins_auth),
@@ -413,17 +421,18 @@ async fn cmd_status(node: String, dir: Option<PathBuf>) -> Result<()> {
 
     // Repositories
     println!("Repositories");
-    if let Some(ref repos) = repos_val {
+    if let Some((ref repos, total)) = repos_val {
         if let Some(arr) = repos.as_array() {
-            println!("  Count:    {} repos", arr.len());
+            let count = total.unwrap_or(arr.len() as u64);
+            println!("  Count:    {count} repos");
             for r in arr.iter().take(5) {
                 let name = sanitize_node_msg(r["name"].as_str().unwrap_or("?"));
                 let public = r["is_public"].as_bool().unwrap_or(true);
                 let vis = if public { "public" } else { "private" };
                 println!("    - {name}  ({vis})");
             }
-            if arr.len() > 5 {
-                println!("    … and {} more", arr.len() - 5);
+            if count > 5 {
+                println!("    … and {} more", count - 5);
             }
         } else {
             println!("  (no repos or unexpected format)");

@@ -662,20 +662,18 @@ fn rejected_repo_insert(err: &anyhow::Error) -> bool {
 pub struct ListReposQuery {
     /// Filter by owner DID key segment (short form after last colon) or full DID.
     pub owner: Option<String>,
-    /// Page size. If omitted, the legacy "return all rows" path is used so existing
-    /// peer/CLI callers stay backwards-compatible. Capped at 200 when provided.
+    /// Page size, 1 to `MAX_VISIBLE_REPO_PAGE_SIZE`. Defaults to the maximum.
     pub limit: Option<i64>,
-    /// Row offset. Ignored unless `limit` is also provided.
+    /// Row offset. Defaults to 0.
     #[serde(default)]
     pub offset: Option<i64>,
 }
 
 /// GET /api/v1/repos[?owner=<short>][&limit=&offset=]
 ///
-/// Lists repositories on this node, optionally filtered by owner. When `limit` is
-/// present, returns one page and the `X-Total-Count` response header carries the
-/// total matching row count. Without `limit`, falls back to returning every row
-/// (kept for backwards compat with peer sync and existing CLI tooling).
+/// Lists repositories on this node, optionally filtered by owner. Always returns
+/// one page; the `X-Total-Count` response header carries the total matching row
+/// count, so a caller that wants every repo reads on with `offset`.
 ///
 /// Every returned row passes the per-caller `"/"` visibility gate
 /// (`crate::visibility::listable_at_root`), the same decision the per-repo
@@ -715,19 +713,16 @@ pub async fn list_repos(
 
     let total = visible.len() as i64;
 
-    // Paginate in Rust when a limit is set: SQL LIMIT/OFFSET cannot run before
-    // the visibility filter without returning short pages and a leaked count.
-    let page: Vec<(crate::db::RepoRecord, i64)> = match query.limit {
-        Some(raw_limit) => {
-            let limit = raw_limit.clamp(1, 200) as usize;
-            let offset = query.offset.unwrap_or(0).max(0) as usize;
-            visible.into_iter().skip(offset).take(limit).collect()
-        }
-        None => visible,
-    };
+    // Paginate in Rust: SQL LIMIT/OFFSET cannot run before the visibility filter
+    // without returning short pages and a leaked count.
+    let max = crate::db::MAX_VISIBLE_REPO_PAGE_SIZE as i64;
+    let limit = query.limit.unwrap_or(max).clamp(1, max) as usize;
+    let offset = query.offset.unwrap_or(0).max(0) as usize;
 
-    let body: Vec<RepoResponse> = page
+    let body: Vec<RepoResponse> = visible
         .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|(r, stars)| to_response(&r, &state, stars))
         .collect();
     let mut response = Json(body).into_response();
@@ -7540,6 +7535,130 @@ mod tests {
                     StatusCode::TOO_MANY_REQUESTS
                 }
             );
+        }
+    }
+
+    #[sqlx::test]
+    async fn list_repos_without_a_limit_returns_one_page(pool: sqlx::PgPool) {
+        use tower::ServiceExt;
+        let state = crate::test_support::test_state(pool.clone()).await;
+        sqlx::query("INSERT INTO repos (id, name, owner_did, is_public, default_branch, created_at, updated_at, disk_path) SELECT 'id-' || lpad(n::text, 3, '0'), 'r' || n, 'did:key:zPageOwner', TRUE, 'main', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '/tmp/r' || n FROM generate_series(1, 205) n")
+            .execute(&pool).await.unwrap();
+        let router = crate::server::build_router(state);
+        let mut seen = std::collections::HashSet::new();
+        for (query, rows) in [
+            ("", 200),
+            ("?offset=200", 5),
+            ("?limit=5000", 200),
+            ("?limit=-1", 1),
+            ("?offset=9223372036854775807", 0),
+            ("?offset=-9223372036854775808", 200),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/v1/repos{query}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            assert_eq!(response.headers()["X-Total-Count"], "205", "{query}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let page: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(page.len(), rows, "rows returned for {query:?}");
+            if query.is_empty() || query == "?offset=200" {
+                seen.extend(page.iter().map(|r| r["id"].as_str().unwrap().to_string()));
+            }
+        }
+        assert_eq!(seen.len(), 205, "the default pages must cover every repo");
+    }
+
+    /// Every route in the two public read groups, taken from the router source so
+    /// a route added later is covered, must refuse an exhausted client before it
+    /// reaches the database.
+    #[tokio::test]
+    async fn full_table_reads_are_braked_per_ip() {
+        use tower::ServiceExt;
+        let source = include_str!("../server.rs");
+        let mut uris = Vec::new();
+        for group in ["let peer_read_routes = ", "let read_routes = "] {
+            let body = source.split_once(group).unwrap().1;
+            let body = body.split_once(";\n").unwrap().0;
+            uris.extend(body.split(".route(").skip(1).map(|route| {
+                let path = route.split('"').nth(1).unwrap();
+                path.replace(['{', '}', '*'], "").replace("number", "1")
+            }));
+        }
+        for named in ["/api/v1/repos", "/api/v1/agents", "/api/v1/peers"] {
+            assert!(uris.iter().any(|u| u == named), "{named} not in {uris:?}");
+        }
+
+        let window = std::time::Duration::from_secs(60);
+        let status = |state: &crate::state::AppState, uri: &str, ip: &str| {
+            let mut request = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                format!("{ip}:5000")
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ));
+            let router = crate::server::build_router(state.clone());
+            async move { router.oneshot(request).await.unwrap().status() }
+        };
+        let mut state = crate::test_support::test_state_lazy();
+        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
+        state.read_rate_limiter = crate::rate_limit::RateLimiter::new(1, window);
+        assert!(state.read_rate_limiter.check("203.0.113.42").await);
+        for uri in &uris {
+            assert_eq!(
+                status(&state, uri, "203.0.113.42").await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{uri} must be braked"
+            );
+        }
+        // An exhausted reader must not take health checks down with it.
+        assert_eq!(
+            status(&state, "/health", "203.0.113.42").await,
+            StatusCode::OK
+        );
+    }
+
+    #[sqlx::test]
+    async fn read_brake_is_per_client_and_can_be_disabled(pool: sqlx::PgPool) {
+        use tower::ServiceExt;
+        let window = std::time::Duration::from_secs(60);
+        for (max, ip, expected) in [
+            (1, "203.0.113.7", StatusCode::OK),
+            (1, "203.0.113.42", StatusCode::TOO_MANY_REQUESTS),
+            (0, "203.0.113.42", StatusCode::OK),
+        ] {
+            let mut state = crate::test_support::test_state(pool.clone()).await;
+            state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
+            state.read_rate_limiter = crate::rate_limit::RateLimiter::new(max, window);
+            state.read_rate_limiter.check("203.0.113.42").await;
+            let mut request = axum::http::Request::builder()
+                .uri("/api/v1/repos")
+                // An untrusted forwarded address must not buy a fresh bucket.
+                .header("X-Forwarded-For", "198.51.100.1")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                format!("{ip}:5000")
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ));
+            let response = crate::server::build_router(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "limit {max}, client {ip}");
         }
     }
 

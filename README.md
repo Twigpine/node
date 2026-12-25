@@ -456,7 +456,7 @@ GET /health
 GET /
 GET /api/v1/stats
 GET /api/v1/contracts
-GET /api/v1/repos
+GET /api/v1/repos?owner=&limit=&offset=
 GET /api/v1/repos/{owner}/{repo}
 GET /api/v1/repos/{owner}/{repo}/tags
 GET /api/v1/repos/{owner}/{repo}/commits?limit=&before=
@@ -581,6 +581,7 @@ Important node settings:
 | `TWIGPINE_IPFS_RESOLVE_BUDGET_SECS` | Shorter budget for the pre-walk CID resolve inside an admitted `/ipfs/{cid}` request: the lookup that maps the requested CID to its git oid(s), which runs while the scarce walk admission is already held. A well-formed CID with no pin row does no probe and no walk work, so without this it could hold a walk slot for the whole request budget while nothing walked, and enough such requests shed every real retrieval at admission. The effective deadline is the lesser of this and the remaining request budget, so a value above `TWIGPINE_IPFS_REQUEST_BUDGET_SECS` degrades to the request budget. Only the resolve is on this clock; walk and probe work stay on the request budget, so a slow but progressing scan is never shed by it. Default 10. Accepted range is 1 to 3153600000 (100 years). |
 | `TWIGPINE_IPFS_RATE_LIMIT` | Max `/ipfs/{cid}` requests per client IP per hour (route flood brake). 0 disables. Default 600. |
 | `TWIGPINE_TASK_READ_RATE_LIMIT` | Max anonymous task-read requests (`GET /api/v1/tasks`, `GET /api/v1/tasks/{id}`) per client IP per hour, sharing the budget with the GraphQL/WS task-read brake. Uses the verified trusted-proxy configuration to resolve the client IP. 0 disables. Default 1200 (above the `/ipfs` budget to allow list pages followed by per-task reads). |
+| `TWIGPINE_READ_RATE_LIMIT` | Max requests per client IP per minute, in total, to the public REST reads without a brake of their own (repo, issue, pull request, agent, event and peer reads). Uses the verified trusted-proxy configuration to resolve the client IP, so clients behind one NAT, or a web frontend that calls the node from its server, share a budget. 0 disables. Default 300. |
 | `TWIGPINE_GRAPHQL_WS_RATE_LIMIT` | Max `/graphql/ws` upgrade requests per client IP per minute, separate from the write and task-read budgets. Each operation sent over an open socket is also charged to the per-IP write budget, the same slot a `POST /graphql` request spends. An upgrade shed for the connection cap is not charged. Uses the verified trusted-proxy configuration to resolve the client IP. 0 disables this rate limit only. Default 60. |
 | `TWIGPINE_MAX_GRAPHQL_WS_CONNECTIONS_PER_CLIENT` | Max open GraphQL WebSocket connections per client IP. Excess upgrades get a retryable 503. Default 8. |
 | `TWIGPINE_GRAPHQL_WS_IDLE_TIMEOUT_SECS` | Close a GraphQL WebSocket after this many seconds without an inbound message, including before `connection_init`. Clients keeping a quiet subscription open should send heartbeats more often than this. Default 120. |
