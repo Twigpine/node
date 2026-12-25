@@ -83,7 +83,8 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
     // ── 3. git clone --mirror into a temp dir ─────────────────────────────
     // UUID-named subdir in the system temp dir — cleaned up via Drop.
     let tmp_root = std::env::temp_dir().join(format!("gl-mirror-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_root).context("failed to create temp dir")?;
+    // Owner-only: the source may be private, and a failed push leaves it here.
+    crate::secret_file::create_dir(&tmp_root).context("failed to create temp dir")?;
     let mirror_path = tmp_root.join(&name);
     // RAII guard: removes the temp dir when this binding is dropped.
     struct TmpGuard(PathBuf);
@@ -135,7 +136,17 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
         .context("failed to run git push")?;
 
     if !push_status.success() {
-        // The retry pushes from this clone, so leave it behind.
+        // The retry pushes from this clone, so leave it behind, but without the
+        // source URL, which may hold a token. If that fails, the clone goes too.
+        // Not `git remote remove`, which can delete a mirror's refs.
+        let scrubbed = Command::new("git")
+            .args(["config", "--remove-section", "remote.origin"])
+            .current_dir(&mirror_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !scrubbed {
+            bail!("git push --mirror failed\nThe repo was created on Twigpine but the push did not complete.");
+        }
         std::mem::forget(guard);
         bail!("git push --mirror failed\nThe repo was created on Twigpine but the push did not complete.\nYou can retry with:\n  cd {path} && TWIGPINE_NODE={node} git push --mirror {gitlawb_url}\nThe clone is kept for that; delete it when you are done.",
             path = mirror_path.display(), node = args.node);

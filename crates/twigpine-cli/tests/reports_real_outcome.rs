@@ -227,6 +227,9 @@ async fn a_failed_mirror_push_leaves_the_clone_it_points_at() {
     let source = dir.path().join("source");
     std::fs::create_dir(&source).unwrap();
     git(&["init", "-q"], &source);
+    git(&["config", "user.email", "t@t"], &source);
+    git(&["config", "user.name", "t"], &source);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"], &source);
     let tmp = TempDir::new().unwrap();
 
     // Every other route is unmocked, so the push itself is refused.
@@ -247,5 +250,22 @@ async fn a_failed_mirror_push_leaves_the_clone_it_points_at() {
         .find_map(|l| l.trim().strip_prefix("cd ")?.split(" && ").next())
         .unwrap_or_else(|| panic!("no retry command in:\n{err}"));
     assert!(clone.starts_with(tmp.path().to_str().unwrap()), "{clone}");
-    git(&["rev-parse", "--is-bare-repository"], Path::new(clone));
+    let clone = Path::new(clone);
+    git(&["rev-parse", "--verify", "HEAD"], clone);
+
+    // It outlives the command, so it must not expose the source or its URL.
+    let config = std::fs::read_to_string(clone.join("config")).unwrap();
+    assert!(!config.contains(source.to_str().unwrap()), "{config}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = clone
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "other users can read the clone");
+    }
 }
