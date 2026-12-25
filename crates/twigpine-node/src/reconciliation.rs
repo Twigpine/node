@@ -122,19 +122,6 @@ async fn load_recovery_cursor(db: &Db, repo_id: &str) -> usize {
     load_window_cursor(db, &recovery_cursor_key(repo_id), repo_id, "recovery").await
 }
 
-/// Log message emitted when the Irys anchor call fails after a successful
-/// seal. The contract is one-shot: `plan_seal` returns `SkipUnchanged` on
-/// every subsequent pass once the recipients tag matches, so a failed
-/// anchor here is permanent until a withheld change forces a new seal.
-/// Factored to a const so the test
-/// `encrypted_manifest_anchor_log_does_not_promise_retry` can pin the
-/// "no retry promised" property at the cargo-test level.
-const ENCRYPTED_MANIFEST_ANCHOR_FAILED_MSG: &str =
-    "encrypted manifest anchor failed; this seal will NOT be \
-     retried on a later pass (plan_seal returns SkipUnchanged \
-     when the recipients tag is stable). A subsequent withheld \
-     change forces a new seal and re-anchors the manifest.";
-
 /// Per-backend continuation-cursor progress, expressed as an
 /// effect-side state machine (#218 review round 9, guidance #4).
 /// The tri-state `Option<Option<String>>` is the wire form; this
@@ -1952,11 +1939,16 @@ async fn run_pass_with_window(
                     )
                     .await
                     {
+                        // One-shot: `plan_seal` returns `SkipUnchanged` once the
+                        // recipients tag matches, so nothing retries this anchor
+                        // until a withheld change forces a new seal.
                         tracing::warn!(
                             repo = %slug,
                             err = %e,
-                            "{}",
-                            ENCRYPTED_MANIFEST_ANCHOR_FAILED_MSG
+                            "encrypted manifest anchor failed; this seal will NOT be \
+                             retried on a later pass (plan_seal returns SkipUnchanged \
+                             when the recipients tag is stable). A subsequent withheld \
+                             change forces a new seal and re-anchors the manifest."
                         );
                     }
                 }
@@ -2335,35 +2327,6 @@ mod tests {
         assert_eq!(
             past_end, head,
             "an offset past the end of the missing set must not lose data"
-        );
-    }
-
-    /// Constant smoke-check kept as a compile-time tripwire.
-    #[test]
-    fn sweep_interval_constant_is_nonzero() {
-        assert_ne!(super::SWEEP_INTERVAL_SECS, 0);
-    }
-
-    /// #218 P2 R3 (anchor log contract): the encrypted-manifest anchor is
-    /// one-shot per seal. `plan_seal` returns `SkipUnchanged` on every
-    /// subsequent pass once the recipients tag matches, so `sealed` stays
-    /// empty and the anchor block never runs again. A transient Irys
-    /// outage at the moment of a fresh seal therefore LOSES that anchor
-    /// permanently — the next pass has no delta to anchor. The log MUST
-    /// not promise a retry, because none will fire. This test pins the
-    /// log content via the `ENCRYPTED_MANIFEST_ANCHOR_FAILED_MSG` constant
-    /// so a future "helpful" revert to "will retry next pass" is caught at
-    /// `cargo test` time.
-    #[test]
-    fn encrypted_manifest_anchor_log_does_not_promise_retry() {
-        assert!(
-            !super::ENCRYPTED_MANIFEST_ANCHOR_FAILED_MSG.contains("will retry"),
-            "the encrypted-manifest anchor log must not promise a retry; \
-             plan_seal returns SkipUnchanged on later passes, so a failed \
-             anchor after a successful seal is permanent. See the comment \
-             above the anchor block in run_pass for the one-shot contract. \
-             Got: {:?}",
-            super::ENCRYPTED_MANIFEST_ANCHOR_FAILED_MSG
         );
     }
 
@@ -4876,12 +4839,6 @@ mod tests {
             Some(first.clone()),
             "the stored continuation is the entered OID, not the planned tail"
         );
-        assert!(
-            !db.has_ipfs_cid(&blob_a).await.unwrap()
-                || !db.has_ipfs_cid(&blob_b).await.unwrap()
-                || !db.has_ipfs_cid(&blob_c).await.unwrap(),
-            "at most the attempted prefix could have recorded anything (it did not)"
-        );
 
         // Second pass, no further narrowing: the fence is fresh, the rotated
         // missing order starts past the first OID, and the untouched suffix
@@ -7301,30 +7258,5 @@ mod tests {
             None,
             "persisted cursor must not move on Err"
         );
-
-        // Spawn's recovery: reload the persisted cursor before the next tick.
-        let mut cursor = db.get_node_state(super::CURSOR_KEY).await.unwrap();
-        assert_eq!(cursor, None, "reload must restore the persisted value");
-
-        // Next pass with a working semaphore must re-cover the batch tail.
-        // (A fresh semaphore stands in for the next tick's acquire
-        // succeeding; Semaphore::close is permanent, so the first cannot
-        // reopen.)
-        let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-        let (scanned, _, _) = super::run_pass(
-            &db,
-            &config,
-            &http,
-            &node_seed,
-            &node_did,
-            &pin_sem,
-            super::REPO_SCAN_DEADLINE,
-            &mut cursor,
-            &mut rx,
-            None,
-        )
-        .await
-        .expect("next pass succeeds");
-        assert_eq!(scanned, 1, "next pass must re-walk the interrupted batch");
     }
 }

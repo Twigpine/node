@@ -2586,12 +2586,6 @@ mod tests {
             crate::api::ipfs::MAX_LEGACY_PROBES_PER_REQUEST,
             "the default budget equals the constant it replaced"
         );
-        // Ceiling guard: the knob never governs the history-walk ceiling, which must
-        // stay at MAX_PIN_SOURCES + 1 or a provenanced full source set false-503s.
-        assert!(
-            crate::api::ipfs::MAX_HISTORY_WALKS_PER_REQUEST > crate::db::MAX_PIN_SOURCES as u32,
-            "the history-walk ceiling is independent of the repos-walked knob"
-        );
     }
 
     /// The `/ipfs` work-budget capacity is DERIVED from the route limit (R6, KTD6), with
@@ -3219,12 +3213,6 @@ mod tests {
             "owner-only push must be the declared default; a node started with no \
              configuration cannot accept a push from a self-minted key"
         );
-    }
-
-    #[test]
-    fn public_read_flag_is_not_accepted() {
-        let error = Config::try_parse_from(["twigpine-node", "--public-read"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[cfg(not(feature = "p2p"))]

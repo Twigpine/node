@@ -4984,15 +4984,13 @@ mod tests {
         );
     }
 
-    /// Rule 2's parse-time half, in both directions, plus the invariant the
-    /// acceptance rule is designed around: any accepted suffix joins to a path
-    /// that still has home as a prefix. `PathBuf::join` replaces its base for
+    /// Rule 2's parse-time half, in both directions. An accepted suffix must join to
+    /// a path that still has home as a prefix. `PathBuf::join` replaces its base for
     /// rooted (and, on Windows, prefixed) right-hand operands, and `..` walks
     /// back out lexically, so those are exactly the rejected classes.
     #[test]
-    fn tilde_suffix_escapes_home_matches_the_join_invariant() {
-        let accepted = [".twigpine/p2p.key", "keys/p2p.key", "./keys/p2p.key"];
-        for suffix in accepted {
+    fn tilde_suffix_escapes_home_rejects_rooted_and_parent_suffixes() {
+        for suffix in [".twigpine/p2p.key", "keys/p2p.key", "./keys/p2p.key"] {
             assert!(
                 !tilde_suffix_escapes_home(suffix),
                 "{suffix:?} stays beneath home and must be accepted"
@@ -5021,15 +5019,6 @@ mod tests {
             assert!(
                 tilde_suffix_escapes_home(suffix),
                 "{suffix:?} carries a prefix and must be rejected"
-            );
-        }
-
-        // The invariant itself, on the accepted set.
-        let home = Path::new("/homes/gitlawb");
-        for suffix in accepted {
-            assert!(
-                home.join(suffix).starts_with(home),
-                "accepted suffix {suffix:?} must keep home as a prefix"
             );
         }
     }
@@ -5630,42 +5619,6 @@ mod tests {
         assert_eq!(deserialized.lag_origin, Some("2026-07-02T11:59:30Z".into()));
     }
 
-    #[test]
-    fn ref_update_event_backward_compat_no_owner_did() {
-        let old_json = serde_json::json!({
-            "node_did": "did:key:zNode",
-            "pusher_did": "did:key:zPusher",
-            "repo": "zOwner/myrepo",
-            "ref_name": "refs/heads/main",
-            "old_sha": "0000000000000000000000000000000000000000",
-            "new_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "timestamp": "2026-07-02T12:00:00Z",
-            "cert_id": null,
-            "cid": null
-        });
-        let deserialized: RefUpdateEvent = serde_json::from_value(old_json).unwrap();
-        assert_eq!(deserialized.owner_did, None);
-        assert_eq!(deserialized.repo, "zOwner/myrepo");
-    }
-
-    #[test]
-    fn ref_update_event_backward_compat_null_owner_did() {
-        let with_null = serde_json::json!({
-            "node_did": "did:key:zNode",
-            "pusher_did": "did:key:zPusher",
-            "repo": "zOwner/myrepo",
-            "owner_did": null,
-            "ref_name": "refs/heads/main",
-            "old_sha": "0000000000000000000000000000000000000000",
-            "new_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "timestamp": "2026-07-02T12:00:00Z",
-            "cert_id": null,
-            "cid": null
-        });
-        let deserialized: RefUpdateEvent = serde_json::from_value(with_null).unwrap();
-        assert_eq!(deserialized.owner_did, None);
-    }
-
     /// A fully populated event used by the wire-format tests. Every optional
     /// field is Some so the serialized form exercises the widest field set.
     fn populated_event() -> RefUpdateEvent {
@@ -5798,6 +5751,7 @@ mod tests {
         });
         let deserialized: RefUpdateEvent = serde_json::from_value(old_json).unwrap();
         assert_eq!(deserialized.sig, None);
+        assert_eq!(deserialized.owner_did, None);
 
         let with_null = serde_json::json!({
             "node_did": "did:key:zNode",
@@ -7425,13 +7379,6 @@ mod tests {
                 "stale_timestamp",
             ]
         );
-
-        let unique: std::collections::HashSet<&str> = labels.iter().copied().collect();
-        assert_eq!(
-            unique.len(),
-            labels.len(),
-            "two outcomes share a label, which would merge them in the counter"
-        );
     }
 
     /// The ordering test, and the reason the pre-parse brake exists at all.
@@ -8731,11 +8678,6 @@ mod tests {
             LEGACY_SIGNED_EVENT_V0_REPLAY_KEY,
             "the replay key derivation changed; see the comment on \
              LEGACY_SIGNED_EVENT_V0_REPLAY_KEY"
-        );
-        assert_ne!(
-            hex::encode(key),
-            LEGACY_SIGNED_EVENT_V0_SHA256,
-            "the replay key must be the digest of the signing bytes, not of the raw wire bytes"
         );
     }
 

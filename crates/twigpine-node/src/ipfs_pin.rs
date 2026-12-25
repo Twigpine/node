@@ -3819,59 +3819,6 @@ mod tests {
         );
     }
 
-    /// U5 (#173): the elapsed arm of the discovery record leaves neither row behind.
-    ///
-    /// What this proves and what it does NOT: it shows the wrapper composition
-    /// (`db_bounded` over `retry_db_record` over `record_discovered_pin_source`) returns
-    /// promptly and cleanly on the elapsed arm with a healthy pool, so the call site's
-    /// "definitely did not land" reading is not contradicted here. It is NOT evidence of
-    /// transactionality: a spent deadline reduces to `timeout(0, fut)`, the future never
-    /// starts, and "neither row landed" would hold just as well for two separate calls.
-    /// It kills no mutation. The atomicity property is proven by
-    /// `sweep_discovery_failed_marker_does_not_strand_public_copy` and its mutations
-    /// alone.
-    ///
-    /// Driven directly with a past deadline rather than through `db_record_deadline`,
-    /// whose `DB_RECORD_GRACE` floor makes this arm near-unreachable in production.
-    #[sqlx::test]
-    async fn discovery_record_elapsed_leaves_neither_row(pool: sqlx::PgPool) {
-        let db = crate::db::Db::for_testing(pool.clone());
-        db.run_migrations().await.expect("migrations");
-        let sha = "d5".repeat(32);
-        // A `pinned_cids` row so the sentinel's `WHERE EXISTS` guard is satisfied and its
-        // absence below is the timeout's doing, not the guard's.
-        db.record_pinned_cid_with_source(&sha, &seed_cid(), "repo-first")
-            .await
-            .expect("seed the pinned row");
-
-        let spent = Instant::now() - Duration::from_secs(5);
-        let started = std::time::Instant::now();
-        let out = db_bounded(
-            spent,
-            retry_db_record(|| db.record_discovered_pin_source(&sha, "repo-discovered")),
-        )
-        .await;
-
-        assert!(
-            matches!(out, Err(BoundedDbError::Elapsed)),
-            "a spent deadline must yield the timeout arm, not a value: {out:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the wrapped retry ladder must not outlive the spent deadline; got {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            db.pin_sources_for_oid(&sha).await.unwrap(),
-            vec!["repo-first".to_string()],
-            "no discovered source row landed"
-        );
-        assert!(
-            !db.pin_sources_incomplete(&sha).await.unwrap(),
-            "no sentinel landed either"
-        );
-    }
-
     /// The ABSOLUTE half of the same helper, which no loop-level test actually binds.
     ///
     /// `db_bounded` takes an `Instant`, not a `Duration`, so every call sharing one

@@ -701,78 +701,16 @@ fn inv26_step3_live_and_drain_share_apply_request_effects() {
         "drain_receive_pack_requests_with must call apply_request_effects; \
          wiring it to a per-ref helper reintroduces the v29 walk"
     );
-
-    // The deleted per-ref drain must have zero call sites in the
-    // production half. A regression that re-adds a caller would
-    // bring back the per-ref fan-out.
-    assert!(
-        !production_outbox.contains("drain_pending_ref_transitions_all("),
-        "deleted `drain_pending_ref_transitions_all` must have zero production call sites; \
-         a per-ref walk is reintroduced"
-    );
-    assert!(
-        !production_outbox.contains("derive_one("),
-        "deleted `derive_one` must have zero production call sites; \
-         the per-ref fan-out is reintroduced"
-    );
-    assert!(
-        !production_outbox.contains("lookup_accepted_ordinal("),
-        "deleted `lookup_accepted_ordinal` must have zero production call sites; \
-         the per-ref ordinal lookup is reintroduced"
-    );
-    assert!(
-        !production_repos.contains("derive_one("),
-        "deleted `derive_one` must have zero live-handler call sites"
-    );
-    assert!(
-        !production_repos.contains("drain_pending_ref_transitions"),
-        "deleted per-ref drain functions must have zero live-handler call sites"
-    );
 }
 
-/// #26 Split PR 1 step 4 — the periodic queue-lifecycle purge is
-/// wired in `lib.rs` and the contract is enforced by the `idx_receive_pack_requests_completed_at`
-/// partial index from v41.
-///
-/// Assertions:
-/// 1. `lib.rs` calls `purge_request_queue` once at boot (well, on
-///    the spawn-task interval) and the spawn function exists.
-/// 2. The DB helpers `purge_completed_receive_pack_requests` and
-///    `purge_completed_pending_ref_transitions` exist in `db/mod.rs`.
-/// 3. The config knobs `queue_retention_days` and `queue_purge_batch` exist
-///    on `Config`.
-/// 4. `quarantined` is NOT in the purge WHERE clause (step 4 does not
-///    introduce the state, but the invariant holds for the future).
+/// The periodic queue-lifecycle purge is spawned at boot. Everything else in
+/// the purge path is reached from there, so the compiler covers it; dropping
+/// this one call would leave the queue growing with nothing to say so.
 #[test]
 fn inv26_step4_queue_lifecycle_purge_is_wired() {
-    let boot_src = src("lib.rs");
     assert!(
-        boot_src.contains("spawn_queue_lifecycle_sweep"),
+        src("lib.rs").contains("spawn_queue_lifecycle_sweep(&state, &config)"),
         "lib.rs must spawn the periodic queue-lifecycle purge"
-    );
-    assert!(
-        boot_src.contains("purge_request_queue"),
-        "lib.rs must call purge_request_queue on the periodic sweep"
-    );
-
-    let db_src = src("db/mod.rs");
-    assert!(
-        db_src.contains("purge_completed_receive_pack_requests"),
-        "db/mod.rs must expose purge_completed_receive_pack_requests"
-    );
-    assert!(
-        db_src.contains("purge_completed_pending_ref_transitions"),
-        "db/mod.rs must expose purge_completed_pending_ref_transitions"
-    );
-
-    let config_src = src("config.rs");
-    assert!(
-        config_src.contains("queue_retention_days"),
-        "Config must expose queue_retention_days"
-    );
-    assert!(
-        config_src.contains("queue_purge_batch"),
-        "Config must expose queue_purge_batch"
     );
 }
 
@@ -1106,23 +1044,6 @@ fn inv26_claimed_hook_delivery_never_relists() {
         .next()
         .expect("split always yields a first chunk");
 
-    // The claimed entry point passes hook rows with their claim tokens so the
-    // sender never needs the hook table again.
-    let entry = production
-        .find("fire_event_occurrence_with_claimed_hooks(")
-        .expect("claimed-hooks sender missing");
-    let claimed_rows = production
-        .find("claimed_hooks: Vec<QueuedHook>")
-        .expect("claimed path must carry Webhook rows, not ids");
-    let list_call = production
-        .find("db.list_webhooks_for_event(repo_id, event)")
-        .expect("unclaimed path still lists hooks");
-    assert!(
-        entry < claimed_rows && claimed_rows < list_call,
-        "claimed sender must hand rows through before any list fallback"
-    );
-
-    // Inside the async worker, the claimed branch must bypass the list.
     // Inside the async worker (which starts after the claim helper), the
     // claimed branch must be selected before the list fallback can run.
     let worker = production

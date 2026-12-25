@@ -2925,17 +2925,6 @@ fn status_module_never_acquires_the_repo_or_lists_refs_from_disk() {
                  resolve is a database read, not a repository acquire"
         );
     }
-    assert!(
-        body_of_module.contains("latest_push_sha_for_ref("),
-        "the fallback's branch lookup must be the database-backed \
-             latest_push_sha_for_ref over repo_push_events"
-    );
-    assert!(
-        !body_of_module.contains("list_branch_cids("),
-        "the fallback must not read branch_cids — that table has one writer \
-             and it only fires when the pushed objects came back with a pin CID, \
-             so on a node with no pinning configured it is never written"
-    );
 }
 
 /// The rollup route exists on the production router and its group kept

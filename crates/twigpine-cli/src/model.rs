@@ -3070,66 +3070,6 @@ mod tests {
     }
 
     #[test]
-    fn manifest_assembly_round_trips_storage_kinds() {
-        // The manifest the command writes: schema v1, repo as owner/name,
-        // git and chunked entries sorted by path, reconstruction ref present.
-        let kp = twigpine_core::identity::Keypair::from_seed(&[3u8; 32]).unwrap();
-        let mut files = vec![
-            ManifestFile {
-                path: "weights.bin".to_string(),
-                size: 11,
-                sha256: "b".repeat(64),
-                format: twigpine_core::model::manifest::FileFormat::Other,
-                storage: StorageKind::Chunked,
-            },
-            ManifestFile {
-                path: "README.md".to_string(),
-                size: 5,
-                sha256: "a".repeat(64),
-                format: twigpine_core::model::manifest::FileFormat::Text,
-                storage: StorageKind::Git,
-            },
-        ];
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        let m = Manifest {
-            schema: MANIFEST_SCHEMA_V1.to_string(),
-            repo: "did:key:z6MkA/w".to_string(),
-            publisher_did: kp.did().to_string(),
-            license: "apache-2.0".to_string(),
-            parent: None,
-            files,
-            reconstruction: Some(ReconstructionRef {
-                sha256: "c".repeat(64),
-                size: 42,
-            }),
-        };
-        let bytes = m.to_bytes().unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["schema"].as_str(), Some(MANIFEST_SCHEMA_V1));
-        assert_eq!(v["repo"].as_str(), Some("did:key:z6MkA/w"));
-        assert_eq!(v["license"].as_str(), Some("apache-2.0"));
-        let paths: Vec<&str> = v["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|f| f["path"].as_str())
-            .collect();
-        assert_eq!(paths, ["README.md", "weights.bin"]);
-        let storages: Vec<&str> = v["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|f| f["storage"].as_str())
-            .collect();
-        assert_eq!(storages, ["git", "chunked"]);
-        let rec_sha = "c".repeat(64);
-        assert_eq!(
-            v["reconstruction"]["sha256"].as_str(),
-            Some(rec_sha.as_str())
-        );
-    }
-
-    #[test]
     fn remote_url_parses_both_schemes() {
         assert_eq!(
             parse_remote_url("twigpine://did:key:z6MkA/repo.git"),

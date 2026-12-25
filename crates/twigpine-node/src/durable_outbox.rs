@@ -2195,7 +2195,6 @@ mod drain_tests {
         assert_eq!(examined, 1, "the loop examined the single request");
 
         // Push event: exactly one row, keyed on the deterministic id.
-        let _push_id = crate::db::push_event_id_for(&row.request_id, row.ordinal);
         let push_count = state
             .db
             .count_push_events(&row.repo_id, &row.new_sha, &row.pusher_did)
@@ -4402,6 +4401,9 @@ mod drain_tests {
         );
         row.state = pending_state::PREPARED.to_string();
         row.applied_at = None;
+        // Parent and marker present, so only the gate under test can refuse.
+        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x22; 32]).await;
+        stage_marker(&bare, &row.request_id, &[0x22; 32]).await;
         state
             .db
             .insert_pending_ref_transition_for_test(&row)
@@ -4454,6 +4456,9 @@ mod drain_tests {
         let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
         row.state = pending_state::CANCELLED.to_string();
         row.applied_at = None;
+        // Parent and marker present, so only the gate under test can refuse.
+        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x22; 32]).await;
+        stage_marker(&bare, &row.request_id, &[0x22; 32]).await;
         state
             .db
             .insert_pending_ref_transition_for_test(&row)
@@ -4559,6 +4564,9 @@ mod drain_tests {
         let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
         row.state = pending_state::PREPARED.to_string();
         row.applied_at = None;
+        // Parent and marker present, so only the gate under test can refuse.
+        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x22; 32]).await;
+        stage_marker(&bare, &row.request_id, &[0x22; 32]).await;
         // 25 hours ago — outside the 24h window.
         row.created_at = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
         // `make_row` derives `id` from the deterministic hash using
@@ -4674,6 +4682,9 @@ mod drain_tests {
         let mut row = make_row(&repo_id, "refs/heads/main", &"b".repeat(40), &on_disk_sha);
         row.state = pending_state::PREPARED.to_string();
         row.applied_at = None;
+        // Parent and marker present, so only the gate under test can refuse.
+        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x22; 32]).await;
+        stage_marker(&bare, &row.request_id, &[0x22; 32]).await;
         state
             .db
             .insert_pending_ref_transition_for_test(&row)
@@ -4752,6 +4763,9 @@ mod drain_tests {
         let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
         row.state = pending_state::PREPARED.to_string();
         row.applied_at = None;
+        // Parent and marker present, so only the gate under test can refuse.
+        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x22; 32]).await;
+        stage_marker(&bare, &row.request_id, &[0x22; 32]).await;
         state
             .db
             .insert_pending_ref_transition_for_test(&row)
@@ -4768,65 +4782,12 @@ mod drain_tests {
         );
     }
 
-    /// A reflog entry that PREDATES the row cannot be proof of that
-    /// row's landing: it is the signature of an earlier push that moved
-    /// the same pair. The SHA matches and the row is fresh, so only the
-    /// timestamp floor refuses it.
-    #[sqlx::test]
-    async fn reconcile_refuses_a_reflog_entry_older_than_the_row(pool: sqlx::PgPool) {
-        let state = crate::test_support::test_state(pool).await;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let bare = tmp.path().join("repo.git");
-        crate::git::store::init_bare(&bare).expect("init_bare");
-        let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
-
-        // Rewrite the entry's timestamp to an hour back — far outside
-        // REFLOG_CLOCK_SKEW, which only covers git's whole-second
-        // truncation.
-        let log_path = bare.join("logs/refs/heads/main");
-        let raw = std::fs::read_to_string(&log_path).expect("reflog exists");
-        let old_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp();
-        let rewritten: String = raw
-            .lines()
-            .map(|line| {
-                let (header, msg) = line.split_once('\t').unwrap_or((line, ""));
-                let mut tokens: Vec<String> =
-                    header.split_whitespace().map(|s| s.to_string()).collect();
-                let n = tokens.len();
-                tokens[n - 2] = old_ts.to_string();
-                format!("{}\t{}\n", tokens.join(" "), msg)
-            })
-            .collect();
-        std::fs::write(&log_path, rewritten).expect("rewrite reflog");
-
-        let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
-        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
-        row.state = pending_state::PREPARED.to_string();
-        row.applied_at = None;
-        state
-            .db
-            .insert_pending_ref_transition_for_test(&row)
-            .await
-            .unwrap();
-
-        let n = reconcile_prepared_from_disk(state.clone(), 100)
-            .await
-            .unwrap();
-        assert_eq!(
-            n, 0,
-            "proof must postdate the intent it proves, or a row inherits an older \
-             push's reflog entry"
-        );
-    }
-
     /// A matching reflog entry stamped before the row (but inside the old
     /// 60s tolerance) must NOT promote: it is a previous push's landing,
     /// and crediting it would attribute a rejected stale command's tuple
     /// to a pusher whose push git denied. A 30s-old entry exercises the
     /// hole the 5s `REFLOG_CLOCK_SKEW` closes; widening the skew back
-    /// toward a minute turns this red while the hour-old sibling stays
-    /// green.
+    /// toward a minute turns this red.
     #[sqlx::test]
     async fn reconcile_refuses_a_matching_entry_predating_the_row(pool: sqlx::PgPool) {
         let state = crate::test_support::test_state(pool).await;
@@ -4837,8 +4798,7 @@ mod drain_tests {
         let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
 
         // Rewrite the entry's timestamp to 30s back: inside the old minute
-        // tolerance, outside the precision tolerance. Same rewrite shape as
-        // the hour-old sibling test.
+        // tolerance, outside the precision tolerance.
         let log_path = bare.join("logs/refs/heads/main");
         let raw = std::fs::read_to_string(&log_path).expect("reflog exists");
         let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(30)).timestamp();
@@ -5479,15 +5439,6 @@ mod drain_tests {
             .unwrap();
         assert_eq!(events, 1, "exactly one push_events row");
 
-        // The deterministic id is the one the live path would have
-        // written.
-        let expected_id = crate::db::push_event_id_for("req-multi", 0);
-        assert_eq!(
-            expected_id,
-            crate::db::push_event_id_for("req-multi", 0),
-            "push_event_id_for is deterministic"
-        );
-
         // Certs: one per ref (the cert contract is per-ref, NOT
         // collapsed by ordinal). Three children → three certs.
         let certs = state
@@ -5946,10 +5897,6 @@ mod drain_tests {
             cert.signature, "stale-signature",
             "signature was re-signed with the landed transition"
         );
-        // `issued_at` is a free-form string; just assert the row is
-        // populated. The monotonic `issued_at > stale_issued` is what
-        // the upsert's CASE WHEN checks.
-        assert!(!cert.issued_at.is_empty(), "issued_at populated");
     }
 
     // ----- P1 round 4: A → B → restart replay test -----

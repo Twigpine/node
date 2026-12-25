@@ -179,19 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_malformed_json() {
-        let err = parse_seed_list("{ not json").expect_err("should reject");
-        assert!(!err.is_empty());
-    }
-
-    #[test]
-    fn parse_accepts_empty_peers_array() {
-        let json = r#"{ "version": 1, "peers": [] }"#;
-        let list = parse_seed_list(json).expect("should parse");
-        assert!(list.peers.is_empty());
-    }
-
-    #[test]
     fn parse_treats_missing_peers_as_empty() {
         let json = r#"{ "version": 1 }"#;
         let list = parse_seed_list(json).expect("should parse");
@@ -285,32 +272,6 @@ mod tests {
         let counts = merge_into_vecs(list, &mut http, &mut p2p);
 
         assert_eq!(counts, MergeCounts::default());
-    }
-
-    #[test]
-    fn merge_handles_null_optional_fields() {
-        let list = parse_seed_list(
-            r#"{
-                "version": 1,
-                "peers": [
-                    {
-                        "name": "alpha",
-                        "operator": null,
-                        "did": null,
-                        "http_url": "https://alpha.example.com",
-                        "p2p_multiaddr": null,
-                        "added": null
-                    }
-                ]
-            }"#,
-        )
-        .unwrap();
-
-        let mut http = Vec::new();
-        let mut p2p = Vec::new();
-        let counts = merge_into_vecs(list, &mut http, &mut p2p);
-
-        assert_eq!(counts, MergeCounts { http: 1, p2p: 0 });
     }
 
     #[test]

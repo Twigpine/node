@@ -1400,16 +1400,6 @@ mod repo_identity_key_tests {
         );
     }
 
-    /// Stability across the rotation is the entire reason this key exists: the row
-    /// id changes on delete+recreate, the identity does not.
-    #[test]
-    fn is_stable_across_a_row_id_rotation() {
-        assert_eq!(
-            repo_identity_key("did:key:z6Mkfoo", "r"),
-            repo_identity_key("did:key:z6Mkfoo", "r"),
-        );
-    }
-
     /// The `/` separator is what stops one repo's push parking another's. These
     /// two pairs both concatenate to `abc`, so with a plain join they would
     /// produce a single key.

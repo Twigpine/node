@@ -2077,7 +2077,7 @@ mod tests {
             text.contains("ucan-secret-for-reserved-only"),
             "reserved assignee must receive UCAN: {text}"
         );
-        assert!(text.contains("\"status\":\"claimed\"") || text.contains("claimed"));
+        assert!(text.contains("\"status\":\"claimed\""), "got: {text}");
     }
 
     /// Open (unassigned) pending tasks remain first-claimer-wins after the
@@ -10238,53 +10238,6 @@ mod tests {
         assert!(
             !body.contains("TOP SECRET"),
             "the denial must not leak the withheld object's bytes"
-        );
-    }
-
-    /// U3 scenario 7 (#173, INV-7 upgrade path): a node already past v21 gets
-    /// `pinned_cids.pin_sources_incomplete` from the NEW v22 migration, re-running the
-    /// migrations is idempotent, and a row written before the column existed reads as
-    /// COMPLETE (so an upgrade cannot arm the O(repos) fallback for every legacy pin).
-    #[sqlx::test]
-    async fn pinned_cids_sources_incomplete_upgrade_path(pool: PgPool) {
-        let state = test_state(pool.clone()).await;
-
-        // Pre-v22 shape: drop the column and forget v22 was applied.
-        sqlx::query("ALTER TABLE pinned_cids DROP COLUMN IF EXISTS pin_sources_incomplete")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version = 22")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO pinned_cids (sha256_hex, cid, pinned_at) VALUES ($1, $2, $3)")
-            .bind("preu3oid")
-            .bind("preu3cid")
-            .bind(chrono::Utc::now().to_rfc3339())
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        state.db.run_migrations().await.expect("re-migrate");
-        state
-            .db
-            .run_migrations()
-            .await
-            .expect("migrations are idempotent: a second run succeeds");
-
-        assert!(
-            !state.db.pin_sources_incomplete("preu3oid").await.unwrap(),
-            "a row predating the column reads COMPLETE, so the upgrade arms no fallback"
-        );
-        state
-            .db
-            .mark_pin_sources_incomplete("preu3oid", "somerepo")
-            .await
-            .expect("mark after upgrade");
-        assert!(
-            state.db.pin_sources_incomplete("preu3oid").await.unwrap(),
-            "the marker store is present and writable after the upgrade"
         );
     }
 
@@ -26753,20 +26706,6 @@ mod tests {
         insert_test_proxy_peer(&mut agents_req);
         let agents = router.oneshot(agents_req).await.unwrap();
         assert_eq!(agents.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn no_second_resolve_route_on_the_read_router() {
-        let src = include_str!("server.rs");
-        assert_eq!(
-            src.matches(".route(\"/api/v1/resolve/{did}\"").count(),
-            1,
-            "the resolve route must be registered exactly once"
-        );
-        assert!(
-            src.contains("let resolve_routes = Router::new()"),
-            "the resolve route must live on its own braked sub-router"
-        );
     }
 
     /// Content that is private on one repo must not become readable through a

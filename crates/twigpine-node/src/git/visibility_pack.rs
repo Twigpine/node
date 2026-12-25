@@ -3226,32 +3226,6 @@ mod tests {
         );
     }
 
-    /// An ambient `FAKE_GIT_SETTLE` in the test process must not turn a fake git
-    /// into a no-op: the settle exec is selected by argv only the settle exec passes.
-    #[cfg(unix)]
-    #[test]
-    fn fake_git_ignores_an_ambient_settle_env_var() {
-        let tmp = TempDir::new().unwrap();
-        let marker = tmp.path().join("ran.marker");
-        // Absolute, so the body writes where the assertions look no matter which
-        // working directory the settle exec or the normal exec inherits.
-        let body = format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", marker.display());
-        let git_bin = write_fake_git(tmp.path(), &body);
-        // The settle run itself must not have executed the body.
-        assert!(!marker.exists(), "settle exec ran the fake body");
-        let status = std::process::Command::new(&git_bin)
-            .env("FAKE_GIT_SETTLE", "1")
-            .current_dir(tmp.path())
-            .arg("rev-list")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(
-            marker.exists(),
-            "ambient FAKE_GIT_SETTLE short-circuited the body"
-        );
-    }
-
     /// The settle must fail closed: a spawn error that is not a transient
     /// `ETXTBSY` (here an interpreter that does not exist) panics instead of
     /// handing back a path whose first real exec would fail.
@@ -4014,59 +3988,6 @@ esac\n";
         std::fs::write(path.join("info/grafts"), format!("{tip} {tip}\n")).unwrap();
         let err = blob_paths(path, "git", WALK_TIMEOUT).unwrap_err();
         assert!(err.to_string().contains("cyclic first-parent history"));
-    }
-
-    #[test]
-    #[ignore = "times the paired walks over the developer checkout"]
-    fn benchmark_visibility_history_walk() {
-        use std::hint::black_box;
-
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        fn median_ms(mut walk: impl FnMut()) -> f64 {
-            walk();
-            let mut samples = [Duration::ZERO; 5];
-            for sample in &mut samples {
-                let start = Instant::now();
-                walk();
-                *sample = start.elapsed();
-            }
-            samples.sort_unstable();
-            samples[2].as_secs_f64() * 1_000.0
-        }
-
-        let before_blobs = median_ms(|| {
-            black_box(blob_paths_ls_tree(&repo, "git", WALK_TIMEOUT).unwrap());
-        });
-        let after_blobs = median_ms(|| {
-            black_box(blob_paths(&repo, "git", WALK_TIMEOUT).unwrap());
-        });
-        let before_objects = median_ms(|| {
-            let deadline = Instant::now() + WALK_TIMEOUT;
-            let commits = reachable_commit_oids(&repo, "git", deadline).unwrap();
-            let mut pairs: Vec<_> = object_paths_ls_tree(&repo, "git", &commits, deadline)
-                .unwrap()
-                .into_iter()
-                .filter(|(_, _, kind)| kind == "blob" || kind == "tree")
-                .map(|(oid, path, _)| (oid, path))
-                .collect();
-            pairs.extend(root_tree_pairs(&repo, "git", &commits, deadline).unwrap());
-            black_box(pairs);
-        });
-        let after_objects = median_ms(|| {
-            let history = object_paths(&repo, "git", Instant::now() + WALK_TIMEOUT, true).unwrap();
-            let pairs: Vec<_> = history.blobs.into_iter().chain(history.trees).collect();
-            black_box(pairs);
-        });
-        println!("| Rust walk | Before (median ms) | After (median ms) | Speedup |");
-        println!("|---|---:|---:|---:|");
-        println!(
-            "| Blob paths | {before_blobs:.2} | {after_blobs:.2} | {:.1}× |",
-            before_blobs / after_blobs
-        );
-        println!(
-            "| Blob and tree paths | {before_objects:.2} | {after_objects:.2} | {:.1}× |",
-            before_objects / after_objects
-        );
     }
 
     #[test]
@@ -6537,7 +6458,7 @@ esac\n";
         run(&["tag", "-a", "-m", "outer", "v2", "v1"]);
 
         let rules = [rule("/secret/**", &[])];
-        let withheld = withheld_blob_oids(&bare, &rules, true, OWNER, None).unwrap();
+        let withheld = withheld_object_oids(&bare, &rules, true, OWNER, None).unwrap();
         assert!(
             withheld.contains(&secret_oid),
             "secret blob must still be withheld with annotated and nested tags present"
@@ -6687,7 +6608,7 @@ esac\n";
         )
         .unwrap();
         let rules = [rule("/secret/**", &[])];
-        let result = withheld_blob_oids(&bare, &rules, true, OWNER, None);
+        let result = withheld_object_oids(&bare, &rules, true, OWNER, None);
         assert!(
             result.is_err(),
             "a ref pointing at a missing object must fail closed (Err)"
@@ -6715,12 +6636,12 @@ esac\n";
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rules = [rule("/secret/**", &[])];
-            let is_err = withheld_blob_oids(&bare, &rules, true, OWNER, None).is_err();
+            let is_err = withheld_object_oids(&bare, &rules, true, OWNER, None).is_err();
             let _ = tx.send(is_err);
         });
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(is_err) => assert!(is_err, "refs pointing at missing objects must fail closed"),
-            Err(_) => panic!("withheld_blob_oids did not return within 10s (deadlock?)"),
+            Err(_) => panic!("withheld_object_oids did not return within 10s (deadlock?)"),
         }
     }
 

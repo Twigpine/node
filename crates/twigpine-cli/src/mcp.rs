@@ -3958,7 +3958,13 @@ mod tests {
         )
         .await
         .expect_err("oversized denial must fail the tool call");
-        assert!(err.to_string().contains("429"), "got: {err}");
+        let err = err.to_string();
+        assert!(err.contains("429"), "got: {err}");
+        assert!(
+            err.len() < 1024,
+            "an 80 KiB denial must be cut short, got {} bytes",
+            err.len()
+        );
     }
 
     #[tokio::test]
