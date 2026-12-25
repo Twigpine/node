@@ -1074,17 +1074,7 @@ mod tests {
     // ── notify: braked, but signature behavior unchanged ──────────────────────
 
     async fn seed_peer(state: &AppState) -> String {
-        let did = Keypair::generate().did().to_string();
-        state
-            .db
-            .upsert_peer(
-                &did,
-                "https://peer.example.com",
-                crate::db::PeerWriteAuthority::Unproven,
-            )
-            .await
-            .unwrap();
-        did
+        seed_signing_peer(state).await.did().to_string()
     }
 
     /// [`seed_peer`] for a test that has to sign as the peer.
