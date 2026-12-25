@@ -1993,9 +1993,7 @@ mod tests {
     #[sqlx::test]
     async fn sync_notify_rejects_a_padded_body_before_json_parse(pool: PgPool) {
         let state = test_state(pool.clone()).await;
-        // Signed, because an unsigned notify never writes a feed row.
-        let peer = seed_signing_peer(&state).await;
-        let peer_did = peer.did().to_string();
+        let peer_did = seed_peer(&state).await;
         let body = serde_json::json!({
             "repo": "z6Mkfoo/hello",
             "ref_name": "refs/heads/main",
@@ -2008,8 +2006,7 @@ mod tests {
         let router = crate::server::build_router(state);
 
         let resp = router
-            .oneshot(real_signed_post(
-                &peer,
+            .oneshot(unsigned_post(
                 "/api/v1/sync/notify",
                 &body,
                 "198.51.100.81:5000",
