@@ -3346,11 +3346,13 @@ mod tests {
     /// and bails on anything that is not public http/https, which rules out both
     /// `file://` and `http://127.0.0.1:PORT`. A worker test needs a locally
     /// reachable origin, so the row goes in with the same column list
-    /// `upsert_peer` uses. Do not "fix" this back to the helper.
+    /// `upsert_peer` uses. Do not "fix" this back to the helper. Seeding a DID
+    /// again moves its row to the new URL.
     async fn seed_local_peer(pool: &PgPool, did: &str, http_url: &str) {
         sqlx::query(
             "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
-             VALUES ($1, $2, $3, FALSE, $3)",
+             VALUES ($1, $2, $3, FALSE, $3)
+             ON CONFLICT (did) DO UPDATE SET http_url = EXCLUDED.http_url",
         )
         .bind(did)
         .bind(http_url)
@@ -5895,12 +5897,7 @@ git "$@"
         }
 
         // The genuine node's signed announce repoints its row; its sync lands.
-        sqlx::query("UPDATE peers SET http_url = $1 WHERE did = $2")
-            .bind(&genuine_url)
-            .bind(genuine)
-            .execute(&pool)
-            .await
-            .unwrap();
+        seed_local_peer(&pool, genuine, &genuine_url).await;
         sqlx::query("DELETE FROM sync_queue")
             .execute(&pool)
             .await
@@ -6045,7 +6042,6 @@ git "$@"
         let repo = "z6Mkfoo/hello";
         let did = "did:key:z6MkGenuine";
         let (_remote, root) = dumb_http_remote(repo);
-        seed_local_peer(&pool, did, "http://unset.invalid").await;
         enqueue(&state.db, repo, did).await;
 
         let oversized = serde_json::json!({
@@ -6083,11 +6079,7 @@ git "$@"
                     tokio::task::yield_now().await;
                 }
             }
-            sqlx::query("UPDATE peers SET http_url = $1")
-                .bind(format!("{url}/"))
-                .execute(&pool)
-                .await
-                .unwrap();
+            seed_local_peer(&pool, did, &format!("{url}/")).await;
             run_batch_listing(&state, &repos_dir, &[&format!("{url}/")]).await;
             let (status, origin) = if case == "answers" {
                 ("done", Some(did))
