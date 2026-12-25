@@ -1501,10 +1501,13 @@ mod tests {
         // The second half of R1: the ref-update feed row sits after enqueue_sync,
         // so the early return must skip it too. Asserted, not argued.
         let state = test_state(pool.clone()).await;
-        let peer_did = seed_peer(&state).await;
+        // Signed, because an unsigned notify never writes a feed row.
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let router = crate::server::build_router(state);
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &notify_body("a//tmp/gitlawb-probe", &peer_did),
                 "198.51.100.21:5000",
@@ -1901,7 +1904,9 @@ mod tests {
     #[sqlx::test]
     async fn sync_notify_rejects_malformed_or_oversized_ref_update_fields(pool: PgPool) {
         let state = test_state(pool.clone()).await;
-        let peer_did = seed_peer(&state).await;
+        // Signed, because an unsigned notify never writes a feed row.
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let router = crate::server::build_router(state);
         let oversized_ref = format!("refs/heads/{}", "x".repeat(2_000));
         let oversized_did = format!("did:key:{}", "z".repeat(300));
@@ -1958,7 +1963,12 @@ mod tests {
             let ip = format!("198.51.100.{}:5000", 60 + i);
             let resp = router
                 .clone()
-                .oneshot(unsigned_post("/api/v1/sync/notify", &body.to_string(), &ip))
+                .oneshot(real_signed_post(
+                    &peer,
+                    "/api/v1/sync/notify",
+                    &body.to_string(),
+                    &ip,
+                ))
                 .await
                 .unwrap();
             assert_eq!(
@@ -1983,7 +1993,9 @@ mod tests {
     #[sqlx::test]
     async fn sync_notify_rejects_a_padded_body_before_json_parse(pool: PgPool) {
         let state = test_state(pool.clone()).await;
-        let peer_did = seed_peer(&state).await;
+        // Signed, because an unsigned notify never writes a feed row.
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let body = serde_json::json!({
             "repo": "z6Mkfoo/hello",
             "ref_name": "refs/heads/main",
@@ -1996,7 +2008,8 @@ mod tests {
         let router = crate::server::build_router(state);
 
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &body,
                 "198.51.100.81:5000",
