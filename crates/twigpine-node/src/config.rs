@@ -118,8 +118,9 @@ pub struct Config {
     /// Comma-separated base URLs of the nodes this node accepts new mirrors
     /// from, for example `https://node.example.com`. The first sync of a repo
     /// records the peer that every later sync must come from, so it is refused
-    /// unless the peer's announced URL is listed here and that URL answers with
-    /// the peer's DID. The embedded seed list adds the Twigpine-run nodes unless
+    /// unless the peer's announced URL is listed here, that URL answers with the
+    /// peer's DID, and that node hosts the repo rather than mirroring it.
+    /// Entries must be `https`. The embedded seed list adds the Twigpine-run nodes unless
     /// `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS` is set. Being a bootstrap peer does not
     /// list a node here. Mirrors that already have a recorded origin are not
     /// affected.
@@ -1528,6 +1529,14 @@ impl Config {
                     .to_string(),
             );
         }
+        // The origin check trusts whatever answers at a listed URL. Blank entries
+        // are an unset variable passed through docker-compose.yml.
+        for origin in self.mirror_origins.iter().map(|url| url.trim()) {
+            let https = url::Url::parse(origin).is_ok_and(|url| url.scheme() == "https");
+            if !origin.is_empty() && !https {
+                return Err("TWIGPINE_MIRROR_ORIGINS: every entry must be an https:// URL".into());
+            }
+        }
         // Byte caps land in an i64 quota ledger (`as i64` at claim/session
         // admission); above i64::MAX the cast wraps negative and every admit
         // fails.
@@ -2161,6 +2170,33 @@ mod tests {
             c.validate().is_ok(),
             "a public_url accepted before this change must not stop the node starting"
         );
+    }
+
+    /// #885: over plain http anyone on the path could answer as a listed origin.
+    #[test]
+    fn mirror_origins_must_be_https() {
+        let with = |origins: &str| {
+            Config::try_parse_from(["twigpine-node", "--mirror-origins", origins])
+                .unwrap()
+                .validate()
+        };
+        // docker-compose.yml passes an empty value when the variable is unset.
+        for ok in [
+            "",
+            "https://a.example",
+            "https://a.example/, https://b.example:8443",
+        ] {
+            assert_eq!(with(ok), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            "http://a.example",
+            "https://a.example, http://b.example",
+            "http://127.0.0.1:7545",
+            "a.example",
+        ] {
+            let err = with(bad).expect_err(bad);
+            assert!(err.contains("TWIGPINE_MIRROR_ORIGINS"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -148,7 +148,7 @@ The first sync of a repo records which peer it came from, and later syncs are ac
 TWIGPINE_MIRROR_ORIGINS=https://node.example.com,https://other.example.org
 ```
 
-The peer's announced URL must be on the list, and that URL must answer with the peer's DID. If the URL does not answer, the sync stays queued and is retried. The Twigpine-run seed nodes are added to the list unless `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS=true`. Other seeds and `TWIGPINE_BOOTSTRAP_PEERS` entries are not. A listed node can supply the first copy of any repo, under any owner's name, so list only nodes you trust, and use `https`.
+The peer's announced URL must be on the list, that URL must answer with the peer's DID, and that node must host the repo itself: a listed node that only holds a mirror of it is refused. If the URL does not answer, the sync stays queued and is retried. The Twigpine-run seed nodes are added to the list unless `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS=true`. Other seeds and `TWIGPINE_BOOTSTRAP_PEERS` entries are not. A listed node can supply the first copy of any repo, under any owner's name, so list only nodes you trust. Entries must use `https`; the node does not start with an `http` entry.
 
 When upgrading, add any other node whose new repos you want to mirror. A refused sync is logged with `peer is not a configured mirror origin` and is not retried by itself; after listing the node, run a sync trigger or wait for its next push. Mirrors that already have a recorded origin keep syncing from it, and the list does not correct an origin that was recorded wrongly before the upgrade.
 

@@ -136,7 +136,11 @@ fn merge_into_vecs(
 /// - Dedupes against entries already present (env / CLI takes precedence)
 /// - No-op when `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS` is set to a truthy value
 pub fn merge_seeds(config: &mut Config) {
-    if seeds_disabled() {
+    merge_seeds_unless(seeds_disabled(), config);
+}
+
+fn merge_seeds_unless(disabled: bool, config: &mut Config) {
+    if disabled {
         info!("bootstrap seed list disabled via TWIGPINE_BOOTSTRAP_DISABLE_SEEDS");
         return;
     }
@@ -360,6 +364,25 @@ mod tests {
         let mut origins = vec!["https://op.example.com".to_string()];
         merge_mirror_origins(&list, &mut origins);
         assert_eq!(origins, ["https://op.example.com", "https://a.example.com"]);
+    }
+
+    #[test]
+    fn seeds_fill_mirror_origins_unless_disabled() {
+        use clap::Parser as _;
+        let config = || {
+            Config::try_parse_from(["twigpine-node", "--mirror-origins", "https://op.example"])
+                .unwrap()
+        };
+        let mut disabled = config();
+        merge_seeds_unless(true, &mut disabled);
+        assert_eq!(disabled.mirror_origins, ["https://op.example"]);
+
+        let mut enabled = config();
+        merge_seeds_unless(false, &mut enabled);
+        assert!(enabled
+            .mirror_origins
+            .contains(&"https://node.gitlawb.com".to_string()));
+        assert_eq!(enabled.validate(), Ok(()));
     }
 
     #[test]
