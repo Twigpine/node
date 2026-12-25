@@ -111,10 +111,9 @@ fn gitignore(sb: &Sandbox) -> Vec<u8> {
 fn assert_refused_unchanged(before: &[u8], message: &str) {
     let sb = sandbox(Some(before));
     let (stderr, uploaded) = publish(&sb);
-    assert_eq!(
-        String::from_utf8_lossy(&gitignore(&sb)),
-        String::from_utf8_lossy(before)
-    );
+    // Compare the raw bytes: `from_utf8_lossy` maps every invalid sequence to
+    // the same replacement character, so it would accept a corrupted file.
+    assert_eq!(gitignore(&sb).as_slice(), before);
     assert!(!uploaded, "publish must stop before the upload");
     assert!(stderr.contains(message), "{stderr}");
 }
