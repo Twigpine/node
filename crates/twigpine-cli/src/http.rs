@@ -1157,6 +1157,11 @@ pub(crate) fn total_count(resp: &reqwest::Response) -> Option<u64> {
         .ok()
 }
 
+/// Pages one repo listing may take: 20,000 repos at the node's page size, about
+/// what fits under `API_JSON_BODY_CAP`. Stops a node that sends tiny or padded
+/// pages and always claims there is more.
+const MAX_REPO_LIST_PAGES: usize = 100;
+
 /// Read every repo behind `path`, a `GET /api/v1/repos` target with or without
 /// a query. The node returns one page and the full count; an older node returns
 /// every row at once, which the count then matches. A failed page fails the
@@ -1172,7 +1177,7 @@ pub(crate) async fn read_repo_list(
     let mut repos = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let (mut offset, mut bytes) = (0, 0);
-    loop {
+    for _ in 0..MAX_REPO_LIST_PAGES {
         let target = match offset {
             0 => path.to_owned(),
             _ => format!("{path}{separator}limit=200&offset={offset}"),
@@ -1206,6 +1211,7 @@ pub(crate) async fn read_repo_list(
             return Ok(repos);
         }
     }
+    anyhow::bail!("{what} did not end after {MAX_REPO_LIST_PAGES} pages")
 }
 
 /// Test helper for signed requests: true when the request's signature

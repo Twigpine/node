@@ -4026,6 +4026,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repo_list_via_mcp_stops_a_node_that_drips_rows() {
+        let mut server = mockito::Server::new_async().await;
+        let pages = server
+            .mock("GET", mockito::Matcher::Regex("^/api/v1/repos".to_string()))
+            .with_header("X-Total-Count", "1000000")
+            .with_body("[1]")
+            .expect(100)
+            .create_async()
+            .await;
+        let err = call_tool("repo_list", json!({}), &server.url(), None)
+            .await
+            .expect_err("an endless listing must not be accepted");
+        assert_eq!(err.to_string(), "repo_list did not end after 100 pages");
+        pages.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_json_ok_plain_text_denial_surfaces_status() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
