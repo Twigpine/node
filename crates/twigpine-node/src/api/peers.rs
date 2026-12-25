@@ -545,7 +545,7 @@ pub async fn notify_sync(
     if unsigned {
         tracing::warn!(
             did = %req.node_did,
-            "accepted unsigned sync notify; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
+            "accepted unsigned sync notify as a sync hint only; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
         );
     }
 
@@ -571,25 +571,28 @@ pub async fn notify_sync(
         )
         .await?;
 
-    // Mirror the gossipsub-receive handler: insert the same record we'd
-    // get from the libp2p path, so /api/v1/events/ref-updates reflects
-    // pushes that arrive over either transport.
-    let update = crate::db::ReceivedRefUpdate {
-        id: uuid::Uuid::new_v4().to_string(),
-        node_did: req.node_did.clone(),
-        pusher_did: req.pusher_did.clone().unwrap_or_default(),
-        repo: req.repo.clone(),
-        owner_did: req.owner_did.clone(),
-        ref_name: req.ref_name.clone(),
-        old_sha: req.old_sha.clone().unwrap_or_default(),
-        new_sha: req.new_sha.clone(),
-        timestamp: effective_timestamp.to_string(),
-        cert_id: req.cert_id.clone(),
-        received_at: now,
-        from_peer: format!("http:{}", req.node_did),
-    };
-    if let Err(e) = state.db.insert_ref_update(&update).await {
-        tracing::warn!(err = %e, repo = %req.repo, "failed to insert ref-update from sync notify");
+    // Mirror the gossipsub-receive handler: a signed notify stores the same
+    // record we'd get from the libp2p path, so /api/v1/events/ref-updates
+    // reflects pushes that arrive over either transport. An unsigned one does
+    // not prove `node_did` sent it, so it only queues the sync above.
+    if !unsigned {
+        let update = crate::db::ReceivedRefUpdate {
+            id: uuid::Uuid::new_v4().to_string(),
+            node_did: req.node_did.clone(),
+            pusher_did: req.pusher_did.clone().unwrap_or_default(),
+            repo: req.repo.clone(),
+            owner_did: req.owner_did.clone(),
+            ref_name: req.ref_name.clone(),
+            old_sha: req.old_sha.clone().unwrap_or_default(),
+            new_sha: req.new_sha.clone(),
+            timestamp: effective_timestamp.to_string(),
+            cert_id: req.cert_id.clone(),
+            received_at: now,
+            from_peer: format!("http:{}", req.node_did),
+        };
+        if let Err(e) = state.db.insert_ref_update(&update).await {
+            tracing::warn!(err = %e, repo = %req.repo, "failed to insert ref-update from sync notify");
+        }
     }
 
     tracing::info!(
@@ -874,6 +877,20 @@ mod tests {
         req
     }
 
+    /// A POST carrying a REAL RFC 9421 signature by `kp`.
+    fn real_signed_post(kp: &Keypair, path: &str, body: &str, peer: &str) -> Request<Body> {
+        let s = sign_request(kp, "POST", path, body.as_bytes());
+        let mut req = unsigned_post(path, body, peer);
+        for (name, value) in [
+            ("content-digest", s.content_digest),
+            ("signature-input", s.signature_input),
+            ("signature", s.signature),
+        ] {
+            req.headers_mut().insert(name, value.parse().unwrap());
+        }
+        req
+    }
+
     fn require_signed_peer_writes(state: &mut AppState) {
         let mut cfg = (*state.config).clone();
         cfg.require_signed_peer_writes = true;
@@ -1068,6 +1085,21 @@ mod tests {
             .await
             .unwrap();
         did
+    }
+
+    /// [`seed_peer`] for a test that has to sign as the peer.
+    async fn seed_signing_peer(state: &AppState) -> Keypair {
+        let keypair = Keypair::generate();
+        state
+            .db
+            .upsert_peer(
+                &keypair.did().to_string(),
+                "https://peer.example.com",
+                crate::db::PeerWriteAuthority::Unproven,
+            )
+            .await
+            .unwrap();
+        keypair
     }
 
     async fn seed_ping_peer_row(pool: &PgPool, did: &str, http_url: &str, last_ping_ok: bool) {
@@ -1497,10 +1529,12 @@ mod tests {
         // writes its ref-update row.
         let state = test_state(pool.clone()).await;
         let db = state.db.clone();
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let router = crate::server::build_router(state);
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &notify_body("z6Mkfoo/hello", &peer_did),
                 "198.51.100.22:5000",
@@ -1531,10 +1565,59 @@ mod tests {
         );
     }
 
+    /// The gossip twin of this is
+    /// `an_unsigned_event_naming_a_known_peer_never_reaches_the_public_feeds`.
+    #[sqlx::test]
+    async fn sync_notify_unsigned_queues_the_sync_but_writes_no_ref_update(pool: PgPool) {
+        let state = test_state(pool.clone()).await;
+        let db = state.db.clone();
+        let victim = seed_signing_peer(&state).await;
+        let body = notify_body("z6Mkfoo/hello", &victim.did().to_string());
+        let router = crate::server::build_router(state);
+
+        let resp = router
+            .clone()
+            .oneshot(unsigned_post(
+                "/api/v1/sync/notify",
+                &body,
+                "198.51.100.26:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(db.dequeue_pending_syncs(100).await.unwrap().len(), 1);
+        let feed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            feed, 0,
+            "an unsigned notify must not become push history in the named peer's name"
+        );
+
+        // Someone else's valid signature does not prove the named peer either.
+        let resp = router
+            .oneshot(real_signed_post(
+                &Keypair::generate(),
+                "/api/v1/sync/notify",
+                &body,
+                "198.51.100.27:5000",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let feed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(feed, 0, "a mismatched signer must write no feed row");
+    }
+
     #[sqlx::test]
     async fn sync_notify_queues_a_wrong_origin_for_the_workers_decision(pool: PgPool) {
         let state = test_state(pool.clone()).await;
-        let attacker_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let attacker_did = peer.did().to_string();
         let origin_did = "did:key:z6MkRecordedOrigin";
         state
             .db
@@ -1550,7 +1633,8 @@ mod tests {
             .unwrap();
         let router = crate::server::build_router(state);
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &notify_body("z6Mkfoo/hello", &attacker_did),
                 "198.51.100.23:5000",
@@ -1710,10 +1794,12 @@ mod tests {
     async fn sync_notify_canonicalizes_a_full_did_queue_spelling(pool: PgPool) {
         let state = test_state(pool.clone()).await;
         let db = state.db.clone();
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let router = crate::server::build_router(state);
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &notify_body("did:key:z6Mkfoo/hello", &peer_did),
                 "198.51.100.33:5000",
@@ -1740,7 +1826,8 @@ mod tests {
     async fn sync_notify_preserves_origin_timestamp_for_sync_lag(pool: PgPool) {
         let state = test_state(pool).await;
         let db = state.db.clone();
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         // Distinct publish and land instants: the feed row must carry publish
         // semantics while only the queue row sees lag_origin.
         let timestamp = "2026-08-16T00:00:00Z";
@@ -1757,7 +1844,8 @@ mod tests {
         let router = crate::server::build_router(state);
 
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &body,
                 "198.51.100.23:5000",
@@ -1936,7 +2024,8 @@ mod tests {
     async fn sync_notify_accepts_sha256_object_ids_and_omitted_legacy_fields(pool: PgPool) {
         let state = test_state(pool).await;
         let db = state.db.clone();
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let body = serde_json::json!({
             "repo": "z6Mkfoo/sha256repo",
             "ref_name": "refs/heads/main",
@@ -1946,7 +2035,8 @@ mod tests {
         .to_string();
         let router = crate::server::build_router(state);
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &body,
                 "198.51.100.80:5000",
@@ -2568,20 +2658,7 @@ mod tests {
     /// is what lets a valid signature be pointed at a row it does not own,
     /// which is the RUSTSEC-2022-0009 shape.
     fn real_signed_announce(kp: &Keypair, body: &str, peer: &str) -> Request<Body> {
-        let path = "/api/v1/peers/announce";
-        let s = sign_request(kp, "POST", path, body.as_bytes());
-        let mut req = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("content-digest", s.content_digest)
-            .header("signature-input", s.signature_input)
-            .header("signature", s.signature)
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
-        req
+        real_signed_post(kp, "/api/v1/peers/announce", body, peer)
     }
 
     /// U5 scenario 1: the lowest-privilege caller there is, fully
