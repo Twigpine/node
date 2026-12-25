@@ -385,3 +385,43 @@ async fn test_cmd_restore_force_aborts_on_n() {
     let dst_kp = load_keypair_from_dir(Some(dst_dir.path())).unwrap();
     assert_eq!(original_did, dst_kp.did());
 }
+
+/// Restore replaces the files a bind or rotate in another process may be about
+/// to write, so it has to wait for the lock those commands hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_waits_for_a_running_keygraft_command() {
+    let src_dir = TempDir::new().unwrap();
+    let dst_dir = TempDir::new().unwrap();
+    cmd_new(Some(src_dir.path().to_path_buf()), false)
+        .await
+        .unwrap();
+    let backup_path = src_dir.path().join("identity.backup.json");
+    cmd_backup(
+        Some(backup_path.clone()),
+        Some(src_dir.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+
+    let running = KeygraftLock::acquire(dst_dir.path()).unwrap();
+    let dest = dst_dir.path().to_path_buf();
+    let restore = tokio::spawn(async move {
+        cmd_restore_with_reader(backup_path, Some(dest), false, &mut std::io::empty()).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !dst_dir.path().join("identity.pem").exists(),
+        "restore wrote the identity while another command held the lock"
+    );
+
+    drop(running);
+    tokio::time::timeout(std::time::Duration::from_secs(20), restore)
+        .await
+        .expect("restore must finish once the lock is free")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        load_keypair_from_dir(Some(src_dir.path())).unwrap().did(),
+        load_keypair_from_dir(Some(dst_dir.path())).unwrap().did()
+    );
+}
