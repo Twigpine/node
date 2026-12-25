@@ -995,3 +995,76 @@ async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
         );
     }
 }
+
+/// A recovered file must appear in the working tree whatever its name. Git
+/// quotes non-ASCII names in its default output, and glob characters mean
+/// something else in a sparse-checkout file, so either one used to leave the
+/// file missing after the CLI had reported it recovered.
+#[tokio::test]
+async fn recovered_files_appear_whatever_their_names() {
+    use twigpine_core::encrypt::seal_blob;
+
+    let mut names = vec![
+        "secret/b.txt",
+        "secret/caf\u{e9}.txt",
+        "secret/a[1].txt",
+        "secret/a b.txt",
+    ];
+    // Windows refuses these names outright.
+    if cfg!(unix) {
+        names.extend([
+            "secret/s*r?.txt",
+            "secret/back\\slash",
+            "secret/end ",
+            "secret/two\nlines",
+        ]);
+    }
+    for name in names {
+        let (td, url) = bare_remote(&[
+            ("public/a.txt", b"pub\n"),
+            (name, b"SECRET\n"),
+            ("secret/other.txt", b"OTHER\n"),
+        ]);
+        let bare = url.strip_prefix("file://").unwrap();
+        g(
+            &["config", "uploadpack.allowFilter", "true"],
+            Path::new(bare),
+        );
+        let dest = td.path().join("dest");
+        setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
+        std::fs::remove_dir_all(bare).unwrap();
+        let out = Command::new("git")
+            .args(["-C", dest.to_str().unwrap(), "rev-parse"])
+            .arg(format!("HEAD:{name}"))
+            .output()
+            .unwrap();
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        let reader = twigpine_core::identity::Keypair::generate();
+        let mut server = mockito::Server::new_async().await;
+        let _inventory = mock_inventory(&mut server, &oid).await;
+        let _envelope = server
+            .mock(
+                "GET",
+                format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
+            )
+            .with_body(seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap())
+            .create_async()
+            .await;
+        let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+            .await
+            .unwrap();
+        assert_eq!(paths, [name]);
+
+        materialize_recovered(&dest, &paths, &server.url());
+        assert_eq!(
+            std::fs::read(dest.join(name)).ok().as_deref(),
+            Some(b"SECRET\n".as_slice()),
+            "{name:?} was reported recovered but is not in the working tree"
+        );
+        assert!(
+            !dest.join("secret/other.txt").exists(),
+            "recovering {name:?} must not include a file that was not recovered"
+        );
+    }
+}

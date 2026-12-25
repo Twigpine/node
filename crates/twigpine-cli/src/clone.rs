@@ -9,6 +9,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -175,6 +176,76 @@ fn sparse_patterns(glob: &str) -> Vec<String> {
     match glob.strip_suffix("/**") {
         Some(base) => vec![format!("{base}/")],
         None => vec![glob.to_string(), format!("{glob}/")],
+    }
+}
+
+/// The sparse-checkout line that includes exactly `path`. Glob characters are
+/// escaped so they match themselves, as is a space, which git trims at the end
+/// of a line. A control character could end the line early, so it becomes `?`,
+/// which matches any one character.
+fn sparse_line_for_path(path: &str) -> String {
+    let mut line = String::from("/");
+    for c in path.chars() {
+        match c {
+            '\\' | '*' | '?' | '[' | ' ' => line.extend(['\\', c]),
+            c if c.is_ascii_control() => line.push('?'),
+            c => line.push(c),
+        }
+    }
+    line.push('\n');
+    line
+}
+
+/// Blob oid to repo-relative path for the cloned HEAD. `-z` because git
+/// otherwise quotes and escapes any name that is not plain ASCII.
+fn tree_paths(dest_str: &str) -> Result<HashMap<String, String>> {
+    let ls = Command::new("git")
+        .args(["-C", dest_str, "ls-tree", "-r", "-z", "HEAD"])
+        .output()?;
+    let mut paths = HashMap::new();
+    for entry in String::from_utf8_lossy(&ls.stdout).split('\0') {
+        if let Some((meta, path)) = entry.split_once('\t') {
+            if let Some(oid) = meta.split_whitespace().nth(2) {
+                paths.insert(oid.to_string(), path.to_string());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Re-include recovered `paths` if this was a sparse clone, then write them to
+/// the working tree. Failures warn: the clone itself has already succeeded.
+fn materialize_recovered(dest: &Path, paths: &[String], node: &str) {
+    let spec = dest.join(".git/info/sparse-checkout");
+    if spec.exists() {
+        match std::fs::read_to_string(&spec) {
+            Ok(mut s) => {
+                for p in paths {
+                    s.push_str(&sparse_line_for_path(p));
+                }
+                if let Err(e) = std::fs::write(&spec, &s) {
+                    eprintln!(
+                        "warning: failed to update sparse-checkout, recovered files may not appear: {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to read sparse-checkout, recovered files may not appear: {e}"
+                );
+            }
+        }
+    }
+    // Only `reapply` acts on new sparse rules: a plain checkout leaves files the
+    // old rules skipped out of the working tree. Either can lazy-fetch through
+    // the remote helper, so both run under the clone's effective node.
+    let update: &[&str] = if spec.exists() {
+        &["sparse-checkout", "reapply"]
+    } else {
+        &["checkout", "--", "."]
+    };
+    if let Err(e) = git(dest, update, Some(node)) {
+        eprintln!("warning: checkout after recovery failed, recovered files may not appear: {e}");
     }
 }
 
@@ -476,7 +547,6 @@ async fn recover_encrypted_blobs(
     dest: &Path,
     keypair: &twigpine_core::identity::Keypair,
 ) -> Result<Vec<String>> {
-    use std::collections::HashMap;
     use twigpine_core::encrypt::{open_blob, MAX_ENCRYPTED_ENVELOPE_BYTES};
 
     let dest_str = dest.to_str().context("dest path not utf-8")?;
@@ -502,17 +572,7 @@ async fn recover_encrypted_blobs(
     }
 
     // Map oid -> repo-relative path from the cloned tree.
-    let ls = Command::new("git")
-        .args(["-C", dest_str, "ls-tree", "-r", "HEAD"])
-        .output()?;
-    let mut oid_to_path: HashMap<String, String> = HashMap::new();
-    for line in String::from_utf8_lossy(&ls.stdout).lines() {
-        if let Some((meta, path)) = line.split_once('\t') {
-            if let Some(oid) = meta.split_whitespace().nth(2) {
-                oid_to_path.insert(oid.to_string(), path.to_string());
-            }
-        }
-    }
+    let oid_to_path = tree_paths(dest_str)?;
 
     let mut recovered = Vec::new();
     for entry in body.blobs {
@@ -755,35 +815,7 @@ pub async fn run(args: CloneArgs) -> Result<()> {
         }
 
         if !paths.is_empty() {
-            // Re-include recovered paths if this was a sparse clone, then
-            // materialize them in the working tree.
-            let spec = dest.join(".git/info/sparse-checkout");
-            if spec.exists() {
-                match std::fs::read_to_string(&spec) {
-                    Ok(mut s) => {
-                        for p in &paths {
-                            s.push_str(&format!("/{p}\n"));
-                        }
-                        if let Err(e) = std::fs::write(&spec, &s) {
-                            eprintln!(
-                                "warning: failed to update sparse-checkout, recovered files may not appear: {e}"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "warning: failed to read sparse-checkout, recovered files may not appear: {e}"
-                        );
-                    }
-                }
-            }
-            // A checkout can lazy-fetch through the remote helper, so it runs
-            // under the same effective-node environment as the clone itself.
-            if let Err(e) = git(&dest, &["checkout", "--", "."], Some(&args.node)) {
-                eprintln!(
-                    "warning: checkout after recovery failed, recovered files may not appear: {e}"
-                );
-            }
+            materialize_recovered(&dest, &paths, &args.node);
             println!(
                 "Recovered {} private file(s) you are authorized to read",
                 paths.len()
