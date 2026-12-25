@@ -3768,12 +3768,21 @@ fn canonical_repo_sql(columns: &str, owner_key: &str, name: &str) -> String {
 /// one. A legacy database can hold several spellings of the root scope ("/",
 /// "/**", "", "/*"), and `visibility_check` requires the caller to be listed by
 /// all of them; selecting one rule here would let the others overrule it.
+///
+/// Deliberately a grouped subquery joined on `d.id`, not a `LATERAL` probe:
+/// the lateral form rescans `visibility_rules` once per candidate row
+/// (thousands of sequential scans on a listing page), while this form scans the
+/// table once, aggregates each repo's matching rules, and hash-joins the
+/// result. `array_agg` over a repo with no matching rule is NULL, exactly as
+/// the lateral's aggregate was.
 fn root_rule_join_sql() -> String {
     format!(
-        "LEFT JOIN LATERAL (
-             SELECT array_agg(reader_dids) AS reader_dids_list FROM visibility_rules v
-             WHERE v.repo_id = d.id AND v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
-         ) root_rules ON TRUE"
+        "LEFT JOIN (
+             SELECT v.repo_id, array_agg(v.reader_dids) AS reader_dids_list
+             FROM visibility_rules v
+             WHERE v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
+             GROUP BY v.repo_id
+         ) root_rules ON root_rules.repo_id = d.id"
     )
 }
 
