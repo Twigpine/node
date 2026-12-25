@@ -89,7 +89,7 @@ These are documented limitations of the current live release. They should be pri
 ### Peer route hardening rollout
 - Peer announce and sync notification routes accept signed requests and verify DID matches when a signature is present.
 - **Impact:** Unsigned peer writes are still accepted by default so existing live nodes can keep communicating during rolling upgrades.
-- **Mitigation:** After all active peers run signed-node builds, operators can set `TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true`.
+- **Mitigation:** After all active peers run signed-node builds, operators can set `TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true`. In either mode, only nodes in `TWIGPINE_MIRROR_ORIGINS` and the Twigpine-run seeds can start a new mirror.
 - **Fix target:** staged rollout
 
 ---

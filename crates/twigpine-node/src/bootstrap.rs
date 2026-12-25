@@ -35,6 +35,11 @@ struct BootstrapPeer {
     #[allow(dead_code)]
     did: Option<String>,
     http_url: Option<String>,
+    /// Lets every node with seeds enabled create mirrors from this peer. That
+    /// is authority over which node is recorded as a repo's origin, so it is
+    /// separate from being listed as a seed.
+    #[serde(default)]
+    mirror_origin: bool,
     #[cfg(feature = "p2p")]
     p2p_multiaddr: Option<String>,
     #[allow(dead_code)]
@@ -66,6 +71,20 @@ fn parse_seed_list(json: &str) -> Result<BootstrapList, String> {
         ));
     }
     Ok(list)
+}
+
+/// Adds the seeds marked `mirror_origin` to the operator's own list.
+fn merge_mirror_origins(list: &BootstrapList, mirror_origins: &mut Vec<String>) {
+    for url in list
+        .peers
+        .iter()
+        .filter(|peer| peer.mirror_origin)
+        .filter_map(|peer| peer.http_url.as_ref())
+    {
+        if !url.is_empty() && !mirror_origins.contains(url) {
+            mirror_origins.push(url.clone());
+        }
+    }
 }
 
 /// Pure merge: appends entries from `list` to the two vectors, deduping.
@@ -113,6 +132,7 @@ fn merge_into_vecs(
 ///
 /// - Appends any `http_url` to `config.bootstrap_peers` (used by gossip_task)
 /// - Appends any valid `p2p_multiaddr` to `config.p2p_bootstrap` (used by libp2p)
+/// - Appends any `mirror_origin` seed's `http_url` to `config.mirror_origins`
 /// - Dedupes against entries already present (env / CLI takes precedence)
 /// - No-op when `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS` is set to a truthy value
 pub fn merge_seeds(config: &mut Config) {
@@ -129,6 +149,7 @@ pub fn merge_seeds(config: &mut Config) {
         }
     };
 
+    merge_mirror_origins(&list, &mut config.mirror_origins);
     let counts = merge_into_vecs(
         list,
         &mut config.bootstrap_peers,
@@ -319,5 +340,46 @@ mod tests {
         // must always be valid, since it's compiled into the binary.
         parse_seed_list(EMBEDDED_PEERS_JSON)
             .expect("embedded bootstrap-peers.json must always parse");
+    }
+
+    /// Being a seed is not authority to create mirrors (#885).
+    #[test]
+    fn only_marked_seeds_become_mirror_origins() {
+        let list = parse_seed_list(
+            r#"{
+                "version": 1,
+                "peers": [
+                    { "name": "marked", "http_url": "https://a.example.com", "mirror_origin": true },
+                    { "name": "unmarked", "http_url": "https://b.example.com" },
+                    { "name": "no-url", "mirror_origin": true },
+                    { "name": "listed", "http_url": "https://op.example.com", "mirror_origin": true }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut origins = vec!["https://op.example.com".to_string()];
+        merge_mirror_origins(&list, &mut origins);
+        assert_eq!(origins, ["https://op.example.com", "https://a.example.com"]);
+    }
+
+    #[test]
+    fn embedded_mirror_origins_are_the_twigpine_nodes() {
+        let list = parse_seed_list(EMBEDDED_PEERS_JSON).unwrap();
+        assert!(list
+            .peers
+            .iter()
+            .filter(|peer| peer.mirror_origin)
+            .all(|peer| peer.operator.as_deref() == Some("Twigpine")));
+        let mut origins = Vec::new();
+        merge_mirror_origins(&list, &mut origins);
+        assert_eq!(
+            origins,
+            [
+                "https://node.gitlawb.com",
+                "https://node2.gitlawb.com",
+                "https://node3.gitlawb.com",
+                "https://manila.gitlawb.com",
+            ]
+        );
     }
 }

@@ -30,6 +30,7 @@ use crate::resolver_policy::Denial;
 
 const MAX_WITHHELD_PATHS_JSON_BYTES: usize = 1024 * 1024;
 const MAX_ICAPTCHA_PROOF_JSON_BYTES: usize = 16 * 1024;
+const MAX_NODE_INFO_JSON_BYTES: usize = 64 * 1024;
 const MAX_REPLICATION_LIST_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
@@ -195,6 +196,7 @@ async fn run(state: crate::state::AppState, shutdown_rx: &mut tokio::sync::watch
                     machine_id.as_deref(),
                     &client,
                     &git_source,
+                    &FirstSyncOrigins::Configured,
                 )
                 .await;
             }
@@ -233,6 +235,63 @@ fn sync_lag_from_datetime(origin: DateTime<Utc>, visible_at: DateTime<Utc>) -> O
     // observation in the histogram's tail buckets, so past a day the value is
     // ignored rather than sampled.
     (lag <= MAX_SYNC_LAG_OBSERVATION).then_some(lag)
+}
+
+/// Which peers may create a mirror this node does not hold yet.
+///
+/// A peer row proves nothing about who hosts a repo: anyone can announce a
+/// fresh DID, or an unseen DID that is not theirs, with any public URL. The
+/// first sync also records the origin that every later sync must match, so it
+/// is limited to `Config::mirror_origins`. Re-syncs use the recorded origin
+/// and never consult this.
+enum FirstSyncOrigins {
+    Configured,
+    /// Worker tests about something else. No production code can build this.
+    #[cfg(test)]
+    AnyPeer,
+}
+
+impl FirstSyncOrigins {
+    /// Cheap check, made before any contact with the peer.
+    fn lists(&self, mirror_origins: &[String], origin_url: &str) -> bool {
+        match self {
+            FirstSyncOrigins::Configured => mirror_origins
+                .iter()
+                .any(|url| url.trim().trim_end_matches('/') == origin_url),
+            #[cfg(test)]
+            FirstSyncOrigins::AnyPeer => true,
+        }
+    }
+
+    /// Whether the listed URL answers as `node_did`. Without this, a peer that
+    /// announced its own DID with a listed node's URL would be recorded as the
+    /// origin, and could then move its row to a server it controls. An error
+    /// means the origin gave no usable answer, so the sync should be retried.
+    async fn confirms(
+        &self,
+        client: &reqwest::Client,
+        origin_url: &str,
+        node_did: &str,
+    ) -> anyhow::Result<bool> {
+        match self {
+            FirstSyncOrigins::Configured => {
+                #[derive(serde::Deserialize)]
+                struct NodeInfo {
+                    did: String,
+                }
+                let resp = client.get(format!("{origin_url}/")).send().await?;
+                anyhow::ensure!(
+                    resp.status().is_success(),
+                    "node info returned {}",
+                    resp.status()
+                );
+                let info: NodeInfo = read_peer_json(resp, MAX_NODE_INFO_JSON_BYTES).await?;
+                Ok(info.did == node_did)
+            }
+            #[cfg(test)]
+            FirstSyncOrigins::AnyPeer => Ok(true),
+        }
+    }
 }
 
 enum GitSource {
@@ -774,6 +833,7 @@ async fn process_batch(
     machine_id: Option<&str>,
     client: &reqwest::Client,
     git_source: &GitSource,
+    first_sync_origins: &FirstSyncOrigins,
 ) {
     let db = &state.db;
     let config = &state.config;
@@ -929,6 +989,11 @@ async fn process_batch(
             SyncOriginRowVerdict::FirstSync if local_path.exists() => {
                 Some("existing mirror path has no recorded sync origin")
             }
+            SyncOriginRowVerdict::FirstSync
+                if !first_sync_origins.lists(&config.mirror_origins, origin_url) =>
+            {
+                Some("peer is not a configured mirror origin; see TWIGPINE_MIRROR_ORIGINS")
+            }
             SyncOriginRowVerdict::FirstSync | SyncOriginRowVerdict::PinnedOrigin => None,
         };
         if let Some(reason) = origin_rejection {
@@ -1061,6 +1126,34 @@ async fn process_batch(
                 continue;
             }
         };
+
+        if first_sync {
+            match first_sync_origins
+                .confirms(client, origin_url, node_did)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(repo = %canonical_repo_slug, node_did = %node_did, origin = %origin_url, count = item_count, "mirror origin does not answer as the queued peer DID; rejecting first sync");
+                    settle_sync_rows(
+                        db,
+                        &raw_repos,
+                        canonical_repo_slug,
+                        node_did,
+                        &attempt_ts,
+                        "failed",
+                        Some("rejected"),
+                    )
+                    .await;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(repo = %canonical_repo_slug, node_did = %node_did, origin = %origin_url, count = item_count, err = %e, "cannot confirm the mirror origin's DID; leaving sync rows pending");
+                    record_sync_processed_many("deferred", item_count);
+                    continue;
+                }
+            }
+        }
 
         let visibility_blocked = if first_sync {
             crate::mirror_visibility::probe(client, origin_url, node_did, canonical_repo_slug)
@@ -3528,7 +3621,59 @@ mod tests {
     ) {
         let mut state = state.clone();
         Arc::make_mut(&mut state.config).repos_dir = repos_dir.to_path_buf();
-        process_batch(&state, None, client, git_source).await;
+        process_batch(&state, None, client, git_source, &FirstSyncOrigins::AnyPeer).await;
+    }
+
+    /// Run one batch with the production first-sync rule.
+    async fn run_batch_listing(
+        state: &crate::state::AppState,
+        repos_dir: &Path,
+        mirror_origins: &[&str],
+    ) {
+        let mut state = state.clone();
+        let config = Arc::make_mut(&mut state.config);
+        config.repos_dir = repos_dir.to_path_buf();
+        config.mirror_origins = mirror_origins.iter().map(|u| u.to_string()).collect();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        process_batch(
+            &state,
+            None,
+            &client,
+            &GitSource::Unhardened,
+            &FirstSyncOrigins::Configured,
+        )
+        .await;
+    }
+
+    /// A node over HTTP: `GET /` answers with `info`, and `repos` are served
+    /// over git's dumb protocol from `root`.
+    async fn http_node(root: &Path, info: (u16, String)) -> (String, tokio::task::AbortHandle) {
+        use axum::response::IntoResponse as _;
+        let root = root.to_path_buf();
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::get(move || async move {
+                    (
+                        axum::http::StatusCode::from_u16(info.0).unwrap(),
+                        info.1.clone(),
+                    )
+                }),
+            )
+            .fallback(move |uri: axum::http::Uri| async move {
+                match std::fs::read(root.join(uri.path().trim_start_matches('/'))) {
+                    Ok(bytes) => bytes.into_response(),
+                    Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, task.abort_handle())
+    }
+
+    fn node_info(did: &str) -> (u16, String) {
+        (200, serde_json::json!({ "did": did }).to_string())
     }
 
     /// Use a rooted path without a Windows drive prefix in the remote fixture.
@@ -5609,6 +5754,205 @@ git "$@"
         assert!(mirror.is_dir(), "mirror missing at {}", mirror.display());
         assert!(object_count(&mirror) > 0, "mirror has no objects");
         assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
+    }
+
+    /// `rooted_remote`, prepared for git's dumb HTTP protocol, with its root.
+    fn dumb_http_remote(rel: &str) -> (TempDir, PathBuf) {
+        let (td, url) = rooted_remote(&[rel]);
+        let root = PathBuf::from(url.strip_prefix("file://").unwrap());
+        g(&["update-server-info"], &root.join(rel));
+        (td, root)
+    }
+
+    async fn unsigned_notify(state: &crate::state::AppState, repo: &str, did: &str) {
+        use tower::ServiceExt as _;
+
+        let body = serde_json::json!({
+            "repo": repo,
+            "ref_name": "refs/heads/main",
+            "new_sha": "0".repeat(40),
+            "node_did": did,
+        })
+        .to_string();
+        let mut req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/v1/sync/notify")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "198.51.100.50:5000"
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
+        ));
+        let resp = crate::server::build_router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    async fn recorded_origin(pool: &PgPool, id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT origin_node_did FROM repos WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .flatten()
+    }
+
+    /// #885: a peer that registered itself unsigned must not become the recorded
+    /// origin of somebody else's repo by notifying first. That includes a peer
+    /// row squatting the repo owner's DID or the genuine node's DID.
+    #[sqlx::test]
+    async fn unsigned_first_sync_cannot_claim_another_owners_origin(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let genuine = "did:key:z6MkGenuine";
+        let (_remote, root) = dumb_http_remote(repo);
+        let (genuine_url, _server) = http_node(&root, node_info(genuine)).await;
+
+        for squatted in ["did:key:z6MkAttacker", "did:key:z6Mkfoo", genuine] {
+            let attacker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            attacker.set_nonblocking(true).unwrap();
+            let attacker_url = format!("http://{}", attacker.local_addr().unwrap());
+            seed_local_peer(&pool, squatted, &attacker_url).await;
+            unsigned_notify(&state, repo, squatted).await;
+            run_batch_listing(&state, &repos_dir, &[&genuine_url]).await;
+
+            assert_eq!(recorded_origin(&pool, repo).await, None, "{squatted}");
+            assert_eq!(sync_status_for(&pool, repo, squatted).await, "failed");
+            assert!(mirrors_under(&repos_dir).is_empty());
+            assert_eq!(
+                attacker.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "an unlisted peer must not be contacted"
+            );
+        }
+
+        // The genuine node's signed announce repoints its row; its sync lands.
+        sqlx::query("UPDATE peers SET http_url = $1 WHERE did = $2")
+            .bind(&genuine_url)
+            .bind(genuine)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sync_queue")
+            .execute(&pool)
+            .await
+            .unwrap();
+        unsigned_notify(&state, repo, genuine).await;
+        run_batch_listing(&state, &repos_dir, &[&genuine_url]).await;
+        assert_eq!(sync_status(&pool, repo).await, "done");
+        assert_eq!(recorded_origin(&pool, repo).await.as_deref(), Some(genuine));
+        assert!(object_count(&repos_dir.join("z6Mkfoo/hello.git")) > 0);
+    }
+
+    /// #885: announcing your own DID with a listed node's URL gets genuine
+    /// content but would record your DID, which you can later repoint.
+    #[sqlx::test]
+    async fn first_sync_refuses_a_foreign_did_on_a_listed_url(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let attacker = "did:key:z6MkAttacker";
+        let (_remote, root) = dumb_http_remote(repo);
+        let (url, _server) = http_node(&root, node_info("did:key:z6MkGenuine")).await;
+        seed_local_peer(&pool, attacker, &url).await;
+        enqueue(&state.db, repo, attacker).await;
+
+        run_batch_listing(&state, &repos_dir, &[&url]).await;
+
+        assert_eq!(
+            recorded_origin(&pool, repo).await,
+            None,
+            "foreign DID recorded as origin"
+        );
+        assert_eq!(sync_status(&pool, repo).await, "failed");
+        assert!(mirrors_under(&repos_dir).is_empty());
+    }
+
+    /// #885: no usable answer from a listed origin is an outage, not a denial.
+    /// The row waits, nothing is recorded, and the next good answer completes it.
+    #[sqlx::test]
+    async fn first_sync_waits_for_a_listed_origin_to_answer(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkGenuine";
+        let (_remote, root) = dumb_http_remote(repo);
+        seed_local_peer(&pool, did, "http://unset.invalid").await;
+        enqueue(&state.db, repo, did).await;
+
+        let oversized = serde_json::json!({
+            "did": did,
+            "pad": "x".repeat(MAX_NODE_INFO_JSON_BYTES),
+        });
+        for (case, info) in [
+            ("degraded", (503, node_info(did).1)),
+            ("not json", (200, "hello".to_string())),
+            ("no did", (200, "{}".to_string())),
+            ("oversized", (200, oversized.to_string())),
+            ("down", node_info(did)),
+            ("answers", node_info(did)),
+        ] {
+            let (url, server) = http_node(&root, info).await;
+            if case == "down" {
+                server.abort();
+                while tokio::net::TcpStream::connect(url.strip_prefix("http://").unwrap())
+                    .await
+                    .is_ok()
+                {
+                    tokio::task::yield_now().await;
+                }
+            }
+            sqlx::query("UPDATE peers SET http_url = $1")
+                .bind(format!("{url}/"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_batch_listing(&state, &repos_dir, &[&format!("{url}/")]).await;
+            let (status, origin) = if case == "answers" {
+                ("done", Some(did))
+            } else {
+                ("pending", None)
+            };
+            assert_eq!(sync_status(&pool, repo).await, status, "{case}");
+            assert_eq!(
+                recorded_origin(&pool, repo).await.as_deref(),
+                origin,
+                "{case}"
+            );
+        }
+    }
+
+    /// #885: the list limits new mirrors only. A mirror with a recorded origin
+    /// keeps syncing from it when that origin is not listed.
+    #[sqlx::test]
+    async fn recorded_origin_keeps_syncing_when_unlisted(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkOrigin";
+        let (_remote, url) = rooted_remote(&[repo]);
+        seed_local_peer(&pool, did, &url).await;
+        enqueue(&state.db, repo, did).await;
+        run_batch(&state, &repos_dir).await;
+        assert_eq!(sync_status(&pool, repo).await, "done");
+
+        requeue(&pool, repo).await;
+        assert_eq!(sync_status(&pool, repo).await, "pending");
+        run_batch_listing(&state, &repos_dir, &[]).await;
+        assert_eq!(sync_status(&pool, repo).await, "done");
     }
 
     /// The import-exemption predicate is bytewise over both node-managed

@@ -115,6 +115,17 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_BOOTSTRAP_PEERS", value_delimiter = ',')]
     pub bootstrap_peers: Vec<String>,
 
+    /// Comma-separated base URLs of the nodes this node accepts new mirrors
+    /// from, for example `https://node.example.com`. The first sync of a repo
+    /// records the peer that every later sync must come from, so it is refused
+    /// unless the peer's announced URL is listed here and that URL answers with
+    /// the peer's DID. The embedded seed list adds the Twigpine-run nodes unless
+    /// `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS` is set. Being a bootstrap peer does not
+    /// list a node here. Mirrors that already have a recorded origin are not
+    /// affected.
+    #[arg(long, env = "TWIGPINE_MIRROR_ORIGINS", value_delimiter = ',')]
+    pub mirror_origins: Vec<String>,
+
     /// Require a peer write to prove its DID on any transport: RFC 9421
     /// signatures on the peer announce/sync write routes, and a payload
     /// signature on gossip ref-update events.
