@@ -31,6 +31,11 @@ use crate::resolver_policy::Denial;
 const MAX_WITHHELD_PATHS_JSON_BYTES: usize = 1024 * 1024;
 const MAX_ICAPTCHA_PROOF_JSON_BYTES: usize = 16 * 1024;
 const MAX_ORIGIN_JSON_BYTES: usize = 64 * 1024;
+/// The repo detail answer is a whole `RepoResponse`, and its `description` is
+/// bounded only by the 2 MB signed request body the create route accepts, so
+/// the node-info ceiling would reject a valid repo and leave its first sync
+/// pending forever. Keep a ceiling, but one that fits the largest valid answer.
+const MAX_ORIGIN_REPO_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLICATION_LIST_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// How to mirror a repo, decided from the origin's `withheld-paths` answer.
@@ -324,7 +329,7 @@ impl FirstSyncOrigins {
             return Ok(Some("mirror origin does not serve this repo"));
         }
         let resp = resp.error_for_status()?;
-        let repo: RepoInfo = read_peer_json(resp, MAX_ORIGIN_JSON_BYTES).await?;
+        let repo: RepoInfo = read_peer_json(resp, MAX_ORIGIN_REPO_JSON_BYTES).await?;
         // The id shape of a mirror row, as in `RepoRecord::is_mirror_row`.
         if repo.id.contains('/') {
             return Ok(Some("mirror origin only holds a mirror of this repo"));
@@ -6051,7 +6056,13 @@ git "$@"
         let info = node_info(did);
         let oversized_repo = serde_json::json!({
             "id": "x",
-            "pad": "x".repeat(MAX_ORIGIN_JSON_BYTES),
+            "pad": "x".repeat(MAX_ORIGIN_REPO_JSON_BYTES),
+        });
+        // A description may fill the whole 2 MB signed create body; the detail
+        // answer for such a repo must still be readable.
+        let largest_repo = serde_json::json!({
+            "id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "description": "x".repeat(crate::server::SIGNED_BODY_LIMIT),
         });
         for (case, info, detail) in [
             ("degraded", (503, info.1.clone()), hosted_repo()),
@@ -6067,7 +6078,7 @@ git "$@"
                 (200, oversized_repo.to_string()),
             ),
             ("down", info.clone(), hosted_repo()),
-            ("answers", info.clone(), hosted_repo()),
+            ("answers", info.clone(), (200, largest_repo.to_string())),
         ] {
             let (url, server) = http_node(&root, info, detail).await;
             if case == "down" {

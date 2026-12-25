@@ -1530,11 +1530,27 @@ impl Config {
             );
         }
         // The origin check trusts whatever answers at a listed URL. Blank entries
-        // are an unset variable passed through docker-compose.yml.
+        // are an unset variable passed through docker-compose.yml. Refuse here the
+        // forms `NetworkGit::prepare` refuses later, so a bad entry fails startup
+        // instead of failing every first sync it happens to match.
         for origin in self.mirror_origins.iter().map(|url| url.trim()) {
-            let https = url::Url::parse(origin).is_ok_and(|url| url.scheme() == "https");
-            if !origin.is_empty() && !https {
-                return Err("TWIGPINE_MIRROR_ORIGINS: every entry must be an https:// URL".into());
+            if origin.is_empty() {
+                continue;
+            }
+            let plain_https = !origin.contains('\\')
+                && url::Url::parse(origin).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                });
+            if !plain_https {
+                return Err(
+                    "TWIGPINE_MIRROR_ORIGINS: every entry must be an https:// URL without \
+                     credentials, query, or fragment"
+                        .into(),
+                );
             }
         }
         // Byte caps land in an i64 quota ledger (`as i64` at claim/session
@@ -2185,6 +2201,7 @@ mod tests {
             "",
             "https://a.example",
             "https://a.example/, https://b.example:8443",
+            "https://a.example/some/path",
         ] {
             assert_eq!(with(ok), Ok(()), "{ok:?}");
         }
@@ -2193,6 +2210,12 @@ mod tests {
             "https://a.example, http://b.example",
             "http://127.0.0.1:7545",
             "a.example",
+            // Forms `NetworkGit::prepare` refuses: accepting them here would
+            // fail every first sync that matched the entry.
+            "https://user:pw@a.example",
+            "https://a.example/?token=x",
+            "https://a.example/#frag",
+            "https://a.example\\evil.test",
         ] {
             let err = with(bad).expect_err(bad);
             assert!(err.contains("TWIGPINE_MIRROR_ORIGINS"), "{bad}: {err}");
