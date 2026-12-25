@@ -270,6 +270,13 @@ pub async fn claim_bounty(
             bounty.status
         )));
     }
+    // A bounty needs two parties: a creator who could claim it would earn trust
+    // and leaderboard credit with no counterparty (#886).
+    if crate::api::did_matches(&auth.0, &bounty.creator_did) {
+        return Err(AppError::Forbidden(
+            "the bounty creator cannot claim it".into(),
+        ));
+    }
 
     let now = Utc::now().to_rfc3339();
     state
@@ -371,6 +378,16 @@ pub async fn approve_bounty(
     if !crate::api::did_matches(&auth.0, &bounty.creator_did) {
         return Err(AppError::Forbidden(
             "only the bounty creator can approve".into(),
+        ));
+    }
+    // Rows self-claimed before claim_bounty refused it must not complete either.
+    if bounty
+        .claimant_did
+        .as_deref()
+        .is_some_and(|c| crate::api::did_matches(c, &bounty.creator_did))
+    {
+        return Err(AppError::Forbidden(
+            "the bounty creator cannot approve their own claim".into(),
         ));
     }
 

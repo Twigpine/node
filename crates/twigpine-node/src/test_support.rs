@@ -21309,6 +21309,138 @@ mod tests {
         }
     }
 
+    // ── #886: a bounty needs two parties, so its creator can neither claim it
+    // nor approve a claim of their own.
+
+    /// Seeds a public repo owned by a third party, so the creator's only
+    /// standing in these tests is having funded the bounty.
+    async fn seed_self_deal_repo(state: &AppState) -> &'static str {
+        let owner = "did:key:zB886REPOOWNERAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut repo = seed_private_repo(owner, "self-deal-repo");
+        repo.is_public = true;
+        state.db.create_repo(&repo).await.unwrap();
+        owner
+    }
+
+    #[sqlx::test]
+    async fn bounty_creator_cannot_claim_own_bounty(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = seed_self_deal_repo(&state).await;
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let bare = creator_did.strip_prefix("did:key:").unwrap().to_string();
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+
+        // The stored creator may be in either did:key spelling.
+        for (id, stored) in [("b886-full", &creator_did), ("b886-bare", &bare)] {
+            let mut bounty = seed_bounty(id, owner, "self-deal-repo", "open", None);
+            bounty.creator_did = stored.clone();
+            db.create_bounty(&bounty).await.unwrap();
+            let uri = format!("/api/v1/bounties/{id}/claim");
+
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(
+                    &creator,
+                    &uri,
+                    br#"{"wallet":"0xself"}"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{id}: creator must not claim their own bounty"
+            );
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            assert_eq!(row.status, "open", "{id}: refused claim must not lock it");
+            assert_eq!(row.claimant_did, None);
+            assert_eq!(row.claimant_wallet, None);
+
+            // Anyone else can still claim it afterwards.
+            let other = Keypair::generate();
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&other, &uri, b"{}"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{id}: second party claims");
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            assert_eq!(row.claimant_did, Some(other.did().to_string()));
+        }
+    }
+
+    /// Bounties self-claimed before the claim check existed are still in the
+    /// table, so approval has to refuse them too.
+    #[sqlx::test]
+    async fn bounty_creator_cannot_approve_own_claim(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = seed_self_deal_repo(&state).await;
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let bare = creator_did.strip_prefix("did:key:").unwrap().to_string();
+        let worker_did = Keypair::generate().did().to_string();
+        let db = state.db.clone();
+        for did in [&creator_did, &worker_did] {
+            db.register_agent(did, &[]).await.unwrap();
+        }
+        let router = crate::server::build_router(state);
+
+        for (id, claimant, expected) in [
+            ("b886-self-full", &creator_did, StatusCode::FORBIDDEN),
+            ("b886-self-bare", &bare, StatusCode::FORBIDDEN),
+            ("b886-worker", &worker_did, StatusCode::OK),
+        ] {
+            let mut bounty = seed_bounty(id, owner, "self-deal-repo", "open", None);
+            bounty.creator_did = creator_did.clone();
+            db.create_bounty(&bounty).await.unwrap();
+            db.claim_bounty(id, claimant, None, "2026-01-02T00:00:00Z")
+                .await
+                .unwrap();
+            db.submit_bounty(id, "pr-1", "2026-01-03T00:00:00Z")
+                .await
+                .unwrap();
+            let before = db.get_trust_score(claimant).await.unwrap();
+
+            let uri = format!("/api/v1/bounties/{id}/approve");
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, b"{}"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{id}: approval status");
+
+            let approved = expected == StatusCode::OK;
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            assert_eq!(
+                row.status,
+                if approved { "completed" } else { "submitted" },
+                "{id}: bounty status"
+            );
+            assert_eq!(
+                db.get_trust_score(claimant).await.unwrap() > before,
+                approved,
+                "{id}: trust moves only for a second party"
+            );
+            let (count, _) = db.anonymous_agent_bounty_stats(claimant).await.unwrap();
+            assert_eq!(count, i64::from(approved), "{id}: credited completions");
+
+            // A refused bounty is not stranded: past the deadline it reopens.
+            if !approved {
+                let uri = format!("/api/v1/bounties/{id}/dispute");
+                let resp = router
+                    .clone()
+                    .oneshot(signed_bounty_post(&creator, &uri, b""))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{id}: dispute reopens");
+                let row = db.get_bounty(id).await.unwrap().unwrap();
+                assert_eq!((row.status.as_str(), row.claimant_did), ("open", None));
+            }
+        }
+    }
+
     #[sqlx::test]
     async fn list_all_bounties_filters_private_repos_for_anon(pool: PgPool) {
         let state = test_state(pool).await;
@@ -22639,7 +22771,7 @@ mod tests {
             issue_id: None,
             title: "Owner Claim Bounty".into(),
             amount: 200,
-            creator_did: owner.clone(),
+            creator_did: "did:key:zCLAIMADMITCREATORRRRRRRRRRRRRRRRRRRRR".into(),
             claimant_did: None,
             claimant_wallet: None,
             pr_id: None,
@@ -22653,7 +22785,7 @@ mod tests {
         };
         state.db.create_bounty(&bounty).await.unwrap();
 
-        // The owner claims their own bounty
+        // The owner can read the private repo, so the claim is admitted
         let uri = "/api/v1/bounties/claim-bounty-admit/claim";
         let body = b"{}";
         let sig = twigpine_core::http_sig::sign_request(&kp, "POST", uri, body);
