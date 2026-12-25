@@ -160,7 +160,7 @@ impl MutationRoot {
         // Authorize the actor: the task must be visible to the caller (returning
         // not found for invisible tasks so existence is not leaked), and only
         // the task's assignee may finish it.
-        let existing = crate::api::tasks::get_visible_task(db, &id, Some(caller))
+        let existing = crate::api::tasks::get_finishable_task(db, &id, caller)
             .await
             .map_err(crate::graphql::graphql_app_err)?
             .ok_or_else(|| async_graphql::Error::new("task not found"))?;
@@ -217,7 +217,7 @@ impl MutationRoot {
         // Authorize the actor: the task must be visible to the caller (returning
         // not found for invisible tasks so existence is not leaked), and only
         // the task's assignee may fail it.
-        let existing = crate::api::tasks::get_visible_task(db, &id, Some(caller))
+        let existing = crate::api::tasks::get_finishable_task(db, &id, caller)
             .await
             .map_err(crate::graphql::graphql_app_err)?
             .ok_or_else(|| async_graphql::Error::new("task not found"))?;

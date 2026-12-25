@@ -478,6 +478,32 @@ pub(crate) async fn get_visible_task(
     .then_some(task))
 }
 
+/// Fetch a task for its assignee to complete or fail.
+///
+/// The assignee's own row passes even when `get_visible_task` would refuse it
+/// for naming a mirrored repo: `task_claimable` let them claim it, so refusing
+/// here would leave it `claimed` for good. Quarantine still withholds it. Any
+/// other caller gets the read gate's answer, so existence is not leaked.
+pub(crate) async fn get_finishable_task(
+    db: &crate::db::Db,
+    id: &str,
+    caller: &str,
+) -> crate::error::Result<Option<AgentTask>> {
+    let Some(task) = db.get_task(id).await? else {
+        return Ok(None);
+    };
+    let assignee = crate::db::trim_assignee_did(task.assignee_did.as_deref().unwrap_or_default());
+    if !crate::api::did_matches(caller, assignee) {
+        return get_visible_task(db, id, Some(caller)).await;
+    }
+    if let Some(repo_id) = task.repo_id.as_deref() {
+        if db.is_repo_quarantined(repo_id).await? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(task))
+}
+
 /// Whether `task` is eligible to be claimed by `caller`.
 ///
 /// Distinct from read visibility (`task_visible`): prospective agents need to
@@ -766,7 +792,7 @@ pub async fn complete_task(
     // Authorize the actor, not just bind their identity: the task must be visible
     // to the caller (returning 404 for invisible tasks so existence is not leaked),
     // and only the task's assignee may complete it.
-    let existing = get_visible_task(&state.db, &id, Some(&auth.0))
+    let existing = get_finishable_task(&state.db, &id, &auth.0)
         .await?
         .ok_or_else(|| AppError::NotFound("task not found".into()))?;
     if !crate::api::did_matches(
@@ -815,7 +841,7 @@ pub async fn fail_task(
     // Authorize the actor: the task must be visible to the caller (returning
     // 404 for invisible tasks so existence is not leaked), and only the task's
     // assignee may fail it.
-    let existing = get_visible_task(&state.db, &id, Some(&auth.0))
+    let existing = get_finishable_task(&state.db, &id, &auth.0)
         .await?
         .ok_or_else(|| AppError::NotFound("task not found".into()))?;
     if !crate::api::did_matches(
@@ -2323,6 +2349,84 @@ mod visible_tasks_tests {
             "failing an invisible task must 404, not leak existence via 403"
         );
         assert_not_found_envelope(&body_json(fail_resp).await);
+    }
+
+    /// Its assignee can claim a task on a repo this node only mirrors, so they
+    /// must be able to finish it too, or it stays `claimed` for good. Nobody
+    /// else gains anything, and quarantine still withholds the task from all.
+    #[sqlx::test]
+    async fn an_assignee_can_finish_a_mirror_repo_task_they_claimed(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .upsert_mirror_repo(DELEGATOR, "mirror", "/tmp/mirror", None, false)
+            .await
+            .unwrap();
+        let mirror_id = format!("{}/mirror", DELEGATOR.rsplit(':').next().unwrap());
+        let post = |caller: &'static str, id: &str, action: &str, body: String| {
+            full_task_router(state.clone()).oneshot(signed_request_as(
+                caller,
+                Method::POST,
+                &format!("/api/v1/tasks/{id}/{action}"),
+                Body::from(body),
+            ))
+        };
+
+        for (action, status) in [("complete", "completed"), ("fail", "failed")] {
+            let id = format!("{action}-rest");
+            let mut assigned = task(&id, Some(&mirror_id), DELEGATOR);
+            assigned.assignee_did = Some(ASSIGNEE.to_string());
+            state.db.create_task(&assigned).await.unwrap();
+            let claim = format!(r#"{{"assignee_did":"{ASSIGNEE}"}}"#);
+            let resp = post(ASSIGNEE, &id, "claim", claim).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            for other in [STRANGER, DELEGATOR] {
+                let resp = post(other, &id, action, "{}".into()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{other} {action}");
+                assert_not_found_envelope(&body_json(resp).await);
+            }
+
+            let touched = state
+                .db
+                .set_repo_quarantine(&mirror_id, true)
+                .await
+                .unwrap();
+            assert_eq!(touched, 1, "the mirror row must exist to be quarantined");
+            let resp = post(ASSIGNEE, &id, action, "{}".into()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "quarantined {action}");
+            state
+                .db
+                .set_repo_quarantine(&mirror_id, false)
+                .await
+                .unwrap();
+
+            let resp = post(ASSIGNEE, &id, action, "{}".into()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{action}");
+            assert_eq!(body_json(resp).await["status"], status);
+        }
+
+        for (mutation, status) in [("completeTask", "COMPLETED"), ("failTask", "FAILED")] {
+            let id = format!("{mutation}-gql");
+            let mut assigned = task(&id, Some(&mirror_id), DELEGATOR);
+            assigned.assignee_did = Some(ASSIGNEE.to_string());
+            state.db.create_task(&assigned).await.unwrap();
+            state.db.claim_task(&id, ASSIGNEE).await.unwrap();
+            let finish = |caller: &str| {
+                state.graphql_schema.execute(
+                    async_graphql::Request::new(format!(
+                        r#"mutation {{ {mutation}(id: "{id}", byDid: "{caller}", input: {{}}) {{ status }} }}"#
+                    ))
+                    .data(crate::auth::AuthenticatedDid(caller.into())),
+                )
+            };
+            let resp = finish(STRANGER).await;
+            assert_eq!(resp.errors[0].message, "task not found", "{mutation}");
+            let resp = finish(ASSIGNEE).await;
+            assert!(resp.errors.is_empty(), "{mutation}: {:?}", resp.errors);
+            let got = resp.data.into_json().unwrap()[mutation]["status"].to_string();
+            assert!(got.eq_ignore_ascii_case(&format!("\"{status}\"")), "{got}");
+        }
     }
 
     #[sqlx::test]
