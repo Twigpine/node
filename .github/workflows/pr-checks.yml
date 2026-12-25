@@ -309,6 +309,18 @@ jobs:
         with:
           key: ${{ matrix.toolchain }}
 
+      # Every `#[sqlx::test]` creates a database and replays all migrations. The
+      # data dies with the container, so do not wait for the disk on each commit.
+      - name: Turn off Postgres durability
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 \
+            -c 'ALTER SYSTEM SET fsync = off' \
+            -c 'ALTER SYSTEM SET synchronous_commit = off' \
+            -c 'ALTER SYSTEM SET full_page_writes = off' \
+            -c 'SELECT pg_reload_conf()'
+
       - name: cargo test
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
@@ -397,6 +409,18 @@ jobs:
         uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
         with:
           key: reduced-node-${{ matrix.feature }}
+
+      # Every `#[sqlx::test]` creates a database and replays all migrations. The
+      # data dies with the container, so do not wait for the disk on each commit.
+      - name: Turn off Postgres durability
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 \
+            -c 'ALTER SYSTEM SET fsync = off' \
+            -c 'ALTER SYSTEM SET synchronous_commit = off' \
+            -c 'ALTER SYSTEM SET full_page_writes = off' \
+            -c 'SELECT pg_reload_conf()'
 
       - name: cargo test (reduced node features)
         env:
