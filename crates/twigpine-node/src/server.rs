@@ -124,7 +124,11 @@ async fn graphql_ws_handler(
     });
     let schema = state.graphql_ws_schema.as_ref().clone();
     let idle_timeout = Duration::from_secs(state.config.graphql_ws_idle_timeout_secs);
+    // The same bound a POST body gets. A frame over it is refused on its declared
+    // length; the message limit stops fragments adding up past it.
     upgrade
+        .max_frame_size(SIGNED_BODY_LIMIT)
+        .max_message_size(SIGNED_BODY_LIMIT)
         .protocols(ALL_WEBSOCKET_PROTOCOLS)
         .on_upgrade(move |stream| async move {
             let _permit = permit;
@@ -2020,6 +2024,103 @@ mod tests {
         let signed =
             twigpine_core::http_sig::sign_request(keypair, "POST", "/graphql", body.as_bytes());
         build_graphql_request(body, Some(&signed))
+    }
+
+    /// A masked client frame header with a 64-bit length.
+    fn ws_frame_header(first_byte: u8, len: usize) -> Vec<u8> {
+        let mut header = vec![first_byte, 0x80 | 127];
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+        // A zero mask leaves the payload bytes as they are.
+        header.extend_from_slice(&[0; 4]);
+        header
+    }
+
+    /// `message` as client frames of at most `frame_len` bytes.
+    fn ws_message_frames(message: &[u8], frame_len: usize) -> Vec<u8> {
+        let count = message.len().div_ceil(frame_len);
+        let mut frames = Vec::new();
+        for (i, chunk) in message.chunks(frame_len).enumerate() {
+            let opcode = u8::from(i == 0);
+            let fin = if i + 1 == count { 0x80 } else { 0 };
+            frames.extend(ws_frame_header(fin | opcode, chunk.len()));
+            frames.extend_from_slice(chunk);
+        }
+        frames
+    }
+
+    /// An initialized, unsigned `/graphql/ws` socket on the full router.
+    async fn ws_message_limit_socket() -> tokio::net::TcpStream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(crate::test_support::test_state_lazy());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        connect_ws(addr).await
+    }
+
+    /// A subscribe message padded with whitespace to `total` bytes.
+    fn padded_ws_subscribe(total: usize) -> Vec<u8> {
+        let mut message =
+            br#"{"id":"1","type":"subscribe","payload":{"query":"{ __typename }"}}"#.to_vec();
+        message.resize(total, b' ');
+        message
+    }
+
+    async fn assert_ws_closes(mut stream: tokio::net::TcpStream, case: &str) {
+        // A reset counts as closed; a reply followed by silence does not.
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: socket stayed open"));
+        assert!(
+            !String::from_utf8_lossy(&rest).contains("__typename"),
+            "{case}: the message was executed"
+        );
+    }
+
+    /// The frame is refused on its declared length, before any payload arrives.
+    #[tokio::test]
+    async fn graphql_ws_refuses_an_oversized_frame_before_its_payload() {
+        let mut stream = ws_message_limit_socket().await;
+        stream
+            .write_all(&ws_frame_header(0x81, SIGNED_BODY_LIMIT + 1))
+            .await
+            .unwrap();
+        assert_ws_closes(stream, "oversized frame").await;
+    }
+
+    /// Fragments each within the frame limit must not add up past the message limit.
+    #[tokio::test]
+    async fn graphql_ws_refuses_an_oversized_fragmented_message() {
+        let mut stream = ws_message_limit_socket().await;
+        let message = padded_ws_subscribe(SIGNED_BODY_LIMIT + 1);
+        let frames = ws_message_frames(&message, SIGNED_BODY_LIMIT);
+        stream.write_all(&frames).await.unwrap();
+        assert_ws_closes(stream, "oversized message").await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_message_limit_is_inclusive() {
+        for frame_len in [SIGNED_BODY_LIMIT, SIGNED_BODY_LIMIT / 2] {
+            let mut stream = ws_message_limit_socket().await;
+            let message = padded_ws_subscribe(SIGNED_BODY_LIMIT);
+            let frames = ws_message_frames(&message, frame_len);
+            stream.write_all(&frames).await.unwrap();
+            let reply =
+                tokio::time::timeout(Duration::from_secs(5), ws_recv_op_frames(&mut stream, "1"))
+                    .await
+                    .expect("a message at the limit is answered");
+            assert!(
+                reply[0].contains("QueryRoot"),
+                "{frame_len}-byte frames: {reply:?}"
+            );
+        }
     }
 
     /// A chunked `POST /graphql` body of `total` bytes, and a count of the bytes
