@@ -9,9 +9,10 @@
 //!   twigpine node unstake                  — complete unstake after cooldown
 
 use alloy::{
+    network::Ethereum,
     network::EthereumWallet,
     primitives::{keccak256, Address, U256},
-    providers::ProviderBuilder,
+    providers::{PendingTransactionBuilder, Provider, ProviderBuilder},
     signers::local::PrivateKeySigner,
     sol,
 };
@@ -115,14 +116,7 @@ pub async fn cmd_register(
             .send()
             .await
             .context("approve failed")?;
-        let approve_receipt = approve_tx
-            .get_receipt()
-            .await
-            .context("approve receipt failed")?;
-        println!(
-            "  approved: {}",
-            explorer_tx_url(&rpc_url, &format!("{:?}", approve_receipt.transaction_hash))
-        );
+        println!("  approved: {}", confirmed(approve_tx, "approve").await?);
     }
 
     // 3. Register
@@ -132,17 +126,11 @@ pub async fn cmd_register(
         .send()
         .await
         .context("registerNode failed")?;
-    let receipt = register_tx
-        .get_receipt()
-        .await
-        .context("registerNode receipt failed")?;
+    let tx = confirmed(register_tx, "registerNode").await?;
 
     println!();
     println!("✓ Node registered");
-    println!(
-        "  Tx: {}",
-        explorer_tx_url(&rpc_url, &format!("{:?}", receipt.transaction_hash))
-    );
+    println!("  Tx: {tx}");
     println!("  Operator wallet: {operator_addr}");
     println!();
     println!("Next: set these env vars on the node:");
@@ -175,11 +163,7 @@ pub async fn cmd_heartbeat(
         .send()
         .await
         .context("heartbeat failed")?;
-    let receipt = tx.get_receipt().await.context("heartbeat receipt failed")?;
-    println!(
-        "✓ heartbeat sent: {}",
-        explorer_tx_url(&rpc_url, &format!("{:?}", receipt.transaction_hash))
-    );
+    println!("✓ heartbeat sent: {}", confirmed(tx, "heartbeat").await?);
     Ok(())
 }
 
@@ -256,10 +240,9 @@ pub async fn cmd_claim(
         .send()
         .await
         .context("claimRewards failed")?;
-    let receipt = tx.get_receipt().await.context("claim receipt failed")?;
     println!(
         "✓ rewards claimed: {}",
-        explorer_tx_url(&rpc_url, &format!("{:?}", receipt.transaction_hash))
+        confirmed(tx, "claimRewards").await?
     );
     Ok(())
 }
@@ -286,13 +269,9 @@ pub async fn cmd_unstake_request(
         .send()
         .await
         .context("requestUnstake failed")?;
-    let receipt = tx
-        .get_receipt()
-        .await
-        .context("requestUnstake receipt failed")?;
     println!(
         "✓ unstake requested: {}",
-        explorer_tx_url(&rpc_url, &format!("{:?}", receipt.transaction_hash))
+        confirmed(tx, "requestUnstake").await?
     );
     println!("  Run `twigpine node unstake` after 7 days to complete withdrawal.");
     Ok(())
@@ -320,15 +299,35 @@ pub async fn cmd_unstake(
         .send()
         .await
         .context("unstake failed")?;
-    let receipt = tx.get_receipt().await.context("unstake receipt failed")?;
-    println!(
-        "✓ unstaked: {}",
-        explorer_tx_url(&rpc_url, &format!("{:?}", receipt.transaction_hash))
-    );
+    println!("✓ unstaked: {}", confirmed(tx, "unstake").await?);
     Ok(())
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Wait for `pending` to be mined and return where to look it up. A mined
+/// transaction can still have reverted, which its receipt reports as a status
+/// rather than an error, so that case is a failure here.
+async fn confirmed(pending: PendingTransactionBuilder<Ethereum>, call: &str) -> Result<String> {
+    let provider = pending.provider().clone();
+    let receipt = pending
+        .get_receipt()
+        .await
+        .with_context(|| format!("{call} receipt failed"))?;
+    let hash = receipt.transaction_hash.to_string();
+    // The transaction is settled, so failing to learn the chain only costs the link.
+    let link = provider
+        .get_chain_id()
+        .await
+        .ok()
+        .and_then(|chain_id| crate::name::explorer_tx_url(chain_id, &hash));
+    let place = link.unwrap_or_else(|| hash.clone());
+    anyhow::ensure!(
+        receipt.status(),
+        "{call} reverted on chain, so nothing changed (transaction {hash}): {place}"
+    );
+    Ok(place)
+}
 
 fn load_did(dir: Option<PathBuf>) -> Result<String> {
     // The shared resolver, not a local `~/.twigpine`: `twigpine identity new` writes the
@@ -359,14 +358,6 @@ fn wei_to_tokens(wei: U256) -> String {
     } else {
         let two_dp = (frac * U256::from(100)) / scale;
         format!("{whole}.{two_dp:02}")
-    }
-}
-
-fn explorer_tx_url(rpc_url: &str, tx_hash: &str) -> String {
-    if rpc_url.contains("sepolia") {
-        format!("https://sepolia.basescan.org/tx/{tx_hash}")
-    } else {
-        format!("https://basescan.org/tx/{tx_hash}")
     }
 }
 

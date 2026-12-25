@@ -189,11 +189,16 @@ async fn run_in(cwd: &std::path::Path, args: InitArgs) -> Result<()> {
         if out.status.success() {
             println!("  Remote 'gitlawb' already set.");
         } else {
-            std::process::Command::new("git")
+            let added = std::process::Command::new("git")
                 .args(["remote", "add", "gitlawb", &remote_url])
                 .current_dir(&cwd)
                 .status()
-                .context("failed to add git remote")?;
+                .context("failed to run git remote add")?;
+            anyhow::ensure!(
+                added.success(),
+                "git remote add failed; the repository exists, so once git can write its \
+                 config, run: git remote add gitlawb {remote_url}"
+            );
             println!("  Remote added: {remote_url}");
         }
     }
@@ -465,6 +470,33 @@ mod tests {
             has_gitlawb_remote(&work),
             "init must still configure the remote for an existing repo"
         );
+    }
+
+    #[tokio::test]
+    async fn init_fails_when_git_cannot_add_the_remote() {
+        let id_dir = TempDir::new().unwrap();
+        write_identity(&id_dir);
+        let mut server = mockito::Server::new_async().await;
+        let _reg = mock_register(&mut server).await;
+        let _repo = server
+            .mock("POST", "/api/v1/repos")
+            .with_status(201)
+            .with_header("content-type", "application/json")
+            .with_body("{}")
+            .create_async()
+            .await;
+
+        let (args, work) = init_args(server.url(), &id_dir);
+        // Another git process holding the config: reads work, writes do not.
+        std::fs::write(work.path().join(".git/config.lock"), "").unwrap();
+        let err = run_in(work.path(), args)
+            .await
+            .expect_err("a remote that was not added must fail `twigpine init`");
+        assert!(
+            format!("{err:#}").contains("git remote add"),
+            "got: {err:#}"
+        );
+        assert!(!has_gitlawb_remote(&work));
     }
 
     #[tokio::test]

@@ -85,14 +85,14 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
     let tmp_root = std::env::temp_dir().join(format!("gl-mirror-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_root).context("failed to create temp dir")?;
     let mirror_path = tmp_root.join(&name);
-    // RAII guard: removes the temp dir when this binding is dropped (success or failure).
+    // RAII guard: removes the temp dir when this binding is dropped.
     struct TmpGuard(PathBuf);
     impl Drop for TmpGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let _guard = TmpGuard(tmp_root);
+    let guard = TmpGuard(tmp_root);
 
     println!("Cloning source (this may take a while for large repos)...");
     clone_mirror(&source, &mirror_path)?;
@@ -135,8 +135,10 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
         .context("failed to run git push")?;
 
     if !push_status.success() {
-        bail!("git push --mirror failed\nThe repo was created on Twigpine but the push did not complete.\nYou can retry with:\n  cd {path} && git push --mirror {gitlawb_url}",
-            path = mirror_path.display());
+        // The retry pushes from this clone, so leave it behind.
+        std::mem::forget(guard);
+        bail!("git push --mirror failed\nThe repo was created on Twigpine but the push did not complete.\nYou can retry with:\n  cd {path} && TWIGPINE_NODE={node} git push --mirror {gitlawb_url}\nThe clone is kept for that; delete it when you are done.",
+            path = mirror_path.display(), node = args.node);
     }
 
     // ── 6. Done ───────────────────────────────────────────────────────────

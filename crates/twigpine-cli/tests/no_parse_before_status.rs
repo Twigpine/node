@@ -71,7 +71,6 @@ const CONVERTED_IN_186: &[&str] = &[
     "peer.rs",
     "pr.rs",
     "protect.rs",
-    "quickstart.rs",
     "register.rs",
     "repo.rs",
     "star.rs",

@@ -116,11 +116,6 @@ async fn cmd_set(
     let _ = crate::http::read_json(resp, "visibility set").await?;
 
     println!("✓ Visibility rule set on {owner}/{name}: {path_glob} (mode {mode})");
-    if path_glob != "/" {
-        println!(
-            "  Note: subtree content is NOT withheld from clones yet (Phase 3). Only whole-repo (\"/\") rules are enforced today. This rule is stored and will take effect when subtree enforcement ships."
-        );
-    }
     Ok(())
 }
 
