@@ -21488,6 +21488,19 @@ mod tests {
         state
     }
 
+    /// Sessions the race barrier counts: blocked on a lock that is not the
+    /// signature ledger's per-identity advisory lock. Two requests from one
+    /// signer serialize in `consume_signature` before either handler reads the
+    /// bounty, so a request waiting there has not reached its write yet.
+    /// Releasing the barrier on it would let the test proceed before the race
+    /// it means to exercise.
+    const BOUNTY_WRITE_WAITERS: &str = "SELECT count(*)::int8 FROM pg_stat_activity a
+          WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_locks l
+                 WHERE l.pid = a.pid AND NOT l.granted AND l.locktype = 'advisory'
+            )";
+
     /// Sends `requests` while the bounty row is locked, so each one passes its
     /// checks against the current row and then waits to write. Runs `meanwhile`
     /// under the lock, releases it, and returns the responses in order.
@@ -21511,13 +21524,10 @@ mod tests {
             .collect();
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity
-                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-                .fetch_one(pool)
-                .await
-                .unwrap();
+                let waiting: i64 = sqlx::query_scalar(BOUNTY_WRITE_WAITERS)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
                 if waiting == expected {
                     break;
                 }
@@ -21613,6 +21623,74 @@ mod tests {
                 "{action}: trust moved by {earned}, expected {expected}"
             );
         }
+    }
+
+    /// The barrier must not count a request that the signature ledger has
+    /// serialized behind another request from the same signer: it has not read
+    /// the bounty yet, so the race it guards has not started. Holds the same
+    /// kind of advisory lock `consume_signature` takes and checks that the
+    /// barrier query ignores the waiter while raw `Lock` waiters see it.
+    #[sqlx::test]
+    async fn race_barrier_ignores_advisory_lock_waiters(pool: PgPool) {
+        let (class, key) = (424242, 4242);
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(class)
+            .bind(key)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let waiter = pool.clone();
+        let blocked = tokio::spawn(async move {
+            let mut conn = waiter.acquire().await.unwrap();
+            sqlx::query("SELECT pg_advisory_lock($1, $2)")
+                .bind(class)
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+                .bind(class)
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let raw: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if raw > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the advisory-lock waiter must show up as a Lock waiter");
+
+        let counted: i64 = sqlx::query_scalar(BOUNTY_WRITE_WAITERS)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            counted, 0,
+            "a request waiting on the ledger lock must not count as a bounty-write waiter"
+        );
+
+        sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+            .bind(class)
+            .bind(key)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        blocked.await.unwrap();
     }
 
     #[sqlx::test]
