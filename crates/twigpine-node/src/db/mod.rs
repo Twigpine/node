@@ -13760,70 +13760,101 @@ impl Db {
         Ok(rows.iter().map(|r| self.bounty_from_row(r)).collect())
     }
 
+    // Each transition returns the row it wrote, or `None` if the bounty was no
+    // longer in the state the caller was authorized against. Handlers check the
+    // actor on an earlier read, so the write has to bind what that read saw (#888).
+
     pub async fn claim_bounty(
         &self,
         id: &str,
         claimant_did: &str,
         claimant_wallet: Option<&str>,
         claimed_at: &str,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET claimant_did=$1, claimant_wallet=$2, claimed_at=$3, status='claimed' WHERE id=$4 AND status='open'",
+    ) -> Result<Option<BountyRecord>> {
+        let row = sqlx::query(
+            "UPDATE bounties SET claimant_did=$1, claimant_wallet=$2, claimed_at=$3, status='claimed'
+             WHERE id=$4 AND status='open' RETURNING *",
         )
         .bind(claimant_did)
         .bind(claimant_wallet)
         .bind(claimed_at)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(row.map(|r| self.bounty_from_row(&r)))
     }
 
-    pub async fn submit_bounty(&self, id: &str, pr_id: &str, submitted_at: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET pr_id=$1, submitted_at=$2, status='submitted' WHERE id=$3 AND status='claimed'",
+    /// `claimant_did` is the stored value, which may be a bare did:key.
+    pub async fn submit_bounty(
+        &self,
+        id: &str,
+        claimant_did: Option<&str>,
+        pr_id: &str,
+        submitted_at: &str,
+    ) -> Result<Option<BountyRecord>> {
+        let row = sqlx::query(
+            "UPDATE bounties SET pr_id=$1, submitted_at=$2, status='submitted'
+             WHERE id=$3 AND status='claimed' AND claimant_did=$4 RETURNING *",
         )
         .bind(pr_id)
         .bind(submitted_at)
         .bind(id)
-        .execute(&self.pool)
+        .bind(claimant_did)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(row.map(|r| self.bounty_from_row(&r)))
     }
 
+    /// `submitted_at` is the stored value and identifies the submission being
+    /// approved: another agent's submission can replace it.
     pub async fn approve_bounty(
         &self,
         id: &str,
+        submitted_at: Option<&str>,
         completed_at: &str,
         tx_hash: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed' WHERE id=$3 AND status='submitted'",
+    ) -> Result<Option<BountyRecord>> {
+        let row = sqlx::query(
+            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed'
+             WHERE id=$3 AND status='submitted' AND submitted_at IS NOT DISTINCT FROM $4
+             RETURNING *",
         )
         .bind(completed_at)
         .bind(tx_hash)
         .bind(id)
-        .execute(&self.pool)
+        .bind(submitted_at)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(row.map(|r| self.bounty_from_row(&r)))
     }
 
-    pub async fn cancel_bounty(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE bounties SET status='cancelled' WHERE id=$1 AND status='open'")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn dispute_bounty(&self, id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET status='open', claimant_did=NULL, claimant_wallet=NULL, pr_id=NULL, claimed_at=NULL, submitted_at=NULL WHERE id=$1 AND status IN ('claimed','submitted')",
+    pub async fn cancel_bounty(&self, id: &str) -> Result<Option<BountyRecord>> {
+        let row = sqlx::query(
+            "UPDATE bounties SET status='cancelled' WHERE id=$1 AND status='open' RETURNING *",
         )
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        Ok(row.map(|r| self.bounty_from_row(&r)))
+    }
+
+    /// `claimed_at` is the stored value and identifies the claim whose deadline
+    /// passed: a newer claim, even by the same agent, has its own deadline.
+    pub async fn dispute_bounty(
+        &self,
+        id: &str,
+        claimed_at: Option<&str>,
+    ) -> Result<Option<BountyRecord>> {
+        let row = sqlx::query(
+            "UPDATE bounties SET status='open', claimant_did=NULL, claimant_wallet=NULL, pr_id=NULL, claimed_at=NULL, submitted_at=NULL
+             WHERE id=$1 AND status IN ('claimed','submitted') AND claimed_at IS NOT DISTINCT FROM $2
+             RETURNING *",
+        )
+        .bind(id)
+        .bind(claimed_at)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| self.bounty_from_row(&r)))
     }
 
     // ── Visibility-filtered bounty aggregates (#477) ─────────────────────
@@ -19543,7 +19574,11 @@ mod dedup_db_tests {
         );
         // Dispute gates on status IN ('claimed','submitted'); a tombstoned bounty is
         // `purged`, so dispute is inert and cannot reopen it back to `open`.
-        db.dispute_bounty("bnt-victim-claimed").await.unwrap();
+        let disputed = db
+            .dispute_bounty("bnt-victim-claimed", claimed_bounty.claimed_at.as_deref())
+            .await
+            .unwrap();
+        assert!(disputed.is_none(), "disputing a tombstone changes no row");
         let disputed_bounty = db.get_bounty("bnt-victim-claimed").await.unwrap().unwrap();
         assert_eq!(
             disputed_bounty.status, "purged",
