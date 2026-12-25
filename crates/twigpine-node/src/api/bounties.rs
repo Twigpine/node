@@ -331,7 +331,7 @@ pub async fn submit_bounty(
     let now = Utc::now().to_rfc3339();
     let updated = state
         .db
-        .submit_bounty(&id, bounty.claimant_did.as_deref(), &req.pr_id, &now)
+        .submit_bounty(&id, bounty.claimed_at.as_deref(), &req.pr_id, &now)
         .await?
         .ok_or_else(|| lost_race(&id))?;
 

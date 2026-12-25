@@ -21649,6 +21649,14 @@ mod tests {
                 RECLAIMED,
             ),
             (
+                "submit-reclaimed-by-same",
+                "submit",
+                "claimed",
+                &first,
+                r#"{"pr_id":"pr-stale"}"#,
+                RECLAIMED_BY_SAME,
+            ),
+            (
                 "approve-resubmitted",
                 "approve",
                 "submitted",
@@ -21716,8 +21724,7 @@ mod tests {
         }
     }
 
-    /// The write compares against the stored values, which may be a bare did:key
-    /// or a missing timestamp.
+    /// Rows holding a bare did:key claimant or no timestamps can still move on.
     #[sqlx::test]
     async fn bounty_transition_accepts_older_row_shapes(pool: PgPool) {
         let state = race_state(&pool).await;
@@ -21973,7 +21980,7 @@ mod tests {
             .db
             .submit_bounty(
                 "bounty-priv-comp",
-                Some(agent_private),
+                Some("2026-01-02T01:00:00Z"),
                 "pr-priv-1",
                 "2026-01-02T02:00:00Z",
             )
@@ -22055,7 +22062,7 @@ mod tests {
             .db
             .submit_bounty(
                 "bounty-pub-comp",
-                Some(agent_public),
+                Some("2026-01-05T01:00:00Z"),
                 "pr-pub-1",
                 "2026-01-05T02:00:00Z",
             )
@@ -22145,7 +22152,7 @@ mod tests {
             .db
             .submit_bounty(
                 "bounty-secret-agent",
-                Some(agent),
+                Some("2026-01-01T01:00:00Z"),
                 "pr-secret-1",
                 "2026-01-01T02:00:00Z",
             )
@@ -22199,7 +22206,7 @@ mod tests {
             .db
             .submit_bounty(
                 "bounty-public-agent",
-                Some(agent),
+                Some("2026-01-03T01:00:00Z"),
                 "pr-pub-1",
                 "2026-01-03T02:00:00Z",
             )
@@ -22283,7 +22290,12 @@ mod tests {
                 .unwrap();
             state
                 .db
-                .submit_bounty(id, Some(claimant), "pr-cf", "2026-03-01T02:00:00Z")
+                .submit_bounty(
+                    id,
+                    Some("2026-03-01T01:00:00Z"),
+                    "pr-cf",
+                    "2026-03-01T02:00:00Z",
+                )
                 .await
                 .unwrap();
             state
@@ -22480,7 +22492,7 @@ mod tests {
             .db
             .submit_bounty(
                 "bounty-rootrule-comp",
-                Some(agent),
+                Some("2026-02-02T01:00:00Z"),
                 "pr-rootrule-1",
                 "2026-02-02T02:00:00Z",
             )

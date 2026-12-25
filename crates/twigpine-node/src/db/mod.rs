@@ -13784,22 +13784,24 @@ impl Db {
         Ok(row.map(|r| self.bounty_from_row(&r)))
     }
 
-    /// `claimant_did` is the stored value, which may be a bare did:key.
+    /// `claimed_at` is the stored value and identifies the claim being fulfilled:
+    /// a newer claim, even by the same agent, needs its own submission.
     pub async fn submit_bounty(
         &self,
         id: &str,
-        claimant_did: Option<&str>,
+        claimed_at: Option<&str>,
         pr_id: &str,
         submitted_at: &str,
     ) -> Result<Option<BountyRecord>> {
         let row = sqlx::query(
             "UPDATE bounties SET pr_id=$1, submitted_at=$2, status='submitted'
-             WHERE id=$3 AND status='claimed' AND claimant_did=$4 RETURNING *",
+             WHERE id=$3 AND status='claimed' AND claimed_at IS NOT DISTINCT FROM $4
+             RETURNING *",
         )
         .bind(pr_id)
         .bind(submitted_at)
         .bind(id)
-        .bind(claimant_did)
+        .bind(claimed_at)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| self.bounty_from_row(&r)))
@@ -13839,7 +13841,7 @@ impl Db {
     }
 
     /// `claimed_at` is the stored value and identifies the claim whose deadline
-    /// passed: a newer claim, even by the same agent, has its own deadline.
+    /// passed: a newer claim has its own deadline.
     pub async fn dispute_bounty(
         &self,
         id: &str,
