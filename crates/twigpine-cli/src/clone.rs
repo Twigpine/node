@@ -206,10 +206,14 @@ fn sparse_line_for_path(path: &str) -> Option<String> {
 /// ourselves keeps the indexed file type and mode (a symlink stays a symlink,
 /// an executable stays executable).
 ///
-/// The path stays marked skip-worktree. Clearing that would let a later
-/// `sparse-checkout reapply` delete the file, since the sparse spec cannot
-/// name it; while it stays set, git leaves the file in place and only warns
-/// that it is not up to date with the sparse patterns.
+/// `checkout-index` clears skip-worktree, so a later `sparse-checkout
+/// reapply` would delete the file as soon as the index stat cache is refreshed.
+/// Marking the path assume-unchanged makes git leave it in place across
+/// reapplies (it warns that the path is not up to date with the sparse
+/// patterns). The cost is that `git status` does not show later edits to this
+/// recovered file; that is the only exact way to keep an unrepresentable path
+/// in the working tree, since a character-class sparse rule would also match a
+/// withheld sibling.
 fn write_recovered_literally(dest: &Path, path: &str, node: &str) -> Result<()> {
     git(
         dest,
@@ -222,7 +226,13 @@ fn write_recovered_literally(dest: &Path, path: &str, node: &str) -> Result<()> 
         ],
         Some(node),
     )
-    .with_context(|| format!("checking out recovered file {path:?}"))
+    .with_context(|| format!("checking out recovered file {path:?}"))?;
+    git(
+        dest,
+        &["update-index", "--assume-unchanged", "--", path],
+        Some(node),
+    )
+    .with_context(|| format!("protecting recovered file {path:?} from sparse-checkout reapply"))
 }
 
 /// Blob oid to repo-relative path for the cloned HEAD. `-z` because git

@@ -1199,6 +1199,11 @@ async fn a_control_character_name_keeps_its_mode_and_stays_without_its_sibling()
             );
         }
         if round < 2 {
+            // A normal git command refreshes the index stat cache; the file
+            // must survive `reapply` after that, not only while the index
+            // still calls it out of date.
+            g(&["status", "--porcelain"], &dest);
+            g(&["update-index", "--refresh"], &dest);
             g(&["sparse-checkout", "reapply"], &dest);
         }
     }
