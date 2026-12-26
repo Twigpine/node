@@ -1209,14 +1209,35 @@ fn wants_shallow_list(wants: &[u8]) -> bool {
     false
 }
 
+/// Longest shallow list kept for comparison. Every boundary commit is one
+/// `shallow <oid>`/`unshallow <oid>` pkt-line (~50 bytes), so this holds far more
+/// commits than any real boundary, while a server cannot make the client buffer
+/// a whole 2 GiB answer just by sending shallow lines.
+const SHALLOW_LIST_CAP: usize = 8 * 1024 * 1024;
+
+/// The error for a shallow list that disagrees with the boundary git kept.
+const SHALLOW_BOUNDARY_CHANGED: &str = "the server's shallow boundary changed during \
+                                        the fetch (a ref moved); retry the fetch";
+
 /// Move the shallow list that opens an answer, with its flush, from `answer` to
-/// `out`, and return the list as it was sent (flush included) so a repeated one
-/// can be compared with the first. An answer without one is an error: git would
-/// wait for it forever.
-fn copy_shallow_list(answer: &mut impl Read, out: &mut impl Write) -> Result<Vec<u8>> {
+/// `out`.
+///
+/// `first` is the boundary git kept from the first answer. Once it holds one,
+/// each line is compared against it as it streams, without keeping a second copy:
+/// the stateless server recomputes the boundary from the current refs for every
+/// POST, so a ref that moved mid-fetch can otherwise leave git with an
+/// inconsistent history. While it is empty, the list is kept there (up to
+/// [`SHALLOW_LIST_CAP`]) for later answers to be compared with. An answer
+/// without a list is an error: git would wait for it forever.
+fn copy_shallow_list(
+    answer: &mut impl Read,
+    out: &mut impl Write,
+    first: &mut Option<Vec<u8>>,
+) -> Result<()> {
     const NO_LIST: &str = "the node does not support a shallow fetch of this repo \
                            (it may be hiding files from you); fetch it without a depth limit";
-    let mut list = Vec::new();
+    let mut kept = Vec::new();
+    let mut pos = 0usize;
     loop {
         let mut len = [0u8; 4];
         answer.read_exact(&mut len).context(NO_LIST)?;
@@ -1226,8 +1247,8 @@ fn copy_shallow_list(answer: &mut impl Read, out: &mut impl Write) -> Result<Vec
             .context(NO_LIST)?;
         if data_len == 0 {
             out.write_all(&len)?;
-            list.extend_from_slice(&len);
-            return Ok(list);
+            record_shallow_bytes(first, &mut kept, &mut pos, &len)?;
+            break;
         }
         let mut line = vec![0u8; data_len.checked_sub(4).context(NO_LIST)?];
         answer.read_exact(&mut line).context(NO_LIST)?;
@@ -1236,30 +1257,43 @@ fn copy_shallow_list(answer: &mut impl Read, out: &mut impl Write) -> Result<Vec
         }
         out.write_all(&len)?;
         out.write_all(&line)?;
-        list.extend_from_slice(&len);
-        list.extend_from_slice(&line);
+        record_shallow_bytes(first, &mut kept, &mut pos, &len)?;
+        record_shallow_bytes(first, &mut kept, &mut pos, &line)?;
     }
+    match first {
+        // A repeated list shorter than the first one is a different boundary too.
+        Some(first) => anyhow::ensure!(pos == first.len(), SHALLOW_BOUNDARY_CHANGED),
+        None => *first = Some(kept),
+    }
+    Ok(())
 }
 
-/// Check a repeated shallow list against the first one the server sent.
-///
-/// The stateless server recomputes the boundary from the current refs for every
-/// POST, so if a ref moves mid-fetch the later answer can describe a different
-/// boundary than the one git kept. Forwarding a pack computed from it would
-/// leave git with an inconsistent history, so fail with something a user can
-/// act on instead.
-fn check_repeated_shallow_list(first: &mut Option<Vec<u8>>, repeated: Vec<u8>) -> Result<()> {
+/// Extend the kept copy of the first shallow list by `bytes`, or compare `bytes`
+/// with the same span of it when one is already kept.
+fn record_shallow_bytes(
+    first: &Option<Vec<u8>>,
+    kept: &mut Vec<u8>,
+    pos: &mut usize,
+    bytes: &[u8],
+) -> Result<()> {
     match first {
-        Some(first) if first != &repeated => bail!(
-            "the server's shallow boundary changed during the fetch (a ref moved); \
-             retry the fetch"
-        ),
-        Some(_) => Ok(()),
+        Some(first) => {
+            anyhow::ensure!(
+                first.get(*pos..*pos + bytes.len()) == Some(bytes),
+                SHALLOW_BOUNDARY_CHANGED
+            );
+            *pos += bytes.len();
+        }
         None => {
-            *first = Some(repeated);
-            Ok(())
+            anyhow::ensure!(
+                kept.len() + bytes.len() <= SHALLOW_LIST_CAP,
+                "the server's shallow list exceeds {SHALLOW_LIST_CAP} bytes; \
+                 fetch it without a depth limit"
+            );
+            kept.extend_from_slice(bytes);
         }
     }
+    Ok(())
 }
 
 /// Drive a git-upload-pack fetch as a v0 smart-HTTP stateless-RPC client.
@@ -1313,7 +1347,7 @@ fn negotiate_upload_pack<R: Read>(
     // then repeats the list in every later answer, where git no longer expects it.
     let deepening = wants_shallow_list(&wants);
     // The first list the server sends is the boundary git keeps; every later
-    // answer repeats it and must not disagree (see `check_repeated_shallow_list`).
+    // answer repeats it and must not disagree (see `copy_shallow_list`).
     let mut first_shallow_list: Option<Vec<u8>> = None;
     if deepening {
         let mut body = wants.clone();
@@ -1497,12 +1531,11 @@ fn forward_success_body(
     match shallow_list {
         ShallowList::Absent => {}
         ShallowList::Only => {
-            *first_shallow_list = Some(copy_shallow_list(&mut spool, out)?);
+            copy_shallow_list(&mut spool, out, first_shallow_list)?;
             return Ok(copied);
         }
         ShallowList::Drop => {
-            let repeated = copy_shallow_list(&mut spool, &mut io::sink())?;
-            check_repeated_shallow_list(first_shallow_list, repeated)?;
+            copy_shallow_list(&mut spool, &mut io::sink(), first_shallow_list)?;
         }
     }
     io::copy(&mut spool, out)?;
@@ -3780,29 +3813,53 @@ mod tests {
                      0036unshallow 2222222222222222222222222222222222222222\
                      0000";
         let answer = [&list[..], b"0008NAK\n"].concat();
-        let (mut rest, mut out) = (&answer[..], Vec::new());
-        let copied = copy_shallow_list(&mut rest, &mut out).unwrap();
+        let (mut rest, mut out, mut first) = (&answer[..], Vec::new(), None);
+        copy_shallow_list(&mut rest, &mut out, &mut first).unwrap();
         assert_eq!(out, list);
-        assert_eq!(copied, list);
+        assert_eq!(first.as_deref(), Some(&list[..]));
         assert_eq!(rest, b"0008NAK\n");
     }
 
     #[test]
     fn a_repeated_shallow_list_must_match_the_first() {
-        let first = b"0034shallow 11111111111111111111111111111111111111110000".to_vec();
+        let first = b"0034shallow 11111111111111111111111111111111111111110000";
         let mut seen = None;
-        check_repeated_shallow_list(&mut seen, first.clone()).unwrap();
-        assert_eq!(seen.as_deref(), Some(first.as_slice()));
-        check_repeated_shallow_list(&mut seen, first.clone()).unwrap();
+        copy_shallow_list(&mut &first[..], &mut io::sink(), &mut seen).unwrap();
+        assert_eq!(seen.as_deref(), Some(&first[..]));
+        copy_shallow_list(&mut &first[..], &mut io::sink(), &mut seen).unwrap();
 
-        let moved = b"0034shallow 33333333333333333333333333333333333333330000".to_vec();
-        let err = check_repeated_shallow_list(&mut seen, moved).unwrap_err();
+        let moved = b"0034shallow 33333333333333333333333333333333333333330000";
+        let err = copy_shallow_list(&mut &moved[..], &mut io::sink(), &mut seen).unwrap_err();
+        assert!(
+            err.to_string().contains("shallow boundary changed"),
+            "unexpected error: {err}"
+        );
+        // A repeated list that stops short of the first is a different boundary.
+        let err = copy_shallow_list(&mut &b"0000"[..], &mut io::sink(), &mut seen).unwrap_err();
         assert!(
             err.to_string().contains("shallow boundary changed"),
             "unexpected error: {err}"
         );
         // The first list is kept, so the next repeat is judged against it too.
-        assert_eq!(seen.as_deref(), Some(first.as_slice()));
+        assert_eq!(seen.as_deref(), Some(&first[..]));
+    }
+
+    #[test]
+    fn a_shallow_list_past_the_cap_is_an_error() {
+        let line = b"0034shallow 1111111111111111111111111111111111111111";
+        let mut answer = Vec::new();
+        while answer.len() <= SHALLOW_LIST_CAP {
+            answer.extend_from_slice(line);
+        }
+        answer.extend_from_slice(b"0000");
+        let mut first = None;
+        let err = copy_shallow_list(&mut &answer[..], &mut io::sink(), &mut first).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error: {err}"
+        );
+        // Nothing is kept for a later comparison after an over-cap list.
+        assert_eq!(first, None);
     }
 
     #[test]
@@ -3817,7 +3874,7 @@ mod tests {
             b"0034shallow 1111",
             b"0034shallow 1111111111111111111111111111111111111111",
         ] {
-            let err = copy_shallow_list(&mut &answer[..], &mut io::sink()).unwrap_err();
+            let err = copy_shallow_list(&mut &answer[..], &mut io::sink(), &mut None).unwrap_err();
             assert!(
                 err.to_string().contains("does not support a shallow"),
                 "{answer:?}: {err:#}"
