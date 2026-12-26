@@ -322,11 +322,15 @@ async fn confirmed(pending: PendingTransactionBuilder<Ethereum>, call: &str) -> 
         .ok()
         .and_then(|chain_id| crate::name::explorer_tx_url(chain_id, &hash));
     let place = link.unwrap_or_else(|| hash.clone());
-    anyhow::ensure!(
-        receipt.status(),
-        "{call} reverted on chain, so nothing changed (transaction {hash}): {place}"
-    );
+    anyhow::ensure!(receipt.status(), "{}", revert_message(call, &hash, &place));
     Ok(place)
+}
+
+/// A reverted transaction is a failure, but a command may have sent more than
+/// one (e.g. approve before registerNode), so only say what is known: this
+/// call reverted. Keep the hash and the lookup link.
+fn revert_message(call: &str, hash: &str, place: &str) -> String {
+    format!("{call} reverted on chain (transaction {hash}): {place}")
 }
 
 fn load_did(dir: Option<PathBuf>) -> Result<String> {
@@ -363,4 +367,19 @@ fn wei_to_tokens(wei: U256) -> String {
 
 pub fn default_rpc_url() -> &'static str {
     DEFAULT_RPC_URL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revert_message_reports_only_the_failed_call() {
+        let msg = revert_message("registerNode", "0xabc", "https://explorer.example/tx/0xabc");
+        assert_eq!(
+            msg,
+            "registerNode reverted on chain (transaction 0xabc): https://explorer.example/tx/0xabc"
+        );
+        assert!(!msg.contains("nothing changed"));
+    }
 }
