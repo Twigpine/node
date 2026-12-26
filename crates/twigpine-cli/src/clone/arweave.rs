@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use sha2::Digest as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -525,17 +525,7 @@ async fn recover_from_arweave_inner(
     //    entries out of merge retention, `git cat-file`, and gateway fetches
     //    entirely, and building it here lets verified entries stream into that
     //    bounded retention instead of accumulating in an intermediate vector.
-    let ls = Command::new("git")
-        .args(["-C", dest_str, "ls-tree", "-r", "HEAD"])
-        .output()?;
-    let mut oid_to_path: HashMap<String, String> = HashMap::new();
-    for line in String::from_utf8_lossy(&ls.stdout).lines() {
-        if let Some((meta, path)) = line.split_once('\t') {
-            if let Some(oid) = meta.split_whitespace().nth(2) {
-                oid_to_path.insert(oid.to_string(), path.to_string());
-            }
-        }
-    }
+    let oid_to_path = super::tree_paths(dest_str)?;
 
     // Fetch each manifest body through `/raw/<txid>` (the exact bytes, not
     //    the manifest-resolving endpoint), byte-capped, and verify it against
