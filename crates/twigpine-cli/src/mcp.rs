@@ -3938,27 +3938,67 @@ mod tests {
         );
     }
 
+    /// The denial read stops at [`crate::http::DENIAL_BODY_CAP`]: the call must
+    /// return once the cap is reached, without waiting for the rest of a body
+    /// the node is still streaming. The server sends the cap plus one byte and
+    /// withholds the tail until the call has returned, so an uncapped read
+    /// blocks here and the timeout below fails the test. The body is valid JSON
+    /// once complete, so an uncapped read would parse it and report only the
+    /// sanitized message: the length assertion alone would then pass without
+    /// proving anything about the read.
     #[tokio::test]
     async fn test_json_ok_denial_caps_oversized_body() {
-        let mut server = mockito::Server::new_async().await;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cap = crate::http::DENIAL_BODY_CAP;
         let huge = "x".repeat(80 * 1024);
-        let _m = server
-            .mock("GET", "/api/v1/repos/alice/ghost")
-            .with_status(429)
-            .with_header("content-type", "application/json")
-            .with_body(format!(r#"{{"error":"rate_limited","message":"{huge}"}}"#))
-            .create_async()
-            .await;
+        let body = format!(r#"{{"error":"rate_limited","message":"{huge}"}}"#);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Consume the request head before answering.
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                match sock.read(&mut chunk).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut response = head.into_bytes();
+            response.extend_from_slice(&body.as_bytes()[..=cap]);
+            sock.write_all(&response).await.unwrap();
+            sock.flush().await.unwrap();
+            // Withhold the tail until the test releases it.
+            let _ = released.await;
+        });
 
-        let err = call_tool(
+        let url = format!("http://{addr}");
+        let identity = tempfile::TempDir::new().unwrap();
+        let call = call_tool(
             "repo_get",
             json!({"owner": "alice", "name": "ghost"}),
-            &server.url(),
-            None,
-        )
-        .await
-        .expect_err("oversized denial must fail the tool call");
-        assert!(err.to_string().contains("429"), "got: {err}");
+            &url,
+            Some(identity.path()),
+        );
+        let err = match tokio::time::timeout(std::time::Duration::from_secs(30), call).await {
+            Ok(read) => read.expect_err("oversized denial must fail the tool call"),
+            Err(_) => panic!("the denial read must stop at the cap, not wait for the rest"),
+        };
+        let _ = release.send(());
+        let _ = server.await;
+        let err = err.to_string();
+        assert!(err.contains("429"), "got: {err}");
+        assert!(
+            err.len() < 1024,
+            "an 80 KiB denial must be cut short, got {} bytes",
+            err.len()
+        );
     }
 
     #[tokio::test]

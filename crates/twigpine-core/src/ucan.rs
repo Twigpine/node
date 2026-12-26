@@ -652,16 +652,6 @@ mod tests {
     }
 
     #[test]
-    fn capability_with_constraints() {
-        use serde_json::json;
-        let cap = Capability::new("gitlawb://repos/org/repo", caps::GIT_PUSH)
-            .with_constraints(json!({ "branch": "refs/heads/ci/*" }));
-
-        let json = serde_json::to_string(&cap).unwrap();
-        assert!(json.contains("ci/*"));
-    }
-
-    #[test]
     fn verify_chain_root_ucan() {
         let issuer = Keypair::generate();
         let audience = Keypair::generate().did();

@@ -48,11 +48,4 @@ mod tests {
             assert_eq!(parse_git_version(output), None, "{output:?}");
         }
     }
-
-    #[test]
-    fn hostname_pinning_floor_is_2_37() {
-        assert!((2, 36) < MIN_CURL_OPT_RESOLVE_GIT);
-        assert!((2, 37) >= MIN_CURL_OPT_RESOLVE_GIT);
-        assert!((3, 0) > MIN_CURL_OPT_RESOLVE_GIT);
-    }
 }

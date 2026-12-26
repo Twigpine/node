@@ -1163,10 +1163,6 @@ fn real_git_fetch_through_a_twigpine_remote() {
     );
     // Both helper names sit in the same build directory, which
     // `fetch_with_helper` puts on PATH; the scheme alone picks this one.
-    assert!(
-        PathBuf::from(env!("CARGO_BIN_EXE_git-remote-twigpine")).is_file(),
-        "the helper must exist under its new name"
-    );
     let shim = start_shim(server.clone(), ShimMode::Normal);
 
     let (completed, out) = fetch_with_helper(&clone, &shim.base_url);

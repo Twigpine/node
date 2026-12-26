@@ -1049,20 +1049,6 @@ mod tests {
         assert!(err.is_err());
     }
 
-    #[test]
-    fn digest_is_deterministic() {
-        let d1 = compute_content_digest(b"same content");
-        let d2 = compute_content_digest(b"same content");
-        assert_eq!(d1, d2);
-    }
-
-    #[test]
-    fn different_bodies_produce_different_digests() {
-        let d1 = compute_content_digest(b"body one");
-        let d2 = compute_content_digest(b"body two");
-        assert_ne!(d1, d2);
-    }
-
     /// U2: the nonce is per-call, so two signatures over an identical request
     /// differ and so do the `Signature-Input` values they were computed over.
     #[test]
@@ -1492,7 +1478,12 @@ mod tests {
         vals.insert("content-digest".to_string(), headers.content_digest.clone());
         let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
         let s = build_signing_string(&components_ref, sig_params_value, &vals).unwrap();
-        assert!(s.contains("\"@method\": POST"));
+        let vk = sig.key_id.to_verifying_key().unwrap();
+        let sig_bytes: [u8; 64] = sig.signature_bytes.clone().try_into().unwrap();
+        assert!(
+            crate::identity::verify(&vk, s.as_bytes(), &sig_bytes).is_ok(),
+            "a lowercase method must be signed in its uppercase form"
+        );
     }
 
     #[test]

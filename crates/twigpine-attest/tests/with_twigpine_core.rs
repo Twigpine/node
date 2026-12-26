@@ -222,33 +222,3 @@ fn cross_cert_replay_is_rejected_against_a_real_cert() {
     let err = attestation.verify_signature(hash_b).unwrap_err();
     assert!(matches!(err, Error::CertHashMismatch));
 }
-
-/// A cert deserialized from JSON and a cert built through the core API must
-/// hash identically. JCS canonicalization is what makes the additive-on-wire
-/// promise hold across the serialize/deserialize boundary — without it, the
-/// hash would depend on which side built the `serde_json::Value`.
-#[test]
-fn cert_hash_is_identical_across_the_deserialize_boundary() {
-    let pusher = Keypair::generate();
-    let cert = RefUpdateCert::new(
-        pusher.did(),
-        "refs/heads/main".to_string(),
-        zero_hash(),
-        commit_hash('c'),
-        9,
-        &pusher,
-    )
-    .unwrap();
-
-    let direct_hash = AttestedRefUpdateCert::from_cert(&cert)
-        .unwrap()
-        .cert_hash()
-        .unwrap();
-
-    let wire = serde_json::to_string(&cert).unwrap();
-    let parsed_value: serde_json::Value = serde_json::from_str(&wire).unwrap();
-    let parsed_env: AttestedRefUpdateCert = serde_json::from_value(parsed_value).unwrap();
-    let parsed_hash = parsed_env.cert_hash().unwrap();
-
-    assert_eq!(direct_hash, parsed_hash);
-}

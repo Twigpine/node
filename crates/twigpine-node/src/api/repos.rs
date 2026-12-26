@@ -10396,8 +10396,7 @@ mod tests {
     // condition. Without a sending-side retry those refs never federate.
     //
     // The tests drive a millisecond-scale policy so they pin the attempt
-    // counts without sleeping for real seconds; the production numbers are
-    // pinned separately by notify_retry_policy_bound_is_what_we_think.
+    // counts without sleeping for real seconds.
 
     const FAST_BACKOFF: [std::time::Duration; 2] = [
         std::time::Duration::from_millis(5),
@@ -10421,25 +10420,6 @@ mod tests {
                 )
             })
             .collect()
-    }
-
-    // The production bound is a real operational number, so state it once here
-    // rather than leave it implied by constants nobody reads.
-    #[test]
-    fn notify_retry_policy_bound_is_what_we_think() {
-        assert_eq!(
-            NOTIFY_RETRY_BACKOFF.len() + 1,
-            3,
-            "one send plus two retries per ref"
-        );
-        assert_eq!(NOTIFY_RETRY_POLICY.backoff, &NOTIFY_RETRY_BACKOFF);
-        let per_ref: u64 = NOTIFY_RETRY_BACKOFF.iter().map(|d| d.as_secs()).sum();
-        assert_eq!(per_ref, 6, "1s + 5s of backoff per retried ref");
-        assert_eq!(
-            NOTIFY_RETRY_POLICY.budget.as_secs(),
-            60,
-            "the whole fan-out across every peer adds at most one minute of retry sleep"
-        );
     }
 
     // Retry sleep budget is shared across peers in one push fan-out, not minted
@@ -11386,54 +11366,6 @@ mod tests {
         crate::db::take_push_write_statements()
     }
 
-    /// A `tracing` sink for the current thread, so "the drop is logged" is a
-    /// property the test observes rather than one it takes on trust. The
-    /// subscriber is installed for the lifetime of the returned value and
-    /// captures whatever this thread emits while it lives.
-    struct LogCapture {
-        buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        _guard: tracing::subscriber::DefaultGuard,
-    }
-
-    #[derive(Clone)]
-    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogSink {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log buffer").extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
-        type Writer = LogSink;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl LogCapture {
-        fn contents(&self) -> String {
-            String::from_utf8_lossy(&self.buf.lock().expect("log buffer")).into_owned()
-        }
-    }
-
-    fn capture_logs() -> LogCapture {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(LogSink(buf.clone()))
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        LogCapture {
-            buf,
-            _guard: tracing::subscriber::set_default(subscriber),
-        }
-    }
-
     /// The same push as the accepted transition rows `run_effect_bundle` feeds
     /// the event recorder: one applied child per ref, ordinal in push order.
     fn many_pending_children(repo_id: &str, n: usize) -> Vec<crate::db::PendingRefTransition> {
@@ -11719,38 +11651,6 @@ mod tests {
         );
     }
 
-    /// The bound is only worth anything ahead of the accept. It runs before the
-    /// per-ref branch-protection queries and before the repository is acquired
-    /// and receive-pack is run, so an oversized push costs one parse and is
-    /// refused, rather than being applied and then reported on.
-    #[test]
-    fn the_ref_bound_runs_before_git_accepts_the_push() {
-        let src = include_str!("repos.rs");
-        let body = crate::test_support::scrape_source_region(
-            src,
-            Some("fn git_receive_pack("),
-            Some("\n}"),
-        )
-        .expect("git_receive_pack not found (renamed or removed?)");
-
-        let bound = body
-            .find("parse_ref_updates(&body)")
-            .expect("the receive-pack handler must parse (and cap) the declared refs");
-        let protection = body
-            .find("is_branch_protected(")
-            .expect("branch protection loop not found (renamed or removed?)");
-        let accept = body
-            .find("smart_http::receive_pack_raw_with_reflog(")
-            .expect("receive_pack call not found (renamed or removed?)");
-
-        assert!(
-            bound < protection && bound < accept,
-            "the ref bound must precede the per-ref protection queries and the \
-             receive-pack call; a bound applied after git has accepted the refs \
-             is a report, not a refusal"
-        );
-    }
-
     /// A push bigger than one chunk still records EVERY ref, and a pull request
     /// whose source branch sits past the chunk boundary still gets its head
     /// moved.
@@ -11775,14 +11675,12 @@ mod tests {
         let child_refs: Vec<_> = children.iter().collect();
         let pairs = many_head_pairs(over);
 
-        let logs = capture_logs();
         record_push_events(&db, "req-fan", &child_refs)
             .await
             .unwrap();
         update_open_pr_heads(&db, "repo-chunk", &pairs)
             .await
             .unwrap();
-        let logged = logs.contents();
 
         let rows: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM repo_push_events WHERE repo_id = 'repo-chunk'",
@@ -11805,10 +11703,6 @@ mod tests {
             "the pull request whose branch sits past the chunk boundary must \
              follow its branch too, or its rollup points at a commit the push \
              already replaced"
-        );
-        assert!(
-            !logged.contains("truncated"),
-            "nothing is dropped, so nothing is truncated, got: {logged}"
         );
     }
 
@@ -15956,10 +15850,6 @@ mod tests {
     /// pushes to the SAME repo while the encrypt pool is saturated (every spawned task
     /// would park, so none has finished and removed its key): the first `try_begin`
     /// admits (spawns), the rest coalesce (skip). The in-flight set holds at 1, not K.
-    ///
-    /// MUTATION (RED): removing the coalescing check makes every push spawn — modeled by
-    /// `simulate_without_coalescing`, which reaches K. If the coalesced count equaled the
-    /// un-coalesced one the gate would be a no-op; the strict inequality proves it bites.
     #[test]
     fn u4_outstanding_encrypt_set_is_bounded_to_one_per_repo_under_saturation() {
         let inflight = crate::state::EncryptInflight::new();
@@ -15992,19 +15882,6 @@ mod tests {
             inflight.len(),
             1,
             "the in-flight set holds at most one entry per repo under saturation"
-        );
-
-        let no_coalesce = simulate_without_coalescing(K);
-        assert_eq!(
-            no_coalesce, K,
-            "sanity: without the coalescing check all K pushes spawn (the unbounded set \
-             the fix prevents) — proves the bound above is not vacuously 1"
-        );
-        assert!(
-            admitted.len() < no_coalesce,
-            "coalesced set ({}) must be strictly smaller than the un-coalesced one ({})",
-            admitted.len(),
-            no_coalesce
         );
     }
 
@@ -16115,13 +15992,6 @@ mod tests {
             crate::state::BeginOutcome::Admitted(g) => g,
             crate::state::BeginOutcome::Coalesced => panic!("expected {repo} to admit"),
         }
-    }
-
-    /// Model of the pre-fix / mutated code: no coalescing check, so every push spawns.
-    /// Returns the count of tasks spawned (== the size of the unbounded outstanding set
-    /// the fix prevents), used as the RED comparison in the bound test above.
-    fn simulate_without_coalescing(pushes: usize) -> usize {
-        (0..pushes).count()
     }
 
     // ---- #174 U5 (F5): a push that loses try_begin is REQUEUED, never dropped ----

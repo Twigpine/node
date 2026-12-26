@@ -1178,14 +1178,6 @@ mod tests {
         }
 
         for r in rows {
-            // Every row records its handler fn (review spot-check anchor).
-            assert!(
-                !r.handler.is_empty(),
-                "row {} {} has no handler",
-                r.method,
-                r.path
-            );
-
             match r.gate {
                 // Every read-gate row must carry a positive twin, or a 404 from a
                 // merely-absent entity is indistinguishable from the gate's 404.

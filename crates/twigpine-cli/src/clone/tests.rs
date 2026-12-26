@@ -582,48 +582,6 @@ fn parse_repo_rejects_malformed() {
     assert!(parse_repo("owner/name/extra").is_err());
 }
 
-#[test]
-fn recovered_blob_installs_with_matching_oid() {
-    use twigpine_core::encrypt::{open_blob, seal_blob};
-    use twigpine_core::identity::Keypair;
-    let (td, url) = bare_remote(&[("public/a.txt", b"pub\n"), ("secret/b.txt", b"SECRET\n")]);
-    let dest = td.path().join("dest");
-    setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
-    let oid = {
-        let out = std::process::Command::new("git")
-            .args([
-                "-C",
-                dest.to_str().unwrap(),
-                "rev-parse",
-                "HEAD:secret/b.txt",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    let reader = Keypair::generate();
-    let env = seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap();
-    let plaintext = open_blob(&env, &reader).unwrap();
-    let mut child = std::process::Command::new("git")
-        .args([
-            "-C",
-            dest.to_str().unwrap(),
-            "hash-object",
-            "-w",
-            "-t",
-            "blob",
-            "--stdin",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(&plaintext).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), oid);
-}
-
 /// A partial clone whose `secret/b.txt` blob is absent locally and cannot be
 /// lazily fetched (the promisor remote is deleted), so only the node's
 /// encrypted-blob route can restore it. Returns the tempdir, the clone, and

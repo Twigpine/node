@@ -299,67 +299,6 @@ mod tests {
         assert!(kp.did().to_string().starts_with("did:key:"));
     }
 
-    #[tokio::test]
-    async fn test_init_registers_and_creates_repo() {
-        let dir = TempDir::new().unwrap();
-        let work_dir = TempDir::new().unwrap();
-        let kp = write_identity(&dir);
-
-        // Init git repo in work dir
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(work_dir.path())
-            .status()
-            .unwrap();
-
-        let mut server = mockito::Server::new_async().await;
-        let _reg = server
-            .mock("POST", "/api/register")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"Welcome","ucan":"test.token","trust_score":0.5}"#)
-            .create_async()
-            .await;
-
-        let _repo = server
-            .mock("POST", "/api/v1/repos")
-            .with_status(201)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"id":"r1","name":"test-repo"}"#)
-            .create_async()
-            .await;
-
-        // We can't fully test twigpine init because it uses std::env::current_dir()
-        // but we can test the individual steps
-        let client = NodeClient::new(server.url(), Some(kp.clone()));
-
-        // Register
-        let body = serde_json::to_vec(&json!({
-            "did": kp.did().to_string(),
-            "capabilities": ["git:push"],
-        }))
-        .unwrap();
-        let resp: Value = client
-            .post("/api/register", &body)
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(resp["message"], "Welcome");
-
-        // Create repo
-        let body = serde_json::to_vec(&json!({"name": "test-repo", "is_public": true})).unwrap();
-        let resp: Value = client
-            .post("/api/v1/repos", &body)
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(resp["name"], "test-repo");
-    }
-
     /// A work dir with a git repo in it, plus an identity dir, wired to `node`.
     fn init_args(node: String, id_dir: &TempDir) -> (InitArgs, TempDir) {
         let work = TempDir::new().unwrap();

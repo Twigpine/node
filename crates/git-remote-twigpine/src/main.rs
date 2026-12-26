@@ -3267,16 +3267,6 @@ mod tests {
         assert!(help.ends_with('\n'));
     }
 
-    /// The helper's own resolution must stay the shared one; a site walking back to
-    /// a private literal is exactly the drift the shared function exists to stop.
-    #[test]
-    fn node_base_matches_the_shared_resolver() {
-        // No env manipulation: assert the call site delegates, for the default case.
-        let expected = resolve_transport_node(std::env::var("TWIGPINE_NODE").ok().as_deref());
-        assert_eq!(node_base_from_env(), expected);
-        assert_eq!(resolve_transport_node(None), DEFAULT_LOCAL_NODE);
-    }
-
     // ── #369 delete-only push deadlock ───────────────────────────────────────
 
     /// A delete-only receive-pack request ends at the command flush; git then

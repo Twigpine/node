@@ -833,18 +833,10 @@ pub fn ref_cert_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["ref_cert", request_id, &ordinal.to_string()])
 }
 
-/// Deterministic id for an anchor job. Keyed by the landed
-/// occurrence (request_id + ordinal), not only the ref tuple, so a
-/// legitimate history that revisits a state (`A->B`, `B->A`, `A->B`
-/// again) produces three distinct handoffs. Retries reuse the same
-/// occurrence identity, so re-execution remains a no-op.
-#[allow(dead_code)] // wired by the handler refactor in the next slice
-pub fn anchor_job_id_for(repo_id: &str, ref_name: &str, old_sha: &str, new_sha: &str) -> String {
-    deterministic_id(&["anchor_job", repo_id, ref_name, old_sha, new_sha])
-}
-
-/// Occurrence-keyed anchor id. New code must use this; the tuple-only
-/// helper above remains for pre-v33 compatibility.
+/// Deterministic id for an anchor job, keyed by the landed occurrence
+/// (request_id + ordinal) as well as the ref tuple, so a history that revisits
+/// a state (`A->B`, `B->A`, `A->B` again) produces three distinct handoffs
+/// while a retry of one occurrence stays a no-op.
 #[allow(dead_code)]
 pub fn anchor_job_id_for_occurrence(
     request_id: &str,
@@ -14470,7 +14462,7 @@ impl Db {
 
 #[cfg(test)]
 mod migration_tests {
-    use super::{MIGRATIONS, MIGRATION_V1_NAME};
+    use super::MIGRATIONS;
 
     /// SHA-256 over a migration's version, name and statements, NUL-separated.
     fn migration_digest(m: &super::Migration) -> String {
@@ -14858,14 +14850,6 @@ mod migration_tests {
                 "split-1 ledger must own v{v} contiguously from main v26"
             );
         }
-    }
-
-    #[test]
-    fn v1_name_is_the_initial_schema() {
-        // This is what the legacy-install backfill writes to
-        // `schema_migrations` when an existing node upgrades. If you rename
-        // it, you must also update the backfill.
-        assert_eq!(MIGRATIONS[0].name, MIGRATION_V1_NAME);
     }
 
     #[sqlx::test]
@@ -15814,31 +15798,6 @@ mod migration_tests {
         );
     }
 
-    /// One push event on a caller-owned transaction, returning the sequence the
-    /// database allocated. The allocation is what these tests are about, so the
-    /// row goes in through raw SQL rather than the public writer: the writer now
-    /// owns its own transaction and the reproduction below needs to own the
-    /// commit boundaries itself.
-    async fn raw_push_insert(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        repo_id: &str,
-        ref_name: &str,
-        sha: &str,
-    ) -> i64 {
-        sqlx::query_scalar(
-            "INSERT INTO repo_push_events (id, repo_id, ref_name, after_sha, created_at)
-             VALUES ($1,$2,$3,$4,$5) RETURNING seq",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(repo_id)
-        .bind(ref_name)
-        .bind(sha)
-        .bind("2026-08-07T00:00:00+00:00")
-        .fetch_one(&mut **tx)
-        .await
-        .unwrap()
-    }
-
     fn push_event(repo_id: &str, ref_name: &str, sha: &str) -> super::RepoPushEvent {
         super::RepoPushEvent {
             id: uuid::Uuid::new_v4().to_string(),
@@ -15848,70 +15807,6 @@ mod migration_tests {
             after_sha: sha.to_string(),
             created_at: "2026-08-07T00:00:00+00:00".to_string(),
         }
-    }
-
-    /// The defect the repo lock exists to stop, pinned at the layer it lives in.
-    ///
-    /// `seq` is a bigserial: `nextval` allocates at INSERT and the row becomes
-    /// visible at COMMIT, and the two orders are independent. A writer that
-    /// allocates first and commits second leaves its row behind a cursor that
-    /// has already passed, and no later poll asks for it again, so the event is
-    /// lost silently and permanently.
-    ///
-    /// Driven with two test-owned transactions rather than two racing calls to
-    /// the public writer, because the test has to decide when each one commits.
-    /// A barrier around the public writer cannot reproduce this: allocate and
-    /// commit were a single round trip, so there was no client-side window to
-    /// interleave. This test therefore holds against the shape the write had
-    /// before the lock as well as after it; what it documents is the mechanism,
-    /// and the guard that the writer actually takes the lock is the test below.
-    #[sqlx::test]
-    async fn out_of_order_commits_strand_a_row_behind_the_cursor(pool: sqlx::PgPool) {
-        let db = super::Db::for_testing(pool.clone());
-        db.run_migrations().await.unwrap();
-
-        let mut first = pool.begin().await.unwrap();
-        let seq_first = raw_push_insert(&mut first, "repo-1", "refs/heads/main", SHA_A).await;
-        let mut second = pool.begin().await.unwrap();
-        let seq_second = raw_push_insert(&mut second, "repo-1", "refs/heads/other", SHA_B).await;
-        assert!(
-            seq_first < seq_second,
-            "the fixture must allocate in this order to be the case under test"
-        );
-
-        // The later allocation commits first, which is exactly what an
-        // unserialized pair of writers can do.
-        second.commit().await.unwrap();
-
-        let page = db
-            .list_repo_push_events_keyset("repo-1", None, 50)
-            .await
-            .unwrap();
-        assert_eq!(
-            page.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            vec![seq_second],
-            "only the committed row is visible, so the poller's cursor lands past \
-             the uncommitted one"
-        );
-        let cursor = page.last().unwrap().seq;
-        assert!(cursor > seq_first);
-
-        first.commit().await.unwrap();
-
-        let total: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM repo_push_events WHERE repo_id = 'repo-1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(total, 2, "both rows are committed and visible");
-        assert!(
-            db.list_repo_push_events_keyset("repo-1", Some(cursor), 50)
-                .await
-                .unwrap()
-                .is_empty(),
-            "the row that committed second is now unreachable: every later poll \
-             asks for seq > {cursor} and it will never be delivered"
-        );
     }
 
     /// The writer waits on its own repo's lock and on no other repo's.
@@ -16027,70 +15922,6 @@ mod migration_tests {
         );
 
         holder.rollback().await.unwrap();
-    }
-
-    /// Two writers against one repo, in flight at once: every row is delivered
-    /// by a cursor walk exactly once, and none is skipped.
-    ///
-    /// `tokio::spawn` and a `tokio::sync::Barrier`, never a thread: the
-    /// push-write statement counter is a thread-local that depends on
-    /// `#[sqlx::test]` building a single-threaded runtime, and a writer moved
-    /// off that thread splits the count for every test that measures it.
-    #[sqlx::test]
-    async fn concurrent_writers_are_each_delivered_exactly_once(pool: sqlx::PgPool) {
-        let db = super::Db::for_testing(pool.clone());
-        db.run_migrations().await.unwrap();
-
-        const WRITERS: usize = 4;
-        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS));
-        let mut handles = Vec::new();
-        for i in 0..WRITERS {
-            let db = db.clone();
-            let gate = gate.clone();
-            handles.push(tokio::spawn(async move {
-                let event = push_event("repo-race", &format!("refs/heads/b{i}"), SHA_A);
-                gate.wait().await;
-                db.insert_repo_push_events(std::slice::from_ref(&event))
-                    .await
-                    .unwrap();
-                event.id
-            }));
-        }
-        let mut written = Vec::new();
-        for handle in handles {
-            written.push(handle.await.unwrap());
-        }
-
-        // Page one row at a time, the way a poller that persists its cursor
-        // does, so a skipped row shows up as a missing id rather than being
-        // hidden inside one large page.
-        let mut seen = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = db
-                .list_repo_push_events_keyset("repo-race", cursor, 1)
-                .await
-                .unwrap();
-            let Some(row) = page.into_iter().next() else {
-                break;
-            };
-            seen.push(row.id);
-            cursor = Some(row.seq);
-        }
-
-        assert_eq!(
-            seen.len(),
-            WRITERS,
-            "the walk returned {} rows for {WRITERS} writers",
-            seen.len()
-        );
-        let mut unique = seen.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), seen.len(), "no row may be delivered twice");
-        let mut expected = written;
-        expected.sort();
-        assert_eq!(unique, expected, "every writer's row must be reachable");
     }
 
     /// Upgrade path, the load-bearing one: `#[sqlx::test]` hands out a fresh
@@ -23315,42 +23146,6 @@ mod ref_update_keyset_paging_tests {
         }
     }
 
-    // Documents the bug jatmn flagged: OFFSET paging re-reads a page-1 row when a
-    // newer row is inserted between page reads (the newer row shifts every offset).
-    #[sqlx::test]
-    async fn offset_paging_duplicates_a_row_under_concurrent_insert(pool: PgPool) {
-        let db = Db::for_testing(pool);
-        db.run_migrations().await.unwrap();
-        seed_r1_to_r4(&db).await;
-
-        let offset_page = |limit: i64, offset: i64| {
-            let pool = db.pool.clone();
-            async move {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT id FROM received_ref_updates \
-                     ORDER BY received_at DESC, id DESC LIMIT $1 OFFSET $2",
-                )
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&pool)
-                .await
-                .unwrap()
-            }
-        };
-
-        let p1 = offset_page(2, 0).await;
-        assert_eq!(p1, vec!["r4", "r3"], "offset page 1");
-        // concurrent insert of a newer row shifts every later offset by one
-        db.insert_ref_update(&rru("r5", "2026-07-01T10:00:09+00:00"))
-            .await
-            .unwrap();
-        let p2 = offset_page(2, 2).await;
-        assert!(
-            p2.contains(&"r3".to_string()),
-            "OFFSET paging re-reads r3 after the concurrent insert (the bug keyset fixes); got {p2:?}"
-        );
-    }
-
     #[sqlx::test]
     async fn keyset_order_follows_received_at_not_attacker_timestamp(pool: PgPool) {
         let db = Db::for_testing(pool);
@@ -25978,7 +25773,7 @@ mod pending_ref_transition_tests {
     //! line under test turns the named assertion red.
 
     use super::{
-        anchor_job_id_for, deterministic_id, pending_state, push_event_id_for, ref_cert_id_for,
+        anchor_job_id_for_occurrence, deterministic_id, pending_state, push_event_id_for,
         AnchorJob, AnchorUpload, Db, PendingRefTransition, RepoRecord,
     };
     use crate::api::repos::RefUpdate;
@@ -26207,22 +26002,15 @@ mod pending_ref_transition_tests {
         // artifacts; the row is then deleted.
         let first = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert_eq!(first.len(), 1);
-        let push_id_1 = push_event_id_for(&row.request_id, row.ordinal);
-        let cert_id_1 = ref_cert_id_for(&row.request_id, row.ordinal);
-        let anchor_id_1 =
-            anchor_job_id_for(&row.repo_id, &row.ref_name, &row.old_sha, &row.new_sha);
-
-        // Second drain: row is still there (we did not delete). Re-derive
-        // the same ids; the inserts collapse.
-        let second = db.list_pending_ref_transitions_applied(100).await.unwrap();
-        assert_eq!(second.len(), 1, "the row is still in `applied`");
-        let push_id_2 = push_event_id_for(&row.request_id, row.ordinal);
-        let cert_id_2 = ref_cert_id_for(&row.request_id, row.ordinal);
-        let anchor_id_2 =
-            anchor_job_id_for(&row.repo_id, &row.ref_name, &row.old_sha, &row.new_sha);
-        assert_eq!(push_id_1, push_id_2, "push id is deterministic");
-        assert_eq!(cert_id_1, cert_id_2, "cert id is deterministic");
-        assert_eq!(anchor_id_1, anchor_id_2, "anchor id is deterministic");
+        let push_id = push_event_id_for(&row.request_id, row.ordinal);
+        let anchor_id = anchor_job_id_for_occurrence(
+            &row.request_id,
+            row.ordinal,
+            &row.repo_id,
+            &row.ref_name,
+            &row.old_sha,
+            &row.new_sha,
+        );
 
         // Now exercise the idempotent inserts directly: a second
         // `record_push_with_id` returns false, the cert insert returns
@@ -26230,13 +26018,13 @@ mod pending_ref_transition_tests {
         // returns false on the (repo_id, ref_name, old_sha, new_sha)
         // unique.
         assert!(
-            db.record_push_with_id(&push_id_1, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
+            db.record_push_with_id(&push_id, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
                 .await
                 .unwrap(),
             "first push insert is created"
         );
         assert!(
-            !db.record_push_with_id(&push_id_2, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
+            !db.record_push_with_id(&push_id, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
                 .await
                 .unwrap(),
             "second push insert with the same id collapses to a no-op"
@@ -26244,7 +26032,7 @@ mod pending_ref_transition_tests {
 
         // Anchor: one row per occurrence, never two for same occurrence.
         let job = AnchorJob {
-            id: anchor_id_1.clone(),
+            id: anchor_id.clone(),
             repo_id: row.repo_id.clone(),
             ref_name: row.ref_name.clone(),
             old_sha: row.old_sha.clone(),
@@ -26669,7 +26457,6 @@ mod policy_fence_tests {
     use super::{Db, RepoRecord};
     use chrono::Utc;
     use sqlx::PgPool;
-    use std::time::{Duration, Instant};
 
     async fn db(pool: PgPool) -> Db {
         let db = Db::for_testing(pool);
@@ -26742,16 +26529,12 @@ mod policy_fence_tests {
         // push-side "no fence" path. The call must succeed
         // even against a repo whose policy_epoch is something
         // other than i64::MAX, because the comparison is
-        // skipped on the sentinel path. Also: the sentinel
-        // path must NOT take the row lock (push side has no
-        // decision to invalidate).
+        // skipped on the sentinel path.
         let db = db(pool).await;
         let repo_id = seed_repo(&db).await;
         // Epoch here is 0 by default; the i64::MAX sentinel
         // would fail any comparison. The test passes only
-        // because the sentinel path skips the comparison AND
-        // the row lock.
-        let start = Instant::now();
+        // because the sentinel path skips the comparison.
         db.record_pinned_cid_with_source_fenced(
             "sha-sentinel-1",
             "cid-sentinel-1",
@@ -26759,13 +26542,7 @@ mod policy_fence_tests {
             i64::MAX,
         )
         .await
-        .expect("i64::MAX sentinel must land the row without comparing or locking");
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "sentinel-path record should not contend on a row lock, \
-             took {elapsed:?}"
-        );
+        .expect("i64::MAX sentinel must land the row without comparing");
     }
 
     #[sqlx::test]

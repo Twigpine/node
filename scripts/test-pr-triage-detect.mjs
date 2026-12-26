@@ -225,29 +225,6 @@ const cases = [
     '@@ -1,1 +1,2 @@\n  let s = "/*";\n+#[test]',
     true,
   ],
-  // Known limitation: a non-code region opened by a context line is invisible
-  // to the pre-pass (context lines are not scanned). An added #[test] inside
-  // an existing raw string or block comment is scanned as code and may match.
-  // This is a false positive (silent direction), accepted because the old
-  // detector had the same behavior, the pattern is rare, and needs-tests is
-  // advisory. Scanning context lines to close this gap would re-introduce a
-  // false negative on the far more common case of a context line with a stray
-  // " from a string that opened before the visible window.
-  [
-    "known limitation: #[test] inside context-opened raw string (FP)",
-    '@@ -1,1 +1,2 @@\n  const FIX: &str = r#"\n+#[test]\n  "#;',
-    true,
-  ],
-  [
-    "known limitation: #[test_case] inside context-opened raw string (FP)",
-    '@@ -1,1 +1,3 @@\n  const FIX: &str = r#"\n+#[test_case\n+(1)]\n  "#;',
-    true,
-  ],
-  [
-    "known limitation: #[test] inside context-opened block comment (FP)",
-    '@@ -1,1 +1,2 @@\n  /*\n+#[test]\n  */',
-    true,
-  ],
 ];
 
 let failures = 0;

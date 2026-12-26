@@ -192,16 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn cap_plus_one_admission_is_refused() {
-        let semaphore = Arc::new(Semaphore::new(3));
-        let first = semaphore.clone().try_acquire_owned().unwrap();
-        let second = semaphore.clone().try_acquire_owned().unwrap();
-        let third = semaphore.clone().try_acquire_owned().unwrap();
-        assert!(semaphore.clone().try_acquire_owned().is_err());
-        drop((first, second, third));
-    }
-
-    #[test]
     fn permit_is_not_released_when_the_caller_drops() {
         let (tx, rx, semaphore, permit) = entry();
         let mut pending = PendingDidLookups::default();

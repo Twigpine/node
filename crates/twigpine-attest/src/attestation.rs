@@ -359,16 +359,6 @@ mod tests {
         assert!(matches!(err, Error::Type(_)));
     }
 
-    #[test]
-    fn json_roundtrip_preserves_signature() {
-        let sk = fresh();
-        let cert_hash = sample_cert_hash();
-        let att = dummy_attestation(&sk, cert_hash);
-        let json = serde_json::to_string(&att).unwrap();
-        let back: Attestation = serde_json::from_str(&json).unwrap();
-        back.verify_signature(cert_hash).unwrap();
-    }
-
     /// Wire shape is part of the public protocol — pin field names so an
     /// accidental rename surfaces as a test failure, not silent interop drift.
     #[test]

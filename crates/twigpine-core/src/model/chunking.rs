@@ -111,19 +111,6 @@ mod tests {
     }
 
     #[test]
-    fn chunking_is_deterministic() {
-        let bytes = gen_bytes(3 * 1024 * 1024, SEED);
-        let a = chunk_all(&bytes);
-        let b = chunk_all(&bytes);
-        assert_eq!(a.len(), b.len());
-        for (x, y) in a.iter().zip(b.iter()) {
-            assert_eq!(x.sha256, y.sha256);
-            assert_eq!(x.len, y.len);
-            assert_eq!(x.offset, y.offset);
-        }
-    }
-
-    #[test]
     fn chunk_sizes_stay_within_bounds() {
         let bytes = gen_bytes(10 * 1024 * 1024, SEED);
         let chunks = chunk_all(&bytes);

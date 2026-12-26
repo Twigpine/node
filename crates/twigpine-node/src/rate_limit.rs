@@ -1630,13 +1630,13 @@ mod tests {
 
     #[tokio::test]
     async fn retry_after_clamps_to_at_least_one_second() {
-        // Oldest entry is 99s into a 100s window: the raw remainder rounds toward
-        // 1s and must never be advertised as 0 (a 0/blank retry lets a rejected
-        // client hammer immediately).
-        let limiter = RateLimiter::new(1, Duration::from_secs(100));
+        // A window under one second has a raw remainder of 0 whole seconds, which
+        // must never be advertised (a 0/blank retry lets a rejected client hammer
+        // immediately).
+        let limiter = RateLimiter::new(1, Duration::from_millis(900));
         let peer: SocketAddr = "203.0.113.52:6000".parse().unwrap();
         limiter
-            .seed_aged_entry_for_test(&peer.ip().to_string(), &[Duration::from_secs(99)])
+            .seed_aged_entry_for_test(&peer.ip().to_string(), &[Duration::ZERO])
             .await;
         let router = ip_limited_router(IpRateLimiter {
             limiter,
@@ -1646,11 +1646,7 @@ mod tests {
         let resp = resp_from(&router, peer).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         let retry = retry_after_secs(&resp);
-        assert!(retry >= 1, "retry-after must clamp to >= 1, got {retry}");
-        assert!(
-            retry <= 2,
-            "with 99s of a 100s window elapsed, the remaining delay is ~1s, got {retry}"
-        );
+        assert_eq!(retry, 1, "retry-after must clamp to 1");
     }
 
     /// `refund` gives back exactly one slot a prior `check` took, so a caller
