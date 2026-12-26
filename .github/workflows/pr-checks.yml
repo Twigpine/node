@@ -324,10 +324,20 @@ jobs:
       # `--workspace` above skips it. Run it explicitly so the trust-boundary
       # regression cases (INV-1/INV-2/INV-8) execute on every PR. Uses the same
       # Postgres service; `#[sqlx::test]` provisions an isolated DB per test.
+      # Stable only: the beta lane is informational (continue-on-error), and
+      # this suite re-runs what stable already gates on the same tree. On beta
+      # it costs ~15 runner-min per PR run for compiler-compat signal that
+      # `cargo test` above already provides.
       - name: cargo test (real-node deny harness)
+        if: matrix.toolchain == 'stable'
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
-        run: cargo test --locked -p twigpine-node --features test-harness --lib --test deny_harness --test models_api --test blob_content_security
+        run: |
+          # Only test_harness's own tests need the feature-enabled lib build;
+          # the rest of the lib suite already ran in the step above, and
+          # re-running it here costs ~12 minutes per job.
+          cargo test --locked -p twigpine-node --features test-harness --lib -- test_harness::
+          cargo test --locked -p twigpine-node --features test-harness --test deny_harness --test models_api --test blob_content_security
 
       # Evidence capture for the intermittent pin fault-continuation flake.
       # Only runs when the suite above failed, and never masks that failure:

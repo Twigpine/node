@@ -2073,6 +2073,11 @@ mod completeness {
         // fail_task. Its assignee check only picks which visibility rule applies;
         // both handlers still carry their own gate and are driven rows.
         signer_self_marked.remove("get_finishable_task");
+        // claim_bounty's gate is inverted: it refuses the bounty's creator and
+        // admits everyone else, so the sweep's "stranger denied, named principal
+        // admitted" shape cannot express it. Both directions are driven through the
+        // real route by `bounty_creator_cannot_claim_own_bounty` (#886).
+        signer_self_marked.remove("claim_bounty");
 
         // Non-vacuous floor PINNED to the exact caller-self handler count (close_pr,
         // close_issue, dispute/submit/approve/cancel_bounty, create/claim/complete/
