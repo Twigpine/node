@@ -399,7 +399,7 @@ fn obtain_proof_with(
             Some(p) => Some(pow::solve(p).ok_or_else(|| {
                 anyhow!(
                     "cannot solve iCaptcha proof-of-work (algorithm '{}', difficulty {}; \
-                     this client accepts at most {})",
+                     this client accepts at most {} and caps the nonce search)",
                     sanitize_excerpt(&p.algorithm),
                     p.difficulty,
                     pow::MAX_DIFFICULTY
