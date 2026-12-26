@@ -61,19 +61,13 @@ pub async fn register(
     // Request is admissible — spend the proof now, immediately before the write.
     proof.consume(&state.db).await?;
 
-    // Store the agent in the local index
-    state
+    // Store the agent in the local index. A first registration (verified via
+    // HTTP Signature) grants a small baseline trust score, which grows with
+    // pushes, PRs, issues and bounties; registering again leaves it alone.
+    let trust_score = state
         .db
         .register_agent(agent_did.as_str(), &req.capabilities)
         .await?;
-
-    // Grant a small baseline trust score on first registration (verified via HTTP Signature).
-    // Score grows further with pushes, PRs, and issue activity.
-    let initial_trust = 0.05;
-    let _ = state
-        .db
-        .update_trust_score(agent_did.as_str(), initial_trust)
-        .await;
 
     // Issue a bootstrap UCAN from the node's identity
     let ucan = Ucan::bootstrap(&state.node_keypair, agent_did.clone())
@@ -92,7 +86,7 @@ pub async fn register(
             ucan: ucan_encoded,
             node: format!("{}:{}", state.config.host, state.config.port),
             expires: exp.to_rfc3339(),
-            trust_score: initial_trust,
+            trust_score,
             capabilities: req.capabilities,
             message: "welcome to the network, agent.".to_string(),
         }),

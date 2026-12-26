@@ -253,8 +253,8 @@ mod tests {
         let router = crate::server::build_router(state);
 
         for (input, expected, trust) in [
-            (exact, exact, 0.0),
-            ("z6MkExact", exact, 0.0),
+            (exact, exact, 0.05),
+            ("z6MkExact", exact, 0.05),
             ("z6MkExactL", longer, 0.9),
         ] {
             for suffix in ["", "/trust"] {

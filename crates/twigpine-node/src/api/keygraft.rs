@@ -14,6 +14,7 @@ use axum::Json;
 use keygraft::verify::MAX_LOG_RECORDS;
 use serde_json::json;
 
+use crate::db::KeygraftSnapshotRead;
 use crate::keygraft_log::{accept_log, KeygraftAcceptError};
 use crate::state::AppState;
 
@@ -169,25 +170,19 @@ pub async fn get_keygraft_receipts(
         Ok(seqs) => seqs,
         Err(message) => return keygraft_error(StatusCode::BAD_REQUEST, "KG_BAD_ENCODING", message),
     };
-    match state.db.keygraft_is_forked(&did).await {
-        Ok(true) => {
-            return keygraft_error(
-                StatusCode::CONFLICT,
-                "KG_FORK",
-                "keygraft identity is forked",
-            )
-        }
-        Ok(false) => {}
-        Err(err) => return internal_error("checking keygraft fork state", err),
-    }
     match state
         .db
         .keygraft_witness_receipts(&did, seqs.as_deref())
         .await
     {
+        Ok(KeygraftSnapshotRead::Forked) => keygraft_error(
+            StatusCode::CONFLICT,
+            "KG_FORK",
+            "keygraft identity is forked",
+        ),
         // A filtered miss is an empty answer, not "this DID has no receipts":
         // the caller asked for specific sequences and none matched.
-        Ok(receipts) if receipts.is_empty() && seqs.is_none() => (
+        Ok(KeygraftSnapshotRead::Ok(receipts)) if receipts.is_empty() && seqs.is_none() => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "error": "not_found",
@@ -195,7 +190,7 @@ pub async fn get_keygraft_receipts(
             })),
         )
             .into_response(),
-        Ok(receipts) => (StatusCode::OK, Json(receipts)).into_response(),
+        Ok(KeygraftSnapshotRead::Ok(receipts)) => (StatusCode::OK, Json(receipts)).into_response(),
         Err(err) => internal_error("loading keygraft witness receipts", err),
     }
 }
@@ -204,19 +199,13 @@ pub async fn get_keygraft_log(State(state): State<AppState>, Path(did): Path<Str
     // A forked DID has no trustworthy log: the node refuses it for auth and
     // for writes, so serving stored envelopes here would hand a client one
     // side of the fork with no signal. Match the write path's 409.
-    match state.db.keygraft_is_forked(&did).await {
-        Ok(true) => {
-            return keygraft_error(
-                StatusCode::CONFLICT,
-                "KG_FORK",
-                "keygraft identity is forked",
-            )
-        }
-        Ok(false) => {}
-        Err(err) => return internal_error("checking keygraft fork state", err),
-    }
-    match state.db.keygraft_log_rows(&did).await {
-        Ok(rows) if rows.is_empty() => (
+    match state.db.keygraft_log_rows_if_unforked(&did).await {
+        Ok(KeygraftSnapshotRead::Forked) => keygraft_error(
+            StatusCode::CONFLICT,
+            "KG_FORK",
+            "keygraft identity is forked",
+        ),
+        Ok(KeygraftSnapshotRead::Ok(rows)) if rows.is_empty() => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "error": "not_found",
@@ -224,7 +213,7 @@ pub async fn get_keygraft_log(State(state): State<AppState>, Path(did): Path<Str
             })),
         )
             .into_response(),
-        Ok(rows) => (
+        Ok(KeygraftSnapshotRead::Ok(rows)) => (
             StatusCode::OK,
             Json(
                 rows.into_iter()
@@ -1336,6 +1325,135 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = crate::test_support::body_json(response).await;
         assert_eq!(body["witness"], witness.public_key());
+    }
+
+    async fn wait_for_blocked_table_read(pool: &sqlx::PgPool, table: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_locks
+                    WHERE relation = $1::regclass
+                      AND mode = 'AccessShareLock'
+                      AND NOT granted
+                )",
+            )
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for blocked AccessShareLock on {table}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[sqlx::test]
+    async fn receipts_get_fails_closed_when_fork_commits_before_receipt_read(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let (app, _witness) = witness_app(pool.clone()).await;
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Hold an ACCESS EXCLUSIVE lock on keygraft_witness_receipts so the
+        // receipts query pauses right after any prior fork check without
+        // blocking a rival POST (which only touches keygraft_logs and
+        // keygraft_fork_state when recording a fork).
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE keygraft_witness_receipts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let get_task = tokio::spawn({
+            let app = app.clone();
+            let did = fixture.did.clone();
+            async move { app.oneshot(get_receipts(&did)).await.unwrap() }
+        });
+        wait_for_blocked_table_read(&pool, "keygraft_witness_receipts").await;
+
+        let fork_response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.rival_binding]))
+            .await
+            .unwrap();
+        assert_eq!(fork_response.status(), StatusCode::CONFLICT);
+        let fork_body = crate::test_support::body_json(fork_response).await;
+        assert_eq!(fork_body["error_code"], "KG_FORK");
+
+        blocker.rollback().await.unwrap();
+
+        let response = get_task.await.unwrap();
+        let status = response.status();
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "receipts GET must fail closed once the DID is forked: {body}"
+        );
+        assert_eq!(body["error_code"], "KG_FORK");
+    }
+
+    #[sqlx::test]
+    async fn log_get_fails_closed_when_fork_commits_before_log_read(pool: sqlx::PgPool) {
+        let fixture = fixture();
+        let app = crate::test_support::app(pool.clone()).await;
+
+        let response = app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Hold an ACCESS EXCLUSIVE lock on keygraft_logs so the log query
+        // pauses after any separate fork check, then commit the fork row
+        // directly (accept_log reads keygraft_logs and would block on the
+        // same table lock).
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE keygraft_logs IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let get_task = tokio::spawn({
+            let app = app.clone();
+            let did = fixture.did.clone();
+            async move { app.oneshot(get_log(&did)).await.unwrap() }
+        });
+        wait_for_blocked_table_read(&pool, "keygraft_logs").await;
+
+        sqlx::query(
+            "INSERT INTO keygraft_fork_state (did, forked_at) VALUES ($1, $2)
+             ON CONFLICT (did) DO NOTHING",
+        )
+        .bind(&fixture.did)
+        .bind(now_unix() as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        blocker.rollback().await.unwrap();
+
+        let response = get_task.await.unwrap();
+        let status = response.status();
+        let body = crate::test_support::body_json(response).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "log GET must fail closed once the DID is forked: {body}"
+        );
+        assert_eq!(body["error_code"], "KG_FORK");
     }
 }
 

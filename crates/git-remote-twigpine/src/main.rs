@@ -300,6 +300,18 @@ fn handle_connect<R: Read>(
     keypair: Option<&Keypair>,
     stdin: &mut R,
 ) -> Result<()> {
+    handle_connect_capped(repo_base, service, keypair, stdin, GIT_PACK_BODY_CAP)
+}
+
+/// [`handle_connect`] with the push request cap as a parameter, so a test can
+/// exceed it without sending 2 GiB.
+fn handle_connect_capped<R: Read>(
+    repo_base: &str,
+    service: &str,
+    keypair: Option<&Keypair>,
+    stdin: &mut R,
+    push_cap: u64,
+) -> Result<()> {
     match service {
         "git-upload-pack" | "git-receive-pack" => {}
         other => bail!("unsupported git service: {other}"),
@@ -422,7 +434,7 @@ fn handle_connect<R: Read>(
         return negotiate_upload_pack(&pack_client, &post_url, service, stdin, &mut stdout);
     }
 
-    let request_body = read_receive_pack_request(stdin)?;
+    let request_body = read_capped_receive_pack_request(stdin, push_cap)?;
     tracing::debug!("pack request: {} bytes from git", request_body.len());
 
     if request_body.is_empty() {
@@ -582,12 +594,13 @@ fn build_advertisement_request(
 /// whether the header was required.
 const NODE_DID_TIMEOUT_SECS: u64 = 5;
 
-/// A path component safe to build a filename from. Mirrors `twigpine`'s
-/// `ucan_cmd::is_safe_component`; change both together.
+/// A path component safe to build a request path or a filename from. Mirrors
+/// `twigpine`'s `ucan_cmd::is_safe_component`; change both together.
 ///
-/// Here the value comes from the remote URL rather than a token, and the path is
-/// only read — but a `..` owner would still read an arbitrary file and send its
-/// contents to the node as `X-Ucan`, so the same allow-list applies.
+/// Here the value comes from the remote URL rather than a token. In a request
+/// path, a `..` would retarget a signed request. The delegation file is only
+/// read, but a `..` owner would still read an arbitrary file and send its
+/// contents to the node as `X-Ucan`, so the same allow-list applies to both.
 fn is_safe_component(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -855,7 +868,10 @@ fn build_pack_post_request(
 /// spelling from before the rename. Git runs this helper as
 /// `git-remote-twigpine` for the first and `git-remote-gitlawb` for the second.
 ///
-/// Returns `(did_string, short_owner, repo_name)`.
+/// Returns `(did_string, short_owner, repo_name)`. The last two become path
+/// segments of signed requests, so either one failing [`is_safe_component`] is
+/// an error: a dot segment, separator, delimiter or escape there would send the
+/// signature to a different path on the node.
 fn parse_gitlawb_url(url: &str) -> Result<(String, String, String)> {
     let without_scheme = twigpine_core::url_scheme::strip_scheme(url)
         .ok_or_else(|| anyhow::anyhow!("not a twigpine:// or gitlawb:// URL: {url}"))?;
@@ -879,6 +895,15 @@ fn parse_gitlawb_url(url: &str) -> Result<(String, String, String)> {
     // repository literally named `foo.git` is reached as `foo.git.git`.
     // Stripping here as well would send `foo.git.git` to `foo`.
     let repo_name = repo_name.to_string();
+
+    // `{:?}` escapes control characters: the URL can come from a repository's
+    // `.gitmodules`.
+    if !is_safe_component(&short_owner) {
+        bail!("invalid owner {short_owner:?} in remote URL");
+    }
+    if !is_safe_component(twigpine_core::ucan::push::canonical_repo_name(&repo_name)) {
+        bail!("invalid repository name {repo_name:?} in remote URL");
+    }
 
     tracing::debug!("parsed URL → did={did_string}, owner={short_owner}, repo={repo_name}");
     Ok((did_string.to_string(), short_owner, repo_name))
@@ -956,6 +981,20 @@ fn read_upload_pack_round<R: Read>(stdin: &mut R) -> Result<(Vec<u8>, RoundEnd)>
         content.extend_from_slice(&len_bytes);
         content.extend_from_slice(&data);
     }
+}
+
+/// [`read_receive_pack_request`], refusing a request larger than `cap` bytes. The
+/// cap covers the commands, cert and options as well as the pack, since all of it
+/// is held in memory.
+///
+/// The limited reader reports its limit as EOF, which the parser accepts as the end
+/// of a request, so a spent limit is an error whatever the parser returned. The
+/// limit is one byte over the cap so that a request of exactly `cap` bytes passes.
+fn read_capped_receive_pack_request<R: Read>(stdin: &mut R, cap: u64) -> Result<Vec<u8>> {
+    let mut limited = stdin.take(cap + 1);
+    let body = read_receive_pack_request(&mut limited);
+    anyhow::ensure!(limited.limit() > 0, "push request exceeds {cap} bytes");
+    body
 }
 
 /// Read one git-receive-pack request: optional `shallow` lines, then EITHER a
@@ -1257,7 +1296,8 @@ const MAX_ERROR_BODY_BYTES: u64 = 4096;
 const MAX_ERROR_BODY_CHARS: usize = 2000;
 const GIT_REFS_BODY_CAP: u64 = 256 * 1024;
 const NODE_INFO_BODY_CAP: u64 = 64 * 1024;
-// Independent client ceiling; the node's 2 GiB default bounds incoming requests.
+// Independent client ceiling for a fetched pack and for a whole push request; the
+// node's 2 GiB default bounds incoming requests.
 const GIT_PACK_BODY_CAP: u64 = 2 * 1024 * 1024 * 1024;
 
 fn copy_success_body(
@@ -3403,6 +3443,120 @@ mod tests {
             body.ends_with(b"PACK\x00\x00\x00\x02fakepack"),
             "the pack lands after the options block"
         );
+    }
+
+    // ── #883 push request size bound ─────────────────────────────────────────
+
+    /// One request of each shape git sends, so a cap can land in any section.
+    fn receive_pack_request_shapes() -> Vec<(&'static str, Vec<u8>)> {
+        let old = "a".repeat(40);
+        let new = "b".repeat(40);
+        let zero = "0".repeat(40);
+        let pack = b"PACK\x00\x00\x00\x02fakepack";
+        let commands = [
+            pkt(&format!("{old} {new} refs/heads/main\0 push-options\n")),
+            b"0000".to_vec(),
+            pkt("ci.skip\n"),
+            b"0000".to_vec(),
+            pack.to_vec(),
+        ];
+        let cert = [
+            pkt("push-cert\0 push-options\n"),
+            pkt(&format!("{old} {new} refs/heads/main\n")),
+            pkt("push-cert-end\n"),
+            pkt("ci.skip\n"),
+            b"0000".to_vec(),
+            pack.to_vec(),
+        ];
+        let delete = [
+            pkt(&format!("{old} {zero} refs/heads/gone\n")),
+            b"0000".to_vec(),
+        ];
+        vec![
+            ("commands, options, pack", commands.concat()),
+            ("cert, options, pack", cert.concat()),
+            ("delete only", delete.concat()),
+        ]
+    }
+
+    /// The parser treats EOF as a legal end anywhere, so a limited reader alone
+    /// would turn an oversized push into a silently shortened one. Every cap below
+    /// the request size must be an error, including one that cuts a length prefix.
+    #[test]
+    fn push_request_over_the_cap_is_refused_at_every_offset() {
+        for (shape, request) in receive_pack_request_shapes() {
+            for cap in 0..request.len() as u64 {
+                let mut stdin = io::Cursor::new(&request);
+                let result = read_capped_receive_pack_request(&mut stdin, cap);
+                let Err(err) = result else {
+                    panic!("{shape}: cap {cap} of {} was accepted", request.len());
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!("push request exceeds {cap} bytes"),
+                    "{shape}"
+                );
+                assert_eq!(stdin.position(), cap + 1, "{shape}: read past the cap");
+            }
+        }
+    }
+
+    #[test]
+    fn push_request_exactly_at_the_cap_is_unchanged() {
+        for (shape, request) in receive_pack_request_shapes() {
+            let mut stdin = io::Cursor::new(&request);
+            let body = read_capped_receive_pack_request(&mut stdin, request.len() as u64)
+                .unwrap_or_else(|e| panic!("{shape}: {e}"));
+            assert_eq!(body, request, "{shape}");
+        }
+    }
+
+    /// Git holds the pipe open after a delete-only push (#369), so checking the cap
+    /// must not read past the request. This reader fails instead of blocking.
+    #[test]
+    fn delete_only_push_at_the_cap_does_not_read_further() {
+        struct FailRead;
+        impl Read for FailRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read past the request"))
+            }
+        }
+        let (_, request) = receive_pack_request_shapes().pop().unwrap();
+        let mut stdin = io::Cursor::new(&request).chain(FailRead);
+        let body = read_capped_receive_pack_request(&mut stdin, request.len() as u64).unwrap();
+        assert_eq!(body, request);
+    }
+
+    /// A malformed request within the cap keeps its own error.
+    #[test]
+    fn malformed_push_request_under_the_cap_keeps_its_error() {
+        let mut stdin = io::Cursor::new(b"zzzz");
+        let err = read_capped_receive_pack_request(&mut stdin, 1024).unwrap_err();
+        assert!(err.to_string().contains("malformed pkt-line"), "{err}");
+    }
+
+    #[test]
+    fn oversized_push_fails_without_a_post() {
+        let (_, request) = receive_pack_request_shapes().swap_remove(0);
+        let len = request.len() as u64;
+        for (cap, posts) in [(len - 1, 0), (len, 1)] {
+            let mut server = mockito::Server::new();
+            let _refs = server
+                .mock("GET", "/zOwner/myrepo/info/refs?service=git-receive-pack")
+                .with_body("0000")
+                .create();
+            let post = server
+                .mock("POST", "/zOwner/myrepo/git-receive-pack")
+                .match_body(request.clone())
+                .expect(posts)
+                .create();
+            let repo_base = format!("{}/zOwner/myrepo", server.url());
+            let mut stdin = io::Cursor::new(&request);
+            let result =
+                handle_connect_capped(&repo_base, "git-receive-pack", None, &mut stdin, cap);
+            assert_eq!(result.is_ok(), posts == 1, "cap {cap}: {result:?}");
+            post.assert();
+        }
     }
 
     // ── #117 multi-round fetch negotiation ───────────────────────────────────

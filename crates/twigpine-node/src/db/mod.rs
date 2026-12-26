@@ -1113,6 +1113,28 @@ fn validate_received_ref_update(update: &ReceivedRefUpdate) -> Result<(), String
     Ok(())
 }
 
+/// Most pending trigger rows `/sync/trigger` will leave queued for one peer.
+/// The largest known node listed 3,435 repos in December 2026, and a smaller cap
+/// would keep part of its list out of a single call.
+pub(crate) const MAX_TRIGGER_PENDING_PER_PEER: i64 = 5_000;
+/// The same bound over all peers, because peer identities are free to create.
+pub(crate) const MAX_TRIGGER_PENDING_TOTAL: i64 = 20_000;
+/// Id prefix of the rows `/sync/trigger` queues. The bounds above count only
+/// these. A notify can claim any ref and sha, but never chooses the row id.
+const TRIGGER_ROW_ID_PREFIX: &str = "trigger-";
+/// Age at which a trigger row the worker has tried and not finished is given up.
+/// The worker retries an unreachable peer forever, and such rows would otherwise
+/// hold the bounds above for good.
+const TRIGGER_ROW_MAX_AGE_HOURS: i64 = 24;
+
+/// What `Db::enqueue_trigger_syncs` did with a page of repos.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TriggerEnqueue {
+    pub enqueued: u64,
+    /// Targets left out because a pending bound was reached.
+    pub omitted: u64,
+}
+
 /// Defense in depth for the queue half of the same ingest. The row feed and
 /// the queue are separate writes, so validating only `insert_ref_update` would
 /// leave a future caller able to store the same attacker-controlled bytes here.
@@ -3454,6 +3476,14 @@ pub struct KeygraftWitnessReceiptRow {
     pub receipt_json: String,
 }
 
+/// Result of a snapshot-atomic keygraft read that checks `keygraft_fork_state`
+/// and loads rows in a single PostgreSQL statement so a concurrent fork cannot
+/// land between the check and the read.
+pub enum KeygraftSnapshotRead<T> {
+    Forked,
+    Ok(T),
+}
+
 /// A per-DID keygraft write transaction. The advisory transaction lock makes
 /// verify-then-append atomic against another writer on any node sharing this
 /// database: the loser cannot validate against a stale prefix and then insert a
@@ -3482,6 +3512,49 @@ impl Db {
         rows.into_iter().map(keygraft_row).collect()
     }
 
+    /// Stored log rows for a DID, checked against `keygraft_fork_state` in one
+    /// SQL statement so the fork check and row read share a single snapshot.
+    pub async fn keygraft_log_rows_if_unforked(
+        &self,
+        did: &str,
+    ) -> Result<KeygraftSnapshotRead<Vec<KeygraftLogRow>>> {
+        let rows = sqlx::query(
+            "WITH fork AS (
+                 SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1) AS forked
+             )
+             SELECT fork.forked, l.seq, l.record_id, l.envelope_json
+             FROM fork
+             LEFT JOIN keygraft_logs l
+               ON NOT fork.forked
+              AND l.did = $1
+             ORDER BY l.seq ASC",
+        )
+        .bind(did)
+        .fetch_all(&self.pool)
+        .await?;
+
+        if rows
+            .first()
+            .map(|row| row.try_get::<bool, _>("forked"))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(KeygraftSnapshotRead::Forked);
+        }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(seq) = row.try_get::<Option<i64>, _>("seq")? {
+                out.push(KeygraftLogRow {
+                    seq: u64::try_from(seq).context("negative keygraft sequence in database")?,
+                    record_id: row.try_get("record_id")?,
+                    envelope_json: row.try_get("envelope_json")?,
+                });
+            }
+        }
+        Ok(KeygraftSnapshotRead::Ok(out))
+    }
+
     pub async fn keygraft_is_forked(&self, did: &str) -> Result<bool> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1)",
@@ -3497,21 +3570,47 @@ impl Db {
     /// latest records; serving them all by default keeps the endpoint useful
     /// as more witness software learns to aggregate, while the `seqs` filter
     /// lets a verifier avoid downloading an unbounded list.
+    ///
+    /// Checks `keygraft_fork_state` in the same SQL statement so a concurrent
+    /// fork cannot commit between the fork check and the receipt read.
     pub async fn keygraft_witness_receipts(
         &self,
         did: &str,
         seqs: Option<&[i64]>,
-    ) -> Result<Vec<String>> {
-        let rows = sqlx::query_scalar::<_, String>(
-            "SELECT receipt_json FROM keygraft_witness_receipts WHERE did = $1
-             AND ($2::bigint[] IS NULL OR seq = ANY($2))
-             ORDER BY seq ASC, receipt_time ASC, witness_key ASC",
+    ) -> Result<KeygraftSnapshotRead<Vec<String>>> {
+        let rows = sqlx::query(
+            "WITH fork AS (
+                 SELECT EXISTS(SELECT 1 FROM keygraft_fork_state WHERE did = $1) AS forked
+             )
+             SELECT fork.forked, r.receipt_json
+             FROM fork
+             LEFT JOIN keygraft_witness_receipts r
+               ON NOT fork.forked
+              AND r.did = $1
+              AND ($2::bigint[] IS NULL OR r.seq = ANY($2))
+             ORDER BY r.seq ASC, r.receipt_time ASC, r.witness_key ASC",
         )
         .bind(did)
         .bind(seqs.map(<[i64]>::to_vec))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows)
+
+        if rows
+            .first()
+            .map(|row| row.try_get::<bool, _>("forked"))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(KeygraftSnapshotRead::Forked);
+        }
+
+        let mut receipts = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(receipt_json) = row.try_get::<Option<String>, _>("receipt_json")? {
+                receipts.push(receipt_json);
+            }
+        }
+        Ok(KeygraftSnapshotRead::Ok(receipts))
     }
 }
 
@@ -3760,12 +3859,21 @@ fn canonical_repo_sql(columns: &str, owner_key: &str, name: &str) -> String {
 /// one. A legacy database can hold several spellings of the root scope ("/",
 /// "/**", "", "/*"), and `visibility_check` requires the caller to be listed by
 /// all of them; selecting one rule here would let the others overrule it.
+///
+/// Deliberately a grouped subquery joined on `d.id`, not a `LATERAL` probe:
+/// the lateral form rescans `visibility_rules` once per candidate row
+/// (thousands of sequential scans on a listing page), while this form scans the
+/// table once, aggregates each repo's matching rules, and hash-joins the
+/// result. `array_agg` over a repo with no matching rule is NULL, exactly as
+/// the lateral's aggregate was.
 fn root_rule_join_sql() -> String {
     format!(
-        "LEFT JOIN LATERAL (
-             SELECT array_agg(reader_dids) AS reader_dids_list FROM visibility_rules v
-             WHERE v.repo_id = d.id AND v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
-         ) root_rules ON TRUE"
+        "LEFT JOIN (
+             SELECT v.repo_id, array_agg(v.reader_dids) AS reader_dids_list
+             FROM visibility_rules v
+             WHERE v.path_glob ~ '{ROOT_GLOB_SQL_REGEX}'
+             GROUP BY v.repo_id
+         ) root_rules ON root_rules.repo_id = d.id"
     )
 }
 
@@ -3823,6 +3931,19 @@ async fn lock_repo_slug(conn: &mut sqlx::PgConnection, slug: &str) -> Result<()>
     Ok(())
 }
 
+/// `lock_repo_slug` for many slugs in one round trip. Locks are taken in the
+/// order given, so callers pass sorted slugs to avoid deadlocking each other.
+async fn lock_repo_slugs(conn: &mut sqlx::PgConnection, slugs: &[String]) -> Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(slug, 0))
+         FROM unnest($1::text[]) AS slug",
+    )
+    .bind(slugs)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Normalize an `owner/name` slug to the exact string `delete_repo_by_id` builds its
 /// advisory-lock key from: `normalize_owner_key(owner)/name`, splitting at the first
 /// `/` (owners never contain `/`; DID owners use `:`). Writers that receive the slug
@@ -3851,6 +3972,58 @@ fn repo_slug_case_sql(col: &str) -> String {
          ELSE {col} END"
     )
 }
+
+/// Every stored spelling [`repo_slug_case_sql`] maps to the same key as `repo`:
+/// the canonical slug and, when its owner half is a bare key, the `did:key:` form.
+/// Equality on these can use an index on the column; the CASE cannot.
+fn stored_repo_slugs(repo: &str) -> Vec<String> {
+    let key = normalize_repo_slug(repo);
+    let long = match key.split_once('/') {
+        Some((owner, _)) if !owner.contains(':') => Some(format!("did:key:{key}")),
+        _ => None,
+    };
+    std::iter::once(key).chain(long).collect()
+}
+
+/// SQL for one `list_ref_updates_keyset` page. Bind order: each repo spelling,
+/// after `(received_at, id)`, then LIMIT.
+///
+/// One arm per spelling, each already in keyset order and cut at LIMIT, because a
+/// single `repo IN (..)` scan would have to sort every row the repo ever had.
+fn ref_updates_keyset_sql(spellings: usize, has_after: bool) -> String {
+    const COLS: &str = "id, node_did, pusher_did, repo, ref_name, old_sha, new_sha, \
+                        timestamp, cert_id, received_at, from_peer, owner_did";
+    const ORDER: &str = "ORDER BY received_at DESC, id DESC";
+    let after = has_after.then(|| {
+        format!(
+            "(received_at, id) < (${}, ${})",
+            spellings + 1,
+            spellings + 2
+        )
+    });
+    let limit = spellings + if has_after { 3 } else { 1 };
+    let arm = |repo: Option<usize>| {
+        let conds: Vec<String> = repo
+            .map(|n| format!("repo = ${n}"))
+            .into_iter()
+            .chain(after.clone())
+            .collect();
+        let filter = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conds.join(" AND "))
+        };
+        format!("SELECT {COLS} FROM received_ref_updates{filter} {ORDER} LIMIT ${limit}")
+    };
+    if spellings <= 1 {
+        return arm((spellings == 1).then_some(1));
+    }
+    let arms: Vec<String> = (1..=spellings)
+        .map(|n| format!("({})", arm(Some(n))))
+        .collect();
+    format!("{} {ORDER} LIMIT ${limit}", arms.join(" UNION ALL "))
+}
+
 /// SQL CASE expression byte-identical to `normalize_owner_key`, but for columns
 /// named `did` (like in agent_profiles) instead of `owner_did`.
 const PROFILE_DID_CASE_SQL: &str = "CASE WHEN did LIKE 'did:key:%' AND position(':' in substr(did, 9)) = 0 THEN substr(did, 9) ELSE did END";
@@ -5335,24 +5508,46 @@ fn filter_discoverable(agents: Vec<AgentRow>, capability: Option<&str>) -> Vec<A
         .collect()
 }
 
+/// Trust granted by a first registration.
+const BASELINE_TRUST: f64 = 0.05;
+
+/// Idempotent push-event insert: a replay of the same deterministic id is a
+/// no-op, so callers use `rows_affected` as the "did this pass create it" gate.
+const PUSH_EVENT_INSERT: &str = r#"INSERT INTO push_events (id, agent_did, repo_id, commit_hash, object_count, pushed_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (id) DO NOTHING"#;
+
+/// Credit for one stored push: +0.05, and never below what the agent's pushes
+/// alone earn (the repair floor for a score an old build reset on
+/// re-registration). Bind the agent DID.
+const PUSH_TRUST_UPDATE: &str =
+    "UPDATE agents SET trust_score = LEAST(1.0, 0.05::float8 + GREATEST(
+         trust_score,
+         0.05::float8 * (SELECT COUNT(*) FROM push_events WHERE agent_did = $1)
+     ))
+     WHERE did = $1";
+
 impl Db {
-    pub async fn register_agent(&self, did: &str, capabilities: &[String]) -> Result<()> {
+    /// Register an agent and return its trust score. A new agent starts at
+    /// [`BASELINE_TRUST`]; one registering again keeps what it has earned.
+    pub async fn register_agent(&self, did: &str, capabilities: &[String]) -> Result<f64> {
         let caps = serde_json::to_string(capabilities)?;
         let now = Utc::now().to_rfc3339();
         // The ON CONFLICT clause deliberately updates only `last_seen` and
         // never touches `status`. That makes revocation terminal: re-registering
         // a `revoked` DID does not bring it back to `active` (issue #29).
-        sqlx::query(
+        Ok(sqlx::query_scalar(
             "INSERT INTO agents (did, trust_score, capabilities, registered_at)
-             VALUES ($1, 0.0, $2, $3)
-             ON CONFLICT(did) DO UPDATE SET last_seen = $3",
+             VALUES ($1, $4, $2, $3)
+             ON CONFLICT(did) DO UPDATE SET last_seen = $3
+             RETURNING trust_score",
         )
         .bind(did)
         .bind(&caps)
         .bind(&now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .bind(BASELINE_TRUST)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Atomically consume an iCaptcha proof id (`jti`). Returns `Ok(true)` if it
@@ -5587,12 +5782,84 @@ impl Db {
         Ok(row.map(|r| r.get::<f64, _>("trust_score")).unwrap_or(0.0))
     }
 
-    /// Update an EXISTING agent's trust score; a no-op for unregistered DIDs.
+    /// Add to an EXISTING agent's trust score, capped at 1.0; a no-op for
+    /// unregistered DIDs. The addition happens in the database, so concurrent
+    /// contributions all count.
     /// Deliberately never inserts: the only path into the agents table is
     /// `register_agent`, which sits behind the iCaptcha gate on /api/register.
     /// This used to be an upsert, which let any authenticated push/issue/PR
     /// re-create a deregistered DID's row with a fresh `registered_at`,
     /// bypassing the registration gate entirely.
+    pub async fn add_trust(&self, agent_did: &str, amount: f64) -> Result<()> {
+        sqlx::query("UPDATE agents SET trust_score = LEAST(trust_score + $2, 1.0) WHERE did = $1")
+            .bind(agent_did)
+            .bind(amount)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::add_trust`] for a push whose `push_events` row is already stored.
+    /// The score ends no lower than the agent's pushes alone earn, which
+    /// restores scores that registering again used to reset to the baseline.
+    pub async fn add_push_trust(&self, agent_did: &str) -> Result<()> {
+        sqlx::query(PUSH_TRUST_UPDATE)
+            .bind(agent_did)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record one push event and credit the trust it earns in a single
+    /// transaction, serialized per agent. Returns `true` when this call
+    /// created the event row (the idempotent-retry gate).
+    ///
+    /// The repository write lease is released before the effects run, so two
+    /// pushes from one agent can overlap. Without the lock both insert their
+    /// event, both read a count that includes the other, and both add 0.05 on
+    /// top of the same repair floor: the score gains one push too many. The
+    /// lock is keyed on the agent, held to commit, and only pushes take it.
+    ///
+    /// Event and credit commit together: if the credit fails the transaction
+    /// rolls back, so the retry inserts the event again and applies the credit
+    /// once, and both commit together (unlike a best-effort bump after a
+    /// committed insert, which could silently lose the 0.05).
+    pub async fn record_push_and_credit(
+        &self,
+        id: &str,
+        agent_did: &str,
+        repo_id: &str,
+        commit_hash: &str,
+        object_count: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("push-trust:{agent_did}"))
+            .execute(&mut *tx)
+            .await?;
+        let created = sqlx::query(PUSH_EVENT_INSERT)
+            .bind(id)
+            .bind(agent_did)
+            .bind(repo_id)
+            .bind(commit_hash)
+            .bind(object_count)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        if created {
+            sqlx::query(PUSH_TRUST_UPDATE)
+                .bind(agent_did)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// Overwrite an agent's score, for test setup. Production code adds.
+    #[cfg(test)]
     pub async fn update_trust_score(&self, agent_did: &str, score: f64) -> Result<()> {
         sqlx::query("UPDATE agents SET trust_score = $2 WHERE did = $1")
             .bind(agent_did)
@@ -6034,6 +6301,118 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Queue a whole-repo sync from `node_did` for each slug, for the
+    /// `/sync/trigger` fallback.
+    ///
+    /// Unlike `enqueue_sync`, which keeps a row per ref update, a trigger row
+    /// carries no ref information, so a target with a pending row from any
+    /// transport is skipped. New rows stop at `MAX_TRIGGER_PENDING_PER_PEER` and
+    /// `MAX_TRIGGER_PENDING_TOTAL`, which count pending trigger rows only.
+    /// Slugs that fail `validate_sync_queue_write` are dropped.
+    pub(crate) async fn enqueue_trigger_syncs(
+        &self,
+        node_did: &str,
+        slugs: &[String],
+    ) -> Result<TriggerEnqueue> {
+        const REF_NAME: &str = "refs/heads/main";
+        const NEW_SHA: &str = "0000000000000000000000000000000000000000";
+        // Concurrent triggers must not both count the backlog before either
+        // inserts. Waiting here holds no pool connection. Another process on the
+        // same database is not covered and can overshoot by the pages in flight.
+        static BACKLOG_CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        // Sorted, so two processes taking the slug locks below cannot deadlock.
+        let slugs: Vec<String> = slugs
+            .iter()
+            .filter(|s| {
+                validate_sync_queue_write(s, node_did, REF_NAME, NEW_SHA, None, None).is_ok()
+            })
+            .map(|s| normalize_repo_slug(s))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if slugs.is_empty() {
+            return Ok(TriggerEnqueue {
+                enqueued: 0,
+                omitted: 0,
+            });
+        }
+        let ids: Vec<String> = slugs
+            .iter()
+            .map(|_| format!("{TRIGGER_ROW_ID_PREFIX}{}", Uuid::new_v4()))
+            .collect();
+
+        let _serialized = BACKLOG_CHECK.lock().await;
+        let mut tx = self.pool.begin().await?;
+        // The same per-slug locks `enqueue_sync` takes, for the same reason: the
+        // purge in `delete_repo_by_id` must not interleave with this insert.
+        lock_repo_slugs(&mut tx, &slugs).await?;
+        // Compare the stored spelling in its canonical form too: rows written
+        // before the write-side choke point can carry `did:key:<id>/name`, and a
+        // plain `q.repo = c.slug` would let a second pending row for the same
+        // repo through, spending the peer's backlog room twice.
+        let pending_repo = repo_slug_case_sql("q.repo");
+        let (enqueued, wanted): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH room AS (
+                 SELECT GREATEST(0, LEAST(
+                     $6 - COUNT(*) FILTER (WHERE node_did = $1),
+                     $7 - COUNT(*)
+                 )) AS n
+                 FROM sync_queue
+                 WHERE status = 'pending' AND starts_with(id, $9)
+             ),
+             fresh AS (
+                 SELECT c.id, c.slug
+                 FROM unnest($2::text[], $3::text[]) AS c(id, slug)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM sync_queue q
+                     WHERE q.status = 'pending' AND q.node_did = $1 AND {pending_repo} = c.slug
+                 )
+             ),
+             inserted AS (
+                 INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, status, enqueued_at)
+                 SELECT id, slug, $1, $4, $5, 'pending', $8 FROM fresh
+                 LIMIT (SELECT n FROM room)
+                 RETURNING 1
+             )
+             SELECT (SELECT COUNT(*) FROM inserted), (SELECT COUNT(*) FROM fresh)"
+        )))
+        .bind(node_did)
+        .bind(&ids)
+        .bind(&slugs)
+        .bind(REF_NAME)
+        .bind(NEW_SHA)
+        .bind(MAX_TRIGGER_PENDING_PER_PEER)
+        .bind(MAX_TRIGGER_PENDING_TOTAL)
+        .bind(Utc::now().to_rfc3339())
+        .bind(TRIGGER_ROW_ID_PREFIX)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(TriggerEnqueue {
+            enqueued: enqueued as u64,
+            omitted: (wanted - enqueued) as u64,
+        })
+    }
+
+    /// Fail the trigger rows that were tried and are still pending after
+    /// `TRIGGER_ROW_MAX_AGE_HOURS`. A later trigger can queue the repo again.
+    pub(crate) async fn retire_stale_trigger_syncs(&self) -> Result<u64> {
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::hours(TRIGGER_ROW_MAX_AGE_HOURS);
+        let retired = sqlx::query(
+            "UPDATE sync_queue SET status = 'failed', processed_at = $1
+             WHERE status = 'pending' AND starts_with(id, $2)
+               AND attempted_at IS NOT NULL AND enqueued_at < $3",
+        )
+        .bind(now.to_rfc3339())
+        .bind(TRIGGER_ROW_ID_PREFIX)
+        .bind(cutoff.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(retired.rows_affected())
     }
 
     /// Take up to `limit` pending syncs — the least recently attempted ones —
@@ -8939,19 +9318,15 @@ impl Db {
         commit_hash: &str,
         object_count: i64,
     ) -> Result<bool> {
-        let res = sqlx::query(
-            r#"INSERT INTO push_events (id, agent_did, repo_id, commit_hash, object_count, pushed_at)
-               VALUES ($1, $2, $3, $4, $5, $6)
-               ON CONFLICT (id) DO NOTHING"#,
-        )
-        .bind(id)
-        .bind(agent_did)
-        .bind(repo_id)
-        .bind(commit_hash)
-        .bind(object_count)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
+        let res = sqlx::query(PUSH_EVENT_INSERT)
+            .bind(id)
+            .bind(agent_did)
+            .bind(repo_id)
+            .bind(commit_hash)
+            .bind(object_count)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -9920,9 +10295,9 @@ impl Db {
         // failed probes. Do not build a new consumer on this flag as if it
         // were attacker-resistant.
         //
-        // Only the federated repo fan-out in api/repos.rs gates on this flag.
-        // Four consumers act on a repointed http_url regardless of it (sync.rs's
-        // origin resolve, the post-receive notify fan-out, trigger_sync, and the
+        // The federated repo fan-out in api/repos.rs and trigger_sync gate on this
+        // flag. Three consumers act on a repointed http_url regardless of it
+        // (sync.rs's origin resolve, the post-receive notify fan-out, and the
         // public resolve route), and two read surfaces republish it as
         // `reachable` (api/resolve.rs, api/peers.rs), which is where a reset
         // becomes externally visible. So this bounds the automatic inheritance
@@ -10017,6 +10392,29 @@ impl Db {
              FROM peers WHERE last_ping_ok = TRUE AND http_url <> '' ORDER BY last_seen DESC NULLS LAST, did LIMIT $1",
         )
         .bind(limit.clamp(0, crate::api::repos::MAX_FEDERATED_PEERS as i64 + 1))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PeerRecord {
+                did: r.get("did"),
+                http_url: r.get("http_url"),
+                last_seen: r.get("last_seen"),
+                last_ping_ok: r.get::<bool, _>("last_ping_ok"),
+                announced_at: r.get("announced_at"),
+            })
+            .collect())
+    }
+
+    /// Up to `limit` reachable peers chosen at random and in random order.
+    /// `list_federation_peers` cuts by `last_seen`, which a peer controls by
+    /// announcing, so enough fresh identities could keep others out for good.
+    pub(crate) async fn sample_reachable_peers(&self, limit: i64) -> Result<Vec<PeerRecord>> {
+        let rows = sqlx::query(
+            "SELECT did, http_url, last_seen, last_ping_ok, announced_at
+             FROM peers WHERE last_ping_ok = TRUE AND http_url <> '' ORDER BY random() LIMIT $1",
+        )
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -11848,35 +12246,11 @@ impl Db {
         limit: i64,
         after: Option<(&str, &str)>,
     ) -> Result<Vec<ReceivedRefUpdate>> {
-        const COLS: &str = "id, node_did, pusher_did, repo, ref_name, old_sha, new_sha, \
-                            timestamp, cert_id, received_at, from_peer, owner_did";
-
-        // Positional params in bind order: repo?, after_ts?, after_id?, limit.
-        let mut conds: Vec<String> = Vec::new();
-        let mut n = 0;
-        if repo.is_some() {
-            n += 1;
-            conds.push(format!("({}) = ${n}", repo_slug_case_sql("repo")));
-        }
-        if after.is_some() {
-            let (a, b) = (n + 1, n + 2);
-            n += 2;
-            conds.push(format!("(received_at, id) < (${a}, ${b})"));
-        }
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
-        let sql = format!(
-            "SELECT {COLS} FROM received_ref_updates{where_clause} \
-             ORDER BY received_at DESC, id DESC LIMIT ${}",
-            n + 1
-        );
-
+        let spellings = repo.map(stored_repo_slugs).unwrap_or_default();
+        let sql = ref_updates_keyset_sql(spellings.len(), after.is_some());
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-        if let Some(r) = repo {
-            q = q.bind(normalize_repo_slug(r));
+        for slug in &spellings {
+            q = q.bind(slug);
         }
         if let Some((ts, id)) = after {
             q = q.bind(ts.to_string()).bind(id.to_string());
@@ -13783,21 +14157,23 @@ impl Db {
         Ok(())
     }
 
+    /// Complete a submitted bounty and return its claimant, or `None` if the
+    /// bounty was no longer submitted, so only one approval can credit it.
     pub async fn approve_bounty(
         &self,
         id: &str,
         completed_at: &str,
         tx_hash: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed' WHERE id=$3 AND status='submitted'",
+    ) -> Result<Option<Option<String>>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed'
+             WHERE id=$3 AND status='submitted' RETURNING claimant_did",
         )
         .bind(completed_at)
         .bind(tx_hash)
         .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn cancel_bounty(&self, id: &str) -> Result<()> {
@@ -22362,25 +22738,154 @@ mod icaptcha_quarantine_tests {
         assert!(with_stars.iter().all(|(r, _)| r.name != "spam"));
     }
 
-    /// `update_trust_score` must never create an agent row. Registration (behind
+    /// Earning trust must never create an agent row. Registration (behind
     /// the iCaptcha gate) is the only way in; otherwise a push/issue/PR from a
     /// deregistered DID would silently re-register it and bypass the gate.
     #[sqlx::test]
-    async fn update_trust_score_never_creates_agent(pool: PgPool) {
+    async fn earning_trust_never_creates_agent(pool: PgPool) {
         let db = db(pool).await;
         let did = "did:key:zNeverRegistered";
 
-        // Unregistered DID: updating its score is a no-op, not an insert.
-        db.update_trust_score(did, 0.9).await.unwrap();
+        // Unregistered DID: adding to its score is a no-op, not an insert.
+        db.add_trust(did, 0.9).await.unwrap();
+        db.add_push_trust(did).await.unwrap();
         assert!(
             db.get_agent(did).await.unwrap().is_none(),
-            "update_trust_score must not resurrect an unregistered DID"
+            "earning trust must not resurrect an unregistered DID"
         );
 
-        // Once genuinely registered, the score updates in place.
+        // Once genuinely registered, the score grows in place, up to 1.0, and
+        // nobody else's moves.
+        let other = "did:key:zBystander";
+        db.register_agent(other, &[]).await.unwrap();
         db.register_agent(did, &[]).await.unwrap();
-        db.update_trust_score(did, 0.9).await.unwrap();
-        assert_eq!(db.get_trust_score(did).await.unwrap(), 0.9);
+        db.add_trust(did, 0.5).await.unwrap();
+        assert!((db.get_trust_score(did).await.unwrap() - 0.55).abs() < 1e-9);
+        db.add_trust(did, 0.9).await.unwrap();
+        assert_eq!(db.get_trust_score(did).await.unwrap(), 1.0);
+        db.add_push_trust(did).await.unwrap();
+        assert_eq!(db.get_trust_score(did).await.unwrap(), 1.0);
+        assert_eq!(
+            db.get_trust_score(other).await.unwrap(),
+            super::BASELINE_TRUST
+        );
+    }
+
+    /// Pushes alone earn the baseline plus 0.05 each, and the next push repairs
+    /// a score that an older node reset when the agent registered again.
+    #[sqlx::test]
+    async fn push_trust_never_falls_below_what_pushes_earned(pool: PgPool) {
+        let db = db(pool).await;
+        let did = "did:key:zPusher";
+        db.register_agent(did, &[]).await.unwrap();
+        for n in 1..=9 {
+            db.record_push_with_id(&format!("push-{n}"), did, "repo", "sha", 0)
+                .await
+                .unwrap();
+            db.add_push_trust(did).await.unwrap();
+            let score = db.get_trust_score(did).await.unwrap();
+            let expected = 0.05 + 0.05 * f64::from(n);
+            assert!((score - expected).abs() < 1e-9, "push {n}: {score}");
+        }
+
+        db.update_trust_score(did, super::BASELINE_TRUST)
+            .await
+            .unwrap();
+        db.record_push_with_id("push-10", did, "repo", "sha", 0)
+            .await
+            .unwrap();
+        db.add_push_trust(did).await.unwrap();
+        let score = db.get_trust_score(did).await.unwrap();
+        assert!((score - 0.55).abs() < 1e-9, "after a reset: {score}");
+    }
+
+    /// The per-agent advisory lock is what serializes concurrent pushes: while
+    /// another transaction holds it, a push must wait instead of crediting in
+    /// parallel. This is the deterministic RED for the double-credit race:
+    /// without the lock in `record_push_and_credit`, no wait is ever observed.
+    #[sqlx::test]
+    async fn push_credit_waits_for_the_per_agent_lock(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        let did = "did:key:zLockedPusher";
+        db.register_agent(did, &[]).await.unwrap();
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("push-trust:{did}"))
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let pusher = db.clone();
+        let pushed = tokio::spawn(async move {
+            pusher
+                .record_push_and_credit("push-while-locked", did, "repo", "sha", 0)
+                .await
+        });
+        // Observe the push actually blocked on this agent's advisory lock in
+        // pg_locks instead of trusting a fixed sleep: a slow start would let a
+        // lock-less implementation pass the "not finished" check.
+        let key = format!("push-trust:{did}");
+        let mut observed_wait = false;
+        for _ in 0..100 {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH k AS (SELECT hashtextextended($1, 0) AS v)
+                 SELECT COUNT(*) FROM pg_locks, k
+                 WHERE locktype = 'advisory' AND objsubid = 1 AND NOT granted
+                   AND classid = ((k.v >> 32) & 4294967295)::oid
+                   AND objid = (k.v & 4294967295)::oid",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                observed_wait = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            observed_wait,
+            "a push must wait for the per-agent credit lock"
+        );
+        assert!(
+            !pushed.is_finished(),
+            "a push must wait for the per-agent credit lock"
+        );
+
+        holder.commit().await.unwrap();
+        assert!(pushed.await.unwrap().unwrap());
+        let score = db.get_trust_score(did).await.unwrap();
+        assert!((score - 0.10).abs() < 1e-9, "one push earns 0.05: {score}");
+    }
+
+    /// Two pushes from one agent that overlap in time each earn 0.05, not one
+    /// extra: the insert and the credit are serialized per agent, so the second
+    /// push sees the first one's committed count instead of spending the same
+    /// repair floor again.
+    #[sqlx::test]
+    async fn overlapping_pushes_credit_once_each(pool: PgPool) {
+        let db = db(pool).await;
+        let did = "did:key:zOverlappingPusher";
+        db.register_agent(did, &[]).await.unwrap();
+
+        for round in 0..5 {
+            let a = format!("push-a-{round}");
+            let b = format!("push-b-{round}");
+            let (ra, rb) = tokio::join!(
+                db.record_push_and_credit(&a, did, "repo", "sha", 0),
+                db.record_push_and_credit(&b, did, "repo", "sha", 0),
+            );
+            assert!(ra.unwrap(), "round {round}: first push created its event");
+            assert!(rb.unwrap(), "round {round}: second push created its event");
+            let expected = 0.05 + 0.05 * f64::from(2 * (round + 1));
+            let score = db.get_trust_score(did).await.unwrap();
+            assert!(
+                (score - expected).abs() < 1e-9,
+                "round {round}: {score} != {expected}"
+            );
+        }
     }
 }
 
@@ -22719,6 +23224,125 @@ mod ref_update_keyset_repo_filtered_tests {
             received_at: ts.into(),
             from_peer: "peer".into(),
             owner_did: None,
+        }
+    }
+
+    const SPELLINGS: &[&str] = &[
+        "z6MkOwner/target",
+        "did:key:z6MkOwner/target",
+        "did:key:did:key:z6MkOwner/target",
+        "did:web:example.com/target",
+        "did:key:z6Mk:x/target",
+        "z6Mk:x/target",
+        "did:key:/target",
+        "/target",
+        "did:key:z6MkOwner",
+        "z6MkOwner",
+        "DID:KEY:z6MkOwner/target",
+        "z6MkOwner/target/did:key:x",
+        "did:key:z6MkOwner/target/did:key:x",
+        "z6MkOwner/other",
+        "",
+    ];
+
+    /// The index-friendly filter returns the rows the normalizing CASE would, in
+    /// the same order, for every pair of stored and requested spelling.
+    #[sqlx::test]
+    async fn repo_filter_matches_the_normalizing_case(pool: PgPool) {
+        let db = Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+        for copy in 0..2 {
+            for (i, repo) in SPELLINGS.iter().enumerate() {
+                let ts = format!("2026-07-01T10:0{copy}:{i:02}+00:00");
+                // Not `insert_ref_update`: rows older than its validation can hold
+                // any spelling.
+                sqlx::query(
+                    "INSERT INTO received_ref_updates (id, node_did, pusher_did, repo,
+                         ref_name, old_sha, new_sha, timestamp, received_at, from_peer)
+                     VALUES ($1, 'n', 'p', $2, 'refs/heads/main', '0', '1', $3, $3, 'peer')",
+                )
+                .bind(format!("r{copy}-{i:02}"))
+                .bind(repo)
+                .bind(&ts)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        let after = ("2026-07-01T10:01:05+00:00", "r1-05");
+        let case = super::repo_slug_case_sql("repo");
+        for wanted in SPELLINGS {
+            for (after, limit) in [(None, 50_i64), (Some(after), 50), (None, 1)] {
+                let (ts, id) = after.unwrap_or(("9999", ""));
+                let expected: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT id FROM received_ref_updates
+                      WHERE ({case}) = $1 AND (received_at, id) < ($2, $3)
+                      ORDER BY received_at DESC, id DESC LIMIT $4"
+                )))
+                .bind(super::normalize_repo_slug(wanted))
+                .bind(ts)
+                .bind(id)
+                .bind(limit)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let got: Vec<String> = db
+                    .list_ref_updates_keyset(Some(wanted), limit, after)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|u| u.id)
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "repo {wanted:?}, after {after:?}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    /// `/repos/{owner}/{repo}/events` is anonymous, so a page must not cost a scan
+    /// of every ref update the node has gossiped.
+    #[sqlx::test]
+    async fn repo_filter_reads_only_that_repos_index_range(pool: PgPool) {
+        let db = Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+        sqlx::query(
+            "INSERT INTO received_ref_updates (id, node_did, pusher_did, repo, ref_name,
+                 old_sha, new_sha, timestamp, received_at, from_peer)
+             SELECT 'n' || g, 'did:key:zN', 'did:key:zP', 'zOther' || (g % 50) || '/r',
+                    'refs/heads/main', repeat('0', 40), repeat('1', 40),
+                    '2026-07-01', '2026-07-01T' || g, 'peer'
+               FROM generate_series(1, 5000) g",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE received_ref_updates")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for after in [None, Some(("2026-07-02", "x"))] {
+            let slugs = super::stored_repo_slugs("z6MkOwner/target");
+            let sql = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+                super::ref_updates_keyset_sql(slugs.len(), after.is_some())
+            );
+            let mut q = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(sql));
+            for slug in slugs {
+                q = q.bind(slug);
+            }
+            if let Some((ts, id)) = after {
+                q = q.bind(ts).bind(id);
+            }
+            let plan = q.bind(50_i64).fetch_one(&pool).await.unwrap().to_string();
+            assert_eq!(
+                plan.matches("idx_ref_updates_repo_received_keyset").count(),
+                2,
+                "one range per spelling: {plan}"
+            );
+            assert!(!plan.contains("Seq Scan"), "{plan}");
+            assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
         }
     }
 

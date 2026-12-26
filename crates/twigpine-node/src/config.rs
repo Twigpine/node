@@ -115,6 +115,18 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_BOOTSTRAP_PEERS", value_delimiter = ',')]
     pub bootstrap_peers: Vec<String>,
 
+    /// Comma-separated base URLs of the nodes this node accepts new mirrors
+    /// from, for example `https://node.example.com`. The first sync of a repo
+    /// records the peer that every later sync must come from, so it is refused
+    /// unless the peer's announced URL is listed here, that URL answers with the
+    /// peer's DID, and that node hosts the repo rather than mirroring it.
+    /// Entries must be `https`. The embedded seed list adds the Twigpine-run nodes unless
+    /// `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS` is set. Being a bootstrap peer does not
+    /// list a node here. Mirrors that already have a recorded origin are not
+    /// affected.
+    #[arg(long, env = "TWIGPINE_MIRROR_ORIGINS", value_delimiter = ',')]
+    pub mirror_origins: Vec<String>,
+
     /// Require a peer write to prove its DID on any transport: RFC 9421
     /// signatures on the peer announce/sync write routes, and a payload
     /// signature on gossip ref-update events.
@@ -1517,6 +1529,30 @@ impl Config {
                     .to_string(),
             );
         }
+        // The origin check trusts whatever answers at a listed URL. Blank entries
+        // are an unset variable passed through docker-compose.yml. Refuse here the
+        // forms `NetworkGit::prepare` refuses later, so a bad entry fails startup
+        // instead of failing every first sync it happens to match.
+        for origin in self.mirror_origins.iter().map(|url| url.trim()) {
+            if origin.is_empty() {
+                continue;
+            }
+            let plain_https = !origin.contains('\\')
+                && url::Url::parse(origin).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                });
+            if !plain_https {
+                return Err(
+                    "TWIGPINE_MIRROR_ORIGINS: every entry must be an https:// URL without \
+                     credentials, query, or fragment"
+                        .into(),
+                );
+            }
+        }
         // Byte caps land in an i64 quota ledger (`as i64` at claim/session
         // admission); above i64::MAX the cast wraps negative and every admit
         // fails.
@@ -2150,6 +2186,40 @@ mod tests {
             c.validate().is_ok(),
             "a public_url accepted before this change must not stop the node starting"
         );
+    }
+
+    /// #885: over plain http anyone on the path could answer as a listed origin.
+    #[test]
+    fn mirror_origins_must_be_https() {
+        let with = |origins: &str| {
+            Config::try_parse_from(["twigpine-node", "--mirror-origins", origins])
+                .unwrap()
+                .validate()
+        };
+        // docker-compose.yml passes an empty value when the variable is unset.
+        for ok in [
+            "",
+            "https://a.example",
+            "https://a.example/, https://b.example:8443",
+            "https://a.example/some/path",
+        ] {
+            assert_eq!(with(ok), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            "http://a.example",
+            "https://a.example, http://b.example",
+            "http://127.0.0.1:7545",
+            "a.example",
+            // Forms `NetworkGit::prepare` refuses: accepting them here would
+            // fail every first sync that matched the entry.
+            "https://user:pw@a.example",
+            "https://a.example/?token=x",
+            "https://a.example/#frag",
+            "https://a.example\\evil.test",
+        ] {
+            let err = with(bad).expect_err(bad);
+            assert!(err.contains("TWIGPINE_MIRROR_ORIGINS"), "{bad}: {err}");
+        }
     }
 
     #[test]
