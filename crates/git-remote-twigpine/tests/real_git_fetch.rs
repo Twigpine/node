@@ -55,6 +55,11 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
             "-c",
             "protocol.version=2",
         ])
+        // Fixture commits must carry the clock, not an inherited date: a
+        // GIT_COMMITTER_DATE from the caller's environment would otherwise put
+        // every fixture commit before the `--shallow-since` cutoff.
+        .env_remove("GIT_AUTHOR_DATE")
+        .env_remove("GIT_COMMITTER_DATE")
         .arg("-C")
         .arg(dir)
         .args(args)
