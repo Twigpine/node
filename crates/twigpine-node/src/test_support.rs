@@ -4402,6 +4402,170 @@ mod tests {
         );
     }
 
+    /// Filing an issue and having a bounty approved each add to the score of
+    /// the agent who earned it.
+    #[sqlx::test]
+    async fn issues_and_approved_bounties_add_to_trust(pool: PgPool) {
+        let owner = "did:key:zTRUSTOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let agent = "did:key:zTRUSTAGENTAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut state = test_state(pool.clone()).await;
+        let disk = tempfile::TempDir::new().unwrap();
+        let live = crate::git::repo_store::validated_repo_disk_path(disk.path(), owner, "earn")
+            .expect("repo path");
+        let mut seeded = seed_repo(owner, "earn");
+        seeded.disk_path = live.to_string_lossy().to_string();
+        state.db.create_repo(&seeded).await.expect("seed repo");
+        crate::git::store::init_bare(&live).expect("init bare repo");
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing(
+            disk.path().to_path_buf(),
+            crate::git::repo_store::build_lock_pool(&pool, 2, Duration::from_secs(1)),
+        );
+        for did in [owner, agent] {
+            state.db.register_agent(did, &[]).await.unwrap();
+            state.db.update_trust_score(did, 0.6).await.unwrap();
+        }
+
+        let filed = crate::api::issues::create_issue(
+            axum::extract::State(state.clone()),
+            axum::Extension(AuthenticatedDid(agent.to_string())),
+            axum::extract::Path((owner.to_string(), "earn".to_string())),
+            axum::Json(crate::api::issues::CreateIssueRequest {
+                title: "t".to_string(),
+                body: None,
+                signed_payload: None,
+            }),
+        )
+        .await;
+        assert!(filed.is_ok(), "the issue must be filed: {:?}", filed.err());
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.65).abs() < 1e-9, "after the issue: {score}");
+
+        state
+            .db
+            .create_bounty(&seed_bounty("earn-bounty", owner, "earn", "open", None))
+            .await
+            .unwrap();
+        let at = "2026-01-02T00:00:00Z";
+        state
+            .db
+            .claim_bounty("earn-bounty", agent, None, at)
+            .await
+            .unwrap();
+        state
+            .db
+            .submit_bounty("earn-bounty", Some(at), "pr", at)
+            .await
+            .unwrap();
+        let approve = |caller: &'static str| {
+            Router::new()
+                .route(
+                    "/api/v1/bounties/{id}/approve",
+                    axum::routing::post(crate::api::bounties::approve_bounty),
+                )
+                .with_state(state.clone())
+                .oneshot(signed_request_as(
+                    caller,
+                    Method::POST,
+                    "/api/v1/bounties/earn-bounty/approve",
+                    Body::from("{}"),
+                ))
+        };
+        assert_eq!(
+            approve(agent).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "a claimant cannot approve their own bounty"
+        );
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.65).abs() < 1e-9, "after a refusal: {score}");
+
+        assert_eq!(approve(owner).await.unwrap().status(), StatusCode::OK);
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.75).abs() < 1e-9, "after the bounty: {score}");
+        assert_eq!(state.db.get_trust_score(owner).await.unwrap(), 0.6);
+    }
+
+    /// Two approvals that both saw the bounty as submitted: one completes it,
+    /// the other is refused, and the claimant is credited once.
+    #[sqlx::test]
+    async fn simultaneous_approvals_credit_the_claimant_once(pool: PgPool) {
+        let owner = "did:key:zTWICEOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let agent = "did:key:zTWICEAGENTAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = test_state(pool.clone()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "twice"))
+            .await
+            .unwrap();
+        state.db.register_agent(agent, &[]).await.unwrap();
+        state
+            .db
+            .create_bounty(&seed_bounty("twice", owner, "twice", "open", None))
+            .await
+            .unwrap();
+        let at = "2026-01-02T00:00:00Z";
+        state
+            .db
+            .claim_bounty("twice", agent, None, at)
+            .await
+            .unwrap();
+        state
+            .db
+            .submit_bounty("twice", Some(at), "pr", at)
+            .await
+            .unwrap();
+
+        // Hold the row so both requests pass the status check and queue on the
+        // update.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM bounties WHERE id = 'twice' FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let approvals: Vec<_> = (0..2)
+            .map(|_| {
+                let router = Router::new()
+                    .route(
+                        "/api/v1/bounties/{id}/approve",
+                        axum::routing::post(crate::api::bounties::approve_bounty),
+                    )
+                    .with_state(state.clone());
+                tokio::spawn(router.oneshot(signed_request_as(
+                    owner,
+                    Method::POST,
+                    "/api/v1/bounties/twice/approve",
+                    Body::from("{}"),
+                )))
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both approvals must reach the update");
+        hold.commit().await.unwrap();
+
+        let mut statuses = Vec::new();
+        for approval in approvals {
+            statuses.push(approval.await.unwrap().unwrap().status());
+        }
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.15).abs() < 1e-9, "credited once, got {score}");
+    }
+
     /// #282: the create handler runs its ref write through the bounded runner,
     /// which can report failure for a child it killed after `update-ref` had
     /// already committed. The handler must not release the guard over a ref it
@@ -4561,6 +4725,39 @@ mod tests {
             StatusCode::FORBIDDEN,
             "register must reject a DID other than the signer"
         );
+    }
+
+    /// A first registration grants the baseline. Registering again, which
+    /// `twigpine init` does every time, keeps the trust earned since.
+    #[sqlx::test]
+    async fn registering_again_keeps_earned_trust(pool: PgPool) {
+        let did = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let state = test_state(pool).await;
+        let register = || async {
+            let resp = Router::new()
+                .route(
+                    "/api/register",
+                    axum::routing::post(crate::api::register::register),
+                )
+                .with_state(state.clone())
+                .oneshot(signed_request_as(
+                    did,
+                    Method::POST,
+                    "/api/register",
+                    Body::from(format!(r#"{{"did":"{did}"}}"#)),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            body_json(resp).await["trust_score"].as_f64().unwrap()
+        };
+
+        assert_eq!(register().await, 0.05);
+        assert_eq!(state.db.get_trust_score(did).await.unwrap(), 0.05);
+
+        state.db.update_trust_score(did, 0.6).await.unwrap();
+        assert_eq!(register().await, 0.6, "the response reports the real score");
+        assert_eq!(state.db.get_trust_score(did).await.unwrap(), 0.6);
     }
 
     /// Issue #6 / jatmn finding 1: the GraphQL `repos` query renders one logical

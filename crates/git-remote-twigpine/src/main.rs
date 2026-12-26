@@ -582,12 +582,13 @@ fn build_advertisement_request(
 /// whether the header was required.
 const NODE_DID_TIMEOUT_SECS: u64 = 5;
 
-/// A path component safe to build a filename from. Mirrors `twigpine`'s
-/// `ucan_cmd::is_safe_component`; change both together.
+/// A path component safe to build a request path or a filename from. Mirrors
+/// `twigpine`'s `ucan_cmd::is_safe_component`; change both together.
 ///
-/// Here the value comes from the remote URL rather than a token, and the path is
-/// only read — but a `..` owner would still read an arbitrary file and send its
-/// contents to the node as `X-Ucan`, so the same allow-list applies.
+/// Here the value comes from the remote URL rather than a token. In a request
+/// path, a `..` would retarget a signed request. The delegation file is only
+/// read, but a `..` owner would still read an arbitrary file and send its
+/// contents to the node as `X-Ucan`, so the same allow-list applies to both.
 fn is_safe_component(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -855,7 +856,10 @@ fn build_pack_post_request(
 /// spelling from before the rename. Git runs this helper as
 /// `git-remote-twigpine` for the first and `git-remote-gitlawb` for the second.
 ///
-/// Returns `(did_string, short_owner, repo_name)`.
+/// Returns `(did_string, short_owner, repo_name)`. The last two become path
+/// segments of signed requests, so either one failing [`is_safe_component`] is
+/// an error: a dot segment, separator, delimiter or escape there would send the
+/// signature to a different path on the node.
 fn parse_gitlawb_url(url: &str) -> Result<(String, String, String)> {
     let without_scheme = twigpine_core::url_scheme::strip_scheme(url)
         .ok_or_else(|| anyhow::anyhow!("not a twigpine:// or gitlawb:// URL: {url}"))?;
@@ -879,6 +883,15 @@ fn parse_gitlawb_url(url: &str) -> Result<(String, String, String)> {
     // repository literally named `foo.git` is reached as `foo.git.git`.
     // Stripping here as well would send `foo.git.git` to `foo`.
     let repo_name = repo_name.to_string();
+
+    // `{:?}` escapes control characters: the URL can come from a repository's
+    // `.gitmodules`.
+    if !is_safe_component(&short_owner) {
+        bail!("invalid owner {short_owner:?} in remote URL");
+    }
+    if !is_safe_component(twigpine_core::ucan::push::canonical_repo_name(&repo_name)) {
+        bail!("invalid repository name {repo_name:?} in remote URL");
+    }
 
     tracing::debug!("parsed URL → did={did_string}, owner={short_owner}, repo={repo_name}");
     Ok((did_string.to_string(), short_owner, repo_name))
