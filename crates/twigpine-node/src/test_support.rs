@@ -4485,7 +4485,8 @@ mod tests {
     }
 
     /// Two approvals that both saw the bounty as submitted: one completes it,
-    /// the other is refused, and the claimant is credited once.
+    /// the other loses the conditional update and gets a 409, and the claimant
+    /// is credited once.
     #[sqlx::test]
     async fn simultaneous_approvals_credit_the_claimant_once(pool: PgPool) {
         let owner = "did:key:zTWICEOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -4539,13 +4540,10 @@ mod tests {
             .collect();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+                let waiting: i64 = sqlx::query_scalar(BOUNTY_WRITE_WAITERS)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
                 if waiting == 2 {
                     break;
                 }
@@ -4561,7 +4559,7 @@ mod tests {
             statuses.push(approval.await.unwrap().unwrap().status());
         }
         statuses.sort();
-        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
         let score = state.db.get_trust_score(agent).await.unwrap();
         assert!((score - 0.15).abs() < 1e-9, "credited once, got {score}");
     }
