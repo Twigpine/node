@@ -185,10 +185,11 @@ fn clone_mirror(source: &str, dest: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Extract the repo name from a git URL.
+/// Extract the repo name from a git URL or a local path.
 /// - `https://github.com/owner/repo`     → `"repo"`
 /// - `https://github.com/owner/repo.git` → `"repo"`
 /// - `https://gitlab.com/group/sub/repo` → `"repo"`
+/// - `C:\src\owner\repo`                 → `"repo"`
 pub fn extract_repo_name(url: &str) -> Option<String> {
     // Strip scheme (https://, git://, ssh://, etc.) so we can tell whether
     // there is a real path beyond just the hostname.
@@ -197,11 +198,15 @@ pub fn extract_repo_name(url: &str) -> Option<String> {
     } else {
         url
     };
-    // Must have at least one '/' after the host (i.e. a real path component).
-    if !after_scheme.contains('/') {
+    // Must have at least one separator after the host (i.e. a real path
+    // component). Windows paths and URLs both reach here, so accept both.
+    if !after_scheme.contains(['/', '\\']) {
         return None;
     }
-    let last = url.trim_end_matches('/').split('/').next_back()?;
+    let last = url
+        .trim_end_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .next_back()?;
     if last.is_empty() {
         return None;
     }
@@ -266,6 +271,20 @@ mod tests {
         assert_eq!(
             extract_repo_name("https://github.com/torvalds/linux.git"),
             Some("linux".into())
+        );
+    }
+
+    /// A local source is a native path, so on Windows it is all backslashes and
+    /// a drive prefix; it still names the repo.
+    #[test]
+    fn test_extract_windows_path() {
+        assert_eq!(
+            extract_repo_name(r"C:\Users\runner\AppData\Local\Temp\source"),
+            Some("source".into())
+        );
+        assert_eq!(
+            extract_repo_name(r"C:\Users\runner\source\"),
+            Some("source".into())
         );
     }
 
