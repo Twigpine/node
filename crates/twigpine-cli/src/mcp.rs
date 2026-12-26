@@ -128,11 +128,20 @@ async fn answer(line: &[u8], node: &str, dir: Option<&std::path::Path>) -> Optio
 /// must get no reply, but only once it is a valid JSON-RPC request. Something
 /// that is not an object, lacks `jsonrpc: "2.0"` or has no string `method` is
 /// an invalid request and gets `-32600`, not silence.
+///
+/// An invalid request still echoes a well-formed `id` when the message carried
+/// one, so a strict client can match the error to its pending request; only a
+/// message whose `id` is absent (or not a string, number or null) gets `null`.
 async fn handle(msg: &Value, node: &str, dir: Option<&std::path::Path>) -> Option<Value> {
+    let request_id = msg
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number() || id.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
     let invalid = |why: &str| {
         Some(json!({
             "jsonrpc": "2.0",
-            "id": null,
+            "id": request_id.clone(),
             "error": { "code": -32600, "message": format!("invalid request: {why}") }
         }))
     };

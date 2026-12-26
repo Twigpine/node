@@ -120,6 +120,21 @@ fn an_invalid_request_is_answered_with_invalid_request() {
         assert_eq!(reply["error"]["code"], -32600, "{line} got: {reply}");
         assert_eq!(reply["id"], Value::Null, "{line} got: {reply}");
     }
+    // A well-formed id is echoed on an invalid request so the client can
+    // match the error to the request it sent.
+    server.send(r#"{"jsonrpc":"2.0","id":99,"method":5}"#);
+    let reply = server.reply();
+    assert_eq!(reply["error"]["code"], -32600, "got: {reply}");
+    assert_eq!(reply["id"], 99, "got: {reply}");
+    server.send(r#"{"jsonrpc":"1.0","id":"abc","method":"ping"}"#);
+    let reply = server.reply();
+    assert_eq!(reply["error"]["code"], -32600, "got: {reply}");
+    assert_eq!(reply["id"], "abc", "got: {reply}");
+    // An id that is not a string, number or null is not a usable JSON-RPC id.
+    server.send(r#"{"jsonrpc":"2.0","id":{"nested":1},"method":5}"#);
+    let reply = server.reply();
+    assert_eq!(reply["error"]["code"], -32600, "got: {reply}");
+    assert_eq!(reply["id"], Value::Null, "got: {reply}");
     // A valid notification still gets no reply, so the next line answers the
     // next request.
     server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
