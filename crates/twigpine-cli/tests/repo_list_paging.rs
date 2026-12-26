@@ -88,6 +88,53 @@ async fn repo_list_stops_when_the_count_overstates() {
 }
 
 #[tokio::test]
+async fn repo_list_keeps_the_last_count_when_a_later_page_omits_it() {
+    // A page without X-Total-Count must not read as "nothing left": the count
+    // from the previous page still says there are 600 rows, so the CLI must
+    // fetch the third page instead of returning the first 400 as the whole list.
+    let dir = TempDir::new().unwrap();
+    let keypair = Keypair::generate();
+    std::fs::write(dir.path().join("identity.pem"), keypair.to_pem().unwrap()).unwrap();
+    let base = format!("/api/v1/repos?owner={}", keypair.did().method_id());
+    let mut server = mockito::Server::new_async().await;
+    let _first = server
+        .mock("GET", base.as_str())
+        .with_header("X-Total-Count", "600")
+        .with_body(rows(0..200))
+        .create_async()
+        .await;
+    let _second = server
+        .mock("GET", format!("{base}&limit=200&offset=200").as_str())
+        .match_header("signature", mockito::Matcher::Any)
+        .with_body(rows(200..400))
+        .create_async()
+        .await;
+    let _third = server
+        .mock("GET", format!("{base}&limit=200&offset=400").as_str())
+        .match_header("signature", mockito::Matcher::Any)
+        .with_header("X-Total-Count", "600")
+        .with_body(rows(400..600))
+        .create_async()
+        .await;
+    let (ok, out) = twigpine(&[
+        "repo",
+        "list",
+        "--node",
+        &server.url(),
+        "--dir",
+        dir.path().to_str().unwrap(),
+    ])
+    .await;
+    assert!(ok, "{out}");
+    for n in [0, 199, 200, 399, 400, 599] {
+        assert!(
+            out.contains(&format!("  repo-{n} ")),
+            "repo-{n} missing from {out}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn node_status_counts_repos_beyond_the_first_page() {
     let mut server = mockito::Server::new_async().await;
     let _info = server

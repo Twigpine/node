@@ -1177,6 +1177,12 @@ pub(crate) async fn read_repo_list(
     let mut repos = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let (mut offset, mut bytes) = (0, 0);
+    // An older node answers everything in one response and may send no count; a
+    // paged node sends one with every page. Once pagination has started, a
+    // missing or unparsable header must not read as "nothing left": keep the
+    // last valid count so the listing runs to the end the node gave us instead
+    // of returning the pages so far as the whole list.
+    let mut total = 0;
     for _ in 0..MAX_REPO_LIST_PAGES {
         let target = match offset {
             0 => path.to_owned(),
@@ -1187,7 +1193,9 @@ pub(crate) async fn read_repo_list(
         } else {
             client.get(&target).await?
         };
-        let total = total_count(&resp).unwrap_or(0);
+        if let Some(count) = total_count(&resp) {
+            total = count;
+        }
         let Value::Array(page) = read_json(resp, what).await? else {
             anyhow::bail!("{what}: expected array");
         };
