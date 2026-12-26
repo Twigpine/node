@@ -4233,6 +4233,18 @@ mod drain_tests {
     /// the new commit SHA. Used by the reconcile tests to seed a
     /// known SHA on disk so `list_refs` can read it back.
     fn seed_ref_on_bare(bare_path: &std::path::Path, ref_name: &str) -> String {
+        seed_ref_on_bare_with_message(bare_path, ref_name, "test root")
+    }
+
+    /// [`seed_ref_on_bare`] with a caller-chosen commit message, so two
+    /// seeds of one ref in the same second cannot collide on the same
+    /// SHA (commit-tree stamps the time; an identical repeated commit
+    /// would make "the ref moved" unprovable).
+    fn seed_ref_on_bare_with_message(
+        bare_path: &std::path::Path,
+        ref_name: &str,
+        message: &str,
+    ) -> String {
         use std::process::Command;
         // Empty tree.
         let tree = String::from_utf8(
@@ -4251,7 +4263,7 @@ mod drain_tests {
         // missing global config in CI.
         let commit = String::from_utf8(
             Command::new("git")
-                .args(["commit-tree", &tree, "-m", "test root"])
+                .args(["commit-tree", &tree, "-m", message])
                 .env("GIT_AUTHOR_NAME", "test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "test")
@@ -4380,25 +4392,25 @@ mod drain_tests {
     async fn reconcile_leaves_prepared_row_when_on_disk_sha_differs(pool: sqlx::PgPool) {
         let state = crate::test_support::test_state(pool).await;
 
-        // On-disk SHA is `aaaa...` (the live push landed at this SHA).
-        // The row's `new_sha` is `bbbb...` — the SHA the row CLAIMS
-        // the push went to, but the actual on-disk state disagrees.
-        // This models a row stranded by a `mark_applied` failure on a
-        // push whose target was rolled back, or any case where the
-        // recorded `new_sha` does not match reality.
         let tmp = tempfile::tempdir().expect("tempdir");
         let bare = tmp.path().join("repo.git");
         crate::git::store::init_bare(&bare).expect("init_bare");
-        let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
-        assert_ne!(on_disk_sha, "b".repeat(40), "test sanity: SHAs differ");
+
+        // The row CLAIMS a landing to commit B, and the reflog PROVES it:
+        // B was pushed to the ref, so the reflog records `ZERO -> B`.
+        let claimed_sha = seed_ref_on_bare(&bare, "refs/heads/main");
+        // Then the ref moved on to a different commit, so the on-disk tip
+        // disagrees with the row's `new_sha`. Only the disk-SHA guard can
+        // refuse this row: the reflog proves the claimed transition, the
+        // parent and marker are present, and no other request competes for
+        // the tuple. This models a row stranded by a `mark_applied` failure
+        // on a push whose target was rolled back, or any case where the
+        // recorded `new_sha` does not match reality.
+        let on_disk_sha = seed_ref_on_bare_with_message(&bare, "refs/heads/main", "a later push");
+        assert_ne!(on_disk_sha, claimed_sha, "test sanity: the ref moved");
 
         let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
-        let mut row = make_row(
-            &repo_id,
-            "refs/heads/main",
-            &"0".repeat(40),
-            &"b".repeat(40),
-        );
+        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &claimed_sha);
         row.state = pending_state::PREPARED.to_string();
         row.applied_at = None;
         // Parent and marker present, so only the gate under test can refuse.
