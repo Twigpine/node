@@ -3979,11 +3979,12 @@ mod tests {
         });
 
         let url = format!("http://{addr}");
+        let identity = tempfile::TempDir::new().unwrap();
         let call = call_tool(
             "repo_get",
             json!({"owner": "alice", "name": "ghost"}),
             &url,
-            None,
+            Some(identity.path()),
         );
         let err = match tokio::time::timeout(std::time::Duration::from_secs(30), call).await {
             Ok(read) => read.expect_err("oversized denial must fail the tool call"),
