@@ -1,7 +1,7 @@
 //! `twigpine mcp serve` — MCP (Model Context Protocol) server.
 //!
-//! Runs a JSON-RPC 2.0 server over stdin/stdout using LSP-style
-//! `Content-Length` framing.  Exposes 15 tools that give LLM agents
+//! Runs a JSON-RPC 2.0 server over stdin/stdout, one message per line, as
+//! MCP's stdio transport requires.  Exposes 15 tools that give LLM agents
 //! structured access to the Twigpine network.
 //!
 //! # Tools
@@ -83,8 +83,8 @@ async fn serve(node: String, dir: Option<PathBuf>) -> Result<()> {
     let mut reader = std::io::BufReader::new(stdin.lock());
 
     loop {
-        let msg = match read_message(&mut reader) {
-            Ok(Some(m)) => m,
+        let line = match read_line(&mut reader) {
+            Ok(Some(line)) => line,
             Ok(None) => break, // EOF
             Err(e) => {
                 tracing::warn!("failed to read message: {e}");
@@ -92,12 +92,9 @@ async fn serve(node: String, dir: Option<PathBuf>) -> Result<()> {
             }
         };
 
-        tracing::debug!(
-            "← {}",
-            msg.get("method").and_then(|v| v.as_str()).unwrap_or("?")
-        );
-
-        let response = handle(&msg, &node, dir.as_deref()).await;
+        let Some(response) = answer(&line, &node, dir.as_deref()).await else {
+            continue;
+        };
 
         if let Err(e) = write_message(&mut stdout, &response) {
             tracing::warn!("failed to write response: {e}");
@@ -108,21 +105,68 @@ async fn serve(node: String, dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn handle(msg: &Value, node: &str, dir: Option<&std::path::Path>) -> Value {
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+/// Answer one line of input. A line that is not JSON gets a parse error rather
+/// than ending the session.
+async fn answer(line: &[u8], node: &str, dir: Option<&std::path::Path>) -> Option<Value> {
+    match serde_json::from_slice::<Value>(line) {
+        Ok(msg) => {
+            tracing::debug!(
+                "← {}",
+                msg.get("method").and_then(|v| v.as_str()).unwrap_or("?")
+            );
+            handle(&msg, node, dir).await
+        }
+        Err(e) => Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32700, "message": format!("parse error: {e}") }
+        })),
+    }
+}
+
+/// Answer one message, or `None` for a notification: a message without an `id`
+/// must get no reply, but only once it is a valid JSON-RPC request. Something
+/// that is not an object, lacks `jsonrpc: "2.0"` or has no string `method` is
+/// an invalid request and gets `-32600`, not silence.
+///
+/// An invalid request still echoes a well-formed `id` when the message carried
+/// one, so a strict client can match the error to its pending request; only a
+/// message whose `id` is absent (or not a string, number or null) gets `null`.
+async fn handle(msg: &Value, node: &str, dir: Option<&std::path::Path>) -> Option<Value> {
+    let request_id = msg
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number() || id.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let invalid = |why: &str| {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": request_id.clone(),
+            "error": { "code": -32600, "message": format!("invalid request: {why}") }
+        }))
+    };
+    let Some(obj) = msg.as_object() else {
+        return invalid("not a JSON object");
+    };
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return invalid("jsonrpc must be \"2.0\"");
+    }
+    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
+        return invalid("method must be a string");
+    };
+    let id = obj.get("id")?.clone();
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let result = dispatch(method, params, node, dir).await;
 
-    match result {
+    Some(match result {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
         Err(e) => json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": { "code": -32000, "message": e.to_string() }
         }),
-    }
+    })
 }
 
 async fn dispatch(
@@ -141,7 +185,6 @@ async fn dispatch(
                 "version": env!("CARGO_PKG_VERSION"),
             }
         })),
-        "notifications/initialized" => Ok(Value::Null),
         "ping" => Ok(json!({})),
 
         // ── Tool listing ──────────────────────────────────────────────────────
@@ -259,7 +302,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["name"],
                 "properties": {
-                    "name": { "type": "string", "description": "Repository name" }
+                    "name": { "type": "string", "description": "Repository name" },
+                    "owner": { "type": "string", "description": "Owner DID or short DID (optional, defaults to the signing identity when one is configured, otherwise the node owner)" }
                 }
             }
         },
@@ -763,9 +807,8 @@ async fn call_tool(
 
         "repo_clone_url" => {
             let name = args["name"].as_str().context("missing 'name'")?;
-            let info = json_ok("repo_clone_url", client.get("/").await?).await?;
-            let did = info["did"].as_str().context("node info missing DID")?;
-            Ok(format!("gitlawb://{}/{}", did, name))
+            let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
+            Ok(format!("gitlawb://{owner}/{name}"))
         }
 
         "agent_register" => {
@@ -784,23 +827,21 @@ async fn call_tool(
             Ok(serde_json::to_string_pretty(&resp)?)
         }
 
-        "agent_capabilities" => Ok(serde_json::to_string_pretty(&json!([
-            "git:push",
-            "git:fetch",
-            "git:admin",
-            "pr:open",
-            "pr:merge",
-            "pr:review",
-            "issue:create",
-            "issue:close",
-            "network:join",
-            "network:gossip",
-            "agent:deploy",
-            "agent:invoke",
-            "repo:admin",
-            "repo:read",
-            "repo:write"
-        ]))?),
+        "agent_capabilities" => {
+            use twigpine_core::ucan::caps;
+            Ok(serde_json::to_string_pretty(&[
+                caps::GIT_PUSH,
+                caps::GIT_FETCH,
+                caps::PR_OPEN,
+                caps::PR_MERGE,
+                caps::PR_REVIEW,
+                caps::ISSUE_CREATE,
+                caps::ISSUE_CLOSE,
+                caps::NETWORK_JOIN,
+                caps::AGENT_DEPLOY,
+                caps::REPO_ADMIN,
+            ])?)
+        }
 
         "ucan_show" => {
             // The directory the server was started with, like every sibling tool.
@@ -1604,8 +1645,8 @@ fn validate_git_advertisement(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Owner for the owner-gated signed reads (`repo_get`, `repo_commits`,
-/// `pr_list`, `pr_view`, `pr_diff`): an explicit `owner` arg wins, then the
+/// Owner for `repo_clone_url` and the owner-gated signed reads (`repo_get`,
+/// `repo_commits`, `pr_list`, `pr_view`, `pr_diff`): an explicit `owner` arg wins, then the
 /// signing keypair's short DID, and only a caller with no identity falls back to
 /// the node root DID. The request is signed by the keypair, so a path owner that
 /// names the node instead would be aimed at a namespace the signer does not own
@@ -1712,37 +1753,24 @@ fn parse_info_refs(bytes: &[u8]) -> Value {
     json!({ "refs": refs })
 }
 
-// ── JSON-RPC framing (LSP-style Content-Length) ───────────────────────────────
+// ── JSON-RPC framing (one message per line) ───────────────────────────────────
 
-fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
-
-    // Read headers until blank line
+/// The next non-blank line, or `None` at end of input.
+fn read_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None); // EOF
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
         }
-        let line = line.trim_end_matches('\n').trim_end_matches('\r');
-        if line.is_empty() {
-            break; // End of headers
-        }
-        if let Some(val) = line.strip_prefix("Content-Length: ") {
-            content_length = Some(val.trim().parse().context("invalid Content-Length")?);
+        if !line.trim_ascii().is_empty() {
+            return Ok(Some(line));
         }
     }
-
-    let len = content_length.context("missing Content-Length header")?;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-
-    Ok(Some(serde_json::from_slice(&buf)?))
 }
 
 fn write_message(writer: &mut impl Write, value: &Value) -> Result<()> {
-    let json = serde_json::to_string(value)?;
-    write!(writer, "Content-Length: {}\r\n\r\n{}", json.len(), json)?;
+    // Compact JSON escapes newlines inside strings, so this is always one line.
+    writeln!(writer, "{value}")?;
     writer.flush()?;
     Ok(())
 }
@@ -1825,59 +1853,18 @@ mod tests {
     // ── Framing tests ────────────────────────────────────────────────────────
 
     #[test]
-    fn test_write_read_roundtrip() {
-        let msg = json!({"jsonrpc": "2.0", "method": "ping", "id": 1});
+    fn a_reply_stays_on_one_line() {
         let mut buf = Vec::new();
-        write_message(&mut buf, &msg).unwrap();
-
-        let mut reader = std::io::BufReader::new(Cursor::new(buf));
-        let parsed = read_message(&mut reader).unwrap().unwrap();
-        assert_eq!(parsed, msg);
+        write_message(&mut buf, &json!({"text": "two\nlines\r\n"})).unwrap();
+        assert_eq!(buf, b"{\"text\":\"two\\nlines\\r\\n\"}\n");
     }
 
     #[test]
-    fn test_read_eof_returns_none() {
-        let mut reader = std::io::BufReader::new(Cursor::new(Vec::<u8>::new()));
-        let result = read_message(&mut reader).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_write_message_format() {
-        let msg = json!({"ok": true});
-        let mut buf = Vec::new();
-        write_message(&mut buf, &msg).unwrap();
-        let output = String::from_utf8(buf).unwrap();
-        assert!(output.starts_with("Content-Length: "));
-        assert!(output.contains("\r\n\r\n"));
-        // Verify the content-length value matches the JSON body
-        let parts: Vec<&str> = output.splitn(2, "\r\n\r\n").collect();
-        let len: usize = parts[0]
-            .strip_prefix("Content-Length: ")
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(len, parts[1].len());
-    }
-
-    #[test]
-    fn test_multiple_messages_roundtrip() {
-        let msgs = vec![
-            json!({"jsonrpc": "2.0", "method": "initialize", "id": 1}),
-            json!({"jsonrpc": "2.0", "method": "tools/list", "id": 2}),
-            json!({"jsonrpc": "2.0", "method": "ping", "id": 3}),
-        ];
-        let mut buf = Vec::new();
-        for msg in &msgs {
-            write_message(&mut buf, msg).unwrap();
-        }
-
-        let mut reader = std::io::BufReader::new(Cursor::new(buf));
-        for expected in &msgs {
-            let parsed = read_message(&mut reader).unwrap().unwrap();
-            assert_eq!(&parsed, expected);
-        }
-        assert!(read_message(&mut reader).unwrap().is_none());
+    fn blank_lines_are_skipped_and_a_last_line_needs_no_newline() {
+        let mut reader = Cursor::new(b"\r\n{\"a\":1}\r\n\n{\"b\":2}".to_vec());
+        assert_eq!(read_line(&mut reader).unwrap().unwrap(), b"{\"a\":1}\r\n");
+        assert_eq!(read_line(&mut reader).unwrap().unwrap(), b"{\"b\":2}");
+        assert!(read_line(&mut reader).unwrap().is_none());
     }
 
     // ── Dispatch tests ───────────────────────────────────────────────────────
@@ -1897,19 +1884,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, json!({}));
-    }
-
-    #[tokio::test]
-    async fn test_dispatch_notifications_initialized() {
-        let result = dispatch(
-            "notifications/initialized",
-            json!({}),
-            "http://localhost",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, Value::Null);
     }
 
     #[tokio::test]
@@ -1967,7 +1941,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_returns_jsonrpc_response() {
         let msg = json!({"jsonrpc": "2.0", "method": "ping", "id": 42});
-        let resp = handle(&msg, "http://localhost", None).await;
+        let resp = handle(&msg, "http://localhost", None).await.unwrap();
         assert_eq!(resp["jsonrpc"], "2.0");
         assert_eq!(resp["id"], 42);
         assert!(resp.get("result").is_some());
@@ -1977,7 +1951,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_error_response() {
         let msg = json!({"jsonrpc": "2.0", "method": "nonexistent", "id": 99});
-        let resp = handle(&msg, "http://localhost", None).await;
+        let resp = handle(&msg, "http://localhost", None).await.unwrap();
         assert_eq!(resp["jsonrpc"], "2.0");
         assert_eq!(resp["id"], 99);
         assert!(resp.get("error").is_some());
@@ -2818,7 +2792,8 @@ mod tests {
             "http://localhost",
             Some(dir.path()),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(response["error"]["code"], -32000);
         assert!(response["error"]["message"]
@@ -4763,8 +4738,8 @@ mod ucan_show_tests {
             .expect(1)
             .create_async()
             .await;
-        let dir_opt = with_identity.then(|| dir.path());
-        let err = call_tool(tool, args, &server.url(), dir_opt)
+        // Always the temp dir: `None` would pick up the developer's own identity.
+        let err = call_tool(tool, args, &server.url(), Some(dir.path()))
             .await
             .unwrap_err();
         assert!(
@@ -5054,8 +5029,8 @@ mod ucan_show_tests {
 
     #[tokio::test]
     async fn repo_clone_url_via_mcp_surfaces_denial() {
-        // repo_clone_url resolves the node DID via GET / (read_json). A gated 404
-        // there must Err (surfacing the status), not fabricate a clone URL.
+        // With no identity, repo_clone_url falls back to the node DID via GET /.
+        // A gated 404 there must Err (surfacing the status), not fabricate a clone URL.
         assert_tool_surfaces_denial(
             "repo_clone_url",
             "GET",
@@ -5064,6 +5039,70 @@ mod ucan_show_tests {
             false,
         )
         .await;
+    }
+
+    /// The node files a repo under the DID that signed its creation, so the URL
+    /// must name the signer. The node's own DID names a repo nobody created.
+    #[tokio::test]
+    async fn repo_clone_url_names_the_signer_or_the_given_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = twigpine_core::identity::Keypair::generate();
+        std::fs::write(
+            dir.path().join("identity.pem"),
+            kp.to_pem().unwrap().as_bytes(),
+        )
+        .unwrap();
+        let did = kp.did().to_string();
+        let short = did.rsplit(':').next().unwrap();
+        // No node listens here: neither answer needs one.
+        let node = "http://127.0.0.1:1";
+
+        let url = call_tool(
+            "repo_clone_url",
+            json!({"name": "r"}),
+            node,
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(url, format!("gitlawb://{short}/r"));
+
+        let url = call_tool(
+            "repo_clone_url",
+            json!({"name": "r", "owner": "zAlice"}),
+            node,
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(url, "gitlawb://zAlice/r");
+    }
+
+    /// An agent copies these strings into `ucan_delegate`, so each must be one a
+    /// capability check can match.
+    #[tokio::test]
+    async fn agent_capabilities_lists_real_ucan_actions() {
+        use twigpine_core::ucan::caps;
+        // An empty explicit dir: no identity, and no reading of the
+        // process-global TWIGPINE_KEY another test may be pointing at a
+        // relative path.
+        let dir = tempfile::TempDir::new().unwrap();
+        let listed: Vec<String> = serde_json::from_str(
+            &call_tool(
+                "agent_capabilities",
+                json!({}),
+                "http://127.0.0.1:1",
+                Some(dir.path()),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            listed.iter().any(|c| c == caps::GIT_PUSH),
+            "got: {listed:?}"
+        );
+        assert!(listed.iter().all(|c| !c.contains(':')), "got: {listed:?}");
     }
 
     #[tokio::test]
