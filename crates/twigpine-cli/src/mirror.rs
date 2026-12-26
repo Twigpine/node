@@ -189,11 +189,12 @@ fn clone_mirror(source: &str, dest: &std::path::Path) -> Result<()> {
 /// The message shown when the mirror push fails, naming commands that work in
 /// a POSIX shell and in Windows cmd.exe (the clone path may contain spaces).
 fn push_failed_message(mirror_path: &Path, node: &str, gitlawb_url: &str) -> String {
+    let node_posix = posix_single_quote(node);
     format!(
         "git push --mirror failed\n\
          The repo was created on Twigpine but the push did not complete.\n\
          You can retry from a POSIX shell with:\n  \
-         cd {} && TWIGPINE_NODE={node} GITLAWB_NODE={node} git push --mirror {gitlawb_url}\n\
+         cd {} && TWIGPINE_NODE={node_posix} GITLAWB_NODE={node_posix} git push --mirror {gitlawb_url}\n\
          On Windows cmd.exe:\n  \
          cd /d \"{}\" && set \"TWIGPINE_NODE={node}\" && set \"GITLAWB_NODE={node}\" && git push --mirror {gitlawb_url}\n\
          The clone is kept for that; delete it when you are done.",
@@ -202,13 +203,18 @@ fn push_failed_message(mirror_path: &Path, node: &str, gitlawb_url: &str) -> Str
     )
 }
 
+/// Single-quote one shell word for POSIX (an embedded `'` becomes `'\''`).
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Quote a path for a POSIX shell command. A UTF-8 path is wrapped in single
 /// quotes (with `'` written as `'\''`), so spaces, `$`, `&&` and the like stay
 /// literal. A non-UTF-8 path cannot be put into a Rust `String` verbatim, so
 /// it is rebuilt with `printf` octal escapes, which preserves every byte.
 fn posix_quote_path(path: &Path) -> String {
     match path.to_str() {
-        Some(s) => format!("'{}'", s.replace('\'', "'\\''")),
+        Some(s) => posix_single_quote(s),
         None => {
             #[cfg(unix)]
             {
@@ -650,7 +656,7 @@ mod tests {
             "gitlawb://did:key:z/owner/repo",
         );
         assert!(msg.contains(
-            r#"cd 'C:\Users\John Doe\mirror' && TWIGPINE_NODE=https://node.example GITLAWB_NODE=https://node.example git push --mirror gitlawb://did:key:z/owner/repo"#
+            r#"cd 'C:\Users\John Doe\mirror' && TWIGPINE_NODE='https://node.example' GITLAWB_NODE='https://node.example' git push --mirror gitlawb://did:key:z/owner/repo"#
         ));
         assert!(msg.contains(
             r#"cd /d "C:\Users\John Doe\mirror" && set "TWIGPINE_NODE=https://node.example" && set "GITLAWB_NODE=https://node.example" && git push --mirror gitlawb://did:key:z/owner/repo"#
@@ -668,11 +674,17 @@ mod tests {
         let weird = Path::new("/tmp/it's && here/mirror");
         let msg = push_failed_message(
             weird,
-            "https://node.example",
+            "https://node.example/$tenant's",
             "gitlawb://did:key:z/owner/repo",
         );
         assert!(
             msg.contains(r#"cd '/tmp/it'\''s && here/mirror' && TWIGPINE_NODE="#),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                r#"TWIGPINE_NODE='https://node.example/$tenant'\''s' GITLAWB_NODE='https://node.example/$tenant'\''s'"#
+            ),
             "{msg}"
         );
 
@@ -700,7 +712,7 @@ mod tests {
             .strip_prefix("cd ")
             .and_then(|rest| {
                 rest.strip_suffix(
-                    " && TWIGPINE_NODE=https://node.example GITLAWB_NODE=https://node.example \
+                    " && TWIGPINE_NODE='https://node.example' GITLAWB_NODE='https://node.example' \
                      git push --mirror gitlawb://did:key:z/owner/repo",
                 )
             })
