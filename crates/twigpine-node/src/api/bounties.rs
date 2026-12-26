@@ -64,6 +64,13 @@ pub struct AgentBountyEntry {
     pub total_earned: i64,
 }
 
+/// The bounty changed between a handler's checks and its write.
+fn lost_race(id: &str) -> AppError {
+    AppError::Conflict(format!(
+        "bounty {id} was changed by another request; check its status and try again"
+    ))
+}
+
 const DEFAULT_DEADLINE_SECS: i64 = 7 * 24 * 60 * 60;
 /// A shorter deadline would let a creator void a claim almost as it is made.
 const MIN_DEADLINE_SECS: i64 = 60 * 60;
@@ -291,18 +298,14 @@ pub async fn claim_bounty(
     }
 
     let now = Utc::now().to_rfc3339();
-    state
+    let updated = state
         .db
         .claim_bounty(&id, &auth.0, req.wallet.as_deref(), &now)
-        .await?;
+        .await?
+        .ok_or_else(|| lost_race(&id))?;
 
     tracing::info!(bounty_id = %id, agent = %auth.0, "bounty claimed");
 
-    let updated = state
-        .db
-        .get_bounty(&id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
     Ok(Json(updated))
 }
 
@@ -345,15 +348,14 @@ pub async fn submit_bounty(
     }
 
     let now = Utc::now().to_rfc3339();
-    state.db.submit_bounty(&id, &req.pr_id, &now).await?;
+    let updated = state
+        .db
+        .submit_bounty(&id, bounty.claimed_at.as_deref(), &req.pr_id, &now)
+        .await?
+        .ok_or_else(|| lost_race(&id))?;
 
     tracing::info!(bounty_id = %id, pr_id = %req.pr_id, "bounty submission");
 
-    let updated = state
-        .db
-        .get_bounty(&id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
     Ok(Json(updated))
 }
 
@@ -404,24 +406,24 @@ pub async fn approve_bounty(
     }
 
     let now = Utc::now().to_rfc3339();
-    let claimant = state
+    let updated = state
         .db
-        .approve_bounty(&id, &now, req.tx_hash.as_deref())
+        .approve_bounty(
+            &id,
+            bounty.submitted_at.as_deref(),
+            &now,
+            req.tx_hash.as_deref(),
+        )
         .await?
-        .ok_or_else(|| AppError::BadRequest("bounty is no longer submitted".into()))?;
+        .ok_or_else(|| lost_race(&id))?;
 
     // Bump claimant trust score
-    if let Some(agent_did) = claimant {
-        let _ = state.db.add_trust(&agent_did, 0.1).await;
+    if let Some(agent_did) = updated.claimant_did.as_deref() {
+        let _ = state.db.add_trust(agent_did, 0.1).await;
     }
 
     tracing::info!(bounty_id = %id, "bounty approved");
 
-    let updated = state
-        .db
-        .get_bounty(&id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
     Ok(Json(updated))
 }
 
@@ -460,14 +462,13 @@ pub async fn cancel_bounty(
         ));
     }
 
-    state.db.cancel_bounty(&id).await?;
-    tracing::info!(bounty_id = %id, "bounty cancelled");
-
     let updated = state
         .db
-        .get_bounty(&id)
+        .cancel_bounty(&id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
+        .ok_or_else(|| lost_race(&id))?;
+    tracing::info!(bounty_id = %id, "bounty cancelled");
+
     Ok(Json(updated))
 }
 
@@ -531,14 +532,13 @@ pub async fn dispute_bounty(
         }
     }
 
-    state.db.dispute_bounty(&id).await?;
-    tracing::info!(bounty_id = %id, actor = %auth.0, "bounty disputed - reopened");
-
     let updated = state
         .db
-        .get_bounty(&id)
+        .dispute_bounty(&id, bounty.claimed_at.as_deref())
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
+        .ok_or_else(|| lost_race(&id))?;
+    tracing::info!(bounty_id = %id, actor = %auth.0, "bounty disputed - reopened");
+
     Ok(Json(updated))
 }
 
