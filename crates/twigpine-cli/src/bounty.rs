@@ -36,7 +36,7 @@ pub enum BountyCmd {
         /// On-chain escrow tx hash
         #[arg(long)]
         tx_hash: Option<String>,
-        /// Deadline in seconds (default 7 days)
+        /// Deadline in seconds, from 3600 (1 hour) to 31536000 (365 days); default 7 days
         #[arg(long)]
         deadline: Option<i64>,
         #[arg(
