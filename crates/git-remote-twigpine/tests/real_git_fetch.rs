@@ -139,6 +139,9 @@ enum ShimMode {
     /// The withheld-blob shape: ignore negotiation and answer the FIRST POST with
     /// a full self-contained pack (as `upload_pack_excluding` does on the node).
     WithheldFirstPost,
+    /// Faithful serving, but move the `old` tag after the first POST so the
+    /// server computes a different shallow boundary for the same request.
+    MoveExcludedRefAfterFirstPost,
 }
 
 struct Shim {
@@ -297,6 +300,15 @@ fn handle_conn(
             ShimMode::Normal => upload_pack(repo, false, &body),
             ShimMode::WithheldFirstPost if n == 0 => full_pack_response(repo),
             ShimMode::WithheldFirstPost => upload_pack(repo, false, &body),
+            ShimMode::MoveExcludedRefAfterFirstPost => {
+                let out = upload_pack(repo, false, &body);
+                // The boundary was just computed from `old`; move it before the
+                // next stateless POST recomputes it.
+                if n == 0 {
+                    git(repo, &["tag", "-f", "old", "HEAD~1"]);
+                }
+                out
+            }
         };
         ("application/x-git-upload-pack-result", out)
     } else {
@@ -1301,6 +1313,38 @@ fn real_git_depth_fetch_over_several_rounds() {
     assert_eq!(rev(&repos.clone, "FETCH_HEAD"), rev(&repos.server, "HEAD"));
     assert_eq!(commit_count(&repos.clone, "FETCH_HEAD"), "2");
     git(&repos.clone, &["fsck", "--full"]);
+}
+
+/// A stateless server recomputes the shallow boundary on every POST. If a ref
+/// moves between them, the repeated list no longer matches the one git kept;
+/// forwarding the later pack would leave git with an inconsistent history, so
+/// the helper must fail with a message the user can act on.
+#[test]
+fn real_git_shallow_clone_reports_a_boundary_that_moves_between_posts() {
+    let repos = build_divergent_repos(2);
+    let root = repos.server.parent().unwrap().to_path_buf();
+    git(&repos.server, &["tag", "old", "HEAD~2"]);
+    let shim = start_shim(
+        repos.server.clone(),
+        ShimMode::MoveExcludedRefAfterFirstPost,
+    );
+
+    let (completed, out) = git_with_helper(
+        &root,
+        &shim.base_url,
+        &["clone", "--shallow-exclude=old", REMOTE, "moved"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(completed, "git clone hung. stderr:\n{stderr}");
+    assert!(
+        !out.status.success(),
+        "clone must fail when the boundary moves mid-fetch"
+    );
+    assert!(
+        stderr.contains("shallow boundary changed"),
+        "expected the boundary-moved error, got:\n{stderr}"
+    );
 }
 
 /// A node that hides files from the caller answers without a shallow list. That
