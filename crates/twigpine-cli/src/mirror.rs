@@ -10,7 +10,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
@@ -48,8 +48,11 @@ pub struct MirrorArgs {
 /// through real git by a test. The production call keeps `.status()` rather than
 /// `.output()`: a mirror clone of a large repo streams git's progress to the
 /// user's terminal, and capturing it to assert on stderr here would swallow that.
-fn mirror_clone_args(source: &str) -> [&str; 4] {
-    ["clone", "--mirror", "--", source]
+fn mirror_clone_args(source: &str) -> [&str; 6] {
+    // `--origin origin` pins the remote name: a user's
+    // `clone.defaultRemoteName` would otherwise name it something else, and the
+    // scrub below removes `remote.origin` from a failed clone.
+    ["clone", "--mirror", "--origin", "origin", "--", source]
 }
 
 pub async fn run(args: MirrorArgs) -> Result<()> {
@@ -139,17 +142,15 @@ pub async fn run(args: MirrorArgs) -> Result<()> {
         // The retry pushes from this clone, so leave it behind, but without the
         // source URL, which may hold a token. If that fails, the clone goes too.
         // Not `git remote remove`, which can delete a mirror's refs.
-        let scrubbed = Command::new("git")
-            .args(["config", "--remove-section", "remote.origin"])
-            .current_dir(&mirror_path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let scrubbed = scrub_source_remote(&mirror_path);
         if !scrubbed {
             bail!("git push --mirror failed\nThe repo was created on Twigpine but the push did not complete.");
         }
         std::mem::forget(guard);
-        bail!("git push --mirror failed\nThe repo was created on Twigpine but the push did not complete.\nYou can retry with:\n  cd {path} && TWIGPINE_NODE={node} git push --mirror {gitlawb_url}\nThe clone is kept for that; delete it when you are done.",
-            path = mirror_path.display(), node = args.node);
+        bail!(
+            "{}",
+            push_failed_message(&mirror_path, &args.node, &gitlawb_url)
+        );
     }
 
     // ── 6. Done ───────────────────────────────────────────────────────────
@@ -185,6 +186,43 @@ fn clone_mirror(source: &str, dest: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// The message shown when the mirror push fails, naming commands that work in
+/// a POSIX shell and in Windows cmd.exe (the clone path may contain spaces).
+fn push_failed_message(mirror_path: &Path, node: &str, gitlawb_url: &str) -> String {
+    format!(
+        "git push --mirror failed\n\
+         The repo was created on Twigpine but the push did not complete.\n\
+         You can retry from a POSIX shell with:\n  \
+         cd \"{}\" && TWIGPINE_NODE={node} git push --mirror {gitlawb_url}\n\
+         On Windows cmd.exe:\n  \
+         cd /d \"{}\" && set \"TWIGPINE_NODE={node}\" && git push --mirror {gitlawb_url}\n\
+         The clone is kept for that; delete it when you are done.",
+        mirror_path.display(),
+        mirror_path.display(),
+    )
+}
+
+/// The `git config` command that scrubs a leftover mirror clone.
+fn scrub_source_remote_cmd(mirror_path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("config")
+        .arg("--file")
+        .arg(mirror_path.join("config"))
+        .args(["--remove-section", "remote.origin"]);
+    cmd
+}
+
+/// Take the source URL out of a leftover mirror clone's own config.
+///
+/// `--file` pins the edit to this clone: an inherited `GIT_CONFIG` would
+/// otherwise make `git config` change another file and leave the URL (which may
+/// hold a token) in place. Returns whether the section was removed.
+fn scrub_source_remote(mirror_path: &Path) -> bool {
+    scrub_source_remote_cmd(mirror_path)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Extract the repo name from a git URL or a local path.
 /// - `https://github.com/owner/repo`     → `"repo"`
 /// - `https://github.com/owner/repo.git` → `"repo"`
@@ -198,14 +236,25 @@ pub fn extract_repo_name(url: &str) -> Option<String> {
     } else {
         url
     };
+    // Backslashes separate only on Windows paths: a drive letter or UNC
+    // prefix on any host, or any input when this is Windows. On POSIX a
+    // backslash is an ordinary character in a filename.
+    let bytes = url.as_bytes();
+    let windows_path = url.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+        || cfg!(windows);
+    let separators: &[char] = if windows_path { &['/', '\\'] } else { &['/'] };
     // Must have at least one separator after the host (i.e. a real path
-    // component). Windows paths and URLs both reach here, so accept both.
-    if !after_scheme.contains(['/', '\\']) {
+    // component).
+    if !after_scheme.contains(separators) {
         return None;
     }
     let last = url
-        .trim_end_matches(['/', '\\'])
-        .split(['/', '\\'])
+        .trim_end_matches(separators)
+        .split(separators)
         .next_back()?;
     if last.is_empty() {
         return None;
@@ -266,6 +315,60 @@ mod tests {
         );
     }
 
+    /// The scrub removes `remote.origin` from a failed clone, so the clone must
+    /// name its remote `origin` even when the user's git config says otherwise.
+    #[test]
+    fn mirror_clone_names_the_remote_origin_despite_clone_default_remote_name() {
+        let td = tempfile::TempDir::new().unwrap();
+        let src = td.path().join("src");
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&src)
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "one",
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let cfg = td.path().join("gitconfig");
+        std::fs::write(&cfg, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
+        let dest = td.path().join("mirror.git");
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", &cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(mirror_clone_args(src.to_str().unwrap()))
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let remotes = Command::new("git")
+            .arg("-C")
+            .arg(&dest)
+            .args(["remote"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&remotes.stdout).trim(), "origin");
+    }
+
     #[test]
     fn test_extract_github_url_git_suffix() {
         assert_eq!(
@@ -286,6 +389,23 @@ mod tests {
             extract_repo_name(r"C:\Users\runner\source\"),
             Some("source".into())
         );
+        assert_eq!(
+            extract_repo_name(r"\\server\share\source.git"),
+            Some("source".into())
+        );
+    }
+
+    /// On POSIX a backslash is an ordinary filename character: `/srv/team\repo`
+    /// names a repo literally called `team\repo`, and `team\repo` has no path
+    /// separator at all.
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_posix_path_keeps_backslash() {
+        assert_eq!(
+            extract_repo_name(r"/srv/team\repo.git"),
+            Some(r"team\repo".into())
+        );
+        assert_eq!(extract_repo_name(r"team\repo.git"), None);
     }
 
     #[test]
@@ -451,5 +571,58 @@ mod tests {
         assert!(resp.status().is_success());
         let payload: Value = resp.json().await.unwrap();
         assert_eq!(payload["name"].as_str(), Some("myrepo"));
+    }
+
+    #[test]
+    fn test_scrub_source_remote_ignores_inherited_git_config() {
+        let td = tempfile::TempDir::new().unwrap();
+        let clone = td.path().join("mirror.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&clone)
+            .status()
+            .unwrap()
+            .success());
+        let source = "https://user:secret@example.com/owner/repo.git";
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["remote", "add", "origin", source])
+            .status()
+            .unwrap()
+            .success());
+
+        let inherited = td.path().join("inherited.cfg");
+        std::fs::write(&inherited, "[remote \"origin\"]\n\turl = keep-me\n").unwrap();
+        let status = scrub_source_remote_cmd(&clone)
+            .env("GIT_CONFIG", &inherited)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let clone_cfg = std::fs::read_to_string(clone.join("config")).unwrap();
+        assert!(
+            !clone_cfg.contains("secret"),
+            "source URL left in {clone_cfg}"
+        );
+        assert!(
+            std::fs::read_to_string(&inherited)
+                .unwrap()
+                .contains("keep-me"),
+            "an inherited GIT_CONFIG must not be edited"
+        );
+    }
+
+    #[test]
+    fn test_push_failed_message_names_both_shells() {
+        let msg = push_failed_message(
+            Path::new(r"C:\Users\John Doe\mirror"),
+            "https://node.example",
+            "gitlawb://did:key:z/owner/repo",
+        );
+        assert!(msg.contains(r#"cd "C:\Users\John Doe\mirror" && TWIGPINE_NODE="#));
+        assert!(msg.contains(
+            r#"cd /d "C:\Users\John Doe\mirror" && set "TWIGPINE_NODE=https://node.example" && git push --mirror gitlawb://did:key:z/owner/repo"#
+        ));
     }
 }

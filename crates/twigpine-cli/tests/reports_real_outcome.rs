@@ -247,7 +247,9 @@ async fn a_failed_mirror_push_leaves_the_clone_it_points_at() {
     assert!(!out.status.success(), "{err}");
     let clone = err
         .lines()
-        .find_map(|l| l.trim().strip_prefix("cd ")?.split(" && ").next())
+        .find_map(|l| l.trim().strip_prefix("cd "))
+        .and_then(|rest| rest.split(" && ").next())
+        .map(|p| p.trim_matches('"'))
         .unwrap_or_else(|| panic!("no retry command in:\n{err}"));
     assert!(clone.starts_with(tmp.path().to_str().unwrap()), "{clone}");
     let clone = Path::new(clone);
