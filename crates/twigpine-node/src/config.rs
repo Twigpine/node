@@ -131,6 +131,8 @@ pub struct Config {
     /// signatures on the peer announce/sync write routes, and a payload
     /// signature on gossip ref-update events.
     /// Keep false during rolling upgrades so existing live nodes can still gossip.
+    /// Unsigned ref-updates can then queue a sync but are not recorded in the
+    /// ref-update feeds.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNED_PEER_WRITES",

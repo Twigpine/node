@@ -1105,7 +1105,7 @@ pub(crate) enum IngestOutcome {
     /// The event was authenticated AND every write it implies landed.
     Accepted,
     /// The event was admitted WITHOUT authentication, through the rolling-upgrade
-    /// window, and every write it implies landed.
+    /// window. It may queue a sync, but it is never stored as a ref-update row.
     ///
     /// Deliberately a distinct outcome from `Accepted`: a valid signature proves
     /// who the sender is, an unsigned event proves nothing, and counting the two
@@ -1599,10 +1599,8 @@ pub(crate) async fn ingest_ref_update(
     // to drain the victim author's budget until their own next push came back
     // `AuthorRateLimited`, which is the harm this guard exists to remove.
     let mut reservation = None;
-    // The key the seen-set judged on, kept for the row id below. A verified
-    // event gets a deterministic id derived from it; an unsigned one gets a
-    // random id, because dedup on unauthenticated content is the censorship
-    // primitive the skipped seen-set comment above describes.
+    // The key the seen-set judged on, kept for the row id below. An unsigned
+    // event never gets one, and so never gets a row.
     let mut seen_key = None;
     if verified {
         // ONE reading, shared by the freshness comparison and the seen-set
@@ -1733,7 +1731,7 @@ pub(crate) async fn ingest_ref_update(
     if unsigned {
         warn!(
             did = %event.node_did,
-            "accepted unsigned gossip ref-update; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
+            "accepted unsigned gossip ref-update as a sync hint only; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
         );
     }
 
@@ -1745,43 +1743,45 @@ pub(crate) async fn ingest_ref_update(
         "ref-update received via gossipsub"
     );
 
-    let update = ReceivedRefUpdate {
-        // A verified event's row id is derived from its replay key, so a
-        // republish after a partial write failure re-attempts only the write
-        // that never landed: the insert dedupes on the id conflict rather
-        // than storing a second row for the same signed content. That is the
-        // pair the reservation release trades on — release keeps a failed
-        // event republishable, and this key is what stops the repaired retry
-        // from repeating the half that already landed.
-        id: seen_key.map_or_else(
-            || Uuid::new_v4().to_string(),
-            |key| {
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(&key[..16]);
-                Uuid::from_bytes(bytes).to_string()
-            },
-        ),
-        node_did: event.node_did.clone(),
-        pusher_did: event.pusher_did.clone(),
-        repo: event.repo.clone(),
-        owner_did: event.owner_did.clone(),
-        ref_name: event.ref_name.clone(),
-        old_sha: event.old_sha.clone(),
-        new_sha: event.new_sha.clone(),
-        timestamp: event.timestamp.clone(),
-        cert_id: event.cert_id.clone(),
-        received_at: Utc::now().to_rfc3339(),
-        // The peer that FORWARDED this message through the mesh, not the
-        // author. The authenticated author is `node_did` beside it.
-        from_peer: propagation_source.to_string(),
-    };
-    // Both writes are still attempted independently: a failed row must not cost
-    // the queue entry, and a failed queue entry must not undo the row. Only the
-    // OUTCOME changes, so `Accepted` keeps meaning "authenticated AND stored".
+    // A verified row and the queue entry are attempted independently: a failed
+    // row must not cost the queue entry, and a failed queue entry must not undo
+    // the row. Only the OUTCOME changes, so `Accepted` keeps meaning
+    // "authenticated AND stored".
     let mut write_error: Option<String> = None;
-    if let Err(e) = db.insert_ref_update(&update).await {
-        warn!(err = %e, "failed to store received ref-update");
-        write_error = Some(format!("failed to store received ref-update: {e}"));
+    // Only a verified event has a `seen_key`, and only a verified event becomes
+    // a row. The row is served to anonymous readers as `node_did`'s push
+    // history, and an unsigned event does not prove `node_did` sent it. It can
+    // still queue a sync below.
+    if let Some(key) = seen_key {
+        // The row id is derived from the replay key, so a republish after a
+        // partial write failure re-attempts only the write that never landed:
+        // the insert dedupes on the id conflict rather than storing a second
+        // row for the same signed content. That is the pair the reservation
+        // release trades on: release keeps a failed event republishable, and
+        // this key is what stops the repaired retry from repeating the half
+        // that already landed.
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&key[..16]);
+        let update = ReceivedRefUpdate {
+            id: Uuid::from_bytes(id).to_string(),
+            node_did: event.node_did.clone(),
+            pusher_did: event.pusher_did.clone(),
+            repo: event.repo.clone(),
+            owner_did: event.owner_did.clone(),
+            ref_name: event.ref_name.clone(),
+            old_sha: event.old_sha.clone(),
+            new_sha: event.new_sha.clone(),
+            timestamp: event.timestamp.clone(),
+            cert_id: event.cert_id.clone(),
+            received_at: Utc::now().to_rfc3339(),
+            // The peer that FORWARDED this message through the mesh, not the
+            // author. The authenticated author is `node_did` beside it.
+            from_peer: propagation_source.to_string(),
+        };
+        if let Err(e) = db.insert_ref_update(&update).await {
+            warn!(err = %e, "failed to store received ref-update");
+            write_error = Some(format!("failed to store received ref-update: {e}"));
+        }
     }
     if auto_sync {
         if let Err(e) = db
@@ -6741,12 +6741,11 @@ mod tests {
             matches!(outcome, IngestOutcome::UnsignedAdmitted),
             "a legacy empty-identity event from a known peer must replicate, got {outcome:?}"
         );
-        let stored: (String, String) =
-            sqlx::query_as("SELECT pusher_did, old_sha FROM received_ref_updates")
-                .fetch_one(&pool)
-                .await
-                .expect("legacy ref-update row");
-        assert_eq!(stored, (String::new(), String::new()));
+        assert_eq!(
+            count(&pool, "received_ref_updates").await,
+            0,
+            "an unsigned event must not land a row"
+        );
         assert_eq!(
             count(&pool, "sync_queue").await,
             1,
@@ -6870,8 +6869,9 @@ mod tests {
     /// operator's step, not a code change, so this path has to keep working
     /// until they take it.
     ///
-    /// It is `UnsignedAdmitted`, not `Accepted`: the event wrote rows without
+    /// It is `UnsignedAdmitted`, not `Accepted`: the event queued a sync without
     /// authenticating its sender, and the two must not be observably the same.
+    /// It stores no ref-update row for the same reason.
     ///
     /// The ingest path also emits a `warn!` pointing at the flag on this
     /// branch. Nothing here asserts that, so the log line is uncovered:
@@ -6891,8 +6891,86 @@ mod tests {
             matches!(outcome, IngestOutcome::UnsignedAdmitted),
             "an unsigned known-peer event must be admitted (distinct from Accepted) through the rolling-upgrade window, got {outcome:?}"
         );
-        assert_eq!(count(&pool, "received_ref_updates").await, 1);
+        assert_eq!(count(&pool, "received_ref_updates").await, 0);
         assert_eq!(count(&pool, "sync_queue").await, 1);
+    }
+
+    /// An unsigned event proves nothing about the peer it names, so it must not
+    /// become push history anyone can read. The signed event at the end is the
+    /// control: an ingest that stored nothing at all would pass the first half.
+    #[sqlx::test]
+    async fn an_unsigned_event_naming_a_known_peer_never_reaches_the_public_feeds(pool: PgPool) {
+        use tower::ServiceExt;
+
+        async fn feeds(router: &axum::Router) -> (serde_json::Value, serde_json::Value) {
+            let rest = axum::http::Request::get("/api/v1/events/ref-updates")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let graphql = axum::http::Request::post("/graphql")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"query":"{ refUpdates(limit: 50) { repo nodeDid refName } }"}"#,
+                ))
+                .unwrap();
+            let mut bodies = Vec::new();
+            for mut request in [rest, graphql] {
+                request.extensions_mut().insert(axum::extract::ConnectInfo(
+                    "198.51.100.40:5000"
+                        .parse::<std::net::SocketAddr>()
+                        .unwrap(),
+                ));
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                bodies.push(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+            }
+            let graphql = bodies.pop().unwrap()["data"]["refUpdates"].clone();
+            let rest = bodies.pop().unwrap()["events"].clone();
+            (rest, graphql)
+        }
+
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let victim = Keypair::generate();
+        seed_peer(&pool, &victim.did().to_string()).await;
+
+        let mut forged = event_for(&victim);
+        forged.ref_name = "refs/heads/forged".into();
+        for auto_sync in [false, true] {
+            let outcome = ingest_with_fresh_limiter(
+                &db,
+                false,
+                auto_sync,
+                &bytes_of(&forged),
+                &PeerId::random(),
+            )
+            .await;
+            assert!(
+                matches!(outcome, IngestOutcome::UnsignedAdmitted),
+                "the event must get past every gate, or its absence proves nothing, got {outcome:?}"
+            );
+            assert_eq!(
+                feeds(&router).await,
+                (serde_json::json!([]), serde_json::json!([])),
+                "an unsigned event must not be served as push history (auto_sync={auto_sync})"
+            );
+        }
+
+        let mut genuine = event_for(&victim);
+        genuine.ref_name = "refs/heads/genuine".into();
+        sign_ref_update(&victim, &mut genuine).unwrap();
+        let outcome =
+            ingest_with_fresh_limiter(&db, false, true, &bytes_of(&genuine), &PeerId::random())
+                .await;
+        assert!(matches!(outcome, IngestOutcome::Accepted), "{outcome:?}");
+        let (rest, graphql) = feeds(&router).await;
+        assert_eq!(rest.as_array().unwrap().len(), 1);
+        assert_eq!(rest[0]["ref_name"], "refs/heads/genuine");
+        assert_eq!(graphql.as_array().unwrap().len(), 1);
+        assert_eq!(graphql[0]["refName"], "refs/heads/genuine");
     }
 
     // ── Emit side ─────────────────────────────────────────────────────────
@@ -7786,8 +7864,8 @@ mod tests {
         // still hold if the writes had been skipped.
         assert_eq!(
             count(&pool, "received_ref_updates").await,
-            GOSSIP_AUTHOR_MAX_EVENTS as i64 + 1,
-            "the victim's signed event must land its own row"
+            1,
+            "the victim's signed event must land its own row, and the flood none"
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
@@ -7943,8 +8021,8 @@ mod tests {
         let spent = GOSSIP_UNSIGNED_SOURCE_MAX_EVENTS as i64;
         assert_eq!(
             count(&pool, "received_ref_updates").await,
-            spent,
-            "every admitted unsigned event must land its row"
+            0,
+            "an admitted unsigned event must land no row"
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
@@ -7972,7 +8050,7 @@ mod tests {
         }
         assert_eq!(
             count(&pool, "received_ref_updates").await,
-            spent,
+            0,
             "a shed unsigned event must write no received_ref_updates row"
         );
         assert_eq!(
@@ -8000,7 +8078,7 @@ mod tests {
         );
         assert_eq!(
             count(&pool, "received_ref_updates").await,
-            spent + 1,
+            1,
             "the signed event must land its own row"
         );
     }
@@ -8050,9 +8128,9 @@ mod tests {
             "the claimed DID must not carry a spent budget between forwarders, got {outcome:?}"
         );
         assert_eq!(
-            count(&pool, "received_ref_updates").await,
+            count(&pool, "sync_queue").await,
             GOSSIP_UNSIGNED_SOURCE_MAX_EVENTS as i64 + 1,
-            "the event from the fresh forwarder must land its own row"
+            "the event from the fresh forwarder must land its own queue entry"
         );
     }
 
@@ -8099,9 +8177,9 @@ mod tests {
             ),
         }
         assert_eq!(
-            count(&pool, "received_ref_updates").await,
+            count(&pool, "sync_queue").await,
             GOSSIP_UNSIGNED_SOURCE_MAX_EVENTS as i64,
-            "the shed event must write no row"
+            "the shed event must write no queue entry"
         );
     }
 
@@ -8223,9 +8301,9 @@ mod tests {
             "the forwarder's unsigned budget must be untouched by malformed events, got {outcome:?}"
         );
         assert_eq!(
-            count(&pool, "received_ref_updates").await,
+            count(&pool, "sync_queue").await,
             2,
-            "the valid unsigned event must land its row"
+            "the valid unsigned event must land its queue entry"
         );
     }
 
@@ -9867,7 +9945,7 @@ mod tests {
             }
         }
         assert_eq!(
-            count(&pool, "received_ref_updates").await,
+            count(&pool, "sync_queue").await,
             2,
             "both unsigned deliveries must land in the rolling-upgrade window"
         );
