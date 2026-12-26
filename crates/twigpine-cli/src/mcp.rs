@@ -5074,10 +5074,19 @@ mod ucan_show_tests {
     #[tokio::test]
     async fn agent_capabilities_lists_real_ucan_actions() {
         use twigpine_core::ucan::caps;
+        // An empty explicit dir: no identity, and no reading of the
+        // process-global TWIGPINE_KEY another test may be pointing at a
+        // relative path.
+        let dir = tempfile::TempDir::new().unwrap();
         let listed: Vec<String> = serde_json::from_str(
-            &call_tool("agent_capabilities", json!({}), "http://127.0.0.1:1", None)
-                .await
-                .unwrap(),
+            &call_tool(
+                "agent_capabilities",
+                json!({}),
+                "http://127.0.0.1:1",
+                Some(dir.path()),
+            )
+            .await
+            .unwrap(),
         )
         .unwrap();
         assert!(
