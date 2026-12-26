@@ -22897,6 +22897,149 @@ mod tests {
         assert_eq!(body["events"].as_array().unwrap().len(), 2);
     }
 
+    // ── #887: the claim window a creator sets is bounded, so a claim cannot be
+    // voided the moment it is made.
+
+    const DEADLINE_REPO_OWNER: &str = "did:key:zB887REPOOWNERAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    async fn seed_deadline_repo(state: &AppState) {
+        let mut repo = seed_private_repo(DEADLINE_REPO_OWNER, "deadline-repo");
+        repo.is_public = true;
+        state.db.create_repo(&repo).await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn bounty_deadline_out_of_range_is_refused_at_creation(pool: PgPool) {
+        let state = test_state(pool).await;
+        seed_deadline_repo(&state).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let uri = format!("/api/v1/repos/{DEADLINE_REPO_OWNER}/deadline-repo/bounties");
+
+        for secs in [0, -1, i64::MIN, 3_599, 31_536_001, i64::MAX] {
+            let body = format!(r#"{{"title":"t","amount":1,"deadline_secs":{secs}}}"#);
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, body.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "deadline_secs {secs} must be refused"
+            );
+            let text = json_body(resp).await.to_string();
+            assert!(text.contains("deadline_secs"), "{secs}: {text}");
+        }
+        let rows = db
+            .list_bounties(None, None, None, 50, None, None)
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "a refused bounty must not be stored");
+
+        for (field, stored) in [
+            (r#","deadline_secs":3600"#, 3_600),
+            (r#","deadline_secs":31536000"#, 31_536_000),
+            (r#","deadline_secs":null"#, 604_800),
+            ("", 604_800),
+        ] {
+            let body = format!(r#"{{"title":"t","amount":1{field}}}"#);
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, body.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "accepted: {field:?}");
+            let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+            let row = db.get_bounty(&id).await.unwrap().unwrap();
+            assert_eq!(row.deadline_secs, stored, "stored: {field:?}");
+        }
+    }
+
+    /// Seeds a claimed bounty holding `deadline_secs` as an older node could have
+    /// stored it, then has its creator dispute it `claimed_ago` seconds in.
+    async fn dispute_stored_deadline(pool: PgPool, cases: &[(&str, i64, i64, StatusCode)]) {
+        let state = test_state(pool).await;
+        seed_deadline_repo(&state).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let worker = Keypair::generate().did().to_string();
+
+        for &(id, deadline_secs, claimed_ago, expected) in cases {
+            let mut bounty = seed_bounty(id, DEADLINE_REPO_OWNER, "deadline-repo", "open", None);
+            bounty.creator_did = creator.did().to_string();
+            bounty.deadline_secs = deadline_secs;
+            db.create_bounty(&bounty).await.unwrap();
+            let claimed_at = chrono::Utc::now() - chrono::Duration::seconds(claimed_ago);
+            db.claim_bounty(id, &worker, None, &claimed_at.to_rfc3339())
+                .await
+                .unwrap();
+
+            let uri = format!("/api/v1/bounties/{id}/dispute");
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, b""))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{id}: dispute status");
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            let want = if expected == StatusCode::OK {
+                ("open", None)
+            } else {
+                ("claimed", Some(worker.clone()))
+            };
+            assert_eq!((row.status.as_str(), row.claimant_did), want, "{id}: row");
+        }
+    }
+
+    /// Bounties stored before creation was bounded still carry these values.
+    #[sqlx::test]
+    async fn bounty_deadline_below_minimum_does_not_void_a_fresh_claim(pool: PgPool) {
+        dispute_stored_deadline(
+            pool,
+            &[
+                ("b887-zero-fresh", 0, 0, StatusCode::BAD_REQUEST),
+                ("b887-negative-fresh", -1, 0, StatusCode::BAD_REQUEST),
+                ("b887-min-fresh", i64::MIN, 0, StatusCode::BAD_REQUEST),
+                ("b887-zero-55m", 0, 3_300, StatusCode::BAD_REQUEST),
+                ("b887-zero-65m", 0, 3_900, StatusCode::OK),
+                // An in-range deadline is used as stored.
+                ("b887-2h-at-65m", 7_200, 3_900, StatusCode::BAD_REQUEST),
+                ("b887-2h-at-125m", 7_200, 7_500, StatusCode::OK),
+            ],
+        )
+        .await;
+    }
+
+    /// Adding an unbounded number of seconds to the claim time panics.
+    #[sqlx::test]
+    async fn bounty_deadline_above_maximum_does_not_panic_the_dispute(pool: PgPool) {
+        const DAY: i64 = 86_400;
+        dispute_stored_deadline(
+            pool,
+            &[
+                ("b887-max-fresh", i64::MAX, 0, StatusCode::BAD_REQUEST),
+                // Fits a Duration, overflows the date it is added to.
+                (
+                    "b887-date-fresh",
+                    i64::MAX / 1_000,
+                    0,
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "b887-max-364d",
+                    i64::MAX,
+                    364 * DAY,
+                    StatusCode::BAD_REQUEST,
+                ),
+                ("b887-max-366d", i64::MAX, 366 * DAY, StatusCode::OK),
+            ],
+        )
+        .await;
+    }
+
     #[sqlx::test]
     async fn claim_bounty_gate_denies_non_reader_on_private(pool: PgPool) {
         let state = test_state(pool).await;
