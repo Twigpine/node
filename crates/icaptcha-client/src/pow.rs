@@ -7,8 +7,9 @@
 //! bits. This mirrors `icaptcha/src/pow.ts`.
 //!
 //! At the service default (~20 bits) this is well under a second for a single
-//! solve; we still cap the search so a hostile/misconfigured difficulty can
-//! never hang the client.
+//! solve. The service is not trusted to keep it there: a difficulty above
+//! [`MAX_DIFFICULTY`] is refused, the search is capped, and the challenge string
+//! is hashed once so its length does not multiply the work.
 
 use sha2::{Digest, Sha256};
 
@@ -25,9 +26,13 @@ pub struct PowChallenge {
     pub difficulty: u32,
 }
 
-/// Hard cap on nonce search iterations. 2^26 ≈ 67M keeps a ~20-bit target (~1M
-/// expected hashes) comfortably solvable while bounding worst-case work if the
-/// service ever advertises an unexpectedly high difficulty.
+/// Highest difficulty this client will work on: 16 times the expected work of
+/// the ~20-bit service default.
+pub const MAX_DIFFICULTY: u32 = 24;
+
+/// Hard cap on nonce search iterations. 2^26 ≈ 67M solves a target at
+/// [`MAX_DIFFICULTY`] (~17M expected hashes) about 98% of the time while
+/// bounding an unlucky search.
 const MAX_ITERS: u64 = 1 << 26;
 
 const ALGORITHM: &str = "sha256-leading-zero-bits";
@@ -46,7 +51,8 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
     bits
 }
 
-/// sha256(`{challenge}:{nonce}`).
+/// sha256(`{challenge}:{nonce}`), the check the service runs on a solution.
+#[cfg(test)]
 fn pow_hash(challenge: &str, nonce: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(challenge.as_bytes());
@@ -56,19 +62,31 @@ fn pow_hash(challenge: &str, nonce: &str) -> [u8; 32] {
 }
 
 /// Solve the PoW, returning a nonce whose hash meets the difficulty. Returns
-/// `None` for an unknown algorithm or if no nonce is found within the cap (a
-/// difficulty far above what the service uses in practice).
+/// `None` for an unknown algorithm, a difficulty above [`MAX_DIFFICULTY`], or if
+/// no nonce is found within the iteration cap.
 pub fn solve(pow: &PowChallenge) -> Option<String> {
     if pow.algorithm != ALGORITHM {
         tracing::warn!(algorithm = %pow.algorithm, "unknown iCaptcha PoW algorithm; cannot solve");
         return None;
     }
-    if pow.difficulty == 0 {
-        return Some("0".to_string());
+    if pow.difficulty > MAX_DIFFICULTY {
+        tracing::warn!(
+            difficulty = pow.difficulty,
+            max_difficulty = MAX_DIFFICULTY,
+            "iCaptcha PoW difficulty is above the accepted maximum"
+        );
+        return None;
     }
+    // No special case for difficulty 0: the loop's first nonce already clears
+    // a zero-bit target, and returning a literal nonce here reads to CodeQL as
+    // hard-coded cryptographic material.
+    let mut prefix = Sha256::new();
+    prefix.update(pow.challenge.as_bytes());
+    prefix.update(b":");
     for i in 0..MAX_ITERS {
         let nonce = format!("{i:x}");
-        if leading_zero_bits(&pow_hash(&pow.challenge, &nonce)) >= pow.difficulty {
+        let hash = prefix.clone().chain_update(nonce.as_bytes()).finalize();
+        if leading_zero_bits(&hash) >= pow.difficulty {
             return Some(nonce);
         }
     }
@@ -126,5 +144,53 @@ mod tests {
     #[test]
     fn zero_difficulty_is_trivially_solved() {
         assert_eq!(solve(&pow("c", 0)).as_deref(), Some("0"));
+    }
+
+    /// sha256("c2580320:0") has exactly 25 leading zero bits, so the first nonce
+    /// tried solves it. Only the ceiling can make `solve` refuse.
+    const EASY_25_BIT_CHALLENGE: &str = "c2580320";
+
+    #[test]
+    fn refuses_a_difficulty_above_the_ceiling() {
+        // `solve` tries nonces in order from zero, so asking it at the ceiling
+        // yields the vector's first nonce. Derive it rather than hard-coding a
+        // nonce: CodeQL flags a literal nonce as cryptographic key material,
+        // and the derived value proves the same thing.
+        let first = solve(&pow(EASY_25_BIT_CHALLENGE, 24)).expect("the ceiling is solvable");
+        assert_eq!(first, "0", "vector must be solvable at the first nonce");
+        assert_eq!(
+            leading_zero_bits(&pow_hash(EASY_25_BIT_CHALLENGE, &first)),
+            25,
+            "vector must clear the next bit too, so only the ceiling refuses"
+        );
+        for difficulty in [25, u32::MAX] {
+            assert_eq!(
+                solve(&pow(EASY_25_BIT_CHALLENGE, difficulty)),
+                None,
+                "difficulty {difficulty} was accepted"
+            );
+        }
+    }
+
+    /// The service picks the challenge string, so its length must not multiply
+    /// the cost of every nonce. Measured against full hashes of the same string
+    /// so the check does not depend on the machine or the build profile.
+    #[test]
+    fn a_long_challenge_is_not_rehashed_for_every_nonce() {
+        let long = format!("5-{}", "x".repeat(60_000));
+        let started = std::time::Instant::now();
+        for i in 0..128 {
+            std::hint::black_box(pow_hash(&long, &format!("{i:x}")));
+        }
+        let budget = started.elapsed();
+
+        let started = std::time::Instant::now();
+        let nonce = solve(&pow(&long, 12));
+        let took = started.elapsed();
+        assert_eq!(nonce.as_deref(), Some("10b4"), "vector needs 4277 nonces");
+        assert!(
+            took < budget,
+            "4277 nonces cost more than 128 full hashes: {took:?} vs {budget:?}"
+        );
     }
 }
