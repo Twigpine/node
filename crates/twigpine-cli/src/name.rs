@@ -338,7 +338,7 @@ async fn name_binding_verdict<P: Provider>(
     Ok(())
 }
 
-fn explorer_tx_url(chain_id: u64, tx_hash: &str) -> Option<String> {
+pub(crate) fn explorer_tx_url(chain_id: u64, tx_hash: &str) -> Option<String> {
     match chain_id {
         8453 => Some(format!("https://basescan.org/tx/{tx_hash}")),
         84532 => Some(format!("https://sepolia.basescan.org/tx/{tx_hash}")),
