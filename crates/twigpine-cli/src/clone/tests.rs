@@ -1076,6 +1076,7 @@ async fn recovered_files_appear_whatever_their_names() {
 /// character) is checked out from the index by its exact path: it keeps its
 /// indexed mode and type, a `reapply` leaves it alone, and no *other* withheld
 /// file is materialized in its place.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_control_character_name_keeps_its_mode_and_stays_without_its_sibling() {
     use twigpine_core::encrypt::seal_blob;
