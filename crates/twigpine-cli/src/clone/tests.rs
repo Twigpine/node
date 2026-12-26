@@ -1032,6 +1032,9 @@ async fn recovered_files_appear_whatever_their_names() {
         );
         let dest = td.path().join("dest");
         setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
+        // Windows' default core.autocrlf rewrites checked-out files to CRLF;
+        // pin it off so the bytes we read back are the blob's.
+        g(&["config", "core.autocrlf", "false"], &dest);
         std::fs::remove_dir_all(bare).unwrap();
         let out = Command::new("git")
             .args(["-C", dest.to_str().unwrap(), "rev-parse"])
