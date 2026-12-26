@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.10.1](https://github.com/Twigpine/node/compare/v0.10.0...v0.10.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cli:** keep the user's .gitignore rules on model publish ([#912](https://github.com/Twigpine/node/issues/912)) ([aebec3d](https://github.com/Twigpine/node/commit/aebec3d1fc257a56d2d7a284edfa41f78ce077f7))
+* **deps:** update axios in ANS-104 tooling ([#878](https://github.com/Twigpine/node/issues/878)) ([5fe24ac](https://github.com/Twigpine/node/commit/5fe24ac7e67ef91d8cba1c082973fc48c3c10fe5))
+* **git-remote:** refuse push requests over 2 GiB before buffering them ([#896](https://github.com/Twigpine/node/issues/896)) ([e00c716](https://github.com/Twigpine/node/commit/e00c7164dd3a1a802a8e9ee799b44de8e7973aeb))
+* **git-remote:** refuse remote URLs with unsafe owner or repository parts ([#894](https://github.com/Twigpine/node/issues/894)) ([253df60](https://github.com/Twigpine/node/commit/253df60dd38a05f8e7e2a8704b5c1ebc42cdec45))
+* **icaptcha:** bound what the client reads and computes for the captcha service ([#895](https://github.com/Twigpine/node/issues/895)) ([6c3c265](https://github.com/Twigpine/node/commit/6c3c265648faf5369f2fba596d15ccc15d0e6ab0))
+* **node:** bound a bounty's deadline ([#905](https://github.com/Twigpine/node/issues/905)) ([98f59fe](https://github.com/Twigpine/node/commit/98f59fe4c4960859a9e2a73fef3a0b2c8b5a5276))
+* **node:** bound GraphQL request bodies and WebSocket messages ([#897](https://github.com/Twigpine/node/issues/897)) ([53fd36b](https://github.com/Twigpine/node/commit/53fd36b7f4554e5a8032ada14f538556b4d322ed))
+* **node:** bound what a sync trigger reads and queues ([#893](https://github.com/Twigpine/node/issues/893)) ([90bb86b](https://github.com/Twigpine/node/commit/90bb86b9fd81f0de02cfa1f0f942e59c16bdd063))
+* **node:** check keygraft fork state and read in one snapshot ([#892](https://github.com/Twigpine/node/issues/892)) ([9c829d3](https://github.com/Twigpine/node/commit/9c829d383fe8ff12327ca6a7f449c560fcfc41b0))
+* **node:** keep earned trust on push and re-registration ([#879](https://github.com/Twigpine/node/issues/879)) ([1cd0946](https://github.com/Twigpine/node/commit/1cd0946ad903ce62c707c7e31f665ad10d45c5d9))
+* **node:** keep one visibility rule per scope ([#876](https://github.com/Twigpine/node/issues/876)) ([8ecb243](https://github.com/Twigpine/node/commit/8ecb24376a288e49f666c000e95df3da8052e783))
+* **node:** refuse a bounty claim by its creator ([#904](https://github.com/Twigpine/node/issues/904)) ([10609f8](https://github.com/Twigpine/node/commit/10609f80f2ed7d8260c38eaf319f77cbf6782bbf))
+* **node:** start new mirrors only from trusted nodes that host the repo ([#903](https://github.com/Twigpine/node/issues/903)) ([3597339](https://github.com/Twigpine/node/commit/3597339b3c1fedb144d150fb1385fa1a6e283cd8))
+
+
+### Performance Improvements
+
+* **node:** hash-join the root visibility rules ([#902](https://github.com/Twigpine/node/issues/902)) ([18af68f](https://github.com/Twigpine/node/commit/18af68f2257eaa1756cdaa2e02b431c594b52cea))
+* **node:** read a repo's event feed through its index ([#908](https://github.com/Twigpine/node/issues/908)) ([b6e7ed1](https://github.com/Twigpine/node/commit/b6e7ed11a8168498094c5cdb3857b1889aa73bdf))
+
 ## [0.10.0](https://github.com/Twigpine/node/compare/v0.9.1...v0.10.0) (2026-12-23)
 
 
