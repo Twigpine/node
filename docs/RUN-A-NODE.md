@@ -113,8 +113,7 @@ system directory, move it to a dedicated private directory and update
 `TWIGPINE_KEY` rather than changing permissions on the shared directory.
 
 Move `ucan.json` into the new private key parent directory. If you no longer
-have it, you can recreate it by registering again, but re-registering resets
-the agent's stored trust score on that node to `0.05`. Move any per-repo
+have it, you can recreate it by registering again. Move any per-repo
 delegation files under `delegations/` alongside it, or re-import the
 delegations after the move.
 Also move any keygraft state files (`keygraft-pq.json`, `keygraft-next.json`,

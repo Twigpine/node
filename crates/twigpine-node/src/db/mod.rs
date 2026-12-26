@@ -5343,24 +5343,46 @@ fn filter_discoverable(agents: Vec<AgentRow>, capability: Option<&str>) -> Vec<A
         .collect()
 }
 
+/// Trust granted by a first registration.
+const BASELINE_TRUST: f64 = 0.05;
+
+/// Idempotent push-event insert: a replay of the same deterministic id is a
+/// no-op, so callers use `rows_affected` as the "did this pass create it" gate.
+const PUSH_EVENT_INSERT: &str = r#"INSERT INTO push_events (id, agent_did, repo_id, commit_hash, object_count, pushed_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (id) DO NOTHING"#;
+
+/// Credit for one stored push: +0.05, and never below what the agent's pushes
+/// alone earn (the repair floor for a score an old build reset on
+/// re-registration). Bind the agent DID.
+const PUSH_TRUST_UPDATE: &str =
+    "UPDATE agents SET trust_score = LEAST(1.0, 0.05::float8 + GREATEST(
+         trust_score,
+         0.05::float8 * (SELECT COUNT(*) FROM push_events WHERE agent_did = $1)
+     ))
+     WHERE did = $1";
+
 impl Db {
-    pub async fn register_agent(&self, did: &str, capabilities: &[String]) -> Result<()> {
+    /// Register an agent and return its trust score. A new agent starts at
+    /// [`BASELINE_TRUST`]; one registering again keeps what it has earned.
+    pub async fn register_agent(&self, did: &str, capabilities: &[String]) -> Result<f64> {
         let caps = serde_json::to_string(capabilities)?;
         let now = Utc::now().to_rfc3339();
         // The ON CONFLICT clause deliberately updates only `last_seen` and
         // never touches `status`. That makes revocation terminal: re-registering
         // a `revoked` DID does not bring it back to `active` (issue #29).
-        sqlx::query(
+        Ok(sqlx::query_scalar(
             "INSERT INTO agents (did, trust_score, capabilities, registered_at)
-             VALUES ($1, 0.0, $2, $3)
-             ON CONFLICT(did) DO UPDATE SET last_seen = $3",
+             VALUES ($1, $4, $2, $3)
+             ON CONFLICT(did) DO UPDATE SET last_seen = $3
+             RETURNING trust_score",
         )
         .bind(did)
         .bind(&caps)
         .bind(&now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .bind(BASELINE_TRUST)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Atomically consume an iCaptcha proof id (`jti`). Returns `Ok(true)` if it
@@ -5595,12 +5617,84 @@ impl Db {
         Ok(row.map(|r| r.get::<f64, _>("trust_score")).unwrap_or(0.0))
     }
 
-    /// Update an EXISTING agent's trust score; a no-op for unregistered DIDs.
+    /// Add to an EXISTING agent's trust score, capped at 1.0; a no-op for
+    /// unregistered DIDs. The addition happens in the database, so concurrent
+    /// contributions all count.
     /// Deliberately never inserts: the only path into the agents table is
     /// `register_agent`, which sits behind the iCaptcha gate on /api/register.
     /// This used to be an upsert, which let any authenticated push/issue/PR
     /// re-create a deregistered DID's row with a fresh `registered_at`,
     /// bypassing the registration gate entirely.
+    pub async fn add_trust(&self, agent_did: &str, amount: f64) -> Result<()> {
+        sqlx::query("UPDATE agents SET trust_score = LEAST(trust_score + $2, 1.0) WHERE did = $1")
+            .bind(agent_did)
+            .bind(amount)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::add_trust`] for a push whose `push_events` row is already stored.
+    /// The score ends no lower than the agent's pushes alone earn, which
+    /// restores scores that registering again used to reset to the baseline.
+    pub async fn add_push_trust(&self, agent_did: &str) -> Result<()> {
+        sqlx::query(PUSH_TRUST_UPDATE)
+            .bind(agent_did)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record one push event and credit the trust it earns in a single
+    /// transaction, serialized per agent. Returns `true` when this call
+    /// created the event row (the idempotent-retry gate).
+    ///
+    /// The repository write lease is released before the effects run, so two
+    /// pushes from one agent can overlap. Without the lock both insert their
+    /// event, both read a count that includes the other, and both add 0.05 on
+    /// top of the same repair floor: the score gains one push too many. The
+    /// lock is keyed on the agent, held to commit, and only pushes take it.
+    ///
+    /// Event and credit commit together: if the credit fails the transaction
+    /// rolls back, so the retry inserts the event again and applies the credit
+    /// once, and both commit together (unlike a best-effort bump after a
+    /// committed insert, which could silently lose the 0.05).
+    pub async fn record_push_and_credit(
+        &self,
+        id: &str,
+        agent_did: &str,
+        repo_id: &str,
+        commit_hash: &str,
+        object_count: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("push-trust:{agent_did}"))
+            .execute(&mut *tx)
+            .await?;
+        let created = sqlx::query(PUSH_EVENT_INSERT)
+            .bind(id)
+            .bind(agent_did)
+            .bind(repo_id)
+            .bind(commit_hash)
+            .bind(object_count)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        if created {
+            sqlx::query(PUSH_TRUST_UPDATE)
+                .bind(agent_did)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// Overwrite an agent's score, for test setup. Production code adds.
+    #[cfg(test)]
     pub async fn update_trust_score(&self, agent_did: &str, score: f64) -> Result<()> {
         sqlx::query("UPDATE agents SET trust_score = $2 WHERE did = $1")
             .bind(agent_did)
@@ -8947,19 +9041,15 @@ impl Db {
         commit_hash: &str,
         object_count: i64,
     ) -> Result<bool> {
-        let res = sqlx::query(
-            r#"INSERT INTO push_events (id, agent_did, repo_id, commit_hash, object_count, pushed_at)
-               VALUES ($1, $2, $3, $4, $5, $6)
-               ON CONFLICT (id) DO NOTHING"#,
-        )
-        .bind(id)
-        .bind(agent_did)
-        .bind(repo_id)
-        .bind(commit_hash)
-        .bind(object_count)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
+        let res = sqlx::query(PUSH_EVENT_INSERT)
+            .bind(id)
+            .bind(agent_did)
+            .bind(repo_id)
+            .bind(commit_hash)
+            .bind(object_count)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -13791,21 +13881,23 @@ impl Db {
         Ok(())
     }
 
+    /// Complete a submitted bounty and return its claimant, or `None` if the
+    /// bounty was no longer submitted, so only one approval can credit it.
     pub async fn approve_bounty(
         &self,
         id: &str,
         completed_at: &str,
         tx_hash: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed' WHERE id=$3 AND status='submitted'",
+    ) -> Result<Option<Option<String>>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE bounties SET completed_at=$1, tx_hash=$2, status='completed'
+             WHERE id=$3 AND status='submitted' RETURNING claimant_did",
         )
         .bind(completed_at)
         .bind(tx_hash)
         .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn cancel_bounty(&self, id: &str) -> Result<()> {
@@ -22531,25 +22623,154 @@ mod icaptcha_quarantine_tests {
         assert!(with_stars.iter().all(|(r, _)| r.name != "spam"));
     }
 
-    /// `update_trust_score` must never create an agent row. Registration (behind
+    /// Earning trust must never create an agent row. Registration (behind
     /// the iCaptcha gate) is the only way in; otherwise a push/issue/PR from a
     /// deregistered DID would silently re-register it and bypass the gate.
     #[sqlx::test]
-    async fn update_trust_score_never_creates_agent(pool: PgPool) {
+    async fn earning_trust_never_creates_agent(pool: PgPool) {
         let db = db(pool).await;
         let did = "did:key:zNeverRegistered";
 
-        // Unregistered DID: updating its score is a no-op, not an insert.
-        db.update_trust_score(did, 0.9).await.unwrap();
+        // Unregistered DID: adding to its score is a no-op, not an insert.
+        db.add_trust(did, 0.9).await.unwrap();
+        db.add_push_trust(did).await.unwrap();
         assert!(
             db.get_agent(did).await.unwrap().is_none(),
-            "update_trust_score must not resurrect an unregistered DID"
+            "earning trust must not resurrect an unregistered DID"
         );
 
-        // Once genuinely registered, the score updates in place.
+        // Once genuinely registered, the score grows in place, up to 1.0, and
+        // nobody else's moves.
+        let other = "did:key:zBystander";
+        db.register_agent(other, &[]).await.unwrap();
         db.register_agent(did, &[]).await.unwrap();
-        db.update_trust_score(did, 0.9).await.unwrap();
-        assert_eq!(db.get_trust_score(did).await.unwrap(), 0.9);
+        db.add_trust(did, 0.5).await.unwrap();
+        assert!((db.get_trust_score(did).await.unwrap() - 0.55).abs() < 1e-9);
+        db.add_trust(did, 0.9).await.unwrap();
+        assert_eq!(db.get_trust_score(did).await.unwrap(), 1.0);
+        db.add_push_trust(did).await.unwrap();
+        assert_eq!(db.get_trust_score(did).await.unwrap(), 1.0);
+        assert_eq!(
+            db.get_trust_score(other).await.unwrap(),
+            super::BASELINE_TRUST
+        );
+    }
+
+    /// Pushes alone earn the baseline plus 0.05 each, and the next push repairs
+    /// a score that an older node reset when the agent registered again.
+    #[sqlx::test]
+    async fn push_trust_never_falls_below_what_pushes_earned(pool: PgPool) {
+        let db = db(pool).await;
+        let did = "did:key:zPusher";
+        db.register_agent(did, &[]).await.unwrap();
+        for n in 1..=9 {
+            db.record_push_with_id(&format!("push-{n}"), did, "repo", "sha", 0)
+                .await
+                .unwrap();
+            db.add_push_trust(did).await.unwrap();
+            let score = db.get_trust_score(did).await.unwrap();
+            let expected = 0.05 + 0.05 * f64::from(n);
+            assert!((score - expected).abs() < 1e-9, "push {n}: {score}");
+        }
+
+        db.update_trust_score(did, super::BASELINE_TRUST)
+            .await
+            .unwrap();
+        db.record_push_with_id("push-10", did, "repo", "sha", 0)
+            .await
+            .unwrap();
+        db.add_push_trust(did).await.unwrap();
+        let score = db.get_trust_score(did).await.unwrap();
+        assert!((score - 0.55).abs() < 1e-9, "after a reset: {score}");
+    }
+
+    /// The per-agent advisory lock is what serializes concurrent pushes: while
+    /// another transaction holds it, a push must wait instead of crediting in
+    /// parallel. This is the deterministic RED for the double-credit race:
+    /// without the lock in `record_push_and_credit`, no wait is ever observed.
+    #[sqlx::test]
+    async fn push_credit_waits_for_the_per_agent_lock(pool: PgPool) {
+        let db = db(pool.clone()).await;
+        let did = "did:key:zLockedPusher";
+        db.register_agent(did, &[]).await.unwrap();
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("push-trust:{did}"))
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let pusher = db.clone();
+        let pushed = tokio::spawn(async move {
+            pusher
+                .record_push_and_credit("push-while-locked", did, "repo", "sha", 0)
+                .await
+        });
+        // Observe the push actually blocked on this agent's advisory lock in
+        // pg_locks instead of trusting a fixed sleep: a slow start would let a
+        // lock-less implementation pass the "not finished" check.
+        let key = format!("push-trust:{did}");
+        let mut observed_wait = false;
+        for _ in 0..100 {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH k AS (SELECT hashtextextended($1, 0) AS v)
+                 SELECT COUNT(*) FROM pg_locks, k
+                 WHERE locktype = 'advisory' AND objsubid = 1 AND NOT granted
+                   AND classid = ((k.v >> 32) & 4294967295)::oid
+                   AND objid = (k.v & 4294967295)::oid",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                observed_wait = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            observed_wait,
+            "a push must wait for the per-agent credit lock"
+        );
+        assert!(
+            !pushed.is_finished(),
+            "a push must wait for the per-agent credit lock"
+        );
+
+        holder.commit().await.unwrap();
+        assert!(pushed.await.unwrap().unwrap());
+        let score = db.get_trust_score(did).await.unwrap();
+        assert!((score - 0.10).abs() < 1e-9, "one push earns 0.05: {score}");
+    }
+
+    /// Two pushes from one agent that overlap in time each earn 0.05, not one
+    /// extra: the insert and the credit are serialized per agent, so the second
+    /// push sees the first one's committed count instead of spending the same
+    /// repair floor again.
+    #[sqlx::test]
+    async fn overlapping_pushes_credit_once_each(pool: PgPool) {
+        let db = db(pool).await;
+        let did = "did:key:zOverlappingPusher";
+        db.register_agent(did, &[]).await.unwrap();
+
+        for round in 0..5 {
+            let a = format!("push-a-{round}");
+            let b = format!("push-b-{round}");
+            let (ra, rb) = tokio::join!(
+                db.record_push_and_credit(&a, did, "repo", "sha", 0),
+                db.record_push_and_credit(&b, did, "repo", "sha", 0),
+            );
+            assert!(ra.unwrap(), "round {round}: first push created its event");
+            assert!(rb.unwrap(), "round {round}: second push created its event");
+            let expected = 0.05 + 0.05 * f64::from(2 * (round + 1));
+            let score = db.get_trust_score(did).await.unwrap();
+            assert!(
+                (score - expected).abs() < 1e-9,
+                "round {round}: {score} != {expected}"
+            );
+        }
     }
 }
 
