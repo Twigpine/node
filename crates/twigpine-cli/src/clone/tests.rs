@@ -1071,3 +1071,68 @@ async fn recovered_files_appear_whatever_their_names() {
         );
     }
 }
+
+/// A recovered name a sparse line cannot spell exactly (it holds a control
+/// character) is written literally. Standing in for the character with `?`
+/// would also match a *different* withheld file, and `reapply` would check it
+/// out whenever its blob happens to be local already.
+#[tokio::test]
+async fn a_control_character_name_does_not_materialize_its_wildcard_sibling() {
+    use twigpine_core::encrypt::seal_blob;
+
+    if !cfg!(unix) {
+        return;
+    }
+    let name = "secret/two\nlines";
+    let sibling = "secret/two_lines";
+    let (td, url) = bare_remote(&[
+        ("public/a.txt", b"pub\n"),
+        (name, b"SECRET\n"),
+        (sibling, b"SIBLING\n"),
+        // The sibling's content is also public: its blob is local even though
+        // its checkout was withheld, so a wildcard rule would show it.
+        ("public/two_lines", b"SIBLING\n"),
+    ]);
+    let bare = url.strip_prefix("file://").unwrap();
+    g(
+        &["config", "uploadpack.allowFilter", "true"],
+        Path::new(bare),
+    );
+    let dest = td.path().join("dest");
+    setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
+    g(&["config", "core.autocrlf", "false"], &dest);
+    std::fs::remove_dir_all(bare).unwrap();
+    let out = Command::new("git")
+        .args(["-C", dest.to_str().unwrap(), "rev-parse"])
+        .arg(format!("HEAD:{name}"))
+        .output()
+        .unwrap();
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    let reader = twigpine_core::identity::Keypair::generate();
+    let mut server = mockito::Server::new_async().await;
+    let _inventory = mock_inventory(&mut server, &oid).await;
+    let _envelope = server
+        .mock(
+            "GET",
+            format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
+        )
+        .with_body(seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap())
+        .create_async()
+        .await;
+    let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+        .await
+        .unwrap();
+    assert_eq!(paths, [name]);
+
+    materialize_recovered(&dest, &paths, &server.url());
+    assert_eq!(
+        std::fs::read(dest.join(name)).ok().as_deref(),
+        Some(b"SECRET\n".as_slice()),
+        "{name:?} was reported recovered but is not in the working tree"
+    );
+    assert!(
+        !dest.join(sibling).exists(),
+        "recovering {name:?} must not materialize {sibling:?} through a wildcard"
+    );
+}

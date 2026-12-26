@@ -181,19 +181,60 @@ fn sparse_patterns(glob: &str) -> Vec<String> {
 
 /// The sparse-checkout line that includes exactly `path`. Glob characters are
 /// escaped so they match themselves, as is a space, which git trims at the end
-/// of a line. A control character could end the line early, so it becomes `?`,
-/// which matches any one character.
-fn sparse_line_for_path(path: &str) -> String {
+/// of a line.
+///
+/// `None` for a path holding a control character: a sparse line ends at the
+/// newline, and standing in for it with a wildcard (`?`) would also match a
+/// different withheld file, which `reapply` would then materialize. Such a path
+/// is written to the working tree literally instead; see
+/// [`write_recovered_literally`].
+fn sparse_line_for_path(path: &str) -> Option<String> {
     let mut line = String::from("/");
     for c in path.chars() {
         match c {
             '\\' | '*' | '?' | '[' | ' ' => line.extend(['\\', c]),
-            c if c.is_ascii_control() => line.push('?'),
+            c if c.is_ascii_control() => return None,
             c => line.push(c),
         }
     }
     line.push('\n');
-    line
+    Some(line)
+}
+
+/// Write one recovered file straight into the working tree, for a name no
+/// sparse-checkout line can name exactly. The blob is already in the clone's
+/// object store (it was just recovered), so read it from `HEAD` and write it
+/// ourselves rather than widening the sparse rules to a wildcard.
+fn write_recovered_literally(dest: &Path, path: &str, node: &str) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.args(["cat-file", "blob", &format!("HEAD:{path}")])
+        .current_dir(dest);
+    apply_node_env(&mut cmd, Some(node));
+    let out = cmd
+        .output()
+        .with_context(|| format!("reading recovered blob {path:?}"))?;
+    if !out.status.success() {
+        bail!(
+            "git cat-file {path:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let target = dest.join(path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating a directory for {path:?}"))?;
+    }
+    std::fs::write(&target, &out.stdout).with_context(|| format!("writing {path:?}"))?;
+    // The path is in the index but marked skip-worktree while it is withheld;
+    // clear that so a later `sparse-checkout reapply` keeps the file we wrote.
+    if let Err(e) = git(
+        dest,
+        &["update-index", "--no-skip-worktree", "--", path],
+        Some(node),
+    ) {
+        eprintln!("warning: could not clear skip-worktree for {path:?}: {e}");
+    }
+    Ok(())
 }
 
 /// Blob oid to repo-relative path for the cloned HEAD. `-z` because git
@@ -217,11 +258,15 @@ fn tree_paths(dest_str: &str) -> Result<HashMap<String, String>> {
 /// the working tree. Failures warn: the clone itself has already succeeded.
 fn materialize_recovered(dest: &Path, paths: &[String], node: &str) {
     let spec = dest.join(".git/info/sparse-checkout");
+    let mut literal: Vec<&String> = Vec::new();
     if spec.exists() {
         match std::fs::read_to_string(&spec) {
             Ok(mut s) => {
                 for p in paths {
-                    s.push_str(&sparse_line_for_path(p));
+                    match sparse_line_for_path(p) {
+                        Some(line) => s.push_str(&line),
+                        None => literal.push(p),
+                    }
                 }
                 if let Err(e) = std::fs::write(&spec, &s) {
                     eprintln!(
@@ -246,6 +291,11 @@ fn materialize_recovered(dest: &Path, paths: &[String], node: &str) {
     };
     if let Err(e) = git(dest, update, Some(node)) {
         eprintln!("warning: checkout after recovery failed, recovered files may not appear: {e}");
+    }
+    for path in literal {
+        if let Err(e) = write_recovered_literally(dest, path, node) {
+            eprintln!("warning: failed to write recovered file {path:?}: {e}");
+        }
     }
 }
 
