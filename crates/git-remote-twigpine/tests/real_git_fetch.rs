@@ -49,6 +49,8 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
             "-c",
             "commit.gpgsign=false",
             "-c",
+            "tag.gpgsign=false",
+            "-c",
             "init.defaultBranch=main",
             "-c",
             "protocol.version=2",
