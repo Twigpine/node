@@ -14,7 +14,7 @@
 //! directly; `twigpine` (async) calls it via `tokio::task::spawn_blocking`.
 
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -47,19 +47,52 @@ const MAX_BODY_BYTES: u64 = 64 * 1024;
 /// so a service that trickles bytes could hold the caller far past it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Read a body to its end, refusing more than `cap` bytes and stopping at
+/// `deadline`.
+///
+/// A blocking response applies the request timeout to every `Read`, not to the
+/// body as a whole, so a service that keeps a trickle of bytes flowing can hold
+/// the caller far past one budget. Checking the deadline between reads bounds
+/// the whole collection to one budget plus the read in flight (which reqwest
+/// still bounds by the request timeout). `what` names the response in errors.
+fn read_body_capped<R: Read>(
+    mut body: R,
+    cap: u64,
+    deadline: Instant,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            bail!("iCaptcha {what} did not finish within the request deadline");
+        }
+        let n = body
+            .read(&mut chunk)
+            .with_context(|| format!("read iCaptcha {what}"))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > cap {
+            bail!("iCaptcha {what} is larger than {cap} bytes");
+        }
+    }
+}
+
 /// Parse a successful JSON response, refusing a body over [`MAX_BODY_BYTES`]
 /// without reading the rest of it. `what` names the response in errors.
 fn read_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::blocking::Response,
+    deadline: Instant,
     what: &str,
 ) -> Result<T> {
-    let mut buf = Vec::new();
-    resp.take(MAX_BODY_BYTES + 1)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("read iCaptcha {what}"))?;
-    if buf.len() as u64 > MAX_BODY_BYTES {
-        bail!("iCaptcha {what} is larger than {MAX_BODY_BYTES} bytes");
-    }
+    let buf = read_body_capped(
+        resp.take(MAX_BODY_BYTES + 1),
+        MAX_BODY_BYTES,
+        deadline,
+        what,
+    )?;
     // serde quotes the offending input in its message, so it is service text too.
     serde_json::from_slice(&buf).map_err(|e| {
         anyhow!(
@@ -441,13 +474,14 @@ fn request_challenge(
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
+    let deadline = Instant::now() + timeout;
     let resp = req.send().with_context(|| format!("POST {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = error_excerpt(resp);
         bail!("iCaptcha challenge request failed ({status}): {text}");
     }
-    read_json(resp, "challenge")
+    read_json(resp, deadline, "challenge")
 }
 
 fn submit_answer(
@@ -467,13 +501,14 @@ fn submit_answer(
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
+    let deadline = Instant::now() + timeout;
     let resp = req.send().with_context(|| format!("POST {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = error_excerpt(resp);
         bail!("iCaptcha answer request failed ({status}): {text}");
     }
-    read_json(resp, "answer result")
+    read_json(resp, deadline, "answer result")
 }
 
 fn interactive_prompt_io<R: std::io::BufRead, W: std::io::Write>(
@@ -1100,6 +1135,48 @@ mod tests {
                 "{endpoint} {status}: a trickled body held the client for {took:?}"
             );
         }
+    }
+
+    /// A body that keeps a byte flowing, each gap well inside the request
+    /// timeout, the way a service that never finishes a response does.
+    struct Trickle {
+        gap: Duration,
+        left: usize,
+    }
+
+    impl std::io::Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.gap);
+            buf[0] = b' ';
+            self.left -= 1;
+            Ok(1)
+        }
+    }
+
+    /// Each gap here is far inside the request timeout, so a per-read clock
+    /// never fires; the whole body must still stop at one deadline.
+    #[test]
+    fn a_continuously_trickled_body_stops_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let err = read_body_capped(
+            Trickle {
+                gap: Duration::from_millis(10),
+                left: 400,
+            },
+            MAX_BODY_BYTES,
+            started + Duration::from_millis(100),
+            "challenge",
+        )
+        .expect_err("a body that outlives the deadline must fail");
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(1),
+            "the body read restarted the clock on every byte: {took:?}"
+        );
+        assert!(err.to_string().contains("deadline"), "{err}");
     }
 
     #[test]
