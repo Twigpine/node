@@ -3644,6 +3644,12 @@ mod tests {
     #[sqlx::test]
     async fn pin_new_objects_continues_past_a_deterministic_fault(pool: sqlx::PgPool) {
         use std::os::unix::fs::PermissionsExt;
+        // This test failed once in CI with only 3 of the 4 healthy objects confirmed
+        // and no record of which arm dropped the fourth (add, record, or deadline).
+        // The CI test step does not set RUST_LOG, so a fixed WARN level is what makes
+        // the failing run carry its own diagnosis; same reasoning as the fan-out
+        // sibling. Guard-scoped and thread-local, so it cannot bleed into other tests.
+        let (logs, _log_guard) = capture_logs();
         let db = crate::db::Db::for_testing(pool);
         db.run_migrations().await.expect("migrations");
         let tmp = tempfile::TempDir::new().unwrap();
@@ -3688,7 +3694,9 @@ mod tests {
         assert_eq!(
             pinned.confirmed.len(),
             4,
-            "one corrupt object must cost only itself: the other four must still pin"
+            "one corrupt object must cost only itself: the other four must still pin\n\
+             --- captured warnings ---\n{}",
+            logs.text()
         );
     }
 

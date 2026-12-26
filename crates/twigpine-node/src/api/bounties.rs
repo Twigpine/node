@@ -387,16 +387,15 @@ pub async fn approve_bounty(
     }
 
     let now = Utc::now().to_rfc3339();
-    state
+    let claimant = state
         .db
         .approve_bounty(&id, &now, req.tx_hash.as_deref())
-        .await?;
+        .await?
+        .ok_or_else(|| AppError::BadRequest("bounty is no longer submitted".into()))?;
 
     // Bump claimant trust score
-    if let Some(ref agent_did) = bounty.claimant_did {
-        let current = state.db.get_trust_score(agent_did).await.unwrap_or(0.1);
-        let new_score = (current + 0.1).min(1.0);
-        let _ = state.db.update_trust_score(agent_did, new_score).await;
+    if let Some(agent_did) = claimant {
+        let _ = state.db.add_trust(&agent_did, 0.1).await;
     }
 
     tracing::info!(bounty_id = %id, "bounty approved");
