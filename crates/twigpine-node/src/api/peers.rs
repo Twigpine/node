@@ -503,17 +503,23 @@ async fn pull_from_peers(
 }
 
 /// Queue the pages after the first one, at random when the peer lists more than
-/// the request budget allows. Returns true when pages were left out.
-fn schedule_remaining_pages(ranges: &mut VecDeque<(usize, usize)>, total: u64) -> bool {
+/// the request budget allows. `from` is the first offset the caller has not
+/// queued yet and `already` counts the page ranges queued so far. Returns true
+/// when pages were left out.
+fn schedule_remaining_pages(
+    ranges: &mut VecDeque<(usize, usize)>,
+    total: u64,
+    from: usize,
+    already: usize,
+) -> bool {
     // The claim is the peer's own, so clamp it before building a list.
     let claimed = total.min(1_000_000) as usize;
-    let mut rest: Vec<usize> = (MAX_FEDERATED_PEER_REPOS..claimed)
-        .step_by(MAX_FEDERATED_PEER_REPOS)
-        .collect();
+    let mut rest: Vec<usize> = (from..claimed).step_by(MAX_FEDERATED_PEER_REPOS).collect();
     let mut truncated = false;
-    if rest.len() >= SYNC_TRIGGER_MAX_PAGES {
+    let budget = SYNC_TRIGGER_MAX_PAGES.saturating_sub(already);
+    if !rest.is_empty() && already + rest.len() > SYNC_TRIGGER_MAX_PAGES {
         rest.shuffle(&mut rand::thread_rng());
-        rest.truncate(SYNC_TRIGGER_MAX_PAGES - 1);
+        rest.truncate(budget);
         truncated = true;
     }
     ranges.extend(rest.into_iter().map(|o| (o, MAX_FEDERATED_PEER_REPOS)));
@@ -523,13 +529,20 @@ fn schedule_remaining_pages(ranges: &mut VecDeque<(usize, usize)>, total: u64) -
 /// Read one peer's repo list, queueing each page as it arrives.
 ///
 /// The first page says how many repos there are. If they need more pages than
-/// `SYNC_TRIGGER_MAX_PAGES`, the rest are picked at random.
+/// `SYNC_TRIGGER_MAX_PAGES`, the rest are picked at random. A peer that sends a
+/// full page without a total is walked to the next offset, so a repeat call does
+/// not replay the same first page.
 async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTriggerTally) {
     let base = peer.http_url.trim_end_matches('/');
     let truncate = || tally.truncated.store(true, Ordering::Relaxed);
     let mut ranges = VecDeque::from([(0, MAX_FEDERATED_PEER_REPOS)]);
     let mut total = None;
     let mut rest_scheduled = false;
+    // The end of the contiguous offsets queued so far, and the number of page
+    // ranges (not split halves) queued. Together they bound the walk a peer
+    // without a total gets.
+    let mut next_offset = MAX_FEDERATED_PEER_REPOS;
+    let mut pages = 1usize;
     let mut reached = false;
     for _ in 0..SYNC_TRIGGER_MAX_REQUESTS {
         let Some((offset, limit)) = ranges.pop_front() else {
@@ -553,9 +566,11 @@ async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTrigg
                 if !rest_scheduled {
                     if let Some(total) = total {
                         rest_scheduled = true;
-                        if schedule_remaining_pages(&mut ranges, total) {
+                        let queued = ranges.len();
+                        if schedule_remaining_pages(&mut ranges, total, next_offset, pages) {
                             truncate();
                         }
+                        pages += ranges.len() - queued;
                     }
                 }
                 if limit == 1 {
@@ -584,15 +599,30 @@ async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTrigg
         if !rest_scheduled {
             if let Some(total) = total {
                 rest_scheduled = true;
-                if schedule_remaining_pages(&mut ranges, total) {
+                let queued = ranges.len();
+                if schedule_remaining_pages(&mut ranges, total, next_offset, pages) {
                     truncate();
                 }
+                pages += ranges.len() - queued;
             }
         }
         if page.row_overflow {
             // The peer sent more rows than the reader keeps, so something was
             // left out even when the total says the page is complete.
             truncate();
+        }
+        // No total to plan from, but a full page says there may be more. Walk
+        // on to the next offset within the page budget instead of letting
+        // every repeat call replay the first page.
+        let mut walked = false;
+        if total.is_none()
+            && (page.repos.len() == limit || page.row_overflow)
+            && pages < SYNC_TRIGGER_MAX_PAGES
+        {
+            ranges.push_back((next_offset, limit));
+            next_offset += limit;
+            pages += 1;
+            walked = true;
         }
         // A page shorter than the total implies, or a full one with no total to
         // compare against, means there are repos this call will not see.
@@ -603,7 +633,7 @@ async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTrigg
             }
             None => page.repos.len() < limit,
         };
-        if !complete {
+        if !complete && !walked {
             truncate();
         }
 
@@ -1294,6 +1324,29 @@ mod tests {
         (server, mock)
     }
 
+    /// `paged_peer`, but the peer never sends `X-Total-Count`.
+    async fn peer_without_a_total(total: usize) -> (mockito::ServerGuard, mockito::Mock) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/v1/repos")
+            .match_query(mockito::Matcher::Any)
+            .with_body_from_request(move |req| {
+                let url = url::Url::parse(&format!("http://p{}", req.path_and_query())).unwrap();
+                let arg = |key: &str| {
+                    url.query_pairs()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.parse::<usize>().unwrap())
+                };
+                let start = arg("offset").unwrap_or(0).min(total);
+                let end = arg("limit").map_or(total, |l| (start + l).min(total));
+                repo_rows(start..end).into_bytes()
+            })
+            .expect_at_least(0)
+            .create_async()
+            .await;
+        (server, mock)
+    }
+
     #[sqlx::test]
     async fn sync_trigger_refuses_an_oversized_peer_body(pool: PgPool) {
         let mut server = mockito::Server::new_async().await;
@@ -1387,6 +1440,36 @@ mod tests {
             .await
             .unwrap();
         assert!(seen > 5_000, "both calls read the same {seen} repos");
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_walks_past_a_full_page_without_a_total(pool: PgPool) {
+        // 450 repos and no X-Total-Count: the first two pages are full, so the
+        // trigger must advance the offset instead of replaying offset 0.
+        let (server, _mock) = peer_without_a_total(450).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkNoTotal", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(
+            pending_rows(&pool).await,
+            450,
+            "a full page without a total must advance the offset"
+        );
+        assert_eq!(body["truncated"], false);
+    }
+
+    #[sqlx::test]
+    async fn sync_trigger_caps_the_walk_when_no_total_is_ever_sent(pool: PgPool) {
+        // Every page is full and the peer never says how long the list is, so
+        // the page budget is the only bound.
+        let (server, _mock) = peer_without_a_total(10_000).await;
+        let state = test_state(pool.clone()).await;
+        seed_ping_peer_row(&pool, "did:key:z6MkEndless", &server.url(), true).await;
+
+        let body = trigger(&state).await;
+        assert_eq!(pending_rows(&pool).await, 5_000);
+        assert_eq!(body["truncated"], true);
     }
 
     #[sqlx::test]
