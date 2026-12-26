@@ -175,6 +175,9 @@ async fn cmd_restore_with_reader(
 
     crate::secret_file::create_dir(&base)
         .with_context(|| format!("failed to create directory {}", base.display()))?;
+    // The same lock every keygraft command holds. A rotate waiting on the node
+    // would otherwise finish by writing the old identity's keys over these.
+    let _lock = KeygraftLock::acquire(&base)?;
 
     // Validate every bundled component with the store's own checks before
     // touching the destination: a malformed sidecar must not be written and
