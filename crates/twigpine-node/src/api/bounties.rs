@@ -21,7 +21,8 @@ pub struct CreateBountyRequest {
     pub issue_id: Option<String>,
     /// On-chain tx hash of the escrow deposit (optional — verified by clients)
     pub tx_hash: Option<String>,
-    /// Deadline in seconds (default 7 days = 604800)
+    /// Seconds a claimant has before the claim can be disputed (default 7 days,
+    /// 1 hour to 365 days)
     pub deadline_secs: Option<i64>,
 }
 
@@ -70,6 +71,11 @@ fn lost_race(id: &str) -> AppError {
     ))
 }
 
+const DEFAULT_DEADLINE_SECS: i64 = 7 * 24 * 60 * 60;
+/// A shorter deadline would let a creator void a claim almost as it is made.
+const MIN_DEADLINE_SECS: i64 = 60 * 60;
+const MAX_DEADLINE_SECS: i64 = 365 * 24 * 60 * 60;
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 /// POST /api/v1/repos/{owner}/{repo}/bounties
@@ -84,6 +90,12 @@ pub async fn create_bounty(
     }
     if req.amount <= 0 {
         return Err(AppError::BadRequest("amount must be positive".into()));
+    }
+    let deadline_secs = req.deadline_secs.unwrap_or(DEFAULT_DEADLINE_SECS);
+    if !(MIN_DEADLINE_SECS..=MAX_DEADLINE_SECS).contains(&deadline_secs) {
+        return Err(AppError::BadRequest(format!(
+            "deadline_secs must be between {MIN_DEADLINE_SECS} and {MAX_DEADLINE_SECS}"
+        )));
     }
 
     // Read-gate: anyone who can read the repo may fund a bounty on it (this closes
@@ -107,7 +119,7 @@ pub async fn create_bounty(
         claimed_at: None,
         submitted_at: None,
         completed_at: None,
-        deadline_secs: req.deadline_secs.unwrap_or(604800),
+        deadline_secs,
         tx_hash: req.tx_hash,
     };
 
@@ -277,6 +289,13 @@ pub async fn claim_bounty(
             bounty.status
         )));
     }
+    // A bounty needs two parties: a creator who could claim it would earn trust
+    // and leaderboard credit with no counterparty (#886).
+    if crate::api::did_matches(&auth.0, &bounty.creator_did) {
+        return Err(AppError::Forbidden(
+            "the bounty creator cannot claim it".into(),
+        ));
+    }
 
     let now = Utc::now().to_rfc3339();
     let updated = state
@@ -373,6 +392,16 @@ pub async fn approve_bounty(
     if !crate::api::did_matches(&auth.0, &bounty.creator_did) {
         return Err(AppError::Forbidden(
             "only the bounty creator can approve".into(),
+        ));
+    }
+    // Rows self-claimed before claim_bounty refused it must not complete either.
+    if bounty
+        .claimant_did
+        .as_deref()
+        .is_some_and(|c| crate::api::did_matches(c, &bounty.creator_did))
+    {
+        return Err(AppError::Forbidden(
+            "the bounty creator cannot approve their own claim".into(),
         ));
     }
 
@@ -489,7 +518,12 @@ pub async fn dispute_bounty(
     // Check if deadline exceeded
     if let Some(ref claimed_at) = bounty.claimed_at {
         if let Ok(claimed) = chrono::DateTime::parse_from_rfc3339(claimed_at) {
-            let deadline = claimed + chrono::Duration::seconds(bounty.deadline_secs);
+            // Bounties stored before create_bounty checked the range can hold any
+            // value: a short one voids the claim, a huge one overflows the date.
+            let deadline_secs = bounty
+                .deadline_secs
+                .clamp(MIN_DEADLINE_SECS, MAX_DEADLINE_SECS);
+            let deadline = claimed + chrono::Duration::seconds(deadline_secs);
             if Utc::now() < deadline {
                 return Err(AppError::BadRequest(
                     "deadline has not been exceeded yet".into(),

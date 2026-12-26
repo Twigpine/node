@@ -2069,6 +2069,11 @@ mod completeness {
         // exercises through the real route. Same helper class as the removals
         // above, not a SIGNER_SELF_NOT_DRIVEN REST gate.
         signer_self_marked.remove("task_claimable");
+        // claim_bounty's gate is inverted: it refuses the bounty's creator and
+        // admits everyone else, so the sweep's "stranger denied, named principal
+        // admitted" shape cannot express it. Both directions are driven through the
+        // real route by `bounty_creator_cannot_claim_own_bounty` (#886).
+        signer_self_marked.remove("claim_bounty");
 
         // Non-vacuous floor PINNED to the exact caller-self handler count (close_pr,
         // close_issue, dispute/submit/approve/cancel_bounty, create/claim/complete/
