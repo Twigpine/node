@@ -139,6 +139,18 @@ Outbound requests to URLs other people choose (peer announce and ping, bootstrap
 
 The sync worker writes the same hardening into each peer mirror's own git config, so a later lazy fetch of a promisor mirror (for example a read of an object the peer withheld) stays pinned to the last checked addresses with proxy, redirect, credential and bundle channels off. If the peer legitimately moves to new addresses, that lazy fetch fails until the next sync refresh writes a fresh pin.
 
+### Which peers can start a mirror
+
+The first sync of a repo records which peer it came from, and later syncs are accepted only from that peer. Anyone can announce a peer, so the first sync is limited to nodes you chose:
+
+```bash
+TWIGPINE_MIRROR_ORIGINS=https://node.example.com,https://other.example.org
+```
+
+The peer's announced URL must be on the list, that URL must answer with the peer's DID, and that node must host the repo itself: a listed node that only holds a mirror of it is refused. If the URL does not answer, the sync stays queued and is retried. The Twigpine-run seed nodes are added to the list unless `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS=true`. Other seeds and `TWIGPINE_BOOTSTRAP_PEERS` entries are not. A listed node can supply the first copy of any repo, under any owner's name, so list only nodes you trust. Entries must use `https`; the node does not start with an `http` entry.
+
+When upgrading, add any other node whose new repos you want to mirror. A refused sync is logged with `peer is not a configured mirror origin` and is not retried by itself; after listing the node, run a sync trigger or wait for its next push. Mirrors that already have a recorded origin keep syncing from it, and the list does not correct an origin that was recorded wrongly before the upgrade.
+
 ### Peer mirror visibility
 
 When an upgraded mirror verifies that its recorded origin no longer serves a repo publicly or now has withheld paths, the mirror stops serving the whole repo. A later signed confirmation that the repo is fully public lifts that hold, but does not override local quarantine. Checks run during sync and in the background, including without a ref update or with auto-sync disabled. Larger mirror sets take more than one sweep tick to check.
