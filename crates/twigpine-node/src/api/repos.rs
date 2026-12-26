@@ -2544,6 +2544,11 @@ async fn seal_withheld_objects(
     rules: Option<Vec<crate::db::VisibilityRule>>,
     is_public: bool,
 ) {
+    // A sealed blob goes only to IPFS, so without an endpoint the walk, the git
+    // reads and the encryption below would all be discarded, on every push.
+    if ctx.ipfs_api.is_empty() {
+        return;
+    }
     // Option B1: encrypt-then-pin the withheld blobs so authorized readers can
     // recover them when the origin cannot serve them. No path-scoped rule can
     // withhold a blob, so withheld_blob_recipients would return an empty map
@@ -16784,7 +16789,9 @@ mod tests {
         let rules = state.db.list_visibility_rules(&rec.id).await.unwrap();
 
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let ctx = u5_ctx(&state, &rec, tmp.path().to_path_buf(), "git", sem);
+        let mut ctx = u5_ctx(&state, &rec, tmp.path().to_path_buf(), "git", sem);
+        // Without an endpoint the seal step returns before its recipients walk.
+        ctx.ipfs_api = "http://127.0.0.1:1".to_string();
 
         let inflight = crate::state::EncryptInflight::new();
         let guard = admit(&inflight, &rec.id);
@@ -16806,6 +16813,54 @@ mod tests {
             inflight.is_empty(),
             "the drained task released its repo key on exit"
         );
+    }
+
+    /// A sealed blob goes only to IPFS, so a node without an endpoint must not walk
+    /// history to seal one. The same repo with an endpoint still walks.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn seal_step_runs_git_only_with_an_ipfs_endpoint(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let rec = seed_canonical_repo(&state.db, "z6u5noipfs", "n", "/unused").await;
+        state
+            .db
+            .set_visibility_rule(
+                &rec.id,
+                "/secret/**",
+                crate::db::VisibilityMode::B,
+                &[READER_DID.to_string()],
+                &rec.owner_did,
+            )
+            .await
+            .unwrap();
+        let rules = state.db.list_visibility_rules(&rec.id).await.unwrap();
+
+        for (ipfs_api, expect_git) in [("", false), ("http://127.0.0.1:1", true)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let marker = tmp.path().join("git.ran");
+            let git_bin = write_fake_git(
+                tmp.path(),
+                &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 0\n", marker.display()),
+            );
+            let mut ctx = u5_ctx(
+                &state,
+                &rec,
+                tmp.path().to_path_buf(),
+                &git_bin,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            );
+            ctx.ipfs_api = ipfs_api.to_string();
+            let inflight = crate::state::EncryptInflight::new();
+            let guard = admit(&inflight, &rec.id);
+            run_encrypt_pin_task(
+                ctx,
+                guard,
+                EncryptSnapshot::SealOnly(Some(rules.clone()), true),
+            )
+            .await;
+            assert_eq!(marker.exists(), expect_git, "ipfs_api = {ipfs_api:?}");
+            assert!(inflight.is_empty(), "the task released its repo key");
+        }
     }
 
     /// The task LOOP is load-bearing: work coalesced during the snapshot iteration
