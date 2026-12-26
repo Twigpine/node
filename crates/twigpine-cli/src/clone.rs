@@ -232,7 +232,15 @@ fn write_recovered_literally(dest: &Path, path: &str, node: &str) -> Result<()> 
         &["update-index", "--assume-unchanged", "--", path],
         Some(node),
     )
-    .with_context(|| format!("protecting recovered file {path:?} from sparse-checkout reapply"))
+    .with_context(|| format!("protecting recovered file {path:?} from sparse-checkout reapply"))?;
+    eprintln!(
+        "warning: {path:?} is marked assume-unchanged so `git sparse-checkout reapply` keeps it, \
+         which means `git status` will not show later edits to it.\n  \
+         To report edits to it again, run: git update-index --no-assume-unchanged -- <path>\n  \
+         After that, a later `git sparse-checkout reapply` may delete the file, because the \
+         sparse specification cannot name this path."
+    );
+    Ok(())
 }
 
 /// Blob oid to repo-relative path for the cloned HEAD. `-z` because git
