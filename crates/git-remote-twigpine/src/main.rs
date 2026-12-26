@@ -443,7 +443,15 @@ fn handle_connect_capped<R: Read>(
         return Ok(());
     }
 
-    post_pack_round(&pack_client, &post_url, service, request_body, &mut stdout)
+    post_pack_round(
+        &pack_client,
+        &post_url,
+        service,
+        request_body,
+        ShallowList::Absent,
+        &mut None,
+        &mut stdout,
+    )
 }
 
 // ── HTTP client ───────────────────────────────────────────────────────────────
@@ -1108,6 +1116,17 @@ struct PackClient<'a> {
     signed: Option<(&'a Keypair, reqwest::blocking::Client)>,
 }
 
+/// What to do with the shallow list a deepen request gets at the start of an answer.
+#[derive(Clone, Copy)]
+enum ShallowList {
+    /// No list was asked for: forward the answer as it is.
+    Absent,
+    /// Forward the list and nothing after it.
+    Only,
+    /// Forward everything after the list.
+    Drop,
+}
+
 /// POST one self-contained stateless-RPC request body and stream the response to
 /// `stdout`. Signs the request when an identity is present, so every round of a
 /// private-repo fetch carries the caller's signature (the node visibility-gates
@@ -1118,6 +1137,8 @@ fn post_pack_round(
     post_url: &str,
     service: &str,
     body: Vec<u8>,
+    shallow_list: ShallowList,
+    first_shallow_list: &mut Option<Vec<u8>>,
     stdout: &mut impl Write,
 ) -> Result<()> {
     tracing::debug!("POST {post_url} ({} bytes)", body.len());
@@ -1150,9 +1171,128 @@ fn post_pack_round(
         );
     }
 
-    let bytes = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", stdout)?;
+    let bytes = forward_success_body(
+        resp,
+        GIT_PACK_BODY_CAP,
+        "pack",
+        shallow_list,
+        first_shallow_list,
+        stdout,
+    )?;
     tracing::debug!("pack response: {bytes} bytes from node");
     stdout.flush()?;
+    Ok(())
+}
+
+/// Whether the want section asks for a new shallow boundary (`--depth`,
+/// `--deepen`, `--unshallow`, `--shallow-since`, `--shallow-exclude`). Only then
+/// does the server open its answer with a shallow list.
+fn wants_shallow_list(wants: &[u8]) -> bool {
+    let mut rest = wants;
+    // `read_upload_pack_round` has already checked the pkt-line framing.
+    while let Some(len) = rest
+        .get(..4)
+        .and_then(|h| std::str::from_utf8(h).ok())
+        .and_then(|h| usize::from_str_radix(h, 16).ok())
+    {
+        let Some(line) = rest.get(4..len) else {
+            return false;
+        };
+        if [&b"deepen "[..], b"deepen-since ", b"deepen-not "]
+            .iter()
+            .any(|p| line.starts_with(p))
+        {
+            return true;
+        }
+        rest = &rest[len..];
+    }
+    false
+}
+
+/// Longest shallow list kept for comparison. Every boundary commit is one
+/// `shallow <oid>`/`unshallow <oid>` pkt-line (~50 bytes), so this holds far more
+/// commits than any real boundary, while a server cannot make the client buffer
+/// a whole 2 GiB answer just by sending shallow lines.
+const SHALLOW_LIST_CAP: usize = 8 * 1024 * 1024;
+
+/// The error for a shallow list that disagrees with the boundary git kept.
+const SHALLOW_BOUNDARY_CHANGED: &str = "the server's shallow boundary changed during \
+                                        the fetch (a ref moved); retry the fetch";
+
+/// Move the shallow list that opens an answer, with its flush, from `answer` to
+/// `out`.
+///
+/// `first` is the boundary git kept from the first answer. Once it holds one,
+/// each line is compared against it as it streams, without keeping a second copy:
+/// the stateless server recomputes the boundary from the current refs for every
+/// POST, so a ref that moved mid-fetch can otherwise leave git with an
+/// inconsistent history. While it is empty, the list is kept there (up to
+/// [`SHALLOW_LIST_CAP`]) for later answers to be compared with. An answer
+/// without a list is an error: git would wait for it forever.
+fn copy_shallow_list(
+    answer: &mut impl Read,
+    out: &mut impl Write,
+    first: &mut Option<Vec<u8>>,
+) -> Result<()> {
+    const NO_LIST: &str = "the node does not support a shallow fetch of this repo \
+                           (it may be hiding files from you); fetch it without a depth limit";
+    let mut kept = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let mut len = [0u8; 4];
+        answer.read_exact(&mut len).context(NO_LIST)?;
+        let data_len = std::str::from_utf8(&len)
+            .ok()
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .context(NO_LIST)?;
+        if data_len == 0 {
+            out.write_all(&len)?;
+            record_shallow_bytes(first, &mut kept, &mut pos, &len)?;
+            break;
+        }
+        let mut line = vec![0u8; data_len.checked_sub(4).context(NO_LIST)?];
+        answer.read_exact(&mut line).context(NO_LIST)?;
+        if !line.starts_with(b"shallow ") && !line.starts_with(b"unshallow ") {
+            bail!(NO_LIST);
+        }
+        out.write_all(&len)?;
+        out.write_all(&line)?;
+        record_shallow_bytes(first, &mut kept, &mut pos, &len)?;
+        record_shallow_bytes(first, &mut kept, &mut pos, &line)?;
+    }
+    match first {
+        // A repeated list shorter than the first one is a different boundary too.
+        Some(first) => anyhow::ensure!(pos == first.len(), SHALLOW_BOUNDARY_CHANGED),
+        None => *first = Some(kept),
+    }
+    Ok(())
+}
+
+/// Extend the kept copy of the first shallow list by `bytes`, or compare `bytes`
+/// with the same span of it when one is already kept.
+fn record_shallow_bytes(
+    first: &Option<Vec<u8>>,
+    kept: &mut Vec<u8>,
+    pos: &mut usize,
+    bytes: &[u8],
+) -> Result<()> {
+    match first {
+        Some(first) => {
+            anyhow::ensure!(
+                first.get(*pos..*pos + bytes.len()) == Some(bytes),
+                SHALLOW_BOUNDARY_CHANGED
+            );
+            *pos += bytes.len();
+        }
+        None => {
+            anyhow::ensure!(
+                kept.len() + bytes.len() <= SHALLOW_LIST_CAP,
+                "the server's shallow list exceeds {SHALLOW_LIST_CAP} bytes; \
+                 fetch it without a depth limit"
+            );
+            kept.extend_from_slice(bytes);
+        }
+    }
     Ok(())
 }
 
@@ -1186,13 +1326,47 @@ fn negotiate_upload_pack<R: Read>(
         RoundEnd::Done => {
             let mut body = wants;
             body.extend_from_slice(b"0009done\n");
-            return post_pack_round(client, post_url, service, body, stdout);
+            return post_pack_round(
+                client,
+                post_url,
+                service,
+                body,
+                ShallowList::Absent,
+                &mut None,
+                stdout,
+            );
         }
         // Normal: the want section ended with its flush; negotiate the haves.
         // (An empty want block here is a flush-only opener and falls through to
         // the loop, which POSTs nothing and returns at EOF.)
         RoundEnd::Flush => {}
     }
+
+    // After a deepen request git waits for the shallow list before it sends any
+    // have, so ask for the list with the want section alone. The stateless server
+    // then repeats the list in every later answer, where git no longer expects it.
+    let deepening = wants_shallow_list(&wants);
+    // The first list the server sends is the boundary git keeps; every later
+    // answer repeats it and must not disagree (see `copy_shallow_list`).
+    let mut first_shallow_list: Option<Vec<u8>> = None;
+    if deepening {
+        let mut body = wants.clone();
+        body.extend_from_slice(b"0000");
+        post_pack_round(
+            client,
+            post_url,
+            service,
+            body,
+            ShallowList::Only,
+            &mut first_shallow_list,
+            stdout,
+        )?;
+    }
+    let shallow_list = if deepening {
+        ShallowList::Drop
+    } else {
+        ShallowList::Absent
+    };
 
     // The node is stateless between POSTs, so re-send the wants and every have so
     // far in each round.
@@ -1240,7 +1414,15 @@ fn negotiate_upload_pack<R: Read>(
             RoundEnd::Eof => return Ok(()),
         };
 
-        post_pack_round(client, post_url, service, body, stdout)?;
+        post_pack_round(
+            client,
+            post_url,
+            service,
+            body,
+            shallow_list,
+            &mut first_shallow_list,
+            stdout,
+        )?;
 
         if final_round {
             return Ok(());
@@ -1337,6 +1519,8 @@ fn forward_success_body(
     resp: reqwest::blocking::Response,
     cap: u64,
     what: &str,
+    shallow_list: ShallowList,
+    first_shallow_list: &mut Option<Vec<u8>>,
     out: &mut impl Write,
 ) -> Result<u64> {
     let mut spool = tempfile::SpooledTempFile::new(SPOOL_IN_MEMORY_BYTES);
@@ -1344,6 +1528,16 @@ fn forward_success_body(
     spool
         .seek(io::SeekFrom::Start(0))
         .with_context(|| format!("reading {what} response"))?;
+    match shallow_list {
+        ShallowList::Absent => {}
+        ShallowList::Only => {
+            copy_shallow_list(&mut spool, out, first_shallow_list)?;
+            return Ok(copied);
+        }
+        ShallowList::Drop => {
+            copy_shallow_list(&mut spool, &mut io::sink(), first_shallow_list)?;
+        }
+    }
     io::copy(&mut spool, out)?;
     Ok(copied)
 }
@@ -1825,7 +2019,8 @@ mod tests {
             let resp = client.get(server.url()).send().unwrap();
             assert_eq!(resp.content_length(), None);
             let mut out = Vec::new();
-            let result = forward_success_body(resp, cap, "pack", &mut out);
+            let result =
+                forward_success_body(resp, cap, "pack", ShallowList::Absent, &mut None, &mut out);
             if cap == 4 {
                 assert_eq!(result.unwrap(), 4);
                 assert_eq!(out, b"PACK");
@@ -1854,7 +2049,15 @@ mod tests {
         let client = build_http_client(true).unwrap();
         let resp = client.get(server.url()).send().unwrap();
         let mut out = Vec::new();
-        let copied = forward_success_body(resp, GIT_PACK_BODY_CAP, "pack", &mut out).unwrap();
+        let copied = forward_success_body(
+            resp,
+            GIT_PACK_BODY_CAP,
+            "pack",
+            ShallowList::Absent,
+            &mut None,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(copied as usize, payload.len());
         assert!(out == payload, "a spilled body must arrive unaltered");
         mock.assert();
@@ -3602,6 +3805,98 @@ mod tests {
             let _ = self.gate.recv(); // block like a live pipe; unblock -> EOF
             Ok(0)
         }
+    }
+
+    #[test]
+    fn a_shallow_list_is_copied_up_to_its_flush() {
+        let list = b"0034shallow 1111111111111111111111111111111111111111\
+                     0036unshallow 2222222222222222222222222222222222222222\
+                     0000";
+        let answer = [&list[..], b"0008NAK\n"].concat();
+        let (mut rest, mut out, mut first) = (&answer[..], Vec::new(), None);
+        copy_shallow_list(&mut rest, &mut out, &mut first).unwrap();
+        assert_eq!(out, list);
+        assert_eq!(first.as_deref(), Some(&list[..]));
+        assert_eq!(rest, b"0008NAK\n");
+    }
+
+    #[test]
+    fn a_repeated_shallow_list_must_match_the_first() {
+        let first = b"0034shallow 11111111111111111111111111111111111111110000";
+        let mut seen = None;
+        copy_shallow_list(&mut &first[..], &mut io::sink(), &mut seen).unwrap();
+        assert_eq!(seen.as_deref(), Some(&first[..]));
+        copy_shallow_list(&mut &first[..], &mut io::sink(), &mut seen).unwrap();
+
+        let moved = b"0034shallow 33333333333333333333333333333333333333330000";
+        let err = copy_shallow_list(&mut &moved[..], &mut io::sink(), &mut seen).unwrap_err();
+        assert!(
+            err.to_string().contains("shallow boundary changed"),
+            "unexpected error: {err}"
+        );
+        // A repeated list that stops short of the first is a different boundary.
+        let err = copy_shallow_list(&mut &b"0000"[..], &mut io::sink(), &mut seen).unwrap_err();
+        assert!(
+            err.to_string().contains("shallow boundary changed"),
+            "unexpected error: {err}"
+        );
+        // The first list is kept, so the next repeat is judged against it too.
+        assert_eq!(seen.as_deref(), Some(&first[..]));
+    }
+
+    #[test]
+    fn a_shallow_list_past_the_cap_is_an_error() {
+        let line = b"0034shallow 1111111111111111111111111111111111111111";
+        let mut answer = Vec::new();
+        while answer.len() <= SHALLOW_LIST_CAP {
+            answer.extend_from_slice(line);
+        }
+        answer.extend_from_slice(b"0000");
+        let mut first = None;
+        let err = copy_shallow_list(&mut &answer[..], &mut io::sink(), &mut first).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error: {err}"
+        );
+        // Nothing is kept for a later comparison after an over-cap list.
+        assert_eq!(first, None);
+    }
+
+    #[test]
+    fn an_answer_without_a_shallow_list_is_an_error() {
+        for answer in [
+            &b""[..],
+            b"00",
+            b"0001",
+            b"zzzz",
+            b"\xff\xff\xff\xff",
+            b"0008NAK\n",
+            b"0034shallow 1111",
+            b"0034shallow 1111111111111111111111111111111111111111",
+        ] {
+            let err = copy_shallow_list(&mut &answer[..], &mut io::sink(), &mut None).unwrap_err();
+            assert!(
+                err.to_string().contains("does not support a shallow"),
+                "{answer:?}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_deepen_line_asks_for_a_shallow_list() {
+        let want = "want 1111111111111111111111111111111111111111 deepen-since deepen-relative\n";
+        let pkts = |lines: &[&str]| -> Vec<u8> {
+            lines
+                .iter()
+                .flat_map(|l| format!("{:04x}{l}", l.len() + 4).into_bytes())
+                .collect()
+        };
+        for line in ["deepen 1", "deepen-since 978307200", "deepen-not old"] {
+            assert!(wants_shallow_list(&pkts(&[want, line])), "{line}");
+        }
+        let shallow = "shallow 2222222222222222222222222222222222222222";
+        assert!(!wants_shallow_list(&pkts(&[want, shallow])));
+        assert!(!wants_shallow_list(b""));
     }
 
     /// #117 primitive contract (matrix item 1): `read_upload_pack_round` returns at
