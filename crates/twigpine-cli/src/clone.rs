@@ -201,40 +201,28 @@ fn sparse_line_for_path(path: &str) -> Option<String> {
     Some(line)
 }
 
-/// Write one recovered file straight into the working tree, for a name no
-/// sparse-checkout line can name exactly. The blob is already in the clone's
-/// object store (it was just recovered), so read it from `HEAD` and write it
-/// ourselves rather than widening the sparse rules to a wildcard.
+/// Check one recovered file out of the index, for a name no sparse-checkout
+/// line can name exactly. Going through git rather than writing the blob
+/// ourselves keeps the indexed file type and mode (a symlink stays a symlink,
+/// an executable stays executable).
+///
+/// The path stays marked skip-worktree. Clearing that would let a later
+/// `sparse-checkout reapply` delete the file, since the sparse spec cannot
+/// name it; while it stays set, git leaves the file in place and only warns
+/// that it is not up to date with the sparse patterns.
 fn write_recovered_literally(dest: &Path, path: &str, node: &str) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.args(["cat-file", "blob", &format!("HEAD:{path}")])
-        .current_dir(dest);
-    apply_node_env(&mut cmd, Some(node));
-    let out = cmd
-        .output()
-        .with_context(|| format!("reading recovered blob {path:?}"))?;
-    if !out.status.success() {
-        bail!(
-            "git cat-file {path:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let target = dest.join(path);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating a directory for {path:?}"))?;
-    }
-    std::fs::write(&target, &out.stdout).with_context(|| format!("writing {path:?}"))?;
-    // The path is in the index but marked skip-worktree while it is withheld;
-    // clear that so a later `sparse-checkout reapply` keeps the file we wrote.
-    if let Err(e) = git(
+    git(
         dest,
-        &["update-index", "--no-skip-worktree", "--", path],
+        &[
+            "checkout-index",
+            "--force",
+            "--ignore-skip-worktree-bits",
+            "--",
+            path,
+        ],
         Some(node),
-    ) {
-        eprintln!("warning: could not clear skip-worktree for {path:?}: {e}");
-    }
-    Ok(())
+    )
+    .with_context(|| format!("checking out recovered file {path:?}"))
 }
 
 /// Blob oid to repo-relative path for the cloned HEAD. `-z` because git
@@ -255,8 +243,10 @@ fn tree_paths(dest_str: &str) -> Result<HashMap<String, String>> {
 }
 
 /// Re-include recovered `paths` if this was a sparse clone, then write them to
-/// the working tree. Failures warn: the clone itself has already succeeded.
-fn materialize_recovered(dest: &Path, paths: &[String], node: &str) {
+/// the working tree. Returns the paths that are present in the working tree
+/// afterwards, so the caller never reports a file as recovered when the
+/// checkout failed. Failures warn: the clone itself has already succeeded.
+fn materialize_recovered(dest: &Path, paths: &[String], node: &str) -> Vec<String> {
     let spec = dest.join(".git/info/sparse-checkout");
     let mut literal: Vec<&String> = Vec::new();
     if spec.exists() {
@@ -292,11 +282,21 @@ fn materialize_recovered(dest: &Path, paths: &[String], node: &str) {
     if let Err(e) = git(dest, update, Some(node)) {
         eprintln!("warning: checkout after recovery failed, recovered files may not appear: {e}");
     }
+    let mut written: Vec<String> = paths
+        .iter()
+        .filter(|p| dest.join(p.as_str()).symlink_metadata().is_ok())
+        .cloned()
+        .collect();
     for path in literal {
-        if let Err(e) = write_recovered_literally(dest, path, node) {
-            eprintln!("warning: failed to write recovered file {path:?}: {e}");
+        match write_recovered_literally(dest, path, node) {
+            Ok(()) if dest.join(path.as_str()).symlink_metadata().is_ok() => {
+                written.push(path.clone());
+            }
+            Ok(()) => eprintln!("warning: recovered file {path:?} is still missing after checkout"),
+            Err(e) => eprintln!("warning: failed to write recovered file {path:?}: {e}"),
         }
     }
+    written
 }
 
 /// Clone `remote_url` into `dest`, excluding `withheld_globs` from checkout.
@@ -865,11 +865,13 @@ pub async fn run(args: CloneArgs) -> Result<()> {
         }
 
         if !paths.is_empty() {
-            materialize_recovered(&dest, &paths, &args.node);
-            println!(
-                "Recovered {} private file(s) you are authorized to read",
-                paths.len()
-            );
+            let recovered = materialize_recovered(&dest, &paths, &args.node);
+            if !recovered.is_empty() {
+                println!(
+                    "Recovered {} private file(s) you are authorized to read",
+                    recovered.len()
+                );
+            }
         }
     }
 
