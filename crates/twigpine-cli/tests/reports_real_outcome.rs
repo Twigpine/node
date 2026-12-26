@@ -3,7 +3,7 @@
 //! has to work when the user pastes it.
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 use twigpine_core::identity::Keypair;
@@ -212,6 +212,25 @@ fn git(args: &[&str], dir: &Path) {
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
+/// The path argument of the first POSIX `cd '...'` retry command, following
+/// shell single quoting (`'\''` is an embedded quote). Splitting on ` && `
+/// would cut inside a directory named like that.
+fn quoted_cd_path(err: &str) -> Option<PathBuf> {
+    let mut rest = err.lines().find_map(|l| l.trim().strip_prefix("cd '"))?;
+    let mut path = String::new();
+    loop {
+        let pos = rest.find('\'')?;
+        path.push_str(&rest[..pos]);
+        rest = &rest[pos + 1..];
+        if let Some(after) = rest.strip_prefix("\\''") {
+            path.push('\'');
+            rest = after;
+        } else {
+            return Some(PathBuf::from(path));
+        }
+    }
+}
+
 /// The failure message tells the user to `cd` into the clone and push again, so
 /// the clone has to still be there.
 #[tokio::test]
@@ -245,14 +264,9 @@ async fn a_failed_mirror_push_leaves_the_clone_it_points_at() {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
-    let clone = err
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("cd "))
-        .and_then(|rest| rest.split(" && ").next())
-        .map(|p| p.trim_matches('"'))
-        .unwrap_or_else(|| panic!("no retry command in:\n{err}"));
-    assert!(clone.starts_with(tmp.path().to_str().unwrap()), "{clone}");
-    let clone = Path::new(clone);
+    let clone = quoted_cd_path(&err).unwrap_or_else(|| panic!("no retry command in:\n{err}"));
+    assert!(clone.starts_with(tmp.path()), "{clone:?}");
+    let clone = clone.as_path();
     git(&["rev-parse", "--verify", "HEAD"], clone);
 
     // It outlives the command, so it must not expose the source or its URL.

@@ -193,13 +193,42 @@ fn push_failed_message(mirror_path: &Path, node: &str, gitlawb_url: &str) -> Str
         "git push --mirror failed\n\
          The repo was created on Twigpine but the push did not complete.\n\
          You can retry from a POSIX shell with:\n  \
-         cd \"{}\" && TWIGPINE_NODE={node} git push --mirror {gitlawb_url}\n\
+         cd {} && TWIGPINE_NODE={node} GITLAWB_NODE={node} git push --mirror {gitlawb_url}\n\
          On Windows cmd.exe:\n  \
-         cd /d \"{}\" && set \"TWIGPINE_NODE={node}\" && git push --mirror {gitlawb_url}\n\
+         cd /d \"{}\" && set \"TWIGPINE_NODE={node}\" && set \"GITLAWB_NODE={node}\" && git push --mirror {gitlawb_url}\n\
          The clone is kept for that; delete it when you are done.",
-        mirror_path.display(),
+        posix_quote_path(mirror_path),
         mirror_path.display(),
     )
+}
+
+/// Quote a path for a POSIX shell command. A UTF-8 path is wrapped in single
+/// quotes (with `'` written as `'\''`), so spaces, `$`, `&&` and the like stay
+/// literal. A non-UTF-8 path cannot be put into a Rust `String` verbatim, so
+/// it is rebuilt with `printf` octal escapes, which preserves every byte.
+fn posix_quote_path(path: &Path) -> String {
+    match path.to_str() {
+        Some(s) => format!("'{}'", s.replace('\'', "'\\''")),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let mut fmt = String::new();
+                for &b in path.as_os_str().as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-') {
+                        fmt.push(b as char);
+                    } else {
+                        fmt.push_str(&format!("\\{:03o}", b));
+                    }
+                }
+                format!("\"$(printf '{}')\"", fmt)
+            }
+            #[cfg(not(unix))]
+            {
+                format!("\"{}\"", path.display())
+            }
+        }
+    }
 }
 
 /// The `git config` command that scrubs a leftover mirror clone.
@@ -620,9 +649,68 @@ mod tests {
             "https://node.example",
             "gitlawb://did:key:z/owner/repo",
         );
-        assert!(msg.contains(r#"cd "C:\Users\John Doe\mirror" && TWIGPINE_NODE="#));
         assert!(msg.contains(
-            r#"cd /d "C:\Users\John Doe\mirror" && set "TWIGPINE_NODE=https://node.example" && git push --mirror gitlawb://did:key:z/owner/repo"#
+            r#"cd 'C:\Users\John Doe\mirror' && TWIGPINE_NODE=https://node.example GITLAWB_NODE=https://node.example git push --mirror gitlawb://did:key:z/owner/repo"#
         ));
+        assert!(msg.contains(
+            r#"cd /d "C:\Users\John Doe\mirror" && set "TWIGPINE_NODE=https://node.example" && set "GITLAWB_NODE=https://node.example" && git push --mirror gitlawb://did:key:z/owner/repo"#
+        ));
+    }
+
+    /// A POSIX path with a quote and a `&&` stays one shell word, and a
+    /// non-UTF-8 path is printed byte-for-byte rather than lossily.
+    #[cfg(unix)]
+    #[test]
+    fn test_push_failed_message_quotes_paths_for_posix() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let weird = Path::new("/tmp/it's && here/mirror");
+        let msg = push_failed_message(
+            weird,
+            "https://node.example",
+            "gitlawb://did:key:z/owner/repo",
+        );
+        assert!(
+            msg.contains(r#"cd '/tmp/it'\''s && here/mirror' && TWIGPINE_NODE="#),
+            "{msg}"
+        );
+
+        let td = tempfile::TempDir::new().unwrap();
+        let dest = td
+            .path()
+            .join(OsStr::from_bytes(b"tmp-\xff"))
+            .join("source");
+        std::fs::create_dir_all(&dest).unwrap();
+        let msg = push_failed_message(
+            &dest,
+            "https://node.example",
+            "gitlawb://did:key:z/owner/repo",
+        );
+        let posix_line = msg
+            .lines()
+            .find(|l| l.trim().starts_with("cd ") && l.contains("TWIGPINE_NODE="))
+            .unwrap_or_else(|| panic!("no POSIX retry command in:\n{msg}"));
+        assert!(
+            !posix_line.contains('\u{fffd}'),
+            "POSIX path was lossily converted:\n{msg}"
+        );
+        let cd = posix_line
+            .trim()
+            .strip_prefix("cd ")
+            .and_then(|rest| {
+                rest.strip_suffix(
+                    " && TWIGPINE_NODE=https://node.example GITLAWB_NODE=https://node.example \
+                     git push --mirror gitlawb://did:key:z/owner/repo",
+                )
+            })
+            .unwrap_or_else(|| panic!("no POSIX retry command in:\n{msg}"));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("cd {cd} && printf %s \"$PWD\""))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}\n{cd}");
+        assert_eq!(out.stdout, dest.as_os_str().as_bytes());
     }
 }
