@@ -107,6 +107,27 @@ fn a_malformed_line_is_reported_and_the_session_continues() {
 }
 
 #[test]
+fn an_invalid_request_is_answered_with_invalid_request() {
+    let mut server = Server::start();
+    for line in [
+        "42",
+        "{}",
+        r#"{"jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"2.0","method":5}"#,
+    ] {
+        server.send(line);
+        let reply = server.reply();
+        assert_eq!(reply["error"]["code"], -32600, "{line} got: {reply}");
+        assert_eq!(reply["id"], Value::Null, "{line} got: {reply}");
+    }
+    // A valid notification still gets no reply, so the next line answers the
+    // next request.
+    server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    server.send(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#);
+    assert_eq!(server.reply()["id"], 3);
+}
+
+#[test]
 fn closing_stdin_ends_the_server() {
     let mut server = Server::start();
     server.send(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);

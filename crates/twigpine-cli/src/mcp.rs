@@ -125,11 +125,28 @@ async fn answer(line: &[u8], node: &str, dir: Option<&std::path::Path>) -> Optio
 }
 
 /// Answer one message, or `None` for a notification: a message without an `id`
-/// must get no reply. No notification a client sends needs any work here.
+/// must get no reply, but only once it is a valid JSON-RPC request. Something
+/// that is not an object, lacks `jsonrpc: "2.0"` or has no string `method` is
+/// an invalid request and gets `-32600`, not silence.
 async fn handle(msg: &Value, node: &str, dir: Option<&std::path::Path>) -> Option<Value> {
-    let id = msg.get("id")?.clone();
-    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let invalid = |why: &str| {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": format!("invalid request: {why}") }
+        }))
+    };
+    let Some(obj) = msg.as_object() else {
+        return invalid("not a JSON object");
+    };
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return invalid("jsonrpc must be \"2.0\"");
+    }
+    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
+        return invalid("method must be a string");
+    };
+    let id = obj.get("id")?.clone();
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let result = dispatch(method, params, node, dir).await;
 
