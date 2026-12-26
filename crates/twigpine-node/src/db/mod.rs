@@ -3936,6 +3936,58 @@ fn repo_slug_case_sql(col: &str) -> String {
          ELSE {col} END"
     )
 }
+
+/// Every stored spelling [`repo_slug_case_sql`] maps to the same key as `repo`:
+/// the canonical slug and, when its owner half is a bare key, the `did:key:` form.
+/// Equality on these can use an index on the column; the CASE cannot.
+fn stored_repo_slugs(repo: &str) -> Vec<String> {
+    let key = normalize_repo_slug(repo);
+    let long = match key.split_once('/') {
+        Some((owner, _)) if !owner.contains(':') => Some(format!("did:key:{key}")),
+        _ => None,
+    };
+    std::iter::once(key).chain(long).collect()
+}
+
+/// SQL for one `list_ref_updates_keyset` page. Bind order: each repo spelling,
+/// after `(received_at, id)`, then LIMIT.
+///
+/// One arm per spelling, each already in keyset order and cut at LIMIT, because a
+/// single `repo IN (..)` scan would have to sort every row the repo ever had.
+fn ref_updates_keyset_sql(spellings: usize, has_after: bool) -> String {
+    const COLS: &str = "id, node_did, pusher_did, repo, ref_name, old_sha, new_sha, \
+                        timestamp, cert_id, received_at, from_peer, owner_did";
+    const ORDER: &str = "ORDER BY received_at DESC, id DESC";
+    let after = has_after.then(|| {
+        format!(
+            "(received_at, id) < (${}, ${})",
+            spellings + 1,
+            spellings + 2
+        )
+    });
+    let limit = spellings + if has_after { 3 } else { 1 };
+    let arm = |repo: Option<usize>| {
+        let conds: Vec<String> = repo
+            .map(|n| format!("repo = ${n}"))
+            .into_iter()
+            .chain(after.clone())
+            .collect();
+        let filter = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conds.join(" AND "))
+        };
+        format!("SELECT {COLS} FROM received_ref_updates{filter} {ORDER} LIMIT ${limit}")
+    };
+    if spellings <= 1 {
+        return arm((spellings == 1).then_some(1));
+    }
+    let arms: Vec<String> = (1..=spellings)
+        .map(|n| format!("({})", arm(Some(n))))
+        .collect();
+    format!("{} {ORDER} LIMIT ${limit}", arms.join(" UNION ALL "))
+}
+
 /// SQL CASE expression byte-identical to `normalize_owner_key`, but for columns
 /// named `did` (like in agent_profiles) instead of `owner_did`.
 const PROFILE_DID_CASE_SQL: &str = "CASE WHEN did LIKE 'did:key:%' AND position(':' in substr(did, 9)) = 0 THEN substr(did, 9) ELSE did END";
@@ -12023,35 +12075,11 @@ impl Db {
         limit: i64,
         after: Option<(&str, &str)>,
     ) -> Result<Vec<ReceivedRefUpdate>> {
-        const COLS: &str = "id, node_did, pusher_did, repo, ref_name, old_sha, new_sha, \
-                            timestamp, cert_id, received_at, from_peer, owner_did";
-
-        // Positional params in bind order: repo?, after_ts?, after_id?, limit.
-        let mut conds: Vec<String> = Vec::new();
-        let mut n = 0;
-        if repo.is_some() {
-            n += 1;
-            conds.push(format!("({}) = ${n}", repo_slug_case_sql("repo")));
-        }
-        if after.is_some() {
-            let (a, b) = (n + 1, n + 2);
-            n += 2;
-            conds.push(format!("(received_at, id) < (${a}, ${b})"));
-        }
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
-        let sql = format!(
-            "SELECT {COLS} FROM received_ref_updates{where_clause} \
-             ORDER BY received_at DESC, id DESC LIMIT ${}",
-            n + 1
-        );
-
+        let spellings = repo.map(stored_repo_slugs).unwrap_or_default();
+        let sql = ref_updates_keyset_sql(spellings.len(), after.is_some());
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-        if let Some(r) = repo {
-            q = q.bind(normalize_repo_slug(r));
+        for slug in &spellings {
+            q = q.bind(slug);
         }
         if let Some((ts, id)) = after {
             q = q.bind(ts.to_string()).bind(id.to_string());
@@ -23222,6 +23250,125 @@ mod ref_update_keyset_repo_filtered_tests {
             received_at: ts.into(),
             from_peer: "peer".into(),
             owner_did: None,
+        }
+    }
+
+    const SPELLINGS: &[&str] = &[
+        "z6MkOwner/target",
+        "did:key:z6MkOwner/target",
+        "did:key:did:key:z6MkOwner/target",
+        "did:web:example.com/target",
+        "did:key:z6Mk:x/target",
+        "z6Mk:x/target",
+        "did:key:/target",
+        "/target",
+        "did:key:z6MkOwner",
+        "z6MkOwner",
+        "DID:KEY:z6MkOwner/target",
+        "z6MkOwner/target/did:key:x",
+        "did:key:z6MkOwner/target/did:key:x",
+        "z6MkOwner/other",
+        "",
+    ];
+
+    /// The index-friendly filter returns the rows the normalizing CASE would, in
+    /// the same order, for every pair of stored and requested spelling.
+    #[sqlx::test]
+    async fn repo_filter_matches_the_normalizing_case(pool: PgPool) {
+        let db = Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+        for copy in 0..2 {
+            for (i, repo) in SPELLINGS.iter().enumerate() {
+                let ts = format!("2026-07-01T10:0{copy}:{i:02}+00:00");
+                // Not `insert_ref_update`: rows older than its validation can hold
+                // any spelling.
+                sqlx::query(
+                    "INSERT INTO received_ref_updates (id, node_did, pusher_did, repo,
+                         ref_name, old_sha, new_sha, timestamp, received_at, from_peer)
+                     VALUES ($1, 'n', 'p', $2, 'refs/heads/main', '0', '1', $3, $3, 'peer')",
+                )
+                .bind(format!("r{copy}-{i:02}"))
+                .bind(repo)
+                .bind(&ts)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        let after = ("2026-07-01T10:01:05+00:00", "r1-05");
+        let case = super::repo_slug_case_sql("repo");
+        for wanted in SPELLINGS {
+            for (after, limit) in [(None, 50_i64), (Some(after), 50), (None, 1)] {
+                let (ts, id) = after.unwrap_or(("9999", ""));
+                let expected: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT id FROM received_ref_updates
+                      WHERE ({case}) = $1 AND (received_at, id) < ($2, $3)
+                      ORDER BY received_at DESC, id DESC LIMIT $4"
+                )))
+                .bind(super::normalize_repo_slug(wanted))
+                .bind(ts)
+                .bind(id)
+                .bind(limit)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let got: Vec<String> = db
+                    .list_ref_updates_keyset(Some(wanted), limit, after)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|u| u.id)
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "repo {wanted:?}, after {after:?}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    /// `/repos/{owner}/{repo}/events` is anonymous, so a page must not cost a scan
+    /// of every ref update the node has gossiped.
+    #[sqlx::test]
+    async fn repo_filter_reads_only_that_repos_index_range(pool: PgPool) {
+        let db = Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+        sqlx::query(
+            "INSERT INTO received_ref_updates (id, node_did, pusher_did, repo, ref_name,
+                 old_sha, new_sha, timestamp, received_at, from_peer)
+             SELECT 'n' || g, 'did:key:zN', 'did:key:zP', 'zOther' || (g % 50) || '/r',
+                    'refs/heads/main', repeat('0', 40), repeat('1', 40),
+                    '2026-07-01', '2026-07-01T' || g, 'peer'
+               FROM generate_series(1, 5000) g",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE received_ref_updates")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for after in [None, Some(("2026-07-02", "x"))] {
+            let slugs = super::stored_repo_slugs("z6MkOwner/target");
+            let sql = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+                super::ref_updates_keyset_sql(slugs.len(), after.is_some())
+            );
+            let mut q = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(sql));
+            for slug in slugs {
+                q = q.bind(slug);
+            }
+            if let Some((ts, id)) = after {
+                q = q.bind(ts).bind(id);
+            }
+            let plan = q.bind(50_i64).fetch_one(&pool).await.unwrap().to_string();
+            assert_eq!(
+                plan.matches("idx_ref_updates_repo_received_keyset").count(),
+                2,
+                "one range per spelling: {plan}"
+            );
+            assert!(!plan.contains("Seq Scan"), "{plan}");
+            assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
         }
     }
 
