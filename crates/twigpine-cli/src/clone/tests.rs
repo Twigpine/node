@@ -59,6 +59,21 @@ fn g(args: &[&str], dir: &Path) {
         .success());
 }
 
+// A failed `git ls-tree` must not read as "the tree has no paths": the
+// recovery arms would then stay silent about blobs they installed. An empty
+// repository has an unborn HEAD, so `ls-tree HEAD` fails there.
+#[test]
+fn tree_paths_reports_a_failed_ls_tree() {
+    let td = TempDir::new().unwrap();
+    g(&["init", "-q"], td.path());
+    let err = super::tree_paths(td.path().to_str().unwrap())
+        .expect_err("ls-tree on an unborn HEAD must fail the lookup");
+    assert!(
+        err.to_string().contains("git ls-tree failed"),
+        "the git error must be surfaced, got: {err}"
+    );
+}
+
 #[test]
 fn setup_partial_clone_excludes_withheld_path() {
     let td = TempDir::new().unwrap();

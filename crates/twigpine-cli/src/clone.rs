@@ -249,6 +249,13 @@ fn tree_paths(dest_str: &str) -> Result<HashMap<String, String>> {
     let ls = Command::new("git")
         .args(["-C", dest_str, "ls-tree", "-r", "-z", "HEAD"])
         .output()?;
+    // A failed `ls-tree` leaves stdout empty, which would read as "no paths":
+    // the caller would then report no recovered file for blobs it installed.
+    anyhow::ensure!(
+        ls.status.success(),
+        "git ls-tree failed: {}",
+        String::from_utf8_lossy(&ls.stderr).trim()
+    );
     let mut paths = HashMap::new();
     for entry in String::from_utf8_lossy(&ls.stdout).split('\0') {
         if let Some((meta, path)) = entry.split_once('\t') {
