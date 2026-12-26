@@ -1147,6 +1147,81 @@ pub(crate) async fn read_json(resp: reqwest::Response, what: &str) -> Result<Val
     decode_success_json(resp, what, API_JSON_BODY_CAP).await
 }
 
+/// The full row count behind a paged listing, when the node sent one.
+pub(crate) fn total_count(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get("X-Total-Count")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Pages one repo listing may take: 20,000 repos at the node's page size, about
+/// what fits under `API_JSON_BODY_CAP`. Stops a node that sends tiny or padded
+/// pages and always claims there is more.
+const MAX_REPO_LIST_PAGES: usize = 100;
+
+/// Read every repo behind `path`, a `GET /api/v1/repos` target with or without
+/// a query. The node returns one page and the full count; an older node returns
+/// every row at once, which the count then matches. A failed page fails the
+/// listing, so a partial list is never shown as the whole one. The pages
+/// together stay under the cap a single response has.
+pub(crate) async fn read_repo_list(
+    client: &NodeClient,
+    path: &str,
+    signed: bool,
+    what: &str,
+) -> Result<Vec<Value>> {
+    let separator = if path.contains('?') { '&' } else { '?' };
+    let mut repos = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let (mut offset, mut bytes) = (0, 0);
+    // An older node answers everything in one response and may send no count; a
+    // paged node sends one with every page. Once pagination has started, a
+    // missing or unparsable header must not read as "nothing left": keep the
+    // last valid count so the listing runs to the end the node gave us instead
+    // of returning the pages so far as the whole list.
+    let mut total = 0;
+    for _ in 0..MAX_REPO_LIST_PAGES {
+        let target = match offset {
+            0 => path.to_owned(),
+            _ => format!("{path}{separator}limit=200&offset={offset}"),
+        };
+        let resp = if signed {
+            client.get_signed(&target).await?
+        } else {
+            client.get(&target).await?
+        };
+        if let Some(count) = total_count(&resp) {
+            total = count;
+        }
+        let Value::Array(page) = read_json(resp, what).await? else {
+            anyhow::bail!("{what}: expected array");
+        };
+        offset += page.len() as u64;
+        let last = page.is_empty() || offset >= total;
+        for repo in page {
+            bytes += repo.to_string().len();
+            // A push between two pages moves a repo to the front and shifts the
+            // rest back, so a page can repeat a row.
+            if repo["id"]
+                .as_str()
+                .is_none_or(|id| seen.insert(id.to_owned()))
+            {
+                repos.push(repo);
+            }
+        }
+        if bytes > API_JSON_BODY_CAP {
+            anyhow::bail!("{what} response exceeds {API_JSON_BODY_CAP} bytes");
+        }
+        if last {
+            return Ok(repos);
+        }
+    }
+    anyhow::bail!("{what} did not end after {MAX_REPO_LIST_PAGES} pages")
+}
+
 /// Test helper for signed requests: true when the request's signature
 /// verifies over the target the server actually received. A signed target that
 /// differs from the wire target (an unencoded non-ASCII query value that reqwest

@@ -415,6 +415,11 @@ pub struct AppState {
     /// The same per-IP hourly budget applies to GraphQL `tasks` / `task`
     /// queries and WebSocket task queries via `TaskReadBrake`.
     pub task_read_rate_limiter: RateLimiter,
+    /// Per-client-IP rate limiter for the public REST reads that have no
+    /// tighter brake of their own (`read_routes` and `peer_read_routes`). Several
+    /// of them read a whole table per request. The check runs before the
+    /// handler, so a 429 says nothing about whether a repo exists.
+    pub read_rate_limiter: RateLimiter,
     /// Separate per-IP budget for GraphQL WebSocket upgrade requests.
     pub graphql_ws_rate_limiter: RateLimiter,
     /// Connections admitted per resolved client IP until the socket task ends.
@@ -523,6 +528,7 @@ impl AppState {
         self.sync_trigger_rate_limiter.cleanup().await;
         self.peer_write_rate_limiter.cleanup().await;
         self.task_read_rate_limiter.cleanup().await;
+        self.read_rate_limiter.cleanup().await;
         self.graphql_ws_rate_limiter.cleanup().await;
         self.federated_rate_limiter.cleanup().await;
         self.hf_read_rate_limiter.cleanup().await;
