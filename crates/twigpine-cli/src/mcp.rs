@@ -3987,6 +3987,7 @@ mod tests {
     #[tokio::test]
     async fn repo_list_via_mcp_reads_every_page() {
         let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
         let _first = server
             .mock("GET", "/api/v1/repos")
             .with_header("X-Total-Count", "3")
@@ -3999,7 +4000,7 @@ mod tests {
             .with_body(r#"[{"id":"c"}]"#)
             .create_async()
             .await;
-        let out = call_tool("repo_list", json!({}), &server.url(), None)
+        let out = call_tool("repo_list", json!({}), &server.url(), Some(dir.path()))
             .await
             .unwrap();
         let repos: Value = serde_json::from_str(&out).unwrap();
@@ -4011,6 +4012,7 @@ mod tests {
         // Each page fits the response cap, so only a running total stops a node
         // that keeps claiming there is more.
         let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
         let pages = server
             .mock("GET", mockito::Matcher::Regex("^/api/v1/repos".to_string()))
             .with_header("X-Total-Count", "1000000")
@@ -4018,7 +4020,7 @@ mod tests {
             .expect(3)
             .create_async()
             .await;
-        let err = call_tool("repo_list", json!({}), &server.url(), None)
+        let err = call_tool("repo_list", json!({}), &server.url(), Some(dir.path()))
             .await
             .expect_err("an endless listing must not be accepted");
         assert_eq!(err.to_string(), "repo_list response exceeds 8388608 bytes");
@@ -4028,6 +4030,7 @@ mod tests {
     #[tokio::test]
     async fn repo_list_via_mcp_stops_a_node_that_drips_rows() {
         let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
         let pages = server
             .mock("GET", mockito::Matcher::Regex("^/api/v1/repos".to_string()))
             .with_header("X-Total-Count", "1000000")
@@ -4035,7 +4038,7 @@ mod tests {
             .expect(100)
             .create_async()
             .await;
-        let err = call_tool("repo_list", json!({}), &server.url(), None)
+        let err = call_tool("repo_list", json!({}), &server.url(), Some(dir.path()))
             .await
             .expect_err("an endless listing must not be accepted");
         assert_eq!(err.to_string(), "repo_list did not end after 100 pages");
