@@ -49,10 +49,17 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
             "-c",
             "commit.gpgsign=false",
             "-c",
+            "tag.gpgsign=false",
+            "-c",
             "init.defaultBranch=main",
             "-c",
             "protocol.version=2",
         ])
+        // Fixture commits must carry the clock, not an inherited date: a
+        // GIT_COMMITTER_DATE from the caller's environment would otherwise put
+        // every fixture commit before the `--shallow-since` cutoff.
+        .env_remove("GIT_AUTHOR_DATE")
+        .env_remove("GIT_COMMITTER_DATE")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -132,6 +139,9 @@ enum ShimMode {
     /// The withheld-blob shape: ignore negotiation and answer the FIRST POST with
     /// a full self-contained pack (as `upload_pack_excluding` does on the node).
     WithheldFirstPost,
+    /// Faithful serving, but move the `old` tag after the first POST so the
+    /// server computes a different shallow boundary for the same request.
+    MoveExcludedRefAfterFirstPost,
 }
 
 struct Shim {
@@ -290,6 +300,15 @@ fn handle_conn(
             ShimMode::Normal => upload_pack(repo, false, &body),
             ShimMode::WithheldFirstPost if n == 0 => full_pack_response(repo),
             ShimMode::WithheldFirstPost => upload_pack(repo, false, &body),
+            ShimMode::MoveExcludedRefAfterFirstPost => {
+                let out = upload_pack(repo, false, &body);
+                // The boundary was just computed from `old`; move it before the
+                // next stateless POST recomputes it.
+                if n == 0 {
+                    git(repo, &["tag", "-f", "old", "HEAD~1"]);
+                }
+                out
+            }
         };
         ("application/x-git-upload-pack-result", out)
     } else {
@@ -335,6 +354,16 @@ fn fetch_with_helper_env(
     node_url: &str,
     extra_env: &[(&str, &str)],
 ) -> (bool, std::process::Output) {
+    git_with_helper(clone, node_url, &["fetch", "origin", "main"], extra_env)
+}
+
+/// Run any git command in `dir` through the helper, under the same hard timeout.
+fn git_with_helper(
+    dir: &Path,
+    node_url: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (bool, std::process::Output) {
     // Git picks the helper by URL scheme, so it runs the scheme-named binary.
     let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_git-remote-gitlawb"));
     let helper_dir = helper_bin.parent().unwrap().to_path_buf();
@@ -350,8 +379,8 @@ fn fetch_with_helper_env(
     let mut cmd = Command::new("git");
     cmd.args(["-c", "protocol.version=2"])
         .arg("-C")
-        .arg(clone)
-        .args(["fetch", "origin", "main"])
+        .arg(dir)
+        .args(args)
         .env("PATH", path_env)
         // Pin the C locale so git's diagnostics (asserted on by the withheld-path
         // test, e.g. `expected ACK/NAK`) are the untranslated English strings on a
@@ -1178,6 +1207,167 @@ fn real_git_fetch_through_a_twigpine_remote() {
     let server_head = String::from_utf8(git(&server, &["rev-parse", "HEAD"])).unwrap();
     let fetched = String::from_utf8(git(&clone, &["rev-parse", "FETCH_HEAD"])).unwrap();
     assert_eq!(server_head.trim(), fetched.trim());
+}
+
+/// Run a git command that must finish and succeed.
+fn helper_ok(dir: &Path, shim: &Shim, args: &[&str]) {
+    let (completed, out) = git_with_helper(dir, &shim.base_url, args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(completed, "git {args:?} hung. stderr:\n{stderr}");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed. stderr:\n{stderr}"
+    );
+}
+
+fn rev(dir: &Path, what: &str) -> String {
+    let out = String::from_utf8(git(dir, &["rev-parse", what])).unwrap();
+    out.trim().to_string()
+}
+
+fn commit_count(dir: &Path, what: &str) -> String {
+    let out = String::from_utf8(git(dir, &["rev-list", "--count", what])).unwrap();
+    out.trim().to_string()
+}
+
+const REMOTE: &str = "twigpine://did:key:zTESTOWNER/myrepo";
+
+/// `git clone --depth` waits for the server's shallow list before it sends
+/// anything else, so the helper must post the want section on its own. Then
+/// deepen the clone and complete it, each of which asks for a new list.
+#[test]
+fn real_git_shallow_clone_deepen_and_unshallow() {
+    let repos = build_divergent_repos(5);
+    let root = repos.server.parent().unwrap().to_path_buf();
+    let shim = start_shim(repos.server.clone(), ShimMode::Normal);
+    let shallow = root.join("shallow");
+
+    helper_ok(&root, &shim, &["clone", "--depth=1", REMOTE, "shallow"]);
+    assert_eq!(rev(&shallow, "HEAD"), rev(&repos.server, "HEAD"));
+    assert_eq!(commit_count(&shallow, "HEAD"), "1");
+
+    // A plain fetch from a shallow clone sends `shallow` lines but asks for no
+    // list, so nothing may be stripped from its answer.
+    git(
+        &repos.server,
+        &["commit", "-q", "--allow-empty", "-m", "next"],
+    );
+    helper_ok(&shallow, &shim, &["fetch", "origin", "main"]);
+    assert_eq!(rev(&shallow, "FETCH_HEAD"), rev(&repos.server, "HEAD"));
+    assert_eq!(commit_count(&shallow, "FETCH_HEAD"), "2");
+
+    helper_ok(&shallow, &shim, &["fetch", "--deepen=2", "origin", "main"]);
+    assert_eq!(commit_count(&shallow, "FETCH_HEAD"), "4");
+
+    helper_ok(&shallow, &shim, &["fetch", "--unshallow", "origin", "main"]);
+    assert_eq!(
+        commit_count(&shallow, "FETCH_HEAD"),
+        commit_count(&repos.server, "HEAD")
+    );
+    git(&shallow, &["fsck", "--full"]);
+}
+
+/// The other two ways to ask for a shallow history.
+#[test]
+fn real_git_shallow_clone_by_date_and_by_exclusion() {
+    let repos = build_divergent_repos(2);
+    let root = repos.server.parent().unwrap().to_path_buf();
+    git(&repos.server, &["tag", "old", "HEAD~2"]);
+    let shim = start_shim(repos.server.clone(), ShimMode::Normal);
+
+    helper_ok(
+        &root,
+        &shim,
+        &["clone", "--shallow-exclude=old", REMOTE, "excluded"],
+    );
+    assert_eq!(commit_count(&root.join("excluded"), "HEAD"), "2");
+
+    helper_ok(
+        &root,
+        &shim,
+        &["clone", "--shallow-since=2001-01-01", REMOTE, "since"],
+    );
+    assert_eq!(
+        commit_count(&root.join("since"), "HEAD"),
+        commit_count(&repos.server, "HEAD")
+    );
+}
+
+/// The stateless server repeats the shallow list in every answer, but git reads
+/// it once. With enough haves for several rounds, a list left in a later answer
+/// lands where git expects an ACK.
+#[test]
+fn real_git_depth_fetch_over_several_rounds() {
+    let repos = build_divergent_repos(50);
+    let shim = start_shim(repos.server.clone(), ShimMode::Normal);
+
+    helper_ok(
+        &repos.clone,
+        &shim,
+        &["fetch", "--depth=2", "origin", "main"],
+    );
+
+    // One POST for the list, then at least two rounds of haves.
+    let posts = shim.posts.load(Ordering::SeqCst);
+    assert!(posts >= 3, "expected several rounds, saw {posts} POST(s)");
+    assert_eq!(rev(&repos.clone, "FETCH_HEAD"), rev(&repos.server, "HEAD"));
+    assert_eq!(commit_count(&repos.clone, "FETCH_HEAD"), "2");
+    git(&repos.clone, &["fsck", "--full"]);
+}
+
+/// A stateless server recomputes the shallow boundary on every POST. If a ref
+/// moves between them, the repeated list no longer matches the one git kept;
+/// forwarding the later pack would leave git with an inconsistent history, so
+/// the helper must fail with a message the user can act on.
+#[test]
+fn real_git_shallow_clone_reports_a_boundary_that_moves_between_posts() {
+    let repos = build_divergent_repos(2);
+    let root = repos.server.parent().unwrap().to_path_buf();
+    git(&repos.server, &["tag", "old", "HEAD~2"]);
+    let shim = start_shim(
+        repos.server.clone(),
+        ShimMode::MoveExcludedRefAfterFirstPost,
+    );
+
+    let (completed, out) = git_with_helper(
+        &root,
+        &shim.base_url,
+        &["clone", "--shallow-exclude=old", REMOTE, "moved"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(completed, "git clone hung. stderr:\n{stderr}");
+    assert!(
+        !out.status.success(),
+        "clone must fail when the boundary moves mid-fetch"
+    );
+    assert!(
+        stderr.contains("shallow boundary changed"),
+        "expected the boundary-moved error, got:\n{stderr}"
+    );
+}
+
+/// A node that hides files from the caller answers without a shallow list. That
+/// must end in an error that says so, not a hang or a full clone.
+#[test]
+fn real_git_shallow_clone_fails_when_the_node_sends_no_list() {
+    let repos = build_divergent_repos(2);
+    let root = repos.server.parent().unwrap().to_path_buf();
+    let shim = start_shim(repos.server.clone(), ShimMode::WithheldFirstPost);
+
+    let (completed, out) = git_with_helper(
+        &root,
+        &shim.base_url,
+        &["clone", "--depth=1", REMOTE, "shallow"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(completed, "clone hung. stderr:\n{stderr}");
+    assert!(!out.status.success(), "clone must fail");
+    assert!(
+        stderr.contains("does not support a shallow"),
+        "stderr:\n{stderr}"
+    );
 }
 
 /// #192 (F3): a panic (any unwind) mid-test still removes the repos. The old
