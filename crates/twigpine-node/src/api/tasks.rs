@@ -436,7 +436,7 @@ pub(crate) async fn get_visible_task(
     let (repos_by_id, rules_by_repo, quarantined_repos) = match task.repo_id.as_deref() {
         Some(repo_id) => {
             let mut quarantined = HashSet::new();
-            if db.is_repo_quarantined(repo_id).await? {
+            if db.is_repo_quarantined_for_slug(repo_id).await? {
                 quarantined.insert(repo_id.to_string());
                 return Ok(None);
             }
@@ -497,7 +497,7 @@ pub(crate) async fn get_finishable_task(
         return get_visible_task(db, id, Some(caller)).await;
     }
     if let Some(repo_id) = task.repo_id.as_deref() {
-        if db.is_repo_quarantined(repo_id).await? {
+        if db.is_repo_quarantined_for_slug(repo_id).await? {
             return Ok(None);
         }
     }
@@ -560,7 +560,7 @@ pub(crate) async fn get_claimable_task(
     };
     let (repos_by_id, rules_by_repo) = match task.repo_id.as_deref() {
         Some(repo_id) => {
-            if db.is_repo_quarantined(repo_id).await? {
+            if db.is_repo_quarantined_for_slug(repo_id).await? {
                 return Ok(None);
             }
             if !repo_id.contains('/') {
@@ -789,9 +789,10 @@ pub async fn complete_task(
     Path(id): Path<String>,
     Json(body): Json<CompleteTaskBody>,
 ) -> crate::error::Result<Json<Value>> {
-    // Authorize the actor, not just bind their identity: the task must be visible
-    // to the caller (returning 404 for invisible tasks so existence is not leaked),
-    // and only the task's assignee may complete it.
+    // Authorize the actor, not just bind their identity: the task must be
+    // finishable by the caller (its assignee, or visible to any other caller;
+    // returning 404 otherwise so existence is not leaked), and only the task's
+    // assignee may complete it.
     let existing = get_finishable_task(&state.db, &id, &auth.0)
         .await?
         .ok_or_else(|| AppError::NotFound("task not found".into()))?;
@@ -838,9 +839,9 @@ pub async fn fail_task(
     Path(id): Path<String>,
     Json(body): Json<FailTaskBody>,
 ) -> crate::error::Result<Json<Value>> {
-    // Authorize the actor: the task must be visible to the caller (returning
-    // 404 for invisible tasks so existence is not leaked), and only the task's
-    // assignee may fail it.
+    // Authorize the actor: the task must be finishable by the caller (its
+    // assignee, or visible to any other caller; returning 404 otherwise so
+    // existence is not leaked), and only the task's assignee may fail it.
     let existing = get_finishable_task(&state.db, &id, &auth.0)
         .await?
         .ok_or_else(|| AppError::NotFound("task not found".into()))?;
@@ -2372,60 +2373,104 @@ mod visible_tasks_tests {
             ))
         };
 
-        for (action, status) in [("complete", "completed"), ("fail", "failed")] {
-            let id = format!("{action}-rest");
-            let mut assigned = task(&id, Some(&mirror_id), DELEGATOR);
-            assigned.assignee_did = Some(ASSIGNEE.to_string());
-            state.db.create_task(&assigned).await.unwrap();
-            let claim = format!(r#"{{"assignee_did":"{ASSIGNEE}"}}"#);
-            let resp = post(ASSIGNEE, &id, "claim", claim).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+        for (spelling, task_repo) in [
+            ("short", mirror_id.clone()),
+            ("did-prefixed", format!("{DELEGATOR}/mirror")),
+        ] {
+            for (action, status) in [("complete", "completed"), ("fail", "failed")] {
+                let id = format!("{action}-rest-{spelling}");
+                let mut assigned = task(&id, Some(&task_repo), DELEGATOR);
+                assigned.assignee_did = Some(ASSIGNEE.to_string());
+                state.db.create_task(&assigned).await.unwrap();
+                let claim = format!(r#"{{"assignee_did":"{ASSIGNEE}"}}"#);
+                let resp = post(ASSIGNEE, &id, "claim", claim).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
 
-            for other in [STRANGER, DELEGATOR] {
-                let resp = post(other, &id, action, "{}".into()).await.unwrap();
-                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{other} {action}");
+                for other in [STRANGER, DELEGATOR] {
+                    let resp = post(other, &id, action, "{}".into()).await.unwrap();
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::NOT_FOUND,
+                        "{other} {action} {spelling}"
+                    );
+                    assert_not_found_envelope(&body_json(resp).await);
+                }
+
+                // Quarantine is stored on the canonical short row; a task row may
+                // spell the same repo with the `did:key:` prefix.
+                let touched = state
+                    .db
+                    .set_repo_quarantine(&mirror_id, true)
+                    .await
+                    .unwrap();
+                assert_eq!(touched, 1, "the mirror row must exist to be quarantined");
+                let resp = post(ASSIGNEE, &id, action, "{}".into()).await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "quarantined {action} {spelling}"
+                );
                 assert_not_found_envelope(&body_json(resp).await);
+                state
+                    .db
+                    .set_repo_quarantine(&mirror_id, false)
+                    .await
+                    .unwrap();
+
+                let resp = post(ASSIGNEE, &id, action, "{}".into()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{action} {spelling}");
+                assert_eq!(body_json(resp).await["status"], status);
             }
-
-            let touched = state
-                .db
-                .set_repo_quarantine(&mirror_id, true)
-                .await
-                .unwrap();
-            assert_eq!(touched, 1, "the mirror row must exist to be quarantined");
-            let resp = post(ASSIGNEE, &id, action, "{}".into()).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "quarantined {action}");
-            state
-                .db
-                .set_repo_quarantine(&mirror_id, false)
-                .await
-                .unwrap();
-
-            let resp = post(ASSIGNEE, &id, action, "{}".into()).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{action}");
-            assert_eq!(body_json(resp).await["status"], status);
         }
 
-        for (mutation, status) in [("completeTask", "COMPLETED"), ("failTask", "FAILED")] {
-            let id = format!("{mutation}-gql");
-            let mut assigned = task(&id, Some(&mirror_id), DELEGATOR);
-            assigned.assignee_did = Some(ASSIGNEE.to_string());
-            state.db.create_task(&assigned).await.unwrap();
-            state.db.claim_task(&id, ASSIGNEE).await.unwrap();
-            let finish = |caller: &str| {
-                state.graphql_schema.execute(
-                    async_graphql::Request::new(format!(
-                        r#"mutation {{ {mutation}(id: "{id}", byDid: "{caller}", input: {{}}) {{ status }} }}"#
-                    ))
-                    .data(crate::auth::AuthenticatedDid(caller.into())),
-                )
-            };
-            let resp = finish(STRANGER).await;
-            assert_eq!(resp.errors[0].message, "task not found", "{mutation}");
-            let resp = finish(ASSIGNEE).await;
-            assert!(resp.errors.is_empty(), "{mutation}: {:?}", resp.errors);
-            let got = resp.data.into_json().unwrap()[mutation]["status"].to_string();
-            assert!(got.eq_ignore_ascii_case(&format!("\"{status}\"")), "{got}");
+        for (spelling, task_repo) in [
+            ("short", mirror_id.clone()),
+            ("did-prefixed", format!("{DELEGATOR}/mirror")),
+        ] {
+            for (mutation, status) in [("completeTask", "COMPLETED"), ("failTask", "FAILED")] {
+                let id = format!("{mutation}-gql-{spelling}");
+                let mut assigned = task(&id, Some(&task_repo), DELEGATOR);
+                assigned.assignee_did = Some(ASSIGNEE.to_string());
+                state.db.create_task(&assigned).await.unwrap();
+                state.db.claim_task(&id, ASSIGNEE).await.unwrap();
+                let finish = |caller: &str| {
+                    state.graphql_schema.execute(
+                        async_graphql::Request::new(format!(
+                            r#"mutation {{ {mutation}(id: "{id}", byDid: "{caller}", input: {{}}) {{ status }} }}"#
+                        ))
+                        .data(crate::auth::AuthenticatedDid(caller.into())),
+                    )
+                };
+                let resp = finish(STRANGER).await;
+                assert_eq!(
+                    resp.errors[0].message, "task not found",
+                    "{mutation} {spelling}"
+                );
+                let touched = state
+                    .db
+                    .set_repo_quarantine(&mirror_id, true)
+                    .await
+                    .unwrap();
+                assert_eq!(touched, 1, "the mirror row must exist to be quarantined");
+                let resp = finish(ASSIGNEE).await;
+                assert_eq!(
+                    resp.errors[0].message, "task not found",
+                    "quarantined {mutation} {spelling}"
+                );
+                state
+                    .db
+                    .set_repo_quarantine(&mirror_id, false)
+                    .await
+                    .unwrap();
+                let resp = finish(ASSIGNEE).await;
+                assert!(
+                    resp.errors.is_empty(),
+                    "{mutation} {spelling}: {:?}",
+                    resp.errors
+                );
+                let got = resp.data.into_json().unwrap()[mutation]["status"].to_string();
+                assert!(got.eq_ignore_ascii_case(&format!("\"{status}\"")), "{got}");
+            }
         }
     }
 

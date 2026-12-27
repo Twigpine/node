@@ -157,9 +157,10 @@ impl MutationRoot {
         let by_did = caller.to_string();
         let db = ctx.data_unchecked::<Arc<Db>>();
         let tx = ctx.data_unchecked::<tokio::sync::broadcast::Sender<TaskEventBroadcast>>();
-        // Authorize the actor: the task must be visible to the caller (returning
-        // not found for invisible tasks so existence is not leaked), and only
-        // the task's assignee may finish it.
+        // Authorize the actor: the task must be finishable by the caller (its
+        // assignee, or visible to any other caller; returning not found
+        // otherwise so existence is not leaked), and only the task's assignee
+        // may finish it.
         let existing = crate::api::tasks::get_finishable_task(db, &id, caller)
             .await
             .map_err(crate::graphql::graphql_app_err)?
@@ -214,9 +215,10 @@ impl MutationRoot {
         let by_did = caller.to_string();
         let db = ctx.data_unchecked::<Arc<Db>>();
         let tx = ctx.data_unchecked::<tokio::sync::broadcast::Sender<TaskEventBroadcast>>();
-        // Authorize the actor: the task must be visible to the caller (returning
-        // not found for invisible tasks so existence is not leaked), and only
-        // the task's assignee may fail it.
+        // Authorize the actor: the task must be finishable by the caller (its
+        // assignee, or visible to any other caller; returning not found
+        // otherwise so existence is not leaked), and only the task's assignee
+        // may fail it.
         let existing = crate::api::tasks::get_finishable_task(db, &id, caller)
             .await
             .map_err(crate::graphql::graphql_app_err)?
