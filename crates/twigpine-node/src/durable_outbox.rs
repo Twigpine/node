@@ -4775,6 +4775,64 @@ mod drain_tests {
         );
     }
 
+    /// A reflog entry that PREDATES the row cannot be proof of that
+    /// row's landing: it is the signature of an earlier push that moved
+    /// the same pair. The SHA matches and the row is fresh, so only the
+    /// timestamp floor refuses it. The hour gap is the wide backstop: the
+    /// 30s sibling catches a widening toward a minute, this one catches a
+    /// loosening toward an hour.
+    #[sqlx::test]
+    async fn reconcile_refuses_a_reflog_entry_older_than_the_row(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bare = tmp.path().join("repo.git");
+        crate::git::store::init_bare(&bare).expect("init_bare");
+        let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
+
+        // Rewrite the entry's timestamp to an hour back — far outside
+        // REFLOG_CLOCK_SKEW, which only covers git's whole-second
+        // truncation.
+        let log_path = bare.join("logs/refs/heads/main");
+        let raw = std::fs::read_to_string(&log_path).expect("reflog exists");
+        let old_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp();
+        let rewritten: String = raw
+            .lines()
+            .map(|line| {
+                let (header, msg) = line.split_once('\t').unwrap_or((line, ""));
+                let mut tokens: Vec<String> =
+                    header.split_whitespace().map(|s| s.to_string()).collect();
+                let n = tokens.len();
+                tokens[n - 2] = old_ts.to_string();
+                format!("{}\t{}\n", tokens.join(" "), msg)
+            })
+            .collect();
+        std::fs::write(&log_path, rewritten).expect("rewrite reflog");
+
+        let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
+        // Parent + marker so timestamp floor is the ONLY gate refusing.
+        seed_parent_request(&state.db, "req-hour-old-entry", &repo_id, vec![0xc3; 32]).await;
+        stage_marker(&bare, "req-hour-old-entry", &[0xc3; 32]).await;
+        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
+        row.request_id = "req-hour-old-entry".to_string();
+        row.state = pending_state::PREPARED.to_string();
+        row.applied_at = None;
+        state
+            .db
+            .insert_pending_ref_transition_for_test(&row)
+            .await
+            .unwrap();
+
+        let n = reconcile_prepared_from_disk(state.clone(), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            n, 0,
+            "proof must postdate the intent it proves, or a row inherits an older \
+             push's reflog entry"
+        );
+    }
+
     /// A matching reflog entry stamped before the row (but inside the old
     /// 60s tolerance) must NOT promote: it is a previous push's landing,
     /// and crediting it would attribute a rejected stale command's tuple

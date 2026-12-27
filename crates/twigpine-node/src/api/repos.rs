@@ -10520,7 +10520,8 @@ mod tests {
     // condition. Without a sending-side retry those refs never federate.
     //
     // The tests drive a millisecond-scale policy so they pin the attempt
-    // counts without sleeping for real seconds.
+    // counts without sleeping for real seconds; the production numbers are
+    // pinned separately by notify_retry_policy_bound_is_what_we_think.
 
     const FAST_BACKOFF: [std::time::Duration; 2] = [
         std::time::Duration::from_millis(5),
@@ -10544,6 +10545,25 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    // The production bound is a real operational number, so state it once here
+    // rather than leave it implied by constants nobody reads.
+    #[test]
+    fn notify_retry_policy_bound_is_what_we_think() {
+        assert_eq!(
+            NOTIFY_RETRY_BACKOFF.len() + 1,
+            3,
+            "one send plus two retries per ref"
+        );
+        assert_eq!(NOTIFY_RETRY_POLICY.backoff, &NOTIFY_RETRY_BACKOFF);
+        let per_ref: u64 = NOTIFY_RETRY_BACKOFF.iter().map(|d| d.as_secs()).sum();
+        assert_eq!(per_ref, 6, "1s + 5s of backoff per retried ref");
+        assert_eq!(
+            NOTIFY_RETRY_POLICY.budget.as_secs(),
+            60,
+            "the whole fan-out across every peer adds at most one minute of retry sleep"
+        );
     }
 
     // Retry sleep budget is shared across peers in one push fan-out, not minted
