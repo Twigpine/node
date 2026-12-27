@@ -14512,7 +14512,7 @@ impl Db {
 
 #[cfg(test)]
 mod migration_tests {
-    use super::MIGRATIONS;
+    use super::{MIGRATIONS, MIGRATION_V1_NAME};
 
     /// SHA-256 over a migration's version, name and statements, NUL-separated.
     fn migration_digest(m: &super::Migration) -> String {
@@ -14900,6 +14900,14 @@ mod migration_tests {
                 "split-1 ledger must own v{v} contiguously from main v26"
             );
         }
+    }
+
+    #[test]
+    fn v1_name_is_the_initial_schema() {
+        // This is what the legacy-install backfill writes to
+        // `schema_migrations` when an existing node upgrades. If you rename
+        // it, you must also update the backfill.
+        assert_eq!(MIGRATIONS[0].name, MIGRATION_V1_NAME);
     }
 
     #[sqlx::test]
@@ -23351,6 +23359,42 @@ mod ref_update_keyset_paging_tests {
             .await
             .unwrap();
         }
+    }
+
+    // Documents the bug jatmn flagged: OFFSET paging re-reads a page-1 row when a
+    // newer row is inserted between page reads (the newer row shifts every offset).
+    #[sqlx::test]
+    async fn offset_paging_duplicates_a_row_under_concurrent_insert(pool: PgPool) {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        seed_r1_to_r4(&db).await;
+
+        let offset_page = |limit: i64, offset: i64| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM received_ref_updates \
+                     ORDER BY received_at DESC, id DESC LIMIT $1 OFFSET $2",
+                )
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        let p1 = offset_page(2, 0).await;
+        assert_eq!(p1, vec!["r4", "r3"], "offset page 1");
+        // concurrent insert of a newer row shifts every later offset by one
+        db.insert_ref_update(&rru("r5", "2026-07-01T10:00:09+00:00"))
+            .await
+            .unwrap();
+        let p2 = offset_page(2, 2).await;
+        assert!(
+            p2.contains(&"r3".to_string()),
+            "OFFSET paging re-reads r3 after the concurrent insert (the bug keyset fixes); got {p2:?}"
+        );
     }
 
     #[sqlx::test]
