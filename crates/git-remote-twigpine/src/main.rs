@@ -1238,6 +1238,10 @@ fn copy_shallow_list(
                            (it may be hiding files from you); fetch it without a depth limit";
     let mut kept = Vec::new();
     let mut pos = 0usize;
+    // The first list is buffered whole before it reaches `out`: when the cap or a
+    // parse error stops it half-way, git must not be left with a truncated
+    // shallow section and no terminating flush (it would wait for one forever).
+    let buffer_first = first.is_none();
     loop {
         let mut len = [0u8; 4];
         answer.read_exact(&mut len).context(NO_LIST)?;
@@ -1246,8 +1250,12 @@ fn copy_shallow_list(
             .and_then(|h| usize::from_str_radix(h, 16).ok())
             .context(NO_LIST)?;
         if data_len == 0 {
-            out.write_all(&len)?;
             record_shallow_bytes(first, &mut kept, &mut pos, &len)?;
+            if buffer_first {
+                out.write_all(&kept)?;
+            } else {
+                out.write_all(&len)?;
+            }
             break;
         }
         let mut line = vec![0u8; data_len.checked_sub(4).context(NO_LIST)?];
@@ -1255,8 +1263,10 @@ fn copy_shallow_list(
         if !line.starts_with(b"shallow ") && !line.starts_with(b"unshallow ") {
             bail!(NO_LIST);
         }
-        out.write_all(&len)?;
-        out.write_all(&line)?;
+        if !buffer_first {
+            out.write_all(&len)?;
+            out.write_all(&line)?;
+        }
         record_shallow_bytes(first, &mut kept, &mut pos, &len)?;
         record_shallow_bytes(first, &mut kept, &mut pos, &line)?;
     }
@@ -3853,13 +3863,21 @@ mod tests {
         }
         answer.extend_from_slice(b"0000");
         let mut first = None;
-        let err = copy_shallow_list(&mut &answer[..], &mut io::sink(), &mut first).unwrap_err();
+        let mut out = Vec::new();
+        let err = copy_shallow_list(&mut &answer[..], &mut out, &mut first).unwrap_err();
         assert!(
             err.to_string().contains("exceeds"),
             "unexpected error: {err}"
         );
         // Nothing is kept for a later comparison after an over-cap list.
         assert_eq!(first, None);
+        // Nor is a truncated shallow section written: without its terminating
+        // flush git would wait for the rest of the list forever.
+        assert!(
+            out.is_empty(),
+            "wrote {} bytes before the cap error",
+            out.len()
+        );
     }
 
     #[test]
