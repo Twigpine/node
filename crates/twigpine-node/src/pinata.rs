@@ -804,7 +804,7 @@ mod tests {
                     tokio::time::sleep(delay).await;
                     let body = br#"{"data":{"cid":"QmPinataBatchTestCid","name":"git.bin"}}"#;
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(head.as_bytes()).await;

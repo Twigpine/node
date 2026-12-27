@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use crate::http::{
-    decode_success_json, read_body_capped, read_json, sanitize_node_msg, NodeClient,
+    decode_success_json, read_body_capped, read_json, sanitize_node_msg, total_count, NodeClient,
     API_JSON_BODY_CAP,
 };
 use crate::identity::load_keypair_from_dir;
@@ -55,8 +55,9 @@ pub(crate) async fn run_to_writer(args: WhoamiArgs, w: &mut impl std::io::Write)
                 }
                 // Try to get repo count
                 if let Ok(repos_resp) = client.get(&format!("/api/v1/repos?owner={short}")).await {
+                    let total = total_count(&repos_resp);
                     if let Ok(repos) = read_json(repos_resp, "repos").await {
-                        repo_count = repos.as_array().map(|a| a.len() as u64);
+                        repo_count = total.or(repos.as_array().map(|a| a.len() as u64));
                     }
                 }
             }
@@ -201,6 +202,40 @@ mod tests {
             json: false,
         };
         run(args).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whoami_counts_repos_beyond_the_first_page() {
+        let dir = TempDir::new().unwrap();
+        write_identity(&dir);
+        let mut server = mockito::Server::new_async().await;
+        let _agent = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/api/v1/agents/".to_string()),
+            )
+            .with_body("{}")
+            .create_async()
+            .await;
+        let _repos = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"^/api/v1/repos\?owner=".to_string()),
+            )
+            .with_header("X-Total-Count", "203")
+            .with_body(r#"[{"name":"repo1"}]"#)
+            .create_async()
+            .await;
+
+        let args = WhoamiArgs {
+            dir: Some(dir.path().to_path_buf()),
+            node: Some(server.url()),
+            json: false,
+        };
+        let mut out = Vec::new();
+        run_to_writer(args, &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Repos:      203"), "unexpected output: {out}");
     }
 
     #[tokio::test]

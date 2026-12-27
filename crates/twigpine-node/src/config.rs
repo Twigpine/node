@@ -131,6 +131,10 @@ pub struct Config {
     /// signatures on the peer announce/sync write routes, and a payload
     /// signature on gossip ref-update events.
     /// Keep false during rolling upgrades so existing live nodes can still gossip.
+    /// An unsigned gossip ref-update is a sync hint only: it queues a sync only
+    /// when TWIGPINE_AUTO_SYNC is on, and it is never recorded in the ref-update
+    /// feeds. HTTP /api/v1/sync/notify is separate: an unsigned notify can always
+    /// queue a sync hint, without a feed row, regardless of TWIGPINE_AUTO_SYNC.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNED_PEER_WRITES",
@@ -1201,6 +1205,15 @@ pub struct Config {
     /// operations, share this per-IP budget with REST task reads.
     #[arg(long, env = "TWIGPINE_TASK_READ_RATE_LIMIT", default_value_t = 1200)]
     pub task_read_rate_limit: usize,
+
+    /// Per-client-IP rate limit for the public REST reads without a brake of
+    /// their own (repo, issue, pull request, agent, event and peer reads), in
+    /// requests per minute. Keyed on the client IP resolved through the
+    /// verified trusted-proxy configuration, so clients behind one NAT, or a
+    /// web frontend that calls the node from its server, share a budget.
+    /// `0` disables. Default: 300.
+    #[arg(long, env = "TWIGPINE_READ_RATE_LIMIT", default_value_t = 300)]
+    pub read_rate_limit: usize,
 
     /// Maximum open GraphQL WebSocket connections per resolved client IP.
     /// Excess upgrades receive HTTP 503. Default: 8.

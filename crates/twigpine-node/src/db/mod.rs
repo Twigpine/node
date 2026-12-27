@@ -5732,6 +5732,23 @@ impl Db {
             .unwrap_or(false))
     }
 
+    /// Whether any stored spelling of `repo` is quarantined.
+    ///
+    /// `repos.id` keeps whichever spelling the writer used (`owner/name` or
+    /// `did:key:owner/name`), and quarantine is set on the row a slug resolves
+    /// to, so a caller holding the other spelling must check every spelling
+    /// [`stored_repo_slugs`] maps to the same logical repo. Checking only the
+    /// verbatim input would let a `did:key:`-prefixed id miss quarantine set on
+    /// the canonical short row.
+    pub async fn is_repo_quarantined_for_slug(&self, repo: &str) -> Result<bool> {
+        for slug in stored_repo_slugs(repo) {
+            if self.is_repo_quarantined(&slug).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Set or clear a repo's quarantine flag and bump the policy epoch
     /// atomically. Returns the number of rows touched (0 if no such repo).
     /// A failure in either statement rolls back both.

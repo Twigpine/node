@@ -2069,6 +2069,10 @@ mod completeness {
         // exercises through the real route. Same helper class as the removals
         // above, not a SIGNER_SELF_NOT_DRIVEN REST gate.
         signer_self_marked.remove("task_claimable");
+        // get_finishable_task (tasks.rs) is the lookup shared by complete_task and
+        // fail_task. Its assignee check only picks which visibility rule applies;
+        // both handlers still carry their own gate and are driven rows.
+        signer_self_marked.remove("get_finishable_task");
         // claim_bounty's gate is inverted: it refuses the bounty's creator and
         // admits everyone else, so the sweep's "stranger denied, named principal
         // admitted" shape cannot express it. Both directions are driven through the

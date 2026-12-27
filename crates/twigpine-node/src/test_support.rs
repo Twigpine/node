@@ -162,6 +162,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
             16,
         ),
         task_read_rate_limiter: RateLimiter::new(1200, Duration::from_secs(3600)),
+        read_rate_limiter: RateLimiter::new(300, Duration::from_secs(60)),
         graphql_ws_rate_limiter: RateLimiter::new(60, Duration::from_secs(60)),
         graphql_ws_per_client: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(8),
         encrypted_serve_semaphore: Arc::new(tokio::sync::Semaphore::new(
