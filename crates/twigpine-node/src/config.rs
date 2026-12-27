@@ -131,6 +131,10 @@ pub struct Config {
     /// signatures on the peer announce/sync write routes, and a payload
     /// signature on gossip ref-update events.
     /// Keep false during rolling upgrades so existing live nodes can still gossip.
+    /// An unsigned gossip ref-update is a sync hint only: it queues a sync only
+    /// when TWIGPINE_AUTO_SYNC is on, and it is never recorded in the ref-update
+    /// feeds. HTTP /api/v1/sync/notify is separate: an unsigned notify can always
+    /// queue a sync hint, without a feed row, regardless of TWIGPINE_AUTO_SYNC.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNED_PEER_WRITES",
