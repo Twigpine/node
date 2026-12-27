@@ -1105,7 +1105,10 @@ pub(crate) enum IngestOutcome {
     /// The event was authenticated AND every write it implies landed.
     Accepted,
     /// The event was admitted WITHOUT authentication, through the rolling-upgrade
-    /// window. It may queue a sync, but it is never stored as a ref-update row.
+    /// window. It is a sync hint only: it queues a sync only when
+    /// `TWIGPINE_AUTO_SYNC` is on, and it is never stored as a ref-update row.
+    /// HTTP `/api/v1/sync/notify` is separate: an unsigned notify can always
+    /// queue a sync hint, without a feed row, regardless of `TWIGPINE_AUTO_SYNC`.
     ///
     /// Deliberately a distinct outcome from `Accepted`: a valid signature proves
     /// who the sender is, an unsigned event proves nothing, and counting the two
