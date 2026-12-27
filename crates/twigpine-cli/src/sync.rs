@@ -73,6 +73,9 @@ pub async fn run(args: SyncArgs) -> Result<()> {
             println!("✓ sync triggered");
             println!("  peers reached:   {peers}");
             println!("  repos enqueued:  {enqueued}");
+            if let Some(note) = trigger_truncated_note(&resp) {
+                println!("  {note}");
+            }
             println!("  worker picks up within 30s");
         }
         SyncCmd::Status => {
@@ -110,6 +113,13 @@ fn trigger_counts(resp: &serde_json::Value) -> (u64, u64) {
         resp["peers_reached"].as_u64().unwrap_or(0),
         resp["repos_enqueued"].as_u64().unwrap_or(0),
     )
+}
+
+/// What to tell the user when the node left part of the work out. Nodes older
+/// than the `truncated` field say nothing.
+fn trigger_truncated_note(resp: &serde_json::Value) -> Option<&'static str> {
+    (resp["truncated"] == true)
+        .then_some("some peers or repos were left out; run the command again later to reach them")
 }
 
 #[cfg(test)]
@@ -296,6 +306,15 @@ mod tests {
             trigger_counts(&serde_json::json!({"peers_reached": "x"})),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn trigger_truncated_note_only_when_the_node_says_so() {
+        let note = |v: serde_json::Value| trigger_truncated_note(&v);
+        assert!(note(serde_json::json!({"truncated": true})).is_some());
+        assert!(note(serde_json::json!({"truncated": false})).is_none());
+        assert!(note(serde_json::json!({"peers_reached": 2})).is_none());
+        assert!(note(serde_json::json!({"truncated": "yes"})).is_none());
     }
 
     #[tokio::test]

@@ -97,15 +97,8 @@ pub async fn create_pr(
     };
     pr.number = number;
 
-    // Bump trust score for the PR author — increment current score by 0.05
-    // (avoids the push_count=0 stuck-at-0.05 bug for agents who only open PRs)
-    let current = state
-        .db
-        .get_trust_score(&pr.author_did)
-        .await
-        .unwrap_or(0.05);
-    let new_score = (current + 0.05).min(1.0);
-    let _ = state.db.update_trust_score(&pr.author_did, new_score).await;
+    // Bump trust score for the PR author
+    let _ = state.db.add_trust(&pr.author_did, 0.05).await;
 
     webhooks::fire_event(&state, &record.id, "pull_request.opened", || {
         serde_json::json!({
@@ -1673,6 +1666,8 @@ mod create_pr_concurrency_tests {
         let repo = seed_repo(owner, "pr-race");
         let repo_id = repo.id.clone();
         state.db.create_repo(&repo).await.expect("seed repo");
+        state.db.register_agent(owner, &[]).await.unwrap();
+        let trust_before = state.db.get_trust_score(owner).await.unwrap();
 
         let n = 16usize;
         let barrier = Arc::new(Barrier::new(n));
@@ -1733,6 +1728,12 @@ mod create_pr_concurrency_tests {
 
         let stored = state.db.list_prs(&repo_id).await.unwrap();
         assert_eq!(stored.len(), n);
+
+        let earned = state.db.get_trust_score(owner).await.unwrap() - trust_before;
+        assert!(
+            (earned - 0.05 * n as f64).abs() < 1e-9,
+            "every concurrent PR must count toward trust, earned {earned}"
+        );
     }
 
     #[sqlx::test]

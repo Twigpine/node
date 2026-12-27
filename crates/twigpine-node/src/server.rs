@@ -124,7 +124,11 @@ async fn graphql_ws_handler(
     });
     let schema = state.graphql_ws_schema.as_ref().clone();
     let idle_timeout = Duration::from_secs(state.config.graphql_ws_idle_timeout_secs);
+    // The same bound a POST body gets. A frame over it is refused on its declared
+    // length; the message limit stops fragments adding up past it.
     upgrade
+        .max_frame_size(SIGNED_BODY_LIMIT)
+        .max_message_size(SIGNED_BODY_LIMIT)
         .protocols(ALL_WEBSOCKET_PROTOCOLS)
         .on_upgrade(move |stream| async move {
             let _permit = permit;
@@ -256,7 +260,17 @@ pub fn build_router(state: AppState) -> Router {
     };
 
     let graphql_http = Router::new()
-        .route("/graphql", get(graphql_playground).post(graphql_handler))
+        // `GraphQLRequest` reads the raw body to its end, past axum's default
+        // limit, so the POST carries its own bound for unsigned callers.
+        .route(
+            "/graphql",
+            post(graphql_handler)
+                .route_layer(middleware::from_fn_with_state(
+                    auth::SignatureBodyLimit::standard(),
+                    auth::limit_body,
+                ))
+                .get(graphql_playground),
+        )
         // Attach the verified DID when a signature is present. The write brake
         // counts every /graphql request because it cannot tell a query POST from
         // a mutation POST. WebSocket upgrades have their own budget below.
@@ -2010,6 +2024,219 @@ mod tests {
         let signed =
             twigpine_core::http_sig::sign_request(keypair, "POST", "/graphql", body.as_bytes());
         build_graphql_request(body, Some(&signed))
+    }
+
+    /// A masked client frame header with a 64-bit length.
+    fn ws_frame_header(first_byte: u8, len: usize) -> Vec<u8> {
+        let mut header = vec![first_byte, 0x80 | 127];
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+        // A zero mask leaves the payload bytes as they are.
+        header.extend_from_slice(&[0; 4]);
+        header
+    }
+
+    /// `message` as client frames of at most `frame_len` bytes.
+    fn ws_message_frames(message: &[u8], frame_len: usize) -> Vec<u8> {
+        let count = message.len().div_ceil(frame_len);
+        let mut frames = Vec::new();
+        for (i, chunk) in message.chunks(frame_len).enumerate() {
+            let opcode = u8::from(i == 0);
+            let fin = if i + 1 == count { 0x80 } else { 0 };
+            frames.extend(ws_frame_header(fin | opcode, chunk.len()));
+            frames.extend_from_slice(chunk);
+        }
+        frames
+    }
+
+    /// An initialized, unsigned `/graphql/ws` socket on the full router.
+    async fn ws_message_limit_socket() -> tokio::net::TcpStream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(crate::test_support::test_state_lazy());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        connect_ws(addr).await
+    }
+
+    /// A subscribe message padded with whitespace to `total` bytes.
+    fn padded_ws_subscribe(total: usize) -> Vec<u8> {
+        let mut message =
+            br#"{"id":"1","type":"subscribe","payload":{"query":"{ __typename }"}}"#.to_vec();
+        message.resize(total, b' ');
+        message
+    }
+
+    async fn assert_ws_closes(mut stream: tokio::net::TcpStream, case: &str) {
+        // A reset counts as closed; a reply followed by silence does not.
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: socket stayed open"));
+        assert!(
+            !String::from_utf8_lossy(&rest).contains("__typename"),
+            "{case}: the message was executed"
+        );
+    }
+
+    /// The frame is refused on its declared length, before any payload arrives.
+    #[tokio::test]
+    async fn graphql_ws_refuses_an_oversized_frame_before_its_payload() {
+        let mut stream = ws_message_limit_socket().await;
+        stream
+            .write_all(&ws_frame_header(0x81, SIGNED_BODY_LIMIT + 1))
+            .await
+            .unwrap();
+        assert_ws_closes(stream, "oversized frame").await;
+    }
+
+    /// Fragments each within the frame limit must not add up past the message limit.
+    #[tokio::test]
+    async fn graphql_ws_refuses_an_oversized_fragmented_message() {
+        let mut stream = ws_message_limit_socket().await;
+        let message = padded_ws_subscribe(SIGNED_BODY_LIMIT + 1);
+        let frames = ws_message_frames(&message, SIGNED_BODY_LIMIT);
+        stream.write_all(&frames).await.unwrap();
+        assert_ws_closes(stream, "oversized message").await;
+    }
+
+    #[tokio::test]
+    async fn graphql_ws_message_limit_is_inclusive() {
+        for frame_len in [SIGNED_BODY_LIMIT, SIGNED_BODY_LIMIT / 2] {
+            let mut stream = ws_message_limit_socket().await;
+            let message = padded_ws_subscribe(SIGNED_BODY_LIMIT);
+            let frames = ws_message_frames(&message, frame_len);
+            stream.write_all(&frames).await.unwrap();
+            let reply =
+                tokio::time::timeout(Duration::from_secs(5), ws_recv_op_frames(&mut stream, "1"))
+                    .await
+                    .expect("a message at the limit is answered");
+            assert!(
+                reply[0].contains("QueryRoot"),
+                "{frame_len}-byte frames: {reply:?}"
+            );
+        }
+    }
+
+    /// A chunked `POST /graphql` body of `total` bytes, and a count of the bytes
+    /// the server pulled from it.
+    fn counted_graphql_request(
+        headers: &[(&str, &str)],
+        prefix: &str,
+        total: usize,
+    ) -> (
+        Request<Body>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let read = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = read.clone();
+        let padding = bytes::Bytes::from(vec![b' '; 64 * 1024]);
+        let first = bytes::Bytes::from(prefix.to_string());
+        let mut left = total - first.len();
+        let chunks = std::iter::once(first).chain(std::iter::from_fn(move || {
+            let n = left.min(padding.len());
+            left -= n;
+            (n > 0).then(|| padding.slice(..n))
+        }));
+        let body = Body::from_stream(futures::stream::iter(chunks.map(move |chunk| {
+            counter.fetch_add(chunk.len(), Ordering::SeqCst);
+            Ok::<_, std::io::Error>(chunk)
+        })));
+        let mut builder = Request::builder().method("POST").uri("/graphql");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(body).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.10:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        (req, read)
+    }
+
+    /// The GraphQL extractor reads the raw body to its end and never consults
+    /// axum's `DefaultBodyLimit`, so an unsigned caller needs its own bound. The
+    /// byte count matters as much as the status: a limit checked after the read
+    /// would return the same 413 having buffered everything.
+    #[tokio::test]
+    async fn graphql_post_refuses_an_oversized_body_from_every_caller() {
+        let json = ("content-type", "application/json");
+        let multipart = ("content-type", "multipart/form-data; boundary=b");
+        let query = r#"{"query":"{ __typename }"}"#;
+        let part = "--b\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n";
+        let understated = [json, ("content-length", "26")];
+        let signature = [json, ("signature-input", "sig1=()")];
+        for (name, headers, prefix) in [
+            ("unsigned json", &[json][..], query),
+            ("unsigned, no content type", &[][..], query),
+            ("unsigned multipart", &[multipart][..], part),
+            ("unsigned, understated length", &understated[..], query),
+            ("signature headers", &signature[..], query),
+        ] {
+            let app = build_router(crate::test_support::test_state_lazy());
+            let (req, read) = counted_graphql_request(headers, prefix, 4 * SIGNED_BODY_LIMIT);
+            let response = app.oneshot(req).await.unwrap();
+            let read = read.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "{name}: status after reading {read} bytes"
+            );
+            assert!(
+                read <= SIGNED_BODY_LIMIT + 64 * 1024,
+                "{name}: read {read} bytes past the {SIGNED_BODY_LIMIT}-byte limit"
+            );
+            assert_eq!(read_graphql_json(response).await["error"], "body_too_large");
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_post_unsigned_body_limit_is_inclusive() {
+        for (total, expected) in [
+            (SIGNED_BODY_LIMIT, axum::http::StatusCode::OK),
+            (
+                SIGNED_BODY_LIMIT + 1,
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let app = build_router(crate::test_support::test_state_lazy());
+            let (req, _) = counted_graphql_request(
+                &[("content-type", "application/json")],
+                r#"{"query":"{ __typename }"}"#,
+                total,
+            );
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{total} bytes");
+            if expected == axum::http::StatusCode::OK {
+                let body = read_graphql_json(response).await;
+                assert_eq!(body["data"]["__typename"], "QueryRoot", "{body}");
+            }
+        }
+    }
+
+    /// A stalled unsigned sender is dropped at the same deadline as a signed one.
+    #[tokio::test(start_paused = true)]
+    async fn graphql_post_times_out_a_stalled_unsigned_body() {
+        let app = build_router(crate::test_support::test_state_lazy());
+        let mut req = build_graphql_request("", None);
+        *req.body_mut() = Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let response = tokio::time::timeout(SIGNED_BODY_READ_TIMEOUT * 2, app.oneshot(req))
+            .await
+            .expect("a stalled unsigned body must not hold the request open")
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            read_graphql_json(response).await["error"],
+            "body_read_timeout"
+        );
     }
 
     async fn read_graphql_json(response: axum::response::Response) -> serde_json::Value {

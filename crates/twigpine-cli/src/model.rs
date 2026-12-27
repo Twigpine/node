@@ -652,6 +652,26 @@ fn write_no_follow(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 
 // ── .gitignore managed block ────────────────────────────────────────────────
 
+/// Read `.gitignore`, which may be absent. Anything that would make the rewrite
+/// drop a user's rule is an error: text we cannot read, or a managed block with no
+/// end line, whose extent is unknown.
+fn read_gitignore(path: &Path) -> Result<String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let mut lines = text.lines().map(str::trim_end);
+    if lines.any(|l| l == GITIGNORE_BEGIN) && !lines.any(|l| l == GITIGNORE_END) {
+        bail!(
+            "the block starting {GITIGNORE_BEGIN:?} in {} has no end line; \
+             add {GITIGNORE_END:?} after its last path",
+            path.display()
+        );
+    }
+    Ok(text)
+}
+
 /// Insert or replace the managed block so it lists exactly `paths`; an empty
 /// list removes the block. Idempotent: rewriting the same list yields the
 /// same file content.
@@ -969,7 +989,7 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
 
     // 1. Scan and refuse tracked large files before anything else happens.
     let gitignore_path = root.join(".gitignore");
-    let existing_gitignore = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
+    let existing_gitignore = read_gitignore(&gitignore_path)?;
     let scan = scan_files(&root, &existing_gitignore, args.chunk_threshold_bytes)?;
     if !scan.refused.is_empty() {
         bail!(
@@ -1219,7 +1239,7 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
     }
     let new_gitignore = upsert_managed_block(&existing_gitignore, &scan.chunked_files);
     if new_gitignore != existing_gitignore {
-        let current = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
+        let current = read_gitignore(&gitignore_path)?;
         if current != existing_gitignore {
             bail!(
                 ".gitignore changed while blocks uploaded; re-run to publish \

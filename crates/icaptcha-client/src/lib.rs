@@ -14,6 +14,7 @@
 //! directly; `twigpine` (async) calls it via `tokio::task::spawn_blocking`.
 
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -36,6 +37,70 @@ pub const PROOF_HEADER: &str = "x-icaptcha-proof";
 /// control characters before printing (CWE-150, same treatment as #137).
 const MAX_ERR_BYTES: u64 = 4096;
 const MAX_ERR_CHARS: usize = 500;
+
+/// Cap on a successful response body. A challenge or a proof is a few KB at most;
+/// the service is not trusted to keep it that way.
+const MAX_BODY_BYTES: u64 = 64 * 1024;
+
+/// Deadline for one request, response body included. It is set on each request
+/// because a blocking client's own timeout restarts on every `Read` of the body,
+/// so a service that trickles bytes could hold the caller far past it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read a body to its end, refusing more than `cap` bytes and stopping at
+/// `deadline`.
+///
+/// A blocking response applies the request timeout to every `Read`, not to the
+/// body as a whole, so a service that keeps a trickle of bytes flowing can hold
+/// the caller far past one budget. Checking the deadline between reads bounds
+/// the whole collection to one budget plus the read in flight (which reqwest
+/// still bounds by the request timeout). `what` names the response in errors.
+fn read_body_capped<R: Read>(
+    mut body: R,
+    cap: u64,
+    deadline: Instant,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            bail!("iCaptcha {what} did not finish within the request deadline");
+        }
+        let n = body
+            .read(&mut chunk)
+            .with_context(|| format!("read iCaptcha {what}"))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > cap {
+            bail!("iCaptcha {what} is larger than {cap} bytes");
+        }
+    }
+}
+
+/// Parse a successful JSON response, refusing a body over [`MAX_BODY_BYTES`]
+/// without reading the rest of it. `what` names the response in errors.
+fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    deadline: Instant,
+    what: &str,
+) -> Result<T> {
+    let buf = read_body_capped(
+        resp.take(MAX_BODY_BYTES + 1),
+        MAX_BODY_BYTES,
+        deadline,
+        what,
+    )?;
+    // serde quotes the offending input in its message, so it is service text too.
+    serde_json::from_slice(&buf).map_err(|e| {
+        anyhow!(
+            "parse iCaptcha {what}: {}",
+            sanitize_excerpt(&e.to_string())
+        )
+    })
+}
 
 /// Read a bounded error body and return a control-char-stripped, length-capped
 /// single-line excerpt safe to print to a terminal.
@@ -331,21 +396,22 @@ pub type Solver<'a> = dyn Fn(&Challenge) -> Option<String> + 'a;
 /// (anagram/logic/LLM); pass `None` to fall back to an interactive stdin prompt.
 pub fn obtain_proof(cfg: &IcaptchaCfg, solver: Option<&Solver>) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build iCaptcha http client")?;
-    obtain_proof_with(&client, cfg, solver, interactive_prompt)
+    obtain_proof_with(&client, REQUEST_TIMEOUT, cfg, solver, interactive_prompt)
 }
 
-/// [`obtain_proof`] with the HTTP client and the last-resort prompt supplied by
-/// the caller, so tests can run it without proxy env or a terminal.
+/// [`obtain_proof`] with the HTTP client, the per-request deadline and the
+/// last-resort prompt supplied by the caller, so tests can run it without proxy
+/// env, a long wait or a terminal.
 fn obtain_proof_with(
     client: &reqwest::blocking::Client,
+    timeout: Duration,
     cfg: &IcaptchaCfg,
     solver: Option<&Solver>,
     prompt: impl Fn(&Challenge) -> Option<String>,
 ) -> Result<String> {
-    let mut challenge = request_challenge(client, cfg)?;
+    let mut challenge = request_challenge(client, timeout, cfg)?;
     for _ in 0..MAX_ROUNDS {
         let answer = solvers::solve(&challenge.kind, &challenge.prompt)
             .or_else(|| solver.and_then(|s| s(&challenge)))
@@ -365,15 +431,24 @@ fn obtain_proof_with(
         let pow_nonce = match &challenge.pow {
             Some(p) => Some(pow::solve(p).ok_or_else(|| {
                 anyhow!(
-                    "cannot solve iCaptcha proof-of-work (algorithm '{}', difficulty {})",
+                    "cannot solve iCaptcha proof-of-work (algorithm '{}', difficulty {}; \
+                     this client accepts at most {} and caps the nonce search)",
                     sanitize_excerpt(&p.algorithm),
-                    p.difficulty
+                    p.difficulty,
+                    pow::MAX_DIFFICULTY
                 )
             })?),
             None => None,
         };
 
-        match submit_answer(client, cfg, &challenge.token, &answer, pow_nonce.as_deref())? {
+        match submit_answer(
+            client,
+            timeout,
+            cfg,
+            &challenge.token,
+            &answer,
+            pow_nonce.as_deref(),
+        )? {
             AnswerResult::Passed { proof } => return Ok(proof),
             AnswerResult::Continue { challenge: next } => challenge = next,
             AnswerResult::Failed { reason } => {
@@ -384,28 +459,34 @@ fn obtain_proof_with(
     bail!("iCaptcha not solved within {MAX_ROUNDS} rounds")
 }
 
-fn request_challenge(client: &reqwest::blocking::Client, cfg: &IcaptchaCfg) -> Result<Challenge> {
+fn request_challenge(
+    client: &reqwest::blocking::Client,
+    timeout: Duration,
+    cfg: &IcaptchaCfg,
+) -> Result<Challenge> {
     let url = format!("{}/v1/challenge", cfg.url.trim_end_matches('/'));
     let body = json!({
         "requesterId": cfg.did,
         "requiredLevel": cfg.level,
         "types": SOLVABLE_TYPES,
     });
-    let mut req = client.post(&url).json(&body);
+    let mut req = client.post(&url).timeout(timeout).json(&body);
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
+    let deadline = Instant::now() + timeout;
     let resp = req.send().with_context(|| format!("POST {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = error_excerpt(resp);
         bail!("iCaptcha challenge request failed ({status}): {text}");
     }
-    resp.json::<Challenge>().context("parse iCaptcha challenge")
+    read_json(resp, deadline, "challenge")
 }
 
 fn submit_answer(
     client: &reqwest::blocking::Client,
+    timeout: Duration,
     cfg: &IcaptchaCfg,
     token: &str,
     answer: &str,
@@ -416,18 +497,18 @@ fn submit_answer(
     if let Some(nonce) = pow_nonce {
         body["powNonce"] = json!(nonce);
     }
-    let mut req = client.post(&url).json(&body);
+    let mut req = client.post(&url).timeout(timeout).json(&body);
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
+    let deadline = Instant::now() + timeout;
     let resp = req.send().with_context(|| format!("POST {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = error_excerpt(resp);
         bail!("iCaptcha answer request failed ({status}): {text}");
     }
-    resp.json::<AnswerResult>()
-        .context("parse iCaptcha answer result")
+    read_json(resp, deadline, "answer result")
 }
 
 fn interactive_prompt_io<R: std::io::BufRead, W: std::io::Write>(
@@ -787,7 +868,7 @@ mod tests {
             .build()
             .expect("direct client");
         let no_prompt = |_: &Challenge| None;
-        let err = obtain_proof_with(&direct, &cfg, None, no_prompt)
+        let err = obtain_proof_with(&direct, REQUEST_TIMEOUT, &cfg, None, no_prompt)
             .expect_err("riddle challenge must fail")
             .to_string();
         assert!(!err.contains('\x1b'), "ESC leaked in kind error: {err:?}");
@@ -824,7 +905,7 @@ mod tests {
             level: 1,
             api_key: None,
         };
-        let pow_err = obtain_proof_with(&direct, &pow_cfg, None, no_prompt)
+        let pow_err = obtain_proof_with(&direct, REQUEST_TIMEOUT, &pow_cfg, None, no_prompt)
             .expect_err("unknown pow algorithm must fail")
             .to_string();
         assert!(
@@ -839,6 +920,312 @@ mod tests {
             pow_err.contains("bogus[2Jalg"),
             "unexpected pow error: {pow_err:?}"
         );
+    }
+
+    // ── Bounds on what the service can make this client read or compute ────
+
+    fn direct_client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("direct client")
+    }
+
+    fn cfg_for(url: String) -> IcaptchaCfg {
+        IcaptchaCfg {
+            url,
+            did: "did:key:zTEST".into(),
+            level: 1,
+            api_key: None,
+        }
+    }
+
+    const CHALLENGE_JSON: &str = r#"{"challengeId":"c1","type":"arithmetic","difficulty":1,"prompt":"What is 2 + 2?","token":"tok-1"}"#;
+    const PASSED_JSON: &str = r#"{"status":"passed","proof":"proof-1"}"#;
+
+    /// Accept one connection within a deadline. A client that fails before it
+    /// connects would otherwise leave the server thread blocked in `accept`,
+    /// and `join` would hang instead of reporting the failure.
+    fn accept_with_deadline(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        use std::time::Instant;
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the client made no connection before the deadline"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
+    /// Read one HTTP request, headers and body, off `stream`.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).expect("read request");
+            assert!(n > 0, "request ended early");
+            seen.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len: usize = text[..end]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .expect("content-length");
+                if seen.len() >= end + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Serve `replies` in order, one connection each. The last reply is followed
+    /// by `padding` bytes of JSON whitespace, so the document stays valid at any
+    /// length. Returns the padding bytes the client let the server send.
+    fn serve(
+        replies: Vec<&'static str>,
+        padding: usize,
+    ) -> (String, std::thread::JoinHandle<usize>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let last = replies.len() - 1;
+            let mut sent = 0;
+            for (i, reply) in replies.into_iter().enumerate() {
+                let mut stream = accept_with_deadline(&listener);
+                read_request(&mut stream);
+                let pad = if i == last { padding } else { 0 };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}",
+                    reply.len() + pad
+                )
+                .expect("write reply");
+                let chunk = [b' '; 16 * 1024];
+                while sent < pad {
+                    let n = chunk.len().min(pad - sent);
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+            sent
+        });
+        (url, handle)
+    }
+
+    /// Far more than the socket buffers hold, so a client that stops reading is
+    /// told apart from one that reads everything and checks the size afterwards.
+    const HUGE: usize = 64 * 1024 * 1024;
+
+    #[test]
+    fn oversized_success_bodies_are_refused_without_being_read() {
+        for (endpoint, replies) in [
+            ("challenge", vec![CHALLENGE_JSON]),
+            ("answer", vec![CHALLENGE_JSON, PASSED_JSON]),
+        ] {
+            let (url, server) = serve(replies, HUGE);
+            let result = obtain_proof_with(
+                &direct_client(),
+                REQUEST_TIMEOUT,
+                &cfg_for(url),
+                None,
+                |_| None,
+            );
+            let sent = server.join().expect("server thread");
+            assert!(
+                sent < HUGE / 2,
+                "{endpoint}: client read an oversized body ({sent} bytes sent)"
+            );
+            let err = result.expect_err("oversized body must fail").to_string();
+            assert!(
+                err.contains(endpoint) && err.contains("larger than"),
+                "{endpoint}: unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_error_does_not_carry_raw_response_text() {
+        let (url, server) = serve(
+            vec![
+                CHALLENGE_JSON,
+                r#"{"status":"\u001b[2J\u202espoof","proof":"p"}"#,
+            ],
+            0,
+        );
+        let err = obtain_proof_with(
+            &direct_client(),
+            REQUEST_TIMEOUT,
+            &cfg_for(url),
+            None,
+            |_| None,
+        )
+        .expect_err("unknown status must fail");
+        server.join().expect("server thread");
+        // The whole chain, which is what `main` returning an error prints.
+        let shown = format!("{err:#}");
+        assert!(shown.contains("spoof"), "vector lost: {shown:?}");
+        assert!(
+            !shown
+                .chars()
+                .any(|c| c.is_control() || twigpine_core::sanitize::is_bidi_format(c)),
+            "raw response text in error: {shown:?}"
+        );
+    }
+
+    /// A body that trickles in must hit one deadline for the whole request, not
+    /// restart the clock on every byte.
+    #[test]
+    fn a_trickled_body_hits_the_request_deadline() {
+        use std::io::Write;
+        for (endpoint, status, first) in [
+            ("challenge", "200 OK", None),
+            ("answer", "200 OK", Some(CHALLENGE_JSON)),
+            ("challenge", "503 Service Unavailable", None),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let server = std::thread::spawn(move || {
+                if let Some(reply) = first {
+                    let mut stream = accept_with_deadline(&listener);
+                    read_request(&mut stream);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .expect("write reply");
+                }
+                let mut stream = accept_with_deadline(&listener);
+                read_request(&mut stream);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: 4000\r\n\r\n");
+                // Every gap is well inside the deadline; the whole body is not.
+                for _ in 0..40 {
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let started = std::time::Instant::now();
+            let deadline = Duration::from_millis(500);
+            let result =
+                obtain_proof_with(&direct_client(), deadline, &cfg_for(url), None, |_| None);
+            let took = started.elapsed();
+            server.join().expect("server thread");
+            assert!(result.is_err());
+            assert!(
+                took < Duration::from_secs(2),
+                "{endpoint} {status}: a trickled body held the client for {took:?}"
+            );
+        }
+    }
+
+    /// A body that keeps a byte flowing, each gap well inside the request
+    /// timeout, the way a service that never finishes a response does.
+    struct Trickle {
+        gap: Duration,
+        left: usize,
+    }
+
+    impl std::io::Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.gap);
+            buf[0] = b' ';
+            self.left -= 1;
+            Ok(1)
+        }
+    }
+
+    /// Each gap here is far inside the request timeout, so a per-read clock
+    /// never fires; the whole body must still stop at one deadline.
+    #[test]
+    fn a_continuously_trickled_body_stops_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let err = read_body_capped(
+            Trickle {
+                gap: Duration::from_millis(10),
+                left: 400,
+            },
+            MAX_BODY_BYTES,
+            started + Duration::from_millis(100),
+            "challenge",
+        )
+        .expect_err("a body that outlives the deadline must fail");
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(1),
+            "the body read restarted the clock on every byte: {took:?}"
+        );
+        assert!(err.to_string().contains("deadline"), "{err}");
+    }
+
+    #[test]
+    fn success_body_cap_is_exact() {
+        let fits = MAX_BODY_BYTES as usize - PASSED_JSON.len();
+        for (padding, ok) in [(0, true), (fits, true), (fits + 1, false)] {
+            let (url, server) = serve(vec![CHALLENGE_JSON, PASSED_JSON], padding);
+            let result = obtain_proof_with(
+                &direct_client(),
+                REQUEST_TIMEOUT,
+                &cfg_for(url),
+                None,
+                |_| None,
+            );
+            server.join().expect("server thread");
+            assert_eq!(result.is_ok(), ok, "padding {padding}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn excessive_pow_difficulty_fails_before_any_answer_is_sent() {
+        let mut server = mockito::Server::new();
+        // sha256("c2580320:0") has 25 leading zero bits, so without a ceiling
+        // this is solved at once and submitted.
+        let _challenge = server
+            .mock("POST", "/v1/challenge")
+            .with_body(
+                r#"{"challengeId":"c2580320","type":"arithmetic","difficulty":1,"prompt":"What is 2 + 2?","token":"t","pow":{"algorithm":"sha256-leading-zero-bits","challenge":"c2580320","difficulty":25}}"#,
+            )
+            .create();
+        let answer = server
+            .mock("POST", "/v1/answer")
+            .with_body(PASSED_JSON)
+            .expect(0)
+            .create();
+        let err = obtain_proof_with(
+            &direct_client(),
+            REQUEST_TIMEOUT,
+            &cfg_for(server.url()),
+            None,
+            |_| None,
+        )
+        .expect_err("difficulty above the ceiling must fail")
+        .to_string();
+        assert!(
+            err.contains("difficulty 25") && err.contains("at most 24"),
+            "unexpected error: {err:?}"
+        );
+        answer.assert();
     }
 
     // ── P2: never talk to (or hand a key to) an untrusted node-chosen URL ──
