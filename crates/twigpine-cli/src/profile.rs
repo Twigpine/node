@@ -589,10 +589,4 @@ mod tests {
             Some("testbot")
         );
     }
-
-    #[test]
-    fn test_bio_length_validation() {
-        let long_bio = "a".repeat(281);
-        assert!(long_bio.len() > 280);
-    }
 }

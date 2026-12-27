@@ -309,14 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn node_did_hash_matches_solidity_keccak() {
-        let did = "did:key:z6MksHu3VKbRLLTpDMJmhqSrLKJeYoondrQkpmhmcfTbWxMf";
-        let hash = keccak256(did.as_bytes());
-        // Sanity: keccak of a non-empty string is non-zero
-        assert_ne!(hash, B256::ZERO);
-    }
-
-    #[test]
     fn format_token_whole() {
         let amt = U256::from(10_000u64) * U256::from(10u64).pow(U256::from(18));
         assert_eq!(format_token(amt), "10000");

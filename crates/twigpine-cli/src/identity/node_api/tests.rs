@@ -274,7 +274,7 @@ async fn witness_key_fetch_rejects_plaintext_remote_before_requesting() {
         .await
         .unwrap_err();
     assert!(
-        chain_text(&err).contains("plaintext") || chain_text(&err).contains("http"),
+        chain_text(&err).contains("plaintext http"),
         "plaintext remote transport must be refused: {err}"
     );
 }

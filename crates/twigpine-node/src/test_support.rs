@@ -2078,7 +2078,7 @@ mod tests {
             text.contains("ucan-secret-for-reserved-only"),
             "reserved assignee must receive UCAN: {text}"
         );
-        assert!(text.contains("\"status\":\"claimed\"") || text.contains("claimed"));
+        assert!(text.contains("\"status\":\"claimed\""), "got: {text}");
     }
 
     /// Open (unassigned) pending tasks remain first-claimer-wins after the

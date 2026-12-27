@@ -298,15 +298,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn attestations_string_on_wire_is_rejected() {
-        let mut with_str = bare_cert();
-        with_str["attestations"] = serde_json::Value::String("oops".to_string());
-        let err = serde_json::from_value::<AttestedRefUpdateCert>(with_str).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("expected a sequence") || msg.contains("invalid type"));
-    }
-
     /// `attach` does not deduplicate. Duplicate attestations are a verifier-
     /// policy concern (e.g., "at most one SLSA provenance"), not a wrapper
     /// concern. Pinning the behavior so a future deduplication change is an

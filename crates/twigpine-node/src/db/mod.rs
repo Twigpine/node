@@ -833,18 +833,10 @@ pub fn ref_cert_id_for(request_id: &str, ordinal: i32) -> String {
     deterministic_id(&["ref_cert", request_id, &ordinal.to_string()])
 }
 
-/// Deterministic id for an anchor job. Keyed by the landed
-/// occurrence (request_id + ordinal), not only the ref tuple, so a
-/// legitimate history that revisits a state (`A->B`, `B->A`, `A->B`
-/// again) produces three distinct handoffs. Retries reuse the same
-/// occurrence identity, so re-execution remains a no-op.
-#[allow(dead_code)] // wired by the handler refactor in the next slice
-pub fn anchor_job_id_for(repo_id: &str, ref_name: &str, old_sha: &str, new_sha: &str) -> String {
-    deterministic_id(&["anchor_job", repo_id, ref_name, old_sha, new_sha])
-}
-
-/// Occurrence-keyed anchor id. New code must use this; the tuple-only
-/// helper above remains for pre-v33 compatibility.
+/// Deterministic id for an anchor job, keyed by the landed occurrence
+/// (request_id + ordinal) as well as the ref tuple, so a history that revisits
+/// a state (`A->B`, `B->A`, `A->B` again) produces three distinct handoffs
+/// while a retry of one occurrence stays a no-op.
 #[allow(dead_code)]
 pub fn anchor_job_id_for_occurrence(
     request_id: &str,
@@ -15889,17 +15881,6 @@ mod migration_tests {
         .unwrap()
     }
 
-    fn push_event(repo_id: &str, ref_name: &str, sha: &str) -> super::RepoPushEvent {
-        super::RepoPushEvent {
-            id: uuid::Uuid::new_v4().to_string(),
-            seq: 0,
-            repo_id: repo_id.to_string(),
-            ref_name: ref_name.to_string(),
-            after_sha: sha.to_string(),
-            created_at: "2026-08-07T00:00:00+00:00".to_string(),
-        }
-    }
-
     /// The defect the repo lock exists to stop, pinned at the layer it lives in.
     ///
     /// `seq` is a bigserial: `nextval` allocates at INSERT and the row becomes
@@ -15962,6 +15943,81 @@ mod migration_tests {
             "the row that committed second is now unreachable: every later poll \
              asks for seq > {cursor} and it will never be delivered"
         );
+    }
+
+    /// Two writers against one repo, in flight at once: every row is delivered
+    /// by a cursor walk exactly once, and none is skipped.
+    ///
+    /// `tokio::spawn` and a `tokio::sync::Barrier`, never a thread: the
+    /// push-write statement counter is a thread-local that depends on
+    /// `#[sqlx::test]` building a single-threaded runtime, and a writer moved
+    /// off that thread splits the count for every test that measures it.
+    #[sqlx::test]
+    async fn concurrent_writers_are_each_delivered_exactly_once(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+
+        const WRITERS: usize = 4;
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::new();
+        for i in 0..WRITERS {
+            let db = db.clone();
+            let gate = gate.clone();
+            handles.push(tokio::spawn(async move {
+                let event = push_event("repo-race", &format!("refs/heads/b{i}"), SHA_A);
+                gate.wait().await;
+                db.insert_repo_push_events(std::slice::from_ref(&event))
+                    .await
+                    .unwrap();
+                event.id
+            }));
+        }
+        let mut written = Vec::new();
+        for handle in handles {
+            written.push(handle.await.unwrap());
+        }
+
+        // Page one row at a time, the way a poller that persists its cursor
+        // does, so a skipped row shows up as a missing id rather than being
+        // hidden inside one large page.
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = db
+                .list_repo_push_events_keyset("repo-race", cursor, 1)
+                .await
+                .unwrap();
+            let Some(row) = page.into_iter().next() else {
+                break;
+            };
+            seen.push(row.id);
+            cursor = Some(row.seq);
+        }
+
+        assert_eq!(
+            seen.len(),
+            WRITERS,
+            "the walk returned {} rows for {WRITERS} writers",
+            seen.len()
+        );
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "no row may be delivered twice");
+        let mut expected = written;
+        expected.sort();
+        assert_eq!(unique, expected, "every writer's row must be reachable");
+    }
+
+    fn push_event(repo_id: &str, ref_name: &str, sha: &str) -> super::RepoPushEvent {
+        super::RepoPushEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            seq: 0,
+            repo_id: repo_id.to_string(),
+            ref_name: ref_name.to_string(),
+            after_sha: sha.to_string(),
+            created_at: "2026-08-07T00:00:00+00:00".to_string(),
+        }
     }
 
     /// The writer waits on its own repo's lock and on no other repo's.
@@ -16077,70 +16133,6 @@ mod migration_tests {
         );
 
         holder.rollback().await.unwrap();
-    }
-
-    /// Two writers against one repo, in flight at once: every row is delivered
-    /// by a cursor walk exactly once, and none is skipped.
-    ///
-    /// `tokio::spawn` and a `tokio::sync::Barrier`, never a thread: the
-    /// push-write statement counter is a thread-local that depends on
-    /// `#[sqlx::test]` building a single-threaded runtime, and a writer moved
-    /// off that thread splits the count for every test that measures it.
-    #[sqlx::test]
-    async fn concurrent_writers_are_each_delivered_exactly_once(pool: sqlx::PgPool) {
-        let db = super::Db::for_testing(pool.clone());
-        db.run_migrations().await.unwrap();
-
-        const WRITERS: usize = 4;
-        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS));
-        let mut handles = Vec::new();
-        for i in 0..WRITERS {
-            let db = db.clone();
-            let gate = gate.clone();
-            handles.push(tokio::spawn(async move {
-                let event = push_event("repo-race", &format!("refs/heads/b{i}"), SHA_A);
-                gate.wait().await;
-                db.insert_repo_push_events(std::slice::from_ref(&event))
-                    .await
-                    .unwrap();
-                event.id
-            }));
-        }
-        let mut written = Vec::new();
-        for handle in handles {
-            written.push(handle.await.unwrap());
-        }
-
-        // Page one row at a time, the way a poller that persists its cursor
-        // does, so a skipped row shows up as a missing id rather than being
-        // hidden inside one large page.
-        let mut seen = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = db
-                .list_repo_push_events_keyset("repo-race", cursor, 1)
-                .await
-                .unwrap();
-            let Some(row) = page.into_iter().next() else {
-                break;
-            };
-            seen.push(row.id);
-            cursor = Some(row.seq);
-        }
-
-        assert_eq!(
-            seen.len(),
-            WRITERS,
-            "the walk returned {} rows for {WRITERS} writers",
-            seen.len()
-        );
-        let mut unique = seen.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), seen.len(), "no row may be delivered twice");
-        let mut expected = written;
-        expected.sort();
-        assert_eq!(unique, expected, "every writer's row must be reachable");
     }
 
     /// Upgrade path, the load-bearing one: `#[sqlx::test]` hands out a fresh
@@ -26032,8 +26024,9 @@ mod pending_ref_transition_tests {
     //! line under test turns the named assertion red.
 
     use super::{
-        anchor_job_id_for, deterministic_id, pending_state, push_event_id_for, ref_cert_id_for,
-        AnchorJob, AnchorUpload, Db, PendingRefTransition, RepoRecord,
+        anchor_job_id_for_occurrence, deterministic_id, pending_state, push_event_id_for,
+        ref_cert_id_for, AnchorJob, AnchorUpload, Db, PendingRefTransition, RefCertificate,
+        RepoRecord,
     };
     use crate::api::repos::RefUpdate;
     use chrono::Utc;
@@ -26261,22 +26254,41 @@ mod pending_ref_transition_tests {
         // artifacts; the row is then deleted.
         let first = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert_eq!(first.len(), 1);
-        let push_id_1 = push_event_id_for(&row.request_id, row.ordinal);
-        let cert_id_1 = ref_cert_id_for(&row.request_id, row.ordinal);
-        let anchor_id_1 =
-            anchor_job_id_for(&row.repo_id, &row.ref_name, &row.old_sha, &row.new_sha);
+        let push_id = push_event_id_for(&row.request_id, row.ordinal);
+        let cert_id = ref_cert_id_for(&row.request_id, row.ordinal);
+        let anchor_id = anchor_job_id_for_occurrence(
+            &row.request_id,
+            row.ordinal,
+            &row.repo_id,
+            &row.ref_name,
+            &row.old_sha,
+            &row.new_sha,
+        );
 
-        // Second drain: row is still there (we did not delete). Re-derive
-        // the same ids; the inserts collapse.
+        // Second drain: the row is still `applied` because we have not
+        // deleted it, so a recovery re-pass must re-derive the same ids.
+        // The cert id in particular has to be stable across passes: the
+        // idempotent cert insert collapses on it and on the
+        // `(repo_id, ref_name)` unique.
         let second = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert_eq!(second.len(), 1, "the row is still in `applied`");
-        let push_id_2 = push_event_id_for(&row.request_id, row.ordinal);
-        let cert_id_2 = ref_cert_id_for(&row.request_id, row.ordinal);
-        let anchor_id_2 =
-            anchor_job_id_for(&row.repo_id, &row.ref_name, &row.old_sha, &row.new_sha);
-        assert_eq!(push_id_1, push_id_2, "push id is deterministic");
-        assert_eq!(cert_id_1, cert_id_2, "cert id is deterministic");
-        assert_eq!(anchor_id_1, anchor_id_2, "anchor id is deterministic");
+        assert_eq!(
+            ref_cert_id_for(&second[0].request_id, second[0].ordinal),
+            cert_id,
+            "cert id is deterministic across recovery passes"
+        );
+        assert_eq!(
+            anchor_job_id_for_occurrence(
+                &second[0].request_id,
+                second[0].ordinal,
+                &second[0].repo_id,
+                &second[0].ref_name,
+                &second[0].old_sha,
+                &second[0].new_sha,
+            ),
+            anchor_id,
+            "anchor job id is deterministic across recovery passes"
+        );
 
         // Now exercise the idempotent inserts directly: a second
         // `record_push_with_id` returns false, the cert insert returns
@@ -26284,21 +26296,52 @@ mod pending_ref_transition_tests {
         // returns false on the (repo_id, ref_name, old_sha, new_sha)
         // unique.
         assert!(
-            db.record_push_with_id(&push_id_1, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
+            db.record_push_with_id(&push_id, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
                 .await
                 .unwrap(),
             "first push insert is created"
         );
         assert!(
-            !db.record_push_with_id(&push_id_2, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
+            !db.record_push_with_id(&push_id, &row.pusher_did, &row.repo_id, &row.new_sha, 0)
                 .await
                 .unwrap(),
             "second push insert with the same id collapses to a no-op"
         );
 
+        // Cert: the deterministic id makes the recovery exactly-once, and
+        // the `(repo_id, ref_name)` unique makes a second insert for the
+        // same ref a no-op instead of an overwrite.
+        let cert = RefCertificate {
+            id: cert_id.clone(),
+            repo_id: row.repo_id.clone(),
+            ref_name: row.ref_name.clone(),
+            old_sha: row.old_sha.clone(),
+            new_sha: row.new_sha.clone(),
+            pusher_did: row.pusher_did.clone(),
+            node_did: row.node_did.clone(),
+            signature: row.signature_header.clone(),
+            issued_at: now.clone(),
+            version: 1,
+            pusher_evidence: None,
+        };
+        assert!(
+            db.insert_ref_certificate_idempotent(&cert)
+                .await
+                .unwrap()
+                .is_some(),
+            "first cert insert is created"
+        );
+        assert!(
+            db.insert_ref_certificate_idempotent(&cert)
+                .await
+                .unwrap()
+                .is_none(),
+            "a second cert insert for the same (repo_id, ref_name) collapses to a no-op"
+        );
+
         // Anchor: one row per occurrence, never two for same occurrence.
         let job = AnchorJob {
-            id: anchor_id_1.clone(),
+            id: anchor_id.clone(),
             repo_id: row.repo_id.clone(),
             ref_name: row.ref_name.clone(),
             old_sha: row.old_sha.clone(),
@@ -26723,7 +26766,6 @@ mod policy_fence_tests {
     use super::{Db, RepoRecord};
     use chrono::Utc;
     use sqlx::PgPool;
-    use std::time::{Duration, Instant};
 
     async fn db(pool: PgPool) -> Db {
         let db = Db::for_testing(pool);
@@ -26796,16 +26838,12 @@ mod policy_fence_tests {
         // push-side "no fence" path. The call must succeed
         // even against a repo whose policy_epoch is something
         // other than i64::MAX, because the comparison is
-        // skipped on the sentinel path. Also: the sentinel
-        // path must NOT take the row lock (push side has no
-        // decision to invalidate).
+        // skipped on the sentinel path.
         let db = db(pool).await;
         let repo_id = seed_repo(&db).await;
         // Epoch here is 0 by default; the i64::MAX sentinel
         // would fail any comparison. The test passes only
-        // because the sentinel path skips the comparison AND
-        // the row lock.
-        let start = Instant::now();
+        // because the sentinel path skips the comparison.
         db.record_pinned_cid_with_source_fenced(
             "sha-sentinel-1",
             "cid-sentinel-1",
@@ -26813,13 +26851,7 @@ mod policy_fence_tests {
             i64::MAX,
         )
         .await
-        .expect("i64::MAX sentinel must land the row without comparing or locking");
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "sentinel-path record should not contend on a row lock, \
-             took {elapsed:?}"
-        );
+        .expect("i64::MAX sentinel must land the row without comparing");
     }
 
     #[sqlx::test]

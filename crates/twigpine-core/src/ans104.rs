@@ -1556,10 +1556,7 @@ mod external_reference_vectors {
     ///   result = SHA384(T || B)                  = <expected>
     #[test]
     fn deephash_blob_path_1_2_3() {
-        let mut concat = Vec::with_capacity(48 + 48);
-        concat.extend_from_slice(&sha384(b"blob3"));
-        concat.extend_from_slice(&sha384(&[1u8, 2, 3]));
-        let actual = sha384(&concat);
+        let actual = deep_hash_chunk(&DeepHashChunk::Blob(vec![1, 2, 3]));
         let expected: [u8; 48] = [
             0x41, 0x30, 0x0a, 0xf7, 0x92, 0x85, 0xf8, 0x56, 0xe8, 0x33, 0x16, 0x45, 0x18, 0xc7,
             0xec, 0x49, 0x74, 0xf5, 0x86, 0x9e, 0xc7, 0x7c, 0xa3, 0x45, 0x81, 0x13, 0xfe, 0x6c,
@@ -1574,10 +1571,7 @@ mod external_reference_vectors {
     /// `SHA384(SHA384("list0")) = SHA384(SHA384("blob0") || SHA384(""))`.
     #[test]
     fn deephash_empty_blob() {
-        let mut concat = Vec::with_capacity(48 + 48);
-        concat.extend_from_slice(&sha384(b"blob0"));
-        concat.extend_from_slice(&sha384(b""));
-        let actual = sha384(&concat);
+        let actual = deep_hash_chunk(&DeepHashChunk::Blob(vec![]));
         let expected: [u8; 48] = [
             0xfb, 0xf0, 0x0c, 0xc4, 0x44, 0xf5, 0xfe, 0xa9, 0xdc, 0x3b, 0xed, 0xf6, 0x2a, 0x13,
             0xfb, 0xa8, 0xae, 0x87, 0xe7, 0x44, 0x5f, 0xc9, 0x10, 0x56, 0x7a, 0x23, 0xbe, 0xc4,
@@ -1594,27 +1588,10 @@ mod external_reference_vectors {
     ///   acc₂ = SHA384(acc₁ || deepHash(blob₂))   = result
     #[test]
     fn deephash_two_item_list() {
-        let acc0 = sha384(b"list2");
-
-        let mut c1 = Vec::with_capacity(48 + 48);
-        c1.extend_from_slice(&sha384(b"blob3"));
-        c1.extend_from_slice(&sha384(&[1u8, 2, 3]));
-        let blob1 = sha384(&c1);
-
-        let mut c2 = Vec::with_capacity(acc0.len() + blob1.len());
-        c2.extend_from_slice(&acc0);
-        c2.extend_from_slice(&blob1);
-        let acc1 = sha384(&c2);
-
-        let mut c3 = Vec::with_capacity(48 + 48);
-        c3.extend_from_slice(&sha384(b"blob3"));
-        c3.extend_from_slice(&sha384(&[4u8, 5, 6]));
-        let blob2 = sha384(&c3);
-
-        let mut c4 = Vec::with_capacity(acc1.len() + blob2.len());
-        c4.extend_from_slice(&acc1);
-        c4.extend_from_slice(&blob2);
-        let acc2 = sha384(&c4);
+        let actual = deep_hash_chunk(&DeepHashChunk::List(vec![
+            DeepHashChunk::Blob(vec![1, 2, 3]),
+            DeepHashChunk::Blob(vec![4, 5, 6]),
+        ]));
 
         let expected: [u8; 48] = [
             0x4d, 0xac, 0xdc, 0xc8, 0x1a, 0xcd, 0x09, 0xf3, 0x8c, 0x77, 0xa0, 0x7a, 0x2a, 0x7a,
@@ -1622,6 +1599,6 @@ mod external_reference_vectors {
             0x25, 0x8e, 0x8d, 0x5b, 0xa6, 0x9d, 0x14, 0xd7, 0xd6, 0x60, 0x70, 0x79, 0x7b, 0x08,
             0x38, 0x73, 0x71, 0x7c, 0x98, 0x96,
         ];
-        assert_eq!(acc2, expected);
+        assert_eq!(actual, expected);
     }
 }

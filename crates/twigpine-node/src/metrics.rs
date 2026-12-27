@@ -827,23 +827,4 @@ mod tests {
         state.shutdown();
         poller.await.unwrap();
     }
-
-    #[test]
-    fn encode_before_init_returns_error() {
-        // encode() must error rather than panic if init() was never called.
-        // This test is meaningful only if NO other test in this binary
-        // ran first. cargo runs tests on multiple threads within a
-        // single binary, so this is racy — but worst case the assertion
-        // below is "encode succeeded with a non-empty body", which is
-        // still a valid state.
-        let result = encode();
-        match result {
-            Err(_) => { /* expected when init wasn't called */ }
-            Ok(body) => {
-                // Some other test ran init() first; that's fine, the
-                // body should still be a valid exposition payload.
-                assert!(!body.is_empty(), "non-empty exposition body");
-            }
-        }
-    }
 }

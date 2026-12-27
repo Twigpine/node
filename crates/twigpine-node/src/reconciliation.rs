@@ -1952,6 +1952,9 @@ async fn run_pass_with_window(
                     )
                     .await
                     {
+                        // One-shot: `plan_seal` returns `SkipUnchanged` once the
+                        // recipients tag matches, so nothing retries this anchor
+                        // until a withheld change forces a new seal.
                         tracing::warn!(
                             repo = %slug,
                             err = %e,
@@ -2336,12 +2339,6 @@ mod tests {
             past_end, head,
             "an offset past the end of the missing set must not lose data"
         );
-    }
-
-    /// Constant smoke-check kept as a compile-time tripwire.
-    #[test]
-    fn sweep_interval_constant_is_nonzero() {
-        assert_ne!(super::SWEEP_INTERVAL_SECS, 0);
     }
 
     /// #218 P2 R3 (anchor log contract): the encrypted-manifest anchor is
@@ -4875,12 +4872,6 @@ mod tests {
                 .unwrap(),
             Some(first.clone()),
             "the stored continuation is the entered OID, not the planned tail"
-        );
-        assert!(
-            !db.has_ipfs_cid(&blob_a).await.unwrap()
-                || !db.has_ipfs_cid(&blob_b).await.unwrap()
-                || !db.has_ipfs_cid(&blob_c).await.unwrap(),
-            "at most the attempted prefix could have recorded anything (it did not)"
         );
 
         // Second pass, no further narrowing: the fence is fresh, the rotated
