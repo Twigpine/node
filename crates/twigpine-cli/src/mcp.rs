@@ -699,7 +699,8 @@ async fn call_tool(
         }
 
         "repo_list" => {
-            let repos = json_ok("repo_list", client.get("/api/v1/repos").await?).await?;
+            let repos =
+                crate::http::read_repo_list(&client, "/api/v1/repos", false, "repo_list").await?;
             Ok(serde_json::to_string_pretty(&repos)?)
         }
 
@@ -3981,6 +3982,67 @@ mod tests {
             .await
             .expect_err("oversized JSON must not be accepted");
         assert_eq!(err.to_string(), "repo_list response exceeds 8388608 bytes");
+    }
+
+    #[tokio::test]
+    async fn repo_list_via_mcp_reads_every_page() {
+        let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let _first = server
+            .mock("GET", "/api/v1/repos")
+            .with_header("X-Total-Count", "3")
+            .with_body(r#"[{"id":"a"},{"id":"b"}]"#)
+            .create_async()
+            .await;
+        let _second = server
+            .mock("GET", "/api/v1/repos?limit=200&offset=2")
+            .with_header("X-Total-Count", "3")
+            .with_body(r#"[{"id":"c"}]"#)
+            .create_async()
+            .await;
+        let out = call_tool("repo_list", json!({}), &server.url(), Some(dir.path()))
+            .await
+            .unwrap();
+        let repos: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(repos, json!([{"id": "a"}, {"id": "b"}, {"id": "c"}]));
+    }
+
+    #[tokio::test]
+    async fn repo_list_via_mcp_bounds_the_whole_listing() {
+        // Each page fits the response cap, so only a running total stops a node
+        // that keeps claiming there is more.
+        let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let pages = server
+            .mock("GET", mockito::Matcher::Regex("^/api/v1/repos".to_string()))
+            .with_header("X-Total-Count", "1000000")
+            .with_body(json!([{"id": "a", "pad": "x".repeat(3 * 1024 * 1024)}]).to_string())
+            .expect(3)
+            .create_async()
+            .await;
+        let err = call_tool("repo_list", json!({}), &server.url(), Some(dir.path()))
+            .await
+            .expect_err("an endless listing must not be accepted");
+        assert_eq!(err.to_string(), "repo_list response exceeds 8388608 bytes");
+        pages.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn repo_list_via_mcp_stops_a_node_that_drips_rows() {
+        let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let pages = server
+            .mock("GET", mockito::Matcher::Regex("^/api/v1/repos".to_string()))
+            .with_header("X-Total-Count", "1000000")
+            .with_body("[1]")
+            .expect(100)
+            .create_async()
+            .await;
+        let err = call_tool("repo_list", json!({}), &server.url(), Some(dir.path()))
+            .await
+            .expect_err("an endless listing must not be accepted");
+        assert_eq!(err.to_string(), "repo_list did not end after 100 pages");
+        pages.assert_async().await;
     }
 
     #[tokio::test]

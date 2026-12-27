@@ -1202,6 +1202,15 @@ pub struct Config {
     #[arg(long, env = "TWIGPINE_TASK_READ_RATE_LIMIT", default_value_t = 1200)]
     pub task_read_rate_limit: usize,
 
+    /// Per-client-IP rate limit for the public REST reads without a brake of
+    /// their own (repo, issue, pull request, agent, event and peer reads), in
+    /// requests per minute. Keyed on the client IP resolved through the
+    /// verified trusted-proxy configuration, so clients behind one NAT, or a
+    /// web frontend that calls the node from its server, share a budget.
+    /// `0` disables. Default: 300.
+    #[arg(long, env = "TWIGPINE_READ_RATE_LIMIT", default_value_t = 300)]
+    pub read_rate_limit: usize,
+
     /// Maximum open GraphQL WebSocket connections per resolved client IP.
     /// Excess upgrades receive HTTP 503. Default: 8.
     #[arg(

@@ -450,8 +450,7 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     let client = NodeClient::new(&node, Some(keypair));
 
     let url = format!("/api/v1/repos?owner={owner}");
-    let repos = crate::http::read_json(client.get_signed(&url).await?, "list repos").await?;
-    let repos = repos.as_array().context("expected array")?;
+    let repos = crate::http::read_repo_list(&client, &url, true, "list repos").await?;
 
     if repos.is_empty() {
         println!("No repositories found for {owner}");

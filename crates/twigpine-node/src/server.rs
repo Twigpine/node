@@ -737,9 +737,16 @@ pub fn build_router(state: AppState) -> Router {
     // ── Peer discovery routes ─────────────────────────────────────────────
     // Peer writes accept signatures when present and can require them after a
     // coordinated live-network upgrade.
+    let read_limiter = rate_limit::IpRateLimiter {
+        limiter: state.read_rate_limiter.clone(),
+        trust: state.push_limiter_trust,
+        trusted_peers: state.push_limiter_trusted_peers.clone(),
+    };
     let peer_read_routes = Router::new()
         .route("/api/v1/peers", get(peers::list_peers))
-        .route("/api/v1/peers/{did}/ping", get(peers::ping_peer));
+        .route("/api/v1/peers/{did}/ping", get(peers::ping_peer))
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(read_limiter.clone()));
 
     // /sync/trigger drives an O(peers) outbound fan-out + per-repo enqueue, so it
     // ALWAYS requires a signature (both config modes) and carries a tight per-IP
@@ -901,7 +908,11 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             auth::SignatureBodyLimit::standard(),
             auth::optional_signature,
-        ));
+        ))
+        // Outermost, so a flood is refused before signature verification. The
+        // federated route is charged here and then to its own tighter bucket.
+        .layer(middleware::from_fn(rate_limit::rate_limit_by_ip))
+        .layer(axum::Extension(read_limiter));
 
     // git-upload-pack (clone/fetch) — same raised body limit as receive-pack so
     // large pack responses from the server don't get truncated on the client side.

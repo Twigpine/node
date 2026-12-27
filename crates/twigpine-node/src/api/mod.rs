@@ -1257,8 +1257,9 @@ mod tests { async fn t() { let _ = did_matches(x, y); } }
                     "count_agents",
                     "count_pushes",
                 ] {
-                    // The legacy inventory endpoint still returns all repos
-                    // when no limit is supplied, for peer and CLI callers.
+                    // The response is one page, but the read behind it is not:
+                    // the visibility filter still runs in Rust. The per-IP read
+                    // brake on the route is what bounds repeated calls.
                     if method == "list_all_repos_deduped_with_stars"
                         && name == "list_repos"
                         && path == root.join("api/repos.rs")
