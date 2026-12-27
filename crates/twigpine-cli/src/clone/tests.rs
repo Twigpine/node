@@ -59,6 +59,21 @@ fn g(args: &[&str], dir: &Path) {
         .success());
 }
 
+// A failed `git ls-tree` must not read as "the tree has no paths": the
+// recovery arms would then stay silent about blobs they installed. An empty
+// repository has an unborn HEAD, so `ls-tree HEAD` fails there.
+#[test]
+fn tree_paths_reports_a_failed_ls_tree() {
+    let td = TempDir::new().unwrap();
+    g(&["init", "-q"], td.path());
+    let err = super::tree_paths(td.path().to_str().unwrap())
+        .expect_err("ls-tree on an unborn HEAD must fail the lookup");
+    assert!(
+        err.to_string().contains("git ls-tree failed"),
+        "the git error must be surfaced, got: {err}"
+    );
+}
+
 #[test]
 fn setup_partial_clone_excludes_withheld_path() {
     let td = TempDir::new().unwrap();
@@ -994,4 +1009,236 @@ async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
             warnings()
         );
     }
+}
+
+/// A recovered file must appear in the working tree whatever its name. Git
+/// quotes non-ASCII names in its default output, and glob characters mean
+/// something else in a sparse-checkout file, so either one used to leave the
+/// file missing after the CLI had reported it recovered.
+#[tokio::test]
+async fn recovered_files_appear_whatever_their_names() {
+    use twigpine_core::encrypt::seal_blob;
+
+    let mut names = vec![
+        "secret/b.txt",
+        "secret/caf\u{e9}.txt",
+        "secret/a[1].txt",
+        "secret/a b.txt",
+    ];
+    // Windows refuses these names outright.
+    if cfg!(unix) {
+        names.extend([
+            "secret/s*r?.txt",
+            "secret/back\\slash",
+            "secret/end ",
+            "secret/two\nlines",
+        ]);
+    }
+    for name in names {
+        let (td, url) = bare_remote(&[
+            ("public/a.txt", b"pub\n"),
+            (name, b"SECRET\n"),
+            ("secret/other.txt", b"OTHER\n"),
+        ]);
+        let bare = url.strip_prefix("file://").unwrap();
+        g(
+            &["config", "uploadpack.allowFilter", "true"],
+            Path::new(bare),
+        );
+        let dest = td.path().join("dest");
+        setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
+        // Windows' default core.autocrlf rewrites checked-out files to CRLF;
+        // pin it off so the bytes we read back are the blob's.
+        g(&["config", "core.autocrlf", "false"], &dest);
+        std::fs::remove_dir_all(bare).unwrap();
+        let out = Command::new("git")
+            .args(["-C", dest.to_str().unwrap(), "rev-parse"])
+            .arg(format!("HEAD:{name}"))
+            .output()
+            .unwrap();
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        let reader = twigpine_core::identity::Keypair::generate();
+        let mut server = mockito::Server::new_async().await;
+        let _inventory = mock_inventory(&mut server, &oid).await;
+        let _envelope = server
+            .mock(
+                "GET",
+                format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
+            )
+            .with_body(seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap())
+            .create_async()
+            .await;
+        let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+            .await
+            .unwrap();
+        assert_eq!(paths, [name]);
+
+        materialize_recovered(&dest, &paths, &server.url());
+        assert_eq!(
+            std::fs::read(dest.join(name)).ok().as_deref(),
+            Some(b"SECRET\n".as_slice()),
+            "{name:?} was reported recovered but is not in the working tree"
+        );
+        assert!(
+            !dest.join("secret/other.txt").exists(),
+            "recovering {name:?} must not include a file that was not recovered"
+        );
+    }
+}
+
+/// A recovered name a sparse line cannot spell exactly (it holds a control
+/// character) is checked out from the index by its exact path: it keeps its
+/// indexed mode and type, a `reapply` leaves it alone, and no *other* withheld
+/// file is materialized in its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_control_character_name_keeps_its_mode_and_stays_without_its_sibling() {
+    use twigpine_core::encrypt::seal_blob;
+
+    if !cfg!(unix) {
+        return;
+    }
+    let name = "secret/two\nlines";
+    let link = "secret/link\nfile";
+    let sibling = "secret/two_lines";
+    // A sibling whose name differs only by *another* control character: a
+    // character-class sparse rule would match it too.
+    let tab_sibling = "secret/two\tlines";
+    let td = TempDir::new().unwrap();
+    let origin = td.path().join("origin");
+    let bare = td.path().join("bare.git");
+    std::fs::create_dir_all(origin.join("public")).unwrap();
+    std::fs::create_dir_all(origin.join("secret")).unwrap();
+    std::fs::write(origin.join("public/a.txt"), b"pub\n").unwrap();
+    std::fs::write(origin.join("public/two_lines"), b"SIBLING\n").unwrap();
+    // The siblings' content is also public: their blobs are local even though
+    // their checkout was withheld, so an over-broad rule would show them.
+    std::fs::write(origin.join(sibling), b"SIBLING\n").unwrap();
+    std::fs::write(origin.join(tab_sibling), b"SIBLING\n").unwrap();
+    let exec = origin.join(name);
+    std::fs::write(&exec, b"SECRET\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&exec).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&exec, perm).unwrap();
+    }
+    std::os::unix::fs::symlink("../public/a.txt", origin.join(link)).unwrap();
+    g(&["init", "-q"], &origin);
+    g(&["config", "user.email", "t@t"], &origin);
+    g(&["config", "user.name", "t"], &origin);
+    g(&["add", "."], &origin);
+    g(&["commit", "-qm", "init"], &origin);
+    g(
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            origin.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+        td.path(),
+    );
+    let url = format!("file://{}", bare.display());
+    g(&["config", "uploadpack.allowFilter", "true"], &bare);
+    let dest = td.path().join("dest");
+    setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
+    g(&["config", "core.autocrlf", "false"], &dest);
+    std::fs::remove_dir_all(&bare).unwrap();
+    let oid_of = |path: &str| {
+        let out = Command::new("git")
+            .args(["-C", dest.to_str().unwrap(), "rev-parse"])
+            .arg(format!("HEAD:{path}"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let oid = oid_of(name);
+    let link_oid = oid_of(link);
+
+    let reader = twigpine_core::identity::Keypair::generate();
+    let mut server = mockito::Server::new_async().await;
+    let _inventory = server
+        .mock("GET", "/api/v1/repos/alice/myrepo/encrypted-blobs")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({ "blobs": [{ "oid": oid }, { "oid": link_oid }] }).to_string(),
+        )
+        .create_async()
+        .await;
+    let _envelope = server
+        .mock(
+            "GET",
+            format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
+        )
+        .with_body(seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap())
+        .create_async()
+        .await;
+    let _link_envelope = server
+        .mock(
+            "GET",
+            format!("/api/v1/repos/alice/myrepo/encrypted-blob/{link_oid}").as_str(),
+        )
+        .with_body(seal_blob(b"../public/a.txt", &[reader.verifying_key()]).unwrap())
+        .create_async()
+        .await;
+    let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+
+    let written = materialize_recovered(&dest, &paths, &server.url());
+    assert_eq!(written.len(), 2, "{written:?}");
+
+    for round in 0..3 {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(dest.join(name)).unwrap();
+        assert!(meta.file_type().is_file(), "round {round}");
+        assert_ne!(
+            meta.permissions().mode() & 0o111,
+            0,
+            "round {round}: lost the executable bit"
+        );
+        assert_eq!(std::fs::read(dest.join(name)).unwrap(), b"SECRET\n");
+        let link_meta = std::fs::symlink_metadata(dest.join(link)).unwrap();
+        assert!(link_meta.file_type().is_symlink(), "round {round}");
+        assert_eq!(
+            std::fs::read_link(dest.join(link)).unwrap(),
+            Path::new("../public/a.txt")
+        );
+        for withheld in [sibling, tab_sibling] {
+            assert!(
+                !dest.join(withheld).exists(),
+                "round {round}: recovering {name:?} must not materialize {withheld:?}"
+            );
+        }
+        if round < 2 {
+            // A normal git command refreshes the index stat cache; the file
+            // must survive `reapply` after that, not only while the index
+            // still calls it out of date.
+            g(&["status", "--porcelain"], &dest);
+            g(&["update-index", "--refresh"], &dest);
+            g(&["sparse-checkout", "reapply"], &dest);
+        }
+    }
+}
+
+/// The recovery summary counts only files that actually reached the working
+/// tree: a path that cannot be materialized is not reported as recovered.
+#[tokio::test]
+async fn materialize_recovered_counts_only_files_it_wrote() {
+    if !cfg!(unix) {
+        return;
+    }
+    let (td, url) = bare_remote(&[("public/a.txt", b"pub\n"), ("secret/real", b"SECRET\n")]);
+    let dest = td.path().join("dest");
+    setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
+    let missing = "secret/absent\nfile".to_string();
+    let written = materialize_recovered(&dest, &[missing], "unused");
+    assert!(
+        written.is_empty(),
+        "a file that is not in the working tree must not be counted: {written:?}"
+    );
 }
