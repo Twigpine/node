@@ -25964,7 +25964,8 @@ mod pending_ref_transition_tests {
 
     use super::{
         anchor_job_id_for_occurrence, deterministic_id, pending_state, push_event_id_for,
-        AnchorJob, AnchorUpload, Db, PendingRefTransition, RepoRecord,
+        ref_cert_id_for, AnchorJob, AnchorUpload, Db, PendingRefTransition, RefCertificate,
+        RepoRecord,
     };
     use crate::api::repos::RefUpdate;
     use chrono::Utc;
@@ -26193,6 +26194,7 @@ mod pending_ref_transition_tests {
         let first = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert_eq!(first.len(), 1);
         let push_id = push_event_id_for(&row.request_id, row.ordinal);
+        let cert_id = ref_cert_id_for(&row.request_id, row.ordinal);
         let anchor_id = anchor_job_id_for_occurrence(
             &row.request_id,
             row.ordinal,
@@ -26200,6 +26202,31 @@ mod pending_ref_transition_tests {
             &row.ref_name,
             &row.old_sha,
             &row.new_sha,
+        );
+
+        // Second drain: the row is still `applied` because we have not
+        // deleted it, so a recovery re-pass must re-derive the same ids.
+        // The cert id in particular has to be stable across passes: the
+        // idempotent cert insert collapses on it and on the
+        // `(repo_id, ref_name)` unique.
+        let second = db.list_pending_ref_transitions_applied(100).await.unwrap();
+        assert_eq!(second.len(), 1, "the row is still in `applied`");
+        assert_eq!(
+            ref_cert_id_for(&second[0].request_id, second[0].ordinal),
+            cert_id,
+            "cert id is deterministic across recovery passes"
+        );
+        assert_eq!(
+            anchor_job_id_for_occurrence(
+                &second[0].request_id,
+                second[0].ordinal,
+                &second[0].repo_id,
+                &second[0].ref_name,
+                &second[0].old_sha,
+                &second[0].new_sha,
+            ),
+            anchor_id,
+            "anchor job id is deterministic across recovery passes"
         );
 
         // Now exercise the idempotent inserts directly: a second
@@ -26218,6 +26245,37 @@ mod pending_ref_transition_tests {
                 .await
                 .unwrap(),
             "second push insert with the same id collapses to a no-op"
+        );
+
+        // Cert: the deterministic id makes the recovery exactly-once, and
+        // the `(repo_id, ref_name)` unique makes a second insert for the
+        // same ref a no-op instead of an overwrite.
+        let cert = RefCertificate {
+            id: cert_id.clone(),
+            repo_id: row.repo_id.clone(),
+            ref_name: row.ref_name.clone(),
+            old_sha: row.old_sha.clone(),
+            new_sha: row.new_sha.clone(),
+            pusher_did: row.pusher_did.clone(),
+            node_did: row.node_did.clone(),
+            signature: row.signature_header.clone(),
+            issued_at: now.clone(),
+            version: 1,
+            pusher_evidence: None,
+        };
+        assert!(
+            db.insert_ref_certificate_idempotent(&cert)
+                .await
+                .unwrap()
+                .is_some(),
+            "first cert insert is created"
+        );
+        assert!(
+            db.insert_ref_certificate_idempotent(&cert)
+                .await
+                .unwrap()
+                .is_none(),
+            "a second cert insert for the same (repo_id, ref_name) collapses to a no-op"
         );
 
         // Anchor: one row per occurrence, never two for same occurrence.

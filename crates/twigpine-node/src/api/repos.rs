@@ -11656,6 +11656,38 @@ mod tests {
         );
     }
 
+    /// The ref bound must run before git accepts the push. Ordering is the
+    /// contract: `parse_ref_updates` caps the declared refs, so running it
+    /// after the branch-protection queries or after `receive-pack` turns a
+    /// refusal into post-hoc accounting of a push git already accepted.
+    #[test]
+    fn the_ref_bound_runs_before_git_accepts_the_push() {
+        let src = include_str!("repos.rs");
+        let body = crate::test_support::scrape_source_region(
+            src,
+            Some("fn git_receive_pack("),
+            Some("\n}"),
+        )
+        .expect("git_receive_pack not found (renamed or removed?)");
+
+        let bound = body
+            .find("parse_ref_updates(&body)")
+            .expect("the receive-pack handler must parse (and cap) the declared refs");
+        let protection = body
+            .find("is_branch_protected(")
+            .expect("branch protection loop not found (renamed or removed?)");
+        let accept = body
+            .find("smart_http::receive_pack_raw_with_reflog(")
+            .expect("receive_pack call not found (renamed or removed?)");
+
+        assert!(
+            bound < protection && bound < accept,
+            "the ref bound must precede the per-ref protection queries and the \
+             receive-pack call; a bound applied after git has accepted the refs \
+             is a report, not a refusal"
+        );
+    }
+
     /// A push bigger than one chunk still records EVERY ref, and a pull request
     /// whose source branch sits past the chunk boundary still gets its head
     /// moved.
