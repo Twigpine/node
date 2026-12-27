@@ -7786,9 +7786,6 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            if status == StatusCode::NOT_FOUND {
-                break;
-            }
             assert_eq!(
                 status,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -7805,6 +7802,10 @@ mod tests {
             );
             token = next;
         }
+        assert!(
+            rungs > 1,
+            "the rule-byte ceiling must cut the scan, or there is no ladder to climb"
+        );
     }
 
     /// Scenario 8: interleaved callers stay isolated. Two source keys alternate

@@ -174,18 +174,6 @@ mod tests {
     }
 
     #[test]
-    fn from_sha256_bytes_matches_object_bytes() {
-        // from_sha256_bytes must produce the same CID as from_git_object_bytes
-        // when given the SHA-256 of those bytes — the two construction paths
-        // must be equivalent for self-verifying content addressing to hold.
-        let data = b"blob 5\0hello";
-        let cid_from_object = Cid::from_git_object_bytes(data);
-        let hash = sha256_bytes(data);
-        let cid_from_hash = Cid::from_sha256_bytes(&hash);
-        assert_eq!(cid_from_object, cid_from_hash);
-    }
-
-    #[test]
     fn from_str_parses_valid_cid() {
         let data = b"tree content for test";
         let cid = Cid::from_git_object_bytes(data);

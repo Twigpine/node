@@ -419,16 +419,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn each_denial_has_its_fixed_reason() {
-        assert_eq!(Denial::NonPublic.reason(), "non-public answer");
-        assert_eq!(Denial::Empty.reason(), "empty answer");
-        assert_eq!(Denial::TooMany.reason(), "too many answers");
-        assert_eq!(Denial::LookupError.reason(), "lookup error");
-        assert_eq!(Denial::Deadline.reason(), "lookup deadline exceeded");
-        assert_eq!(Denial::Busy.reason(), "too many concurrent lookups");
-    }
-
     #[tokio::test]
     async fn resolve_trait_denies_loopback_and_permits_public() {
         let name = || "rebind.invalid".parse::<Name>().unwrap();

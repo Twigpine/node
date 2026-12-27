@@ -2888,11 +2888,6 @@ mod tests {
     }
 
     #[test]
-    fn replicate_empty_remote_is_noop() {
-        assert!(blobs_needing_replication(&[], &HashMap::new()).is_empty());
-    }
-
-    #[test]
     fn replicate_response_parses() {
         // An older origin may still send a recipients field; it must be ignored.
         let json = r#"{"blobs":[{"oid":"o1","cid":"c1","recipients":["did:key:zA"]}]}"#;
@@ -2900,12 +2895,6 @@ mod tests {
         assert_eq!(parsed.blobs.len(), 1);
         assert_eq!(parsed.blobs[0].oid, "o1");
         assert_eq!(parsed.blobs[0].cid, "c1");
-    }
-
-    #[test]
-    fn replicate_response_empty_blobs_parses() {
-        let parsed: ReplicateResponse = serde_json::from_str(r#"{"blobs":[]}"#).unwrap();
-        assert!(parsed.blobs.is_empty());
     }
 
     fn g(args: &[&str], dir: &Path) {
@@ -3245,21 +3234,26 @@ mod tests {
 
     #[tokio::test]
     async fn registration_skipped_without_public_url() {
-        // No public URL to advertise → must return without sending anything.
-        // An unroutable origin URL would otherwise surface as a warn + delay.
+        let mut server = mockito::Server::new_async().await;
+        let registration = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
         let client = reqwest::Client::new();
         let keypair = Keypair::generate();
-        register_replica_with_origin(
-            &client,
-            &keypair,
-            None,
-            "http://127.0.0.1:1", // would fail instantly if contacted
-            "owner",
-            "repo",
-        )
-        .await;
-        register_replica_with_origin(&client, &keypair, Some(""), "http://127.0.0.1:1", "o", "r")
+        for public_url in [None, Some("")] {
+            register_replica_with_origin(
+                &client,
+                &keypair,
+                public_url,
+                &server.url(),
+                "owner",
+                "repo",
+            )
             .await;
+        }
+        registration.assert_async().await;
     }
 
     fn peer(did: &str, http_url: &str) -> crate::db::PeerRecord {

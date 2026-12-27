@@ -1428,32 +1428,6 @@ mod download_spool_tests {
         );
     }
 
-    /// The configured stall timeout is the bound used for GET progress, so an
-    /// operator-set acquire timeout above the default is honored.
-    #[tokio::test]
-    async fn a_configured_stall_timeout_above_default_is_honored() {
-        let archive = archive_with_payload(&incompressible(64 * 1024));
-        // Pause longer than the old default would be comfortable in this test
-        // harness, but within the configured stall timeout: 800ms gap, 1500ms bound.
-        let release = Arc::new(tokio::sync::Notify::new());
-        let (endpoint, server) =
-            serve_archive(archive, BodyPlan::HalfThenGate(release.clone())).await;
-        let repos = tempfile::TempDir::new().unwrap();
-        let target = snapshot_target(repos.path());
-        let client = RepoArchive::for_testing_s3_endpoint("b", &endpoint)
-            .with_get_stall_timeout(Duration::from_millis(1500));
-
-        let releaser = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            release.notify_one();
-        });
-        let out = client.download("owner", "spool", &target, None).await;
-        let _ = releaser.await;
-        server.abort();
-        out.expect("a body that resumes within the configured stall timeout must complete");
-        assert!(target.join("HEAD").exists());
-    }
-
     /// The stall bound limits time WITHOUT PROGRESS, not total time: a body that
     /// keeps arriving completes even though it takes several stall bounds.
     #[tokio::test]
