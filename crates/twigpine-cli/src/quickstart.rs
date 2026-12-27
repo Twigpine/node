@@ -13,8 +13,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use crate::http::{
-    decode_success_json, read_body_capped, read_json, sanitize_node_msg, NodeClient,
-    API_JSON_BODY_CAP, DENIAL_BODY_CAP,
+    decode_success_json, read_body_capped, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+    DENIAL_BODY_CAP,
 };
 use crate::identity::load_keypair_from_dir;
 
@@ -211,16 +211,7 @@ pub async fn run(args: QuickstartArgs) -> Result<()> {
 
     match client.post("/api/v1/repos", &body).await {
         Ok(resp) if resp.status().is_success() => {
-            // Fetch node DID to build gitlawb:// URL
-            let info_client = NodeClient::new(&args.node, None);
-            let node_info: Value = match info_client.get("/").await {
-                Ok(r) => read_json(r, "node info").await.unwrap_or_default(),
-                Err(_) => Value::Null,
-            };
-            let node_did_str = sanitize_node_msg(node_info["did"].as_str().unwrap_or(&did));
-            let node_did = node_did_str.as_str();
-
-            let gitlawb_url = format!("gitlawb://{node_did}/{repo_name}");
+            let gitlawb_url = format!("gitlawb://{did}/{repo_name}");
 
             println!("  ✓  Repository created");
             println!();

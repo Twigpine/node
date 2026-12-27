@@ -6395,7 +6395,19 @@ pub(crate) mod tests {
         endpoint: String,
         heads: Arc<std::sync::atomic::AtomicUsize>,
         gets: Arc<std::sync::atomic::AtomicUsize>,
+        peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
         server: tokio::task::JoinHandle<()>,
+    }
+
+    /// Decrements the mock's in-flight GET count when a response is done.
+    #[cfg(feature = "s3")]
+    struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "s3")]
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     #[cfg(feature = "s3")]
@@ -6412,12 +6424,16 @@ pub(crate) mod tests {
             };
             let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let get_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peak_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let plans = Arc::new(gets);
             let app = axum::Router::new().route(
                 "/{*key}",
                 axum::routing::any({
                     let heads = heads.clone();
                     let get_count = get_count.clone();
+                    let in_flight = in_flight.clone();
+                    let peak_in_flight = peak_in_flight.clone();
                     move |method: axum::http::Method| {
                         let (archive, heads, get_count, plans, hold_heads) = (
                             archive.clone(),
@@ -6426,6 +6442,8 @@ pub(crate) mod tests {
                             plans.clone(),
                             hold_heads.clone(),
                         );
+                        let (in_flight, peak_in_flight) =
+                            (in_flight.clone(), peak_in_flight.clone());
                         async move {
                             if method == axum::http::Method::HEAD {
                                 heads.fetch_add(1, Ordering::SeqCst);
@@ -6438,6 +6456,9 @@ pub(crate) mod tests {
                                 };
                             }
                             let n = get_count.fetch_add(1, Ordering::SeqCst);
+                            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_in_flight.fetch_max(now, Ordering::SeqCst);
+                            let _in_flight = InFlight(in_flight);
                             let plan = plans[n.min(plans.len() - 1)].clone();
                             let bytes = bytes::Bytes::from(archive.as_ref().clone());
                             match plan {
@@ -6477,6 +6498,7 @@ pub(crate) mod tests {
                 endpoint,
                 heads,
                 gets: get_count,
+                peak_in_flight,
                 server,
             }
         }
@@ -6491,6 +6513,10 @@ pub(crate) mod tests {
 
         fn heads(&self) -> usize {
             self.heads.load(Ordering::SeqCst)
+        }
+
+        fn peak_gets(&self) -> usize {
+            self.peak_in_flight.load(Ordering::SeqCst)
         }
     }
 
@@ -6919,7 +6945,6 @@ pub(crate) mod tests {
         let repos = TempDir::new().unwrap();
         let store = cold_store(&pool, repos.path(), mock.client()).await;
 
-        let started = std::time::Instant::now();
         let a = tokio::spawn({
             let store = store.clone();
             async move { store.acquire(COLD_OWNER, "parallel-a").await }
@@ -6931,9 +6956,9 @@ pub(crate) mod tests {
         a.await.unwrap().expect("repo a");
         b.await.unwrap().expect("repo b");
         assert!(
-            started.elapsed() < Duration::from_millis(750),
-            "two repos' cold downloads ran one after the other ({:?})",
-            started.elapsed()
+            mock.peak_gets() >= 2,
+            "two repos' cold downloads never overlapped (peak in-flight GETs: {})",
+            mock.peak_gets()
         );
     }
 
