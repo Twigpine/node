@@ -15831,6 +15831,159 @@ mod migration_tests {
         );
     }
 
+    /// One push event on a caller-owned transaction, returning the sequence the
+    /// database allocated. The allocation is what these tests are about, so the
+    /// row goes in through raw SQL rather than the public writer: the writer now
+    /// owns its own transaction and the reproduction below needs to own the
+    /// commit boundaries itself.
+    async fn raw_push_insert(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        repo_id: &str,
+        ref_name: &str,
+        sha: &str,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO repo_push_events (id, repo_id, ref_name, after_sha, created_at)
+             VALUES ($1,$2,$3,$4,$5) RETURNING seq",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(repo_id)
+        .bind(ref_name)
+        .bind(sha)
+        .bind("2026-08-07T00:00:00+00:00")
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+    }
+
+    /// The defect the repo lock exists to stop, pinned at the layer it lives in.
+    ///
+    /// `seq` is a bigserial: `nextval` allocates at INSERT and the row becomes
+    /// visible at COMMIT, and the two orders are independent. A writer that
+    /// allocates first and commits second leaves its row behind a cursor that
+    /// has already passed, and no later poll asks for it again, so the event is
+    /// lost silently and permanently.
+    ///
+    /// Driven with two test-owned transactions rather than two racing calls to
+    /// the public writer, because the test has to decide when each one commits.
+    /// A barrier around the public writer cannot reproduce this: allocate and
+    /// commit were a single round trip, so there was no client-side window to
+    /// interleave. This test therefore holds against the shape the write had
+    /// before the lock as well as after it; what it documents is the mechanism,
+    /// and the guard that the writer actually takes the lock is the test below.
+    #[sqlx::test]
+    async fn out_of_order_commits_strand_a_row_behind_the_cursor(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+
+        let mut first = pool.begin().await.unwrap();
+        let seq_first = raw_push_insert(&mut first, "repo-1", "refs/heads/main", SHA_A).await;
+        let mut second = pool.begin().await.unwrap();
+        let seq_second = raw_push_insert(&mut second, "repo-1", "refs/heads/other", SHA_B).await;
+        assert!(
+            seq_first < seq_second,
+            "the fixture must allocate in this order to be the case under test"
+        );
+
+        // The later allocation commits first, which is exactly what an
+        // unserialized pair of writers can do.
+        second.commit().await.unwrap();
+
+        let page = db
+            .list_repo_push_events_keyset("repo-1", None, 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![seq_second],
+            "only the committed row is visible, so the poller's cursor lands past \
+             the uncommitted one"
+        );
+        let cursor = page.last().unwrap().seq;
+        assert!(cursor > seq_first);
+
+        first.commit().await.unwrap();
+
+        let total: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM repo_push_events WHERE repo_id = 'repo-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(total, 2, "both rows are committed and visible");
+        assert!(
+            db.list_repo_push_events_keyset("repo-1", Some(cursor), 50)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the row that committed second is now unreachable: every later poll \
+             asks for seq > {cursor} and it will never be delivered"
+        );
+    }
+
+    /// Two writers against one repo, in flight at once: every row is delivered
+    /// by a cursor walk exactly once, and none is skipped.
+    ///
+    /// `tokio::spawn` and a `tokio::sync::Barrier`, never a thread: the
+    /// push-write statement counter is a thread-local that depends on
+    /// `#[sqlx::test]` building a single-threaded runtime, and a writer moved
+    /// off that thread splits the count for every test that measures it.
+    #[sqlx::test]
+    async fn concurrent_writers_are_each_delivered_exactly_once(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.run_migrations().await.unwrap();
+
+        const WRITERS: usize = 4;
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::new();
+        for i in 0..WRITERS {
+            let db = db.clone();
+            let gate = gate.clone();
+            handles.push(tokio::spawn(async move {
+                let event = push_event("repo-race", &format!("refs/heads/b{i}"), SHA_A);
+                gate.wait().await;
+                db.insert_repo_push_events(std::slice::from_ref(&event))
+                    .await
+                    .unwrap();
+                event.id
+            }));
+        }
+        let mut written = Vec::new();
+        for handle in handles {
+            written.push(handle.await.unwrap());
+        }
+
+        // Page one row at a time, the way a poller that persists its cursor
+        // does, so a skipped row shows up as a missing id rather than being
+        // hidden inside one large page.
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = db
+                .list_repo_push_events_keyset("repo-race", cursor, 1)
+                .await
+                .unwrap();
+            let Some(row) = page.into_iter().next() else {
+                break;
+            };
+            seen.push(row.id);
+            cursor = Some(row.seq);
+        }
+
+        assert_eq!(
+            seen.len(),
+            WRITERS,
+            "the walk returned {} rows for {WRITERS} writers",
+            seen.len()
+        );
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "no row may be delivered twice");
+        let mut expected = written;
+        expected.sort();
+        assert_eq!(unique, expected, "every writer's row must be reachable");
+    }
+
     fn push_event(repo_id: &str, ref_name: &str, sha: &str) -> super::RepoPushEvent {
         super::RepoPushEvent {
             id: uuid::Uuid::new_v4().to_string(),

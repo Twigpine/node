@@ -7379,6 +7379,13 @@ mod tests {
                 "stale_timestamp",
             ]
         );
+
+        let unique: std::collections::HashSet<&str> = labels.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            labels.len(),
+            "two outcomes share a label, which would merge them in the counter"
+        );
     }
 
     /// The ordering test, and the reason the pre-parse brake exists at all.

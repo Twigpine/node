@@ -6608,10 +6608,15 @@ esac\n";
         )
         .unwrap();
         let rules = [rule("/secret/**", &[])];
-        let result = withheld_object_oids(&bare, &rules, true, OWNER, None);
+        let err = withheld_object_oids(&bare, &rules, true, OWNER, None)
+            .expect_err("a ref pointing at a missing object must fail closed (Err)");
         assert!(
-            result.is_err(),
-            "a ref pointing at a missing object must fail closed (Err)"
+            err.to_string().contains("does not resolve to an object"),
+            "the refusal must come from the ref-type guard, not a later git failure; got: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("refs/heads/dangling"),
+            "the refusal must name the dangling ref; got: {err:#}"
         );
     }
 
@@ -6636,11 +6641,17 @@ esac\n";
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rules = [rule("/secret/**", &[])];
-            let is_err = withheld_object_oids(&bare, &rules, true, OWNER, None).is_err();
-            let _ = tx.send(is_err);
+            let outcome = withheld_object_oids(&bare, &rules, true, OWNER, None)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
         });
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(is_err) => assert!(is_err, "refs pointing at missing objects must fail closed"),
+            Ok(Err(err)) => assert!(
+                err.contains("does not resolve to an object"),
+                "the refusal must come from the ref-type guard, not a later git failure; got: {err}"
+            ),
+            Ok(Ok(())) => panic!("refs pointing at missing objects must fail closed"),
             Err(_) => panic!("withheld_object_oids did not return within 10s (deadlock?)"),
         }
     }
