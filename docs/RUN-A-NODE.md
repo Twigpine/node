@@ -113,8 +113,7 @@ system directory, move it to a dedicated private directory and update
 `TWIGPINE_KEY` rather than changing permissions on the shared directory.
 
 Move `ucan.json` into the new private key parent directory. If you no longer
-have it, you can recreate it by registering again, but re-registering resets
-the agent's stored trust score on that node to `0.05`. Move any per-repo
+have it, you can recreate it by registering again. Move any per-repo
 delegation files under `delegations/` alongside it, or re-import the
 delegations after the move.
 Also move any keygraft state files (`keygraft-pq.json`, `keygraft-next.json`,
@@ -139,6 +138,18 @@ The signed repo owner reserve for receive-pack advertisements uses the same sour
 Outbound requests to URLs other people choose (peer announce and ping, bootstrap, webhook delivery, and the sync worker's git fetch of a peer) resolve each hostname and connect only when every resolved address passes the node's outbound address policy. The policy refuses loopback, private and unique-local, link-local (which covers the `169.254.169.254` cloud metadata address), carrier-grade NAT, multicast, and the documentation, benchmarking and other non-global special-purpose ranges the node lists. It is narrower than every IANA special-purpose range: an address in the well-known NAT64 prefix `64:ff9b::/96` is allowed when the IPv4 address it embeds is public. Every refused lookup is logged at `warn`. An IP-literal URL never reaches a resolver. The URL check at registration and at webhook delivery refuses loopback, private, link-local and carrier-grade NAT literals, and the sync worker and the periodic gossip ping also apply the full policy to a literal before sending anything. The manual `GET /api/v1/peers/{did}/ping` diagnostic makes no outbound request and returns the readiness the periodic gossip ping last recorded. The node ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` for that traffic. Endpoints you configure yourself (`TWIGPINE_IPFS_API`, Pinata and Irys) are unaffected and keep working on a private or loopback hostname, on the push path and in the reconciliation sweep alike.
 
 The sync worker writes the same hardening into each peer mirror's own git config, so a later lazy fetch of a promisor mirror (for example a read of an object the peer withheld) stays pinned to the last checked addresses with proxy, redirect, credential and bundle channels off. If the peer legitimately moves to new addresses, that lazy fetch fails until the next sync refresh writes a fresh pin.
+
+### Which peers can start a mirror
+
+The first sync of a repo records which peer it came from, and later syncs are accepted only from that peer. Anyone can announce a peer, so the first sync is limited to nodes you chose:
+
+```bash
+TWIGPINE_MIRROR_ORIGINS=https://node.example.com,https://other.example.org
+```
+
+The peer's announced URL must be on the list, that URL must answer with the peer's DID, and that node must host the repo itself: a listed node that only holds a mirror of it is refused. If the URL does not answer, the sync stays queued and is retried. The Twigpine-run seed nodes are added to the list unless `TWIGPINE_BOOTSTRAP_DISABLE_SEEDS=true`. Other seeds and `TWIGPINE_BOOTSTRAP_PEERS` entries are not. A listed node can supply the first copy of any repo, under any owner's name, so list only nodes you trust. Entries must use `https`; the node does not start with an `http` entry.
+
+When upgrading, add any other node whose new repos you want to mirror. A refused sync is logged with `peer is not a configured mirror origin` and is not retried by itself; after listing the node, run a sync trigger or wait for its next push. Mirrors that already have a recorded origin keep syncing from it, and the list does not correct an origin that was recorded wrongly before the upgrade.
 
 ### Peer mirror visibility
 

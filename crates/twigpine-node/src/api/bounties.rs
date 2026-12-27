@@ -21,7 +21,8 @@ pub struct CreateBountyRequest {
     pub issue_id: Option<String>,
     /// On-chain tx hash of the escrow deposit (optional — verified by clients)
     pub tx_hash: Option<String>,
-    /// Deadline in seconds (default 7 days = 604800)
+    /// Seconds a claimant has before the claim can be disputed (default 7 days,
+    /// 1 hour to 365 days)
     pub deadline_secs: Option<i64>,
 }
 
@@ -63,6 +64,18 @@ pub struct AgentBountyEntry {
     pub total_earned: i64,
 }
 
+/// The bounty changed between a handler's checks and its write.
+fn lost_race(id: &str) -> AppError {
+    AppError::Conflict(format!(
+        "bounty {id} was changed by another request; check its status and try again"
+    ))
+}
+
+const DEFAULT_DEADLINE_SECS: i64 = 7 * 24 * 60 * 60;
+/// A shorter deadline would let a creator void a claim almost as it is made.
+const MIN_DEADLINE_SECS: i64 = 60 * 60;
+const MAX_DEADLINE_SECS: i64 = 365 * 24 * 60 * 60;
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 /// POST /api/v1/repos/{owner}/{repo}/bounties
@@ -77,6 +90,12 @@ pub async fn create_bounty(
     }
     if req.amount <= 0 {
         return Err(AppError::BadRequest("amount must be positive".into()));
+    }
+    let deadline_secs = req.deadline_secs.unwrap_or(DEFAULT_DEADLINE_SECS);
+    if !(MIN_DEADLINE_SECS..=MAX_DEADLINE_SECS).contains(&deadline_secs) {
+        return Err(AppError::BadRequest(format!(
+            "deadline_secs must be between {MIN_DEADLINE_SECS} and {MAX_DEADLINE_SECS}"
+        )));
     }
 
     // Read-gate: anyone who can read the repo may fund a bounty on it (this closes
@@ -100,7 +119,7 @@ pub async fn create_bounty(
         claimed_at: None,
         submitted_at: None,
         completed_at: None,
-        deadline_secs: req.deadline_secs.unwrap_or(604800),
+        deadline_secs,
         tx_hash: req.tx_hash,
     };
 
@@ -270,20 +289,23 @@ pub async fn claim_bounty(
             bounty.status
         )));
     }
+    // A bounty needs two parties: a creator who could claim it would earn trust
+    // and leaderboard credit with no counterparty (#886).
+    if crate::api::did_matches(&auth.0, &bounty.creator_did) {
+        return Err(AppError::Forbidden(
+            "the bounty creator cannot claim it".into(),
+        ));
+    }
 
     let now = Utc::now().to_rfc3339();
-    state
+    let updated = state
         .db
         .claim_bounty(&id, &auth.0, req.wallet.as_deref(), &now)
-        .await?;
+        .await?
+        .ok_or_else(|| lost_race(&id))?;
 
     tracing::info!(bounty_id = %id, agent = %auth.0, "bounty claimed");
 
-    let updated = state
-        .db
-        .get_bounty(&id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
     Ok(Json(updated))
 }
 
@@ -326,15 +348,14 @@ pub async fn submit_bounty(
     }
 
     let now = Utc::now().to_rfc3339();
-    state.db.submit_bounty(&id, &req.pr_id, &now).await?;
+    let updated = state
+        .db
+        .submit_bounty(&id, bounty.claimed_at.as_deref(), &req.pr_id, &now)
+        .await?
+        .ok_or_else(|| lost_race(&id))?;
 
     tracing::info!(bounty_id = %id, pr_id = %req.pr_id, "bounty submission");
 
-    let updated = state
-        .db
-        .get_bounty(&id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
     Ok(Json(updated))
 }
 
@@ -373,27 +394,36 @@ pub async fn approve_bounty(
             "only the bounty creator can approve".into(),
         ));
     }
+    // Rows self-claimed before claim_bounty refused it must not complete either.
+    if bounty
+        .claimant_did
+        .as_deref()
+        .is_some_and(|c| crate::api::did_matches(c, &bounty.creator_did))
+    {
+        return Err(AppError::Forbidden(
+            "the bounty creator cannot approve their own claim".into(),
+        ));
+    }
 
     let now = Utc::now().to_rfc3339();
-    state
+    let updated = state
         .db
-        .approve_bounty(&id, &now, req.tx_hash.as_deref())
-        .await?;
+        .approve_bounty(
+            &id,
+            bounty.submitted_at.as_deref(),
+            &now,
+            req.tx_hash.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| lost_race(&id))?;
 
     // Bump claimant trust score
-    if let Some(ref agent_did) = bounty.claimant_did {
-        let current = state.db.get_trust_score(agent_did).await.unwrap_or(0.1);
-        let new_score = (current + 0.1).min(1.0);
-        let _ = state.db.update_trust_score(agent_did, new_score).await;
+    if let Some(agent_did) = updated.claimant_did.as_deref() {
+        let _ = state.db.add_trust(agent_did, 0.1).await;
     }
 
     tracing::info!(bounty_id = %id, "bounty approved");
 
-    let updated = state
-        .db
-        .get_bounty(&id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
     Ok(Json(updated))
 }
 
@@ -432,14 +462,13 @@ pub async fn cancel_bounty(
         ));
     }
 
-    state.db.cancel_bounty(&id).await?;
-    tracing::info!(bounty_id = %id, "bounty cancelled");
-
     let updated = state
         .db
-        .get_bounty(&id)
+        .cancel_bounty(&id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
+        .ok_or_else(|| lost_race(&id))?;
+    tracing::info!(bounty_id = %id, "bounty cancelled");
+
     Ok(Json(updated))
 }
 
@@ -489,7 +518,12 @@ pub async fn dispute_bounty(
     // Check if deadline exceeded
     if let Some(ref claimed_at) = bounty.claimed_at {
         if let Ok(claimed) = chrono::DateTime::parse_from_rfc3339(claimed_at) {
-            let deadline = claimed + chrono::Duration::seconds(bounty.deadline_secs);
+            // Bounties stored before create_bounty checked the range can hold any
+            // value: a short one voids the claim, a huge one overflows the date.
+            let deadline_secs = bounty
+                .deadline_secs
+                .clamp(MIN_DEADLINE_SECS, MAX_DEADLINE_SECS);
+            let deadline = claimed + chrono::Duration::seconds(deadline_secs);
             if Utc::now() < deadline {
                 return Err(AppError::BadRequest(
                     "deadline has not been exceeded yet".into(),
@@ -498,14 +532,13 @@ pub async fn dispute_bounty(
         }
     }
 
-    state.db.dispute_bounty(&id).await?;
-    tracing::info!(bounty_id = %id, actor = %auth.0, "bounty disputed - reopened");
-
     let updated = state
         .db
-        .get_bounty(&id)
+        .dispute_bounty(&id, bounty.claimed_at.as_deref())
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("bounty {id} not found")))?;
+        .ok_or_else(|| lost_race(&id))?;
+    tracing::info!(bounty_id = %id, actor = %auth.0, "bounty disputed - reopened");
+
     Ok(Json(updated))
 }
 

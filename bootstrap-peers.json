@@ -8,6 +8,7 @@
       "operator": "Twigpine",
       "did": "did:key:z6MkqDnb7Siv3Cwj7pGJq4T5EsUisECqR8KpnDLwcaZq5TPr",
       "http_url": "https://node.gitlawb.com",
+      "mirror_origin": true,
       "p2p_multiaddr": null,
       "added": "2026-04-29"
     },
@@ -16,6 +17,7 @@
       "operator": "Twigpine",
       "did": null,
       "http_url": "https://node2.gitlawb.com",
+      "mirror_origin": true,
       "p2p_multiaddr": null,
       "added": "2026-06-30"
     },
@@ -24,6 +26,7 @@
       "operator": "Twigpine",
       "did": null,
       "http_url": "https://node3.gitlawb.com",
+      "mirror_origin": true,
       "p2p_multiaddr": null,
       "added": "2026-06-30"
     },
@@ -32,6 +35,7 @@
       "operator": "Twigpine",
       "did": null,
       "http_url": "https://manila.gitlawb.com",
+      "mirror_origin": true,
       "p2p_multiaddr": null,
       "added": "2026-06-30"
     },
