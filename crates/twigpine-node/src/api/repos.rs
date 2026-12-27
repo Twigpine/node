@@ -36,7 +36,7 @@ const FEDERATED_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const FEDERATED_AGGREGATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const MAX_FEDERATED_PEERS: usize = 200;
 const MAX_FEDERATED_PEER_BYTES: usize = 512 * 1024;
-const MAX_FEDERATED_PEER_REPOS: usize = 200;
+pub(crate) const MAX_FEDERATED_PEER_REPOS: usize = 200;
 const MAX_FEDERATED_REPOS: usize = 1_000;
 const MAX_FEDERATED_REPO_JSON_BYTES: usize = 2 * 1024 * 1024;
 // The aggregate byte budget counts serialized repo values and separators. Keep
@@ -2539,6 +2539,11 @@ async fn seal_withheld_objects(
     rules: Option<Vec<crate::db::VisibilityRule>>,
     is_public: bool,
 ) {
+    // A sealed blob goes only to IPFS, so without an endpoint the walk, the git
+    // reads and the encryption below would all be discarded, on every push.
+    if ctx.ipfs_api.is_empty() {
+        return;
+    }
     // Option B1: encrypt-then-pin the withheld blobs so authorized readers can
     // recover them when the origin cannot serve them. No path-scoped rule can
     // withhold a blob, so withheld_blob_recipients would return an empty map
@@ -5756,9 +5761,29 @@ struct FederatedPeerRepos {
     truncated: bool,
 }
 
-struct FederatedPeerPage {
-    repos: Vec<serde_json::Value>,
+pub(crate) struct FederatedPeerPage {
+    pub(crate) repos: Vec<serde_json::Value>,
+    /// The peer's `X-Total-Count`: how many repos it says it lists over all pages.
+    pub(crate) total: Option<u64>,
+    /// The peer sent more rows than the reader keeps. Unlike `truncated`, this
+    /// does not fire for an ordinary multi-page response, so a paging caller
+    /// can report it without marking every page a truncation.
+    pub(crate) row_overflow: bool,
     truncated: bool,
+}
+
+/// Why a peer's repo-list page was not read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerPageError {
+    /// The body is over `MAX_FEDERATED_PEER_BYTES`. The peer is answering, so a
+    /// paging caller can ask again for fewer rows. Carries the peer's
+    /// `X-Total-Count` when it sent one: the page was too large to read, but the
+    /// header still says how many pages the list has, so a caller can schedule
+    /// the rest before it has read a single row.
+    TooLarge {
+        total: Option<u64>,
+    },
+    Failed,
 }
 
 struct BoundedFederatedPeerRows(Vec<serde_json::Value>, bool);
@@ -5851,19 +5876,36 @@ async fn fetch_federated_peer_repos(
     client: &reqwest::Client,
     url: &str,
 ) -> Option<FederatedPeerPage> {
-    let mut response = client.get(url).send().await.ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|len| len > MAX_FEDERATED_PEER_BYTES as u64)
-    {
-        return None;
+    fetch_peer_repo_page(client, url).await.ok()
+}
+
+/// Read one page of a peer's repo list, holding at most
+/// `MAX_FEDERATED_PEER_BYTES` of body and `MAX_FEDERATED_PEER_REPOS` rows.
+pub(crate) async fn fetch_peer_repo_page(
+    client: &reqwest::Client,
+    url: &str,
+) -> std::result::Result<FederatedPeerPage, PeerPageError> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| PeerPageError::Failed)?;
+    if !response.status().is_success() {
+        return Err(PeerPageError::Failed);
     }
+    // Read the total before the size checks: even a page too large to keep
+    // still tells a paging caller how many pages the peer has.
     let total = response
         .headers()
         .get("x-total-count")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok());
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_FEDERATED_PEER_BYTES as u64)
+    {
+        return Err(PeerPageError::TooLarge { total });
+    }
 
     let capacity = response
         .content_length()
@@ -5871,16 +5913,22 @@ async fn fetch_federated_peer_repos(
         .unwrap_or(0)
         .min(MAX_FEDERATED_PEER_BYTES);
     let mut body = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| PeerPageError::Failed)? {
         if body.len().saturating_add(chunk.len()) > MAX_FEDERATED_PEER_BYTES {
-            return None;
+            return Err(PeerPageError::TooLarge { total });
         }
         body.extend_from_slice(&chunk);
     }
 
-    let BoundedFederatedPeerRows(repos, overflow) = serde_json::from_slice(&body).ok()?;
+    let BoundedFederatedPeerRows(repos, overflow) =
+        serde_json::from_slice(&body).map_err(|_| PeerPageError::Failed)?;
     let truncated = overflow || total.is_some_and(|total| total > repos.len() as u64);
-    Some(FederatedPeerPage { repos, truncated })
+    Ok(FederatedPeerPage {
+        repos,
+        total,
+        row_overflow: overflow,
+        truncated,
+    })
 }
 
 fn enrich_federated_repo(
@@ -16860,7 +16908,9 @@ mod tests {
         let rules = state.db.list_visibility_rules(&rec.id).await.unwrap();
 
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let ctx = u5_ctx(&state, &rec, tmp.path().to_path_buf(), "git", sem);
+        let mut ctx = u5_ctx(&state, &rec, tmp.path().to_path_buf(), "git", sem);
+        // Without an endpoint the seal step returns before its recipients walk.
+        ctx.ipfs_api = "http://127.0.0.1:1".to_string();
 
         let inflight = crate::state::EncryptInflight::new();
         let guard = admit(&inflight, &rec.id);
@@ -16882,6 +16932,54 @@ mod tests {
             inflight.is_empty(),
             "the drained task released its repo key on exit"
         );
+    }
+
+    /// A sealed blob goes only to IPFS, so a node without an endpoint must not walk
+    /// history to seal one. The same repo with an endpoint still walks.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn seal_step_runs_git_only_with_an_ipfs_endpoint(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool).await;
+        let rec = seed_canonical_repo(&state.db, "z6u5noipfs", "n", "/unused").await;
+        state
+            .db
+            .set_visibility_rule(
+                &rec.id,
+                "/secret/**",
+                crate::db::VisibilityMode::B,
+                &[READER_DID.to_string()],
+                &rec.owner_did,
+            )
+            .await
+            .unwrap();
+        let rules = state.db.list_visibility_rules(&rec.id).await.unwrap();
+
+        for (ipfs_api, expect_git) in [("", false), ("http://127.0.0.1:1", true)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let marker = tmp.path().join("git.ran");
+            let git_bin = write_fake_git(
+                tmp.path(),
+                &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 0\n", marker.display()),
+            );
+            let mut ctx = u5_ctx(
+                &state,
+                &rec,
+                tmp.path().to_path_buf(),
+                &git_bin,
+                std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            );
+            ctx.ipfs_api = ipfs_api.to_string();
+            let inflight = crate::state::EncryptInflight::new();
+            let guard = admit(&inflight, &rec.id);
+            run_encrypt_pin_task(
+                ctx,
+                guard,
+                EncryptSnapshot::SealOnly(Some(rules.clone()), true),
+            )
+            .await;
+            assert_eq!(marker.exists(), expect_git, "ipfs_api = {ipfs_api:?}");
+            assert!(inflight.is_empty(), "the task released its repo key");
+        }
     }
 
     /// The task LOOP is load-bearing: work coalesced during the snapshot iteration

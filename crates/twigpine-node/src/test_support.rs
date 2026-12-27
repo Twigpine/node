@@ -4403,6 +4403,168 @@ mod tests {
         );
     }
 
+    /// Filing an issue and having a bounty approved each add to the score of
+    /// the agent who earned it.
+    #[sqlx::test]
+    async fn issues_and_approved_bounties_add_to_trust(pool: PgPool) {
+        let owner = "did:key:zTRUSTOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let agent = "did:key:zTRUSTAGENTAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut state = test_state(pool.clone()).await;
+        let disk = tempfile::TempDir::new().unwrap();
+        let live = crate::git::repo_store::validated_repo_disk_path(disk.path(), owner, "earn")
+            .expect("repo path");
+        let mut seeded = seed_repo(owner, "earn");
+        seeded.disk_path = live.to_string_lossy().to_string();
+        state.db.create_repo(&seeded).await.expect("seed repo");
+        crate::git::store::init_bare(&live).expect("init bare repo");
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing(
+            disk.path().to_path_buf(),
+            crate::git::repo_store::build_lock_pool(&pool, 2, Duration::from_secs(1)),
+        );
+        for did in [owner, agent] {
+            state.db.register_agent(did, &[]).await.unwrap();
+            state.db.update_trust_score(did, 0.6).await.unwrap();
+        }
+
+        let filed = crate::api::issues::create_issue(
+            axum::extract::State(state.clone()),
+            axum::Extension(AuthenticatedDid(agent.to_string())),
+            axum::extract::Path((owner.to_string(), "earn".to_string())),
+            axum::Json(crate::api::issues::CreateIssueRequest {
+                title: "t".to_string(),
+                body: None,
+                signed_payload: None,
+            }),
+        )
+        .await;
+        assert!(filed.is_ok(), "the issue must be filed: {:?}", filed.err());
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.65).abs() < 1e-9, "after the issue: {score}");
+
+        state
+            .db
+            .create_bounty(&seed_bounty("earn-bounty", owner, "earn", "open", None))
+            .await
+            .unwrap();
+        let at = "2026-01-02T00:00:00Z";
+        state
+            .db
+            .claim_bounty("earn-bounty", agent, None, at)
+            .await
+            .unwrap();
+        state
+            .db
+            .submit_bounty("earn-bounty", Some(at), "pr", at)
+            .await
+            .unwrap();
+        let approve = |caller: &'static str| {
+            Router::new()
+                .route(
+                    "/api/v1/bounties/{id}/approve",
+                    axum::routing::post(crate::api::bounties::approve_bounty),
+                )
+                .with_state(state.clone())
+                .oneshot(signed_request_as(
+                    caller,
+                    Method::POST,
+                    "/api/v1/bounties/earn-bounty/approve",
+                    Body::from("{}"),
+                ))
+        };
+        assert_eq!(
+            approve(agent).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "a claimant cannot approve their own bounty"
+        );
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.65).abs() < 1e-9, "after a refusal: {score}");
+
+        assert_eq!(approve(owner).await.unwrap().status(), StatusCode::OK);
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.75).abs() < 1e-9, "after the bounty: {score}");
+        assert_eq!(state.db.get_trust_score(owner).await.unwrap(), 0.6);
+    }
+
+    /// Two approvals that both saw the bounty as submitted: one completes it,
+    /// the other loses the conditional update and gets a 409, and the claimant
+    /// is credited once.
+    #[sqlx::test]
+    async fn simultaneous_approvals_credit_the_claimant_once(pool: PgPool) {
+        let owner = "did:key:zTWICEOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let agent = "did:key:zTWICEAGENTAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = test_state(pool.clone()).await;
+        state
+            .db
+            .create_repo(&seed_repo(owner, "twice"))
+            .await
+            .unwrap();
+        state.db.register_agent(agent, &[]).await.unwrap();
+        state
+            .db
+            .create_bounty(&seed_bounty("twice", owner, "twice", "open", None))
+            .await
+            .unwrap();
+        let at = "2026-01-02T00:00:00Z";
+        state
+            .db
+            .claim_bounty("twice", agent, None, at)
+            .await
+            .unwrap();
+        state
+            .db
+            .submit_bounty("twice", Some(at), "pr", at)
+            .await
+            .unwrap();
+
+        // Hold the row so both requests pass the status check and queue on the
+        // update.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM bounties WHERE id = 'twice' FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let approvals: Vec<_> = (0..2)
+            .map(|_| {
+                let router = Router::new()
+                    .route(
+                        "/api/v1/bounties/{id}/approve",
+                        axum::routing::post(crate::api::bounties::approve_bounty),
+                    )
+                    .with_state(state.clone());
+                tokio::spawn(router.oneshot(signed_request_as(
+                    owner,
+                    Method::POST,
+                    "/api/v1/bounties/twice/approve",
+                    Body::from("{}"),
+                )))
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(BOUNTY_WRITE_WAITERS)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both approvals must reach the update");
+        hold.commit().await.unwrap();
+
+        let mut statuses = Vec::new();
+        for approval in approvals {
+            statuses.push(approval.await.unwrap().unwrap().status());
+        }
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        let score = state.db.get_trust_score(agent).await.unwrap();
+        assert!((score - 0.15).abs() < 1e-9, "credited once, got {score}");
+    }
+
     /// #282: the create handler runs its ref write through the bounded runner,
     /// which can report failure for a child it killed after `update-ref` had
     /// already committed. The handler must not release the guard over a ref it
@@ -4562,6 +4724,39 @@ mod tests {
             StatusCode::FORBIDDEN,
             "register must reject a DID other than the signer"
         );
+    }
+
+    /// A first registration grants the baseline. Registering again, which
+    /// `twigpine init` does every time, keeps the trust earned since.
+    #[sqlx::test]
+    async fn registering_again_keeps_earned_trust(pool: PgPool) {
+        let did = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let state = test_state(pool).await;
+        let register = || async {
+            let resp = Router::new()
+                .route(
+                    "/api/register",
+                    axum::routing::post(crate::api::register::register),
+                )
+                .with_state(state.clone())
+                .oneshot(signed_request_as(
+                    did,
+                    Method::POST,
+                    "/api/register",
+                    Body::from(format!(r#"{{"did":"{did}"}}"#)),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            body_json(resp).await["trust_score"].as_f64().unwrap()
+        };
+
+        assert_eq!(register().await, 0.05);
+        assert_eq!(state.db.get_trust_score(did).await.unwrap(), 0.05);
+
+        state.db.update_trust_score(did, 0.6).await.unwrap();
+        assert_eq!(register().await, 0.6, "the response reports the real score");
+        assert_eq!(state.db.get_trust_score(did).await.unwrap(), 0.6);
     }
 
     /// Issue #6 / jatmn finding 1: the GraphQL `repos` query renders one logical
@@ -21310,6 +21505,143 @@ mod tests {
         }
     }
 
+    // ── #886: a bounty needs two parties, so its creator can neither claim it
+    // nor approve a claim of their own.
+
+    /// Seeds a public repo owned by a third party, so the creator's only
+    /// standing in these tests is having funded the bounty.
+    async fn seed_self_deal_repo(state: &AppState) -> &'static str {
+        let owner = "did:key:zB886REPOOWNERAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut repo = seed_private_repo(owner, "self-deal-repo");
+        repo.is_public = true;
+        state.db.create_repo(&repo).await.unwrap();
+        owner
+    }
+
+    #[sqlx::test]
+    async fn bounty_creator_cannot_claim_own_bounty(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = seed_self_deal_repo(&state).await;
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let bare = creator_did.strip_prefix("did:key:").unwrap().to_string();
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+
+        // The stored creator may be in either did:key spelling.
+        for (id, stored) in [("b886-full", &creator_did), ("b886-bare", &bare)] {
+            let mut bounty = seed_bounty(id, owner, "self-deal-repo", "open", None);
+            bounty.creator_did = stored.clone();
+            db.create_bounty(&bounty).await.unwrap();
+            let uri = format!("/api/v1/bounties/{id}/claim");
+
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(
+                    &creator,
+                    &uri,
+                    br#"{"wallet":"0xself"}"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{id}: creator must not claim their own bounty"
+            );
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            assert_eq!(row.status, "open", "{id}: refused claim must not lock it");
+            assert_eq!(row.claimant_did, None);
+            assert_eq!(row.claimant_wallet, None);
+
+            // Anyone else can still claim it afterwards.
+            let other = Keypair::generate();
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&other, &uri, b"{}"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{id}: second party claims");
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            assert_eq!(row.claimant_did, Some(other.did().to_string()));
+        }
+    }
+
+    /// Bounties self-claimed before the claim check existed are still in the
+    /// table, so approval has to refuse them too.
+    #[sqlx::test]
+    async fn bounty_creator_cannot_approve_own_claim(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = seed_self_deal_repo(&state).await;
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let bare = creator_did.strip_prefix("did:key:").unwrap().to_string();
+        let worker_did = Keypair::generate().did().to_string();
+        let db = state.db.clone();
+        for did in [&creator_did, &worker_did] {
+            db.register_agent(did, &[]).await.unwrap();
+        }
+        let router = crate::server::build_router(state);
+
+        for (id, claimant, expected) in [
+            ("b886-self-full", &creator_did, StatusCode::FORBIDDEN),
+            ("b886-self-bare", &bare, StatusCode::FORBIDDEN),
+            ("b886-worker", &worker_did, StatusCode::OK),
+        ] {
+            let mut bounty = seed_bounty(id, owner, "self-deal-repo", "open", None);
+            bounty.creator_did = creator_did.clone();
+            db.create_bounty(&bounty).await.unwrap();
+            db.claim_bounty(id, claimant, None, "2026-01-02T00:00:00Z")
+                .await
+                .unwrap();
+            db.submit_bounty(
+                id,
+                Some("2026-01-02T00:00:00Z"),
+                "pr-1",
+                "2026-01-03T00:00:00Z",
+            )
+            .await
+            .unwrap();
+            let before = db.get_trust_score(claimant).await.unwrap();
+
+            let uri = format!("/api/v1/bounties/{id}/approve");
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, b"{}"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{id}: approval status");
+
+            let approved = expected == StatusCode::OK;
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            assert_eq!(
+                row.status,
+                if approved { "completed" } else { "submitted" },
+                "{id}: bounty status"
+            );
+            assert_eq!(
+                db.get_trust_score(claimant).await.unwrap() > before,
+                approved,
+                "{id}: trust moves only for a second party"
+            );
+            let (count, _) = db.anonymous_agent_bounty_stats(claimant).await.unwrap();
+            assert_eq!(count, i64::from(approved), "{id}: credited completions");
+
+            // A refused bounty is not stranded: past the deadline it reopens.
+            if !approved {
+                let uri = format!("/api/v1/bounties/{id}/dispute");
+                let resp = router
+                    .clone()
+                    .oneshot(signed_bounty_post(&creator, &uri, b""))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{id}: dispute reopens");
+                let row = db.get_bounty(id).await.unwrap().unwrap();
+                assert_eq!((row.status.as_str(), row.claimant_did), ("open", None));
+            }
+        }
+    }
+
     #[sqlx::test]
     async fn list_all_bounties_filters_private_repos_for_anon(pool: PgPool) {
         let state = test_state(pool).await;
@@ -21441,6 +21773,407 @@ mod tests {
                 !src.contains(forbidden),
                 "bounty stats must not call {forbidden}: it loads the whole inventory per request"
             );
+        }
+    }
+
+    // ── #888: a bounty write applies only to the claim or submission its caller
+    // was authorized against, and a request that loses a race is told so.
+
+    const RACE_REPO_OWNER: &str = "did:key:zB888REPOOWNERAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const RACE_CLAIMED_AT: &str = "2026-01-02T00:00:00Z";
+    const RACE_SUBMITTED_AT: &str = "2026-01-02T12:00:00Z";
+
+    /// Stores a bounty in `status`, claimed (and submitted) by `claimant` long
+    /// enough ago that its one-day deadline has passed.
+    async fn seed_race_bounty(
+        db: &crate::db::Db,
+        pool: &PgPool,
+        id: &str,
+        creator: &str,
+        status: &str,
+        claimant: &str,
+    ) {
+        let mut bounty = seed_bounty(id, RACE_REPO_OWNER, "race-repo", "open", None);
+        bounty.creator_did = creator.into();
+        db.create_bounty(&bounty).await.unwrap();
+        let claimed = status != "open";
+        let submitted = status == "submitted";
+        sqlx::query(
+            "UPDATE bounties SET status=$2, claimant_did=$3, claimed_at=$4, pr_id=$5, submitted_at=$6
+             WHERE id=$1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(claimed.then_some(claimant))
+        .bind(claimed.then_some(RACE_CLAIMED_AT))
+        .bind(submitted.then_some("pr-first"))
+        .bind(submitted.then_some(RACE_SUBMITTED_AT))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn race_state(pool: &PgPool) -> AppState {
+        let state = test_state(pool.clone()).await;
+        let mut repo = seed_private_repo(RACE_REPO_OWNER, "race-repo");
+        repo.is_public = true;
+        state.db.create_repo(&repo).await.unwrap();
+        state
+    }
+
+    /// Sessions the race barrier counts: blocked on a lock that is not the
+    /// signature ledger's per-identity advisory lock. Two requests from one
+    /// signer serialize in `consume_signature` before either handler reads the
+    /// bounty, so a request waiting there has not reached its write yet.
+    /// Releasing the barrier on it would let the test proceed before the race
+    /// it means to exercise.
+    const BOUNTY_WRITE_WAITERS: &str = "SELECT count(*)::int8 FROM pg_stat_activity a
+          WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_locks l
+                 WHERE l.pid = a.pid AND NOT l.granted AND l.locktype = 'advisory'
+            )";
+
+    /// Sends `requests` while the bounty row is locked, so each one passes its
+    /// checks against the current row and then waits to write. Runs `meanwhile`
+    /// under the lock, releases it, and returns the responses in order.
+    async fn race_bounty(
+        pool: &PgPool,
+        router: &Router,
+        id: &str,
+        requests: Vec<Request<Body>>,
+        meanwhile: Option<&'static str>,
+    ) -> Vec<(StatusCode, serde_json::Value)> {
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM bounties WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let expected = requests.len() as i64;
+        let sent: Vec<_> = requests
+            .into_iter()
+            .map(|request| tokio::spawn(router.clone().oneshot(request)))
+            .collect();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(BOUNTY_WRITE_WAITERS)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                if waiting == expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id}: every request must reach its write"));
+        if let Some(sql) = meanwhile {
+            let changed = sqlx::query(sql).bind(id).execute(&mut *hold).await.unwrap();
+            assert_eq!(changed.rows_affected(), 1, "{id}: the row must change");
+        }
+        hold.commit().await.unwrap();
+
+        let mut responses = Vec::new();
+        for response in sent {
+            let response = response.await.unwrap().unwrap();
+            let status = response.status();
+            responses.push((status, json_body(response).await));
+        }
+        responses
+    }
+
+    #[sqlx::test]
+    async fn bounty_transition_race_has_one_winner(pool: PgPool) {
+        let state = race_state(&pool).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let (first, second) = (Keypair::generate(), Keypair::generate());
+        let worker = first.did().to_string();
+        db.register_agent(&worker, &[]).await.unwrap();
+
+        for (action, from, to, callers, body) in [
+            ("claim", "open", "claimed", [&first, &second], "{}"),
+            (
+                "submit",
+                "claimed",
+                "submitted",
+                [&first, &first],
+                r#"{"pr_id":"pr-1"}"#,
+            ),
+            (
+                "approve",
+                "submitted",
+                "completed",
+                [&creator, &creator],
+                "{}",
+            ),
+            ("cancel", "open", "cancelled", [&creator, &creator], ""),
+            ("dispute", "claimed", "open", [&creator, &first], ""),
+        ] {
+            let id = format!("b888-two-{action}");
+            seed_race_bounty(&db, &pool, &id, &creator_did, from, &worker).await;
+            let trust_before = db.get_trust_score(&worker).await.unwrap();
+            let uri = format!("/api/v1/bounties/{id}/{action}");
+            // The nonce differs per request, so neither is refused as a replay.
+            let requests = callers
+                .iter()
+                .map(|caller| signed_bounty_post(caller, &uri, body.as_bytes()))
+                .collect();
+            let responses = race_bounty(&pool, &router, &id, requests, None).await;
+
+            let won: Vec<usize> = (0..2)
+                .filter(|&i| responses[i].0 == StatusCode::OK)
+                .collect();
+            assert_eq!(won.len(), 1, "{action}: one winner, got {responses:?}");
+            let (lost_status, lost_body) = &responses[1 - won[0]];
+            assert_eq!(
+                *lost_status,
+                StatusCode::CONFLICT,
+                "{action}: loser must see a conflict, got {lost_body}"
+            );
+            let row = db.get_bounty(&id).await.unwrap().unwrap();
+            assert_eq!(row.status, to, "{action}: final status");
+            assert_eq!(
+                responses[won[0]].1,
+                serde_json::to_value(&row).unwrap(),
+                "{action}: the winner is shown the stored row"
+            );
+            if action == "claim" {
+                assert_eq!(
+                    row.claimant_did,
+                    Some(callers[won[0]].did().to_string()),
+                    "the request answered 200 must hold the claim"
+                );
+            }
+            let earned = db.get_trust_score(&worker).await.unwrap() - trust_before;
+            let expected = if action == "approve" { 0.1 } else { 0.0 };
+            assert!(
+                (earned - expected).abs() < 1e-9,
+                "{action}: trust moved by {earned}, expected {expected}"
+            );
+        }
+    }
+
+    /// The barrier must not count a request that the signature ledger has
+    /// serialized behind another request from the same signer: it has not read
+    /// the bounty yet, so the race it guards has not started. Holds the same
+    /// kind of advisory lock `consume_signature` takes and checks that the
+    /// barrier query ignores the waiter while raw `Lock` waiters see it.
+    #[sqlx::test]
+    async fn race_barrier_ignores_advisory_lock_waiters(pool: PgPool) {
+        let (class, key) = (424242, 4242);
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(class)
+            .bind(key)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let waiter = pool.clone();
+        let blocked = tokio::spawn(async move {
+            let mut conn = waiter.acquire().await.unwrap();
+            sqlx::query("SELECT pg_advisory_lock($1, $2)")
+                .bind(class)
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+                .bind(class)
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let raw: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if raw > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the advisory-lock waiter must show up as a Lock waiter");
+
+        let counted: i64 = sqlx::query_scalar(BOUNTY_WRITE_WAITERS)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            counted, 0,
+            "a request waiting on the ledger lock must not count as a bounty-write waiter"
+        );
+
+        sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+            .bind(class)
+            .bind(key)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        blocked.await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn bounty_transition_refuses_a_stale_actor(pool: PgPool) {
+        // The bounty is disputed and taken again while the request is in flight.
+        const RECLAIMED: &str =
+            "UPDATE bounties SET status='claimed', claimant_did='did:key:zB888NEXT',
+             claimed_at='2026-06-01T00:00:00Z', pr_id=NULL, submitted_at=NULL WHERE id=$1";
+        const RECLAIMED_BY_SAME: &str = "UPDATE bounties SET status='claimed',
+             claimed_at='2026-06-01T00:00:00Z', pr_id=NULL, submitted_at=NULL WHERE id=$1";
+        const RESUBMITTED: &str =
+            "UPDATE bounties SET status='submitted', claimant_did='did:key:zB888NEXT',
+             claimed_at='2026-06-01T00:00:00Z', pr_id='pr-next',
+             submitted_at='2026-06-02T00:00:00Z' WHERE id=$1";
+        const CANCELLED: &str = "UPDATE bounties SET status='cancelled' WHERE id=$1";
+
+        let state = race_state(&pool).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let first = Keypair::generate();
+        let worker = first.did().to_string();
+        db.register_agent(&worker, &[]).await.unwrap();
+        db.register_agent("did:key:zB888NEXT", &[]).await.unwrap();
+
+        for (case, action, from, caller, body, meanwhile) in [
+            (
+                "submit-reclaimed",
+                "submit",
+                "claimed",
+                &first,
+                r#"{"pr_id":"pr-stale"}"#,
+                RECLAIMED,
+            ),
+            (
+                "submit-reclaimed-by-same",
+                "submit",
+                "claimed",
+                &first,
+                r#"{"pr_id":"pr-stale"}"#,
+                RECLAIMED_BY_SAME,
+            ),
+            (
+                "approve-resubmitted",
+                "approve",
+                "submitted",
+                &creator,
+                r#"{"tx_hash":"0xstale"}"#,
+                RESUBMITTED,
+            ),
+            (
+                "dispute-reclaimed",
+                "dispute",
+                "claimed",
+                &creator,
+                "",
+                RECLAIMED,
+            ),
+            (
+                "dispute-reclaimed-by-same",
+                "dispute",
+                "submitted",
+                &creator,
+                "",
+                RECLAIMED_BY_SAME,
+            ),
+            ("cancel-claimed", "cancel", "open", &creator, "", RECLAIMED),
+            ("claim-cancelled", "claim", "open", &first, "{}", CANCELLED),
+        ] {
+            let id = format!("b888-{case}");
+            seed_race_bounty(&db, &pool, &id, &creator_did, from, &worker).await;
+            let trust_before = [
+                db.get_trust_score(&worker).await.unwrap(),
+                db.get_trust_score("did:key:zB888NEXT").await.unwrap(),
+            ];
+            // What the concurrent change alone leaves behind.
+            let control = format!("{id}-control");
+            seed_race_bounty(&db, &pool, &control, &creator_did, from, &worker).await;
+            sqlx::query(meanwhile)
+                .bind(&control)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut want = db.get_bounty(&control).await.unwrap().unwrap();
+            want.id = id.clone();
+
+            let uri = format!("/api/v1/bounties/{id}/{action}");
+            let requests = vec![signed_bounty_post(caller, &uri, body.as_bytes())];
+            let responses = race_bounty(&pool, &router, &id, requests, Some(meanwhile)).await;
+
+            let row = db.get_bounty(&id).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(&row).unwrap(),
+                serde_json::to_value(&want).unwrap(),
+                "{case}: a stale request must not touch the row"
+            );
+            assert_eq!(
+                responses[0].0,
+                StatusCode::CONFLICT,
+                "{case}: a stale request must see a conflict, got {}",
+                responses[0].1
+            );
+            let trust_after = [
+                db.get_trust_score(&worker).await.unwrap(),
+                db.get_trust_score("did:key:zB888NEXT").await.unwrap(),
+            ];
+            assert_eq!(trust_after, trust_before, "{case}: no trust is credited");
+        }
+    }
+
+    /// Rows holding a bare did:key claimant or no timestamps can still move on.
+    #[sqlx::test]
+    async fn bounty_transition_accepts_older_row_shapes(pool: PgPool) {
+        let state = race_state(&pool).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let creator_did = creator.did().to_string();
+        let worker = Keypair::generate();
+        let worker_did = worker.did().to_string();
+        let bare = worker_did.strip_prefix("did:key:").unwrap();
+
+        for (action, from, to, caller, body) in [
+            (
+                "submit",
+                "claimed",
+                "submitted",
+                &worker,
+                r#"{"pr_id":"pr-1"}"#,
+            ),
+            ("approve", "submitted", "completed", &creator, "{}"),
+            ("dispute", "claimed", "open", &creator, ""),
+        ] {
+            let id = format!("b888-older-{action}");
+            seed_race_bounty(&db, &pool, &id, &creator_did, from, bare).await;
+            sqlx::query("UPDATE bounties SET claimed_at=NULL, submitted_at=NULL WHERE id=$1")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let uri = format!("/api/v1/bounties/{id}/{action}");
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(caller, &uri, body.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{action}: older row");
+            let row = db.get_bounty(&id).await.unwrap().unwrap();
+            assert_eq!(row.status, to, "{action}: final status");
         }
     }
 
@@ -21656,12 +22389,22 @@ mod tests {
             .unwrap();
         state
             .db
-            .submit_bounty("bounty-priv-comp", "pr-priv-1", "2026-01-02T02:00:00Z")
+            .submit_bounty(
+                "bounty-priv-comp",
+                Some("2026-01-02T01:00:00Z"),
+                "pr-priv-1",
+                "2026-01-02T02:00:00Z",
+            )
             .await
             .unwrap();
         state
             .db
-            .approve_bounty("bounty-priv-comp", "2026-01-03T00:00:00Z", None)
+            .approve_bounty(
+                "bounty-priv-comp",
+                Some("2026-01-02T02:00:00Z"),
+                "2026-01-03T00:00:00Z",
+                None,
+            )
             .await
             .unwrap();
 
@@ -21728,12 +22471,22 @@ mod tests {
             .unwrap();
         state
             .db
-            .submit_bounty("bounty-pub-comp", "pr-pub-1", "2026-01-05T02:00:00Z")
+            .submit_bounty(
+                "bounty-pub-comp",
+                Some("2026-01-05T01:00:00Z"),
+                "pr-pub-1",
+                "2026-01-05T02:00:00Z",
+            )
             .await
             .unwrap();
         state
             .db
-            .approve_bounty("bounty-pub-comp", "2026-01-06T00:00:00Z", None)
+            .approve_bounty(
+                "bounty-pub-comp",
+                Some("2026-01-05T02:00:00Z"),
+                "2026-01-06T00:00:00Z",
+                None,
+            )
             .await
             .unwrap();
 
@@ -21808,12 +22561,22 @@ mod tests {
             .unwrap();
         state
             .db
-            .submit_bounty("bounty-secret-agent", "pr-secret-1", "2026-01-01T02:00:00Z")
+            .submit_bounty(
+                "bounty-secret-agent",
+                Some("2026-01-01T01:00:00Z"),
+                "pr-secret-1",
+                "2026-01-01T02:00:00Z",
+            )
             .await
             .unwrap();
         state
             .db
-            .approve_bounty("bounty-secret-agent", "2026-01-02T00:00:00Z", None)
+            .approve_bounty(
+                "bounty-secret-agent",
+                Some("2026-01-01T02:00:00Z"),
+                "2026-01-02T00:00:00Z",
+                None,
+            )
             .await
             .unwrap();
 
@@ -21852,12 +22615,22 @@ mod tests {
             .unwrap();
         state
             .db
-            .submit_bounty("bounty-public-agent", "pr-pub-1", "2026-01-03T02:00:00Z")
+            .submit_bounty(
+                "bounty-public-agent",
+                Some("2026-01-03T01:00:00Z"),
+                "pr-pub-1",
+                "2026-01-03T02:00:00Z",
+            )
             .await
             .unwrap();
         state
             .db
-            .approve_bounty("bounty-public-agent", "2026-01-04T00:00:00Z", None)
+            .approve_bounty(
+                "bounty-public-agent",
+                Some("2026-01-03T02:00:00Z"),
+                "2026-01-04T00:00:00Z",
+                None,
+            )
             .await
             .unwrap();
 
@@ -21928,12 +22701,22 @@ mod tests {
                 .unwrap();
             state
                 .db
-                .submit_bounty(id, "pr-cf", "2026-03-01T02:00:00Z")
+                .submit_bounty(
+                    id,
+                    Some("2026-03-01T01:00:00Z"),
+                    "pr-cf",
+                    "2026-03-01T02:00:00Z",
+                )
                 .await
                 .unwrap();
             state
                 .db
-                .approve_bounty(id, "2026-03-02T00:00:00Z", None)
+                .approve_bounty(
+                    id,
+                    Some("2026-03-01T02:00:00Z"),
+                    "2026-03-02T00:00:00Z",
+                    None,
+                )
                 .await
                 .unwrap();
         }
@@ -22120,6 +22903,7 @@ mod tests {
             .db
             .submit_bounty(
                 "bounty-rootrule-comp",
+                Some("2026-02-02T01:00:00Z"),
                 "pr-rootrule-1",
                 "2026-02-02T02:00:00Z",
             )
@@ -22127,7 +22911,12 @@ mod tests {
             .unwrap();
         state
             .db
-            .approve_bounty("bounty-rootrule-comp", "2026-02-03T00:00:00Z", None)
+            .approve_bounty(
+                "bounty-rootrule-comp",
+                Some("2026-02-02T02:00:00Z"),
+                "2026-02-03T00:00:00Z",
+                None,
+            )
             .await
             .unwrap();
 
@@ -22573,6 +23362,149 @@ mod tests {
         assert_eq!(body["events"].as_array().unwrap().len(), 2);
     }
 
+    // ── #887: the claim window a creator sets is bounded, so a claim cannot be
+    // voided the moment it is made.
+
+    const DEADLINE_REPO_OWNER: &str = "did:key:zB887REPOOWNERAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    async fn seed_deadline_repo(state: &AppState) {
+        let mut repo = seed_private_repo(DEADLINE_REPO_OWNER, "deadline-repo");
+        repo.is_public = true;
+        state.db.create_repo(&repo).await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn bounty_deadline_out_of_range_is_refused_at_creation(pool: PgPool) {
+        let state = test_state(pool).await;
+        seed_deadline_repo(&state).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let uri = format!("/api/v1/repos/{DEADLINE_REPO_OWNER}/deadline-repo/bounties");
+
+        for secs in [0, -1, i64::MIN, 3_599, 31_536_001, i64::MAX] {
+            let body = format!(r#"{{"title":"t","amount":1,"deadline_secs":{secs}}}"#);
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, body.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "deadline_secs {secs} must be refused"
+            );
+            let text = json_body(resp).await.to_string();
+            assert!(text.contains("deadline_secs"), "{secs}: {text}");
+        }
+        let rows = db
+            .list_bounties(None, None, None, 50, None, None)
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "a refused bounty must not be stored");
+
+        for (field, stored) in [
+            (r#","deadline_secs":3600"#, 3_600),
+            (r#","deadline_secs":31536000"#, 31_536_000),
+            (r#","deadline_secs":null"#, 604_800),
+            ("", 604_800),
+        ] {
+            let body = format!(r#"{{"title":"t","amount":1{field}}}"#);
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, body.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "accepted: {field:?}");
+            let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+            let row = db.get_bounty(&id).await.unwrap().unwrap();
+            assert_eq!(row.deadline_secs, stored, "stored: {field:?}");
+        }
+    }
+
+    /// Seeds a claimed bounty holding `deadline_secs` as an older node could have
+    /// stored it, then has its creator dispute it `claimed_ago` seconds in.
+    async fn dispute_stored_deadline(pool: PgPool, cases: &[(&str, i64, i64, StatusCode)]) {
+        let state = test_state(pool).await;
+        seed_deadline_repo(&state).await;
+        let db = state.db.clone();
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let worker = Keypair::generate().did().to_string();
+
+        for &(id, deadline_secs, claimed_ago, expected) in cases {
+            let mut bounty = seed_bounty(id, DEADLINE_REPO_OWNER, "deadline-repo", "open", None);
+            bounty.creator_did = creator.did().to_string();
+            bounty.deadline_secs = deadline_secs;
+            db.create_bounty(&bounty).await.unwrap();
+            let claimed_at = chrono::Utc::now() - chrono::Duration::seconds(claimed_ago);
+            db.claim_bounty(id, &worker, None, &claimed_at.to_rfc3339())
+                .await
+                .unwrap();
+
+            let uri = format!("/api/v1/bounties/{id}/dispute");
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(&creator, &uri, b""))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{id}: dispute status");
+            let row = db.get_bounty(id).await.unwrap().unwrap();
+            let want = if expected == StatusCode::OK {
+                ("open", None)
+            } else {
+                ("claimed", Some(worker.clone()))
+            };
+            assert_eq!((row.status.as_str(), row.claimant_did), want, "{id}: row");
+        }
+    }
+
+    /// Bounties stored before creation was bounded still carry these values.
+    #[sqlx::test]
+    async fn bounty_deadline_below_minimum_does_not_void_a_fresh_claim(pool: PgPool) {
+        dispute_stored_deadline(
+            pool,
+            &[
+                ("b887-zero-fresh", 0, 0, StatusCode::BAD_REQUEST),
+                ("b887-negative-fresh", -1, 0, StatusCode::BAD_REQUEST),
+                ("b887-min-fresh", i64::MIN, 0, StatusCode::BAD_REQUEST),
+                ("b887-zero-55m", 0, 3_300, StatusCode::BAD_REQUEST),
+                ("b887-zero-65m", 0, 3_900, StatusCode::OK),
+                // An in-range deadline is used as stored.
+                ("b887-2h-at-65m", 7_200, 3_900, StatusCode::BAD_REQUEST),
+                ("b887-2h-at-125m", 7_200, 7_500, StatusCode::OK),
+            ],
+        )
+        .await;
+    }
+
+    /// Adding an unbounded number of seconds to the claim time panics.
+    #[sqlx::test]
+    async fn bounty_deadline_above_maximum_does_not_panic_the_dispute(pool: PgPool) {
+        const DAY: i64 = 86_400;
+        dispute_stored_deadline(
+            pool,
+            &[
+                ("b887-max-fresh", i64::MAX, 0, StatusCode::BAD_REQUEST),
+                // Fits a Duration, overflows the date it is added to.
+                (
+                    "b887-date-fresh",
+                    i64::MAX / 1_000,
+                    0,
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "b887-max-364d",
+                    i64::MAX,
+                    364 * DAY,
+                    StatusCode::BAD_REQUEST,
+                ),
+                ("b887-max-366d", i64::MAX, 366 * DAY, StatusCode::OK),
+            ],
+        )
+        .await;
+    }
+
     #[sqlx::test]
     async fn claim_bounty_gate_denies_non_reader_on_private(pool: PgPool) {
         let state = test_state(pool).await;
@@ -22640,7 +23572,7 @@ mod tests {
             issue_id: None,
             title: "Owner Claim Bounty".into(),
             amount: 200,
-            creator_did: owner.clone(),
+            creator_did: "did:key:zCLAIMADMITCREATORRRRRRRRRRRRRRRRRRRRR".into(),
             claimant_did: None,
             claimant_wallet: None,
             pr_id: None,
@@ -22654,7 +23586,7 @@ mod tests {
         };
         state.db.create_bounty(&bounty).await.unwrap();
 
-        // The owner claims their own bounty
+        // The owner can read the private repo, so the claim is admitted
         let uri = "/api/v1/bounties/claim-bounty-admit/claim";
         let body = b"{}";
         let sig = twigpine_core::http_sig::sign_request(&kp, "POST", uri, body);
