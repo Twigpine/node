@@ -58,7 +58,11 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
         return reject_release(state, release_id, "repository is no longer fully public").await;
     }
 
-    let disk_path = std::path::PathBuf::from(&record.disk_path);
+    let disk_path = state
+        .repo_store
+        .acquire(&record.owner_did, &record.name)
+        .await
+        .map_err(crate::api::repos::acquire_app_error)?;
     let (manifest_bytes, manifest) = match super::claim::read_verified_manifest(
         &state.git_bin,
         &disk_path,
@@ -91,6 +95,7 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
                 .ok_or_else(|| AppError::Internal(anyhow::anyhow!("block store gone")))?;
             let rec_bytes = match super::read_block(&store, &rec_ref.sha256, rec_ref.size).await {
                 Ok(b) => b,
+                Err(e) if e.is_transient() => return Err(store_error(e)),
                 Err(e) => {
                     return reject_release(
                         state,
@@ -248,6 +253,7 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
                 while let Some(bytes) = fetched.next().await {
                     let bytes = match bytes {
                         Ok(b) => b,
+                        Err(e) if e.is_transient() => return Err(store_error(e)),
                         Err(e) => {
                             return reject_release(
                                 state,
@@ -483,16 +489,54 @@ pub async fn reject_release(
     if let Some(release) = state.db.model_release_by_id(release_id).await? {
         if release.state == "rejected" {
             if let Some(record) = state.db.get_repo_by_id(&release.repo_id).await? {
-                remove_release_ref(
-                    &state.git_bin,
-                    std::path::Path::new(&record.disk_path),
-                    &release.commit_sha,
-                )
-                .await;
+                match state
+                    .repo_store
+                    .acquire(&record.owner_did, &record.name)
+                    .await
+                {
+                    Ok(disk_path) => {
+                        remove_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await
+                    }
+                    Err(e) => tracing::warn!(
+                        release_id,
+                        err = %e,
+                        "could not reach the repo to drop a rejected release's ref"
+                    ),
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Releases taken up per pass, on top of those waiting to be retried.
+const VERIFY_BATCH: i64 = 4;
+
+/// Errors a release gets before it is rejected. A persistent internal error
+/// would otherwise hold the publisher's one-verifying slot until the stale
+/// sweep. Storage outages do not count: they say nothing about the release, and
+/// the sweep bounds them.
+const MAX_ERRORS: u32 = 5;
+
+/// Consecutive failures of one release.
+struct Failing {
+    errors: u32,
+    outages: u32,
+    retry_at: std::time::Instant,
+}
+
+fn store_error(e: crate::blockstore::BlockStoreError) -> AppError {
+    let message = format!("block store read failed: {e}");
+    AppError::Internal(anyhow::Error::new(e).context(message))
+}
+
+/// Whether verification stopped because storage did not answer.
+fn is_storage_outage(e: &AppError) -> bool {
+    match e {
+        AppError::RepoUnavailable | AppError::Db(_) => true,
+        AppError::Internal(e) => e.is::<crate::blockstore::BlockStoreError>(),
+        _ => false,
+    }
 }
 
 /// Poll for `verifying` releases and verify them in order. Spawned once per
@@ -500,61 +544,68 @@ pub async fn reject_release(
 pub async fn run_verify_worker(state: AppState) {
     let mut shutdown_rx = state.subscribe_shutdown();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
-    // Consecutive verify_release errors per release id, reset on success and
-    // on reject: the bound on retries a persistently broken release gets.
-    let mut failures: std::collections::HashMap<i64, u32> = std::collections::HashMap::new();
+    let mut failing = std::collections::HashMap::new();
     loop {
         tokio::select! {
             _ = interval.tick() => {}
             _ = shutdown_rx.changed() => return,
         }
-        let ids = match state.db.model_verifying_ids(4).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("model verify worker query failed: {e}");
-                continue;
-            }
-        };
-        for id in &ids {
-            match verify_release(&state, *id).await {
-                Ok(()) => {
-                    failures.remove(id);
-                }
-                Err(e) => {
-                    tracing::warn!("model release {id} verification errored: {e}");
-                    let n = failures.entry(*id).or_insert(0);
-                    *n += 1;
-                    // A persistent internal error would otherwise hold the
-                    // publisher's one-verifying slot until the 6h stale
-                    // sweep; a bounded run of errors rejects the row sooner.
-                    if *n >= 5 {
-                        if let Err(re) = reject_release(
-                            &state,
-                            *id,
-                            &format!("verification failed repeatedly: {e}"),
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                "model release {id} reject after repeated failures failed: {re}"
-                            );
-                        }
-                        failures.remove(id);
-                    }
-                }
-            }
+        verify_pass(&state, &mut failing).await;
+    }
+}
+
+async fn verify_pass(state: &AppState, failing: &mut std::collections::HashMap<i64, Failing>) {
+    // Waiting rows are among the oldest, so read past them.
+    let limit = VERIFY_BATCH + failing.len() as i64;
+    let ids = match state.db.model_verifying_ids(limit).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("model verify worker query failed: {e}");
+            return;
         }
-        // Rows that left `verifying` by another path (publish, stale sweep)
-        // carry no counter forward.
-        failures.retain(|id, _| ids.contains(id));
+    };
+    // Rows that left `verifying` by another path (publish, stale sweep) carry
+    // no counter forward.
+    failing.retain(|id, _| ids.contains(id));
+    for id in ids {
+        let now = std::time::Instant::now();
+        if failing.get(&id).is_some_and(|f| now < f.retry_at) {
+            continue;
+        }
+        let Err(e) = verify_release(state, id).await else {
+            failing.remove(&id);
+            continue;
+        };
+        tracing::warn!("model release {id} verification errored: {e}");
+        let f = failing.entry(id).or_insert(Failing {
+            errors: 0,
+            outages: 0,
+            retry_at: now,
+        });
+        if is_storage_outage(&e) {
+            // Back off to about four minutes: a retry re-reads the release.
+            f.outages += 1;
+            let delay = std::time::Duration::from_secs(2 << f.outages.min(7));
+            f.retry_at = std::time::Instant::now() + delay;
+            continue;
+        }
+        f.errors += 1;
+        if f.errors >= MAX_ERRORS {
+            let reason = format!("verification failed repeatedly: {e}");
+            if let Err(re) = reject_release(state, id, &reason).await {
+                tracing::warn!("model release {id} reject after repeated failures failed: {re}");
+            }
+            failing.remove(&id);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blockstore::{BlockId, BlockStore, BlockStoreError};
     use twigpine_core::model::manifest::{
-        FileFormat, Manifest, ManifestFile, StorageKind, MANIFEST_SCHEMA_V1,
+        FileFormat, Manifest, ManifestFile, ReconstructionRef, StorageKind, MANIFEST_SCHEMA_V1,
     };
 
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
@@ -749,7 +800,19 @@ mod tests {
         files: &[(&str, &[u8])],
         manifest_paths: &[&str],
     ) -> (crate::state::AppState, i64, String) {
-        let state = crate::test_support::test_state(pool.clone()).await;
+        verify_fixture_with(pool, worktree, files, manifest_paths, None).await
+    }
+
+    /// [`verify_fixture`] plus one block-stored file, given as its manifest
+    /// entry and the reconstruction object that describes it.
+    async fn verify_fixture_with(
+        pool: &sqlx::PgPool,
+        worktree: &std::path::Path,
+        files: &[(&str, &[u8])],
+        manifest_paths: &[&str],
+        chunked: Option<(ManifestFile, ReconstructionRef)>,
+    ) -> (crate::state::AppState, i64, String) {
+        let mut state = crate::test_support::test_state(pool.clone()).await;
         let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let owner_did =
             twigpine_core::did::Did::from_verifying_key(&signing.verifying_key()).to_string();
@@ -769,6 +832,8 @@ mod tests {
             });
         }
         entries.retain(|f| manifest_paths.contains(&f.path.as_str()));
+        let (chunked_file, reconstruction) = chunked.unzip();
+        entries.extend(chunked_file);
         let manifest = Manifest {
             schema: MANIFEST_SCHEMA_V1.to_string(),
             repo: format!("{}/model", crate::db::canonical_did(&owner_did)),
@@ -776,7 +841,7 @@ mod tests {
             license: "mit".to_string(),
             parent: None,
             files: entries,
-            reconstruction: None,
+            reconstruction,
         };
         let manifest_bytes = manifest.to_bytes().expect("manifest bytes");
         let sig = twigpine_core::model::manifest::sign(&signing, &manifest_bytes);
@@ -804,14 +869,14 @@ mod tests {
         sqlx::query(
             "INSERT INTO repos (id, name, owner_did, is_public, default_branch,
                                 created_at, updated_at, disk_path)
-             VALUES ('r1', 'model', $1, TRUE, 'main', $2, $2, $3)",
+             VALUES ('r1', 'model', $1, TRUE, 'main', $2, $2, '/nonexistent/model')",
         )
         .bind(&owner_did)
         .bind(chrono::Utc::now().to_rfc3339())
-        .bind(worktree.to_str().expect("utf-8 path"))
         .execute(pool)
         .await
         .expect("repo row");
+        crate::test_support::serve_repo_from(&mut state, pool, &owner_did, "model", worktree);
         let release_id: i64 = sqlx::query_scalar(
             "INSERT INTO model_releases
                  (repo_id, commit_sha, branch, publisher_did, state, manifest_sha256,
@@ -839,6 +904,205 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("release row")
+    }
+
+    /// A block store whose reads of one block fail as if the backend were down.
+    struct OutageStore {
+        inner: std::sync::Arc<dyn BlockStore>,
+        down: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockStore for OutageStore {
+        async fn put_verified(
+            &self,
+            id: &BlockId,
+            body: futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+            max_len: u64,
+        ) -> Result<crate::blockstore::PutOutcome, BlockStoreError> {
+            self.inner.put_verified(id, body, max_len).await
+        }
+        async fn get_range(
+            &self,
+            id: &BlockId,
+            start: u64,
+            end_exclusive: u64,
+        ) -> Result<
+            futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>,
+            BlockStoreError,
+        > {
+            let down = self.down.lock().unwrap().clone();
+            if down.is_some_and(|sha| BlockId::parse(&sha).unwrap() == *id) {
+                return Err(BlockStoreError::Backend("store is down".into()));
+            }
+            self.inner.get_range(id, start, end_exclusive).await
+        }
+        async fn size(&self, id: &BlockId) -> Result<Option<u64>, BlockStoreError> {
+            self.inner.size(id).await
+        }
+        async fn delete(&self, id: &BlockId) -> Result<(), BlockStoreError> {
+            self.inner.delete(id).await
+        }
+        fn backend_name(&self) -> &'static str {
+            "outage"
+        }
+    }
+
+    /// A verifying release with one block-stored file. Returns the state, its
+    /// store, the release id, and the shas of the reconstruction and the block.
+    async fn chunked_fixture(
+        pool: &sqlx::PgPool,
+        root: &std::path::Path,
+    ) -> (
+        crate::state::AppState,
+        std::sync::Arc<OutageStore>,
+        i64,
+        [String; 2],
+    ) {
+        use twigpine_core::model::reconstruction::{BlockEntry, ChunkMeta, FileEntry, Term};
+        let data = b"block-stored text\n";
+        let sha = twigpine_core::cid::sha256_hex(data);
+        let size = data.len() as u64;
+        let mut rec = Reconstruction::new();
+        rec.blocks.push(BlockEntry {
+            sha256: sha.clone(),
+            size,
+            chunks: vec![ChunkMeta {
+                sha256: sha.clone(),
+                len: size,
+            }],
+        });
+        rec.files.push(FileEntry {
+            path: "big.txt".to_string(),
+            size,
+            sha256: sha.clone(),
+            terms: vec![Term {
+                block: sha.clone(),
+                chunk_start: 0,
+                chunk_end: 1,
+                length: size,
+            }],
+        });
+        let rec_bytes = rec.to_bytes().expect("reconstruction bytes");
+        let rec_sha = twigpine_core::cid::sha256_hex(&rec_bytes);
+
+        let worktree = root.join("tree");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        let (mut state, release_id, _commit) = verify_fixture_with(
+            pool,
+            &worktree,
+            &[("a.txt", b"hi\n")],
+            &["a.txt"],
+            Some((
+                ManifestFile {
+                    path: "big.txt".to_string(),
+                    size,
+                    sha256: sha.clone(),
+                    format: FileFormat::Text,
+                    storage: StorageKind::Chunked,
+                },
+                ReconstructionRef {
+                    sha256: rec_sha.clone(),
+                    size: rec_bytes.len() as u64,
+                },
+            )),
+        )
+        .await;
+        let store = std::sync::Arc::new(OutageStore {
+            inner: std::sync::Arc::new(
+                crate::blockstore::fs::FsBlockStore::new(root.join("blocks")).expect("store"),
+            ),
+            down: std::sync::Mutex::new(None),
+        });
+        for (sha, bytes) in [(&sha, data.to_vec()), (&rec_sha, rec_bytes)] {
+            store
+                .put_verified(
+                    &BlockId::parse(sha).unwrap(),
+                    futures::stream::iter([Ok(bytes::Bytes::from(bytes))]).boxed(),
+                    u64::MAX,
+                )
+                .await
+                .expect("put block");
+        }
+        state.block_store = Some(store.clone());
+        (state, store, release_id, [rec_sha, sha])
+    }
+
+    /// An unreachable block store says nothing about the release, so it stays
+    /// `verifying` for as long as the outage lasts and publishes afterwards.
+    #[sqlx::test]
+    async fn a_block_store_outage_does_not_reject_the_release(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, release_id, shas) = chunked_fixture(&pool, dir.path()).await;
+        let mut failing = std::collections::HashMap::new();
+        for sha in shas {
+            *store.down.lock().unwrap() = Some(sha);
+            for _ in 0..2 * MAX_ERRORS {
+                verify_pass(&state, &mut failing).await;
+                assert_eq!(release_state(&pool, release_id).await.0, "verifying");
+                let f: &mut Failing = failing.get_mut(&release_id).expect("failure recorded");
+                assert!(f.retry_at > std::time::Instant::now(), "retries back off");
+                f.retry_at = std::time::Instant::now();
+            }
+        }
+        *store.down.lock().unwrap() = None;
+        verify_pass(&state, &mut failing).await;
+        let (state_str, reason) = release_state(&pool, release_id).await;
+        assert_eq!(state_str, "published", "{reason:?}");
+    }
+
+    /// A block the store does not have is the release's own fault.
+    #[sqlx::test]
+    async fn a_missing_block_rejects_the_release(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, release_id, [_rec, block]) = chunked_fixture(&pool, dir.path()).await;
+        store
+            .delete(&BlockId::parse(&block).unwrap())
+            .await
+            .expect("delete block");
+        verify_release(&state, release_id).await.expect("verify");
+        assert_eq!(release_state(&pool, release_id).await.0, "rejected");
+    }
+
+    /// Releases waiting out an outage are the oldest rows, and must not use up
+    /// the batch that newer releases are picked from.
+    #[sqlx::test]
+    async fn waiting_releases_do_not_hold_up_newer_ones(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, release_id, _commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        let mut failing = std::collections::HashMap::new();
+        for i in 0..VERIFY_BATCH {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO model_releases
+                     (repo_id, commit_sha, branch, publisher_did, state, manifest_sha256,
+                      claim_signature, claim_signature_input, claim_signing_string,
+                      claim_body, claim_request_digest, created_at)
+                 VALUES ('r1', $1, 'main', $1, 'verifying', 'x', 's', 'i', 'ss',
+                         decode('00','hex'), $1, '2020-01-01T00:00:00Z')
+                 RETURNING id",
+            )
+            .bind(format!("waiting-{i}"))
+            .fetch_one(&pool)
+            .await
+            .expect("waiting row");
+            let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+            failing.insert(
+                id,
+                Failing {
+                    errors: 0,
+                    outages: 1,
+                    retry_at,
+                },
+            );
+        }
+        verify_pass(&state, &mut failing).await;
+        assert_eq!(release_state(&pool, release_id).await.0, "published");
+        assert_eq!(
+            failing.len() as i64,
+            VERIFY_BATCH,
+            "waiting rows keep waiting"
+        );
     }
 
     /// A nonzero `git ls-tree` must not read as an empty tree and publish:

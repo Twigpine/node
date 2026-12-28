@@ -291,7 +291,7 @@ async fn execute_job(
             pin_bytes(state, &job.object_key, &bytes, fence).await
         }
         KIND_MANIFEST => {
-            let bytes = git_bytes(&state.git_bin, record, release, MANIFEST_PATH).await?;
+            let bytes = git_bytes(state, record, release, MANIFEST_PATH).await?;
             pin_bytes(state, &job.object_key, &bytes, fence).await
         }
         KIND_BLOCK_MAP => {
@@ -307,7 +307,7 @@ async fn execute_job(
             // nothing else ever pins them. Pin each here and index it by
             // its manifest sha256, or a fetch without this node can rebuild
             // every chunked file and still miss config.json.
-            let manifest_bytes = git_bytes(&state.git_bin, record, release, MANIFEST_PATH).await?;
+            let manifest_bytes = git_bytes(state, record, release, MANIFEST_PATH).await?;
             let manifest = twigpine_core::model::manifest::Manifest::parse(&manifest_bytes)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("manifest parse: {e}")))?;
             let mut files = serde_json::Map::new();
@@ -316,7 +316,7 @@ async fn execute_job(
                 .iter()
                 .filter(|f| f.storage == twigpine_core::model::manifest::StorageKind::Git)
             {
-                let data = git_bytes(&state.git_bin, record, release, &file.path).await?;
+                let data = git_bytes(state, record, release, &file.path).await?;
                 match pin_bytes(state, &file.sha256, &data, fence).await? {
                     JobOutcome::Done(cid) => {
                         files.insert(file.sha256.clone(), serde_json::Value::String(cid));
@@ -345,24 +345,24 @@ async fn execute_job(
 /// object is a job error like a missing store block: retry until the
 /// attempt budget fails it.
 async fn git_bytes(
-    git_bin: &str,
+    state: &AppState,
     record: &RepoRecord,
     release: &crate::models::ReleaseRow,
     path: &str,
 ) -> Result<Vec<u8>, AppError> {
-    git_show(
-        git_bin,
-        std::path::Path::new(&record.disk_path),
-        &release.commit_sha,
-        path,
-    )
-    .await?
-    .ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!(
-            "release {} has no {path} at its commit",
-            release.id
-        ))
-    })
+    let disk_path = state
+        .repo_store
+        .acquire(&record.owner_did, &record.name)
+        .await
+        .map_err(crate::api::repos::acquire_app_error)?;
+    git_show(&state.git_bin, &disk_path, &release.commit_sha, path)
+        .await?
+        .ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "release {} has no {path} at its commit",
+                release.id
+            ))
+        })
 }
 
 /// Pin `data` under `object_key` on every configured provider (Kubo, then
@@ -451,7 +451,7 @@ async fn post_anchor(
         }
         None => (None, None),
     };
-    let signature = String::from_utf8(git_bytes(&state.git_bin, record, release, SIG_PATH).await?)
+    let signature = String::from_utf8(git_bytes(state, record, release, SIG_PATH).await?)
         .map_err(|_| AppError::Internal(anyhow::anyhow!("model-release.sig is not utf-8")))?;
 
     if !fence_current(fence).await {
@@ -484,7 +484,7 @@ mod tests {
 
     #[cfg(feature = "ipfs")]
     use crate::blockstore::{BlockId, BlockStore};
-    use crate::test_support::test_state_with;
+    use crate::test_support::{serve_repo_from, test_state_with};
     #[cfg(feature = "ipfs")]
     use futures::StreamExt as _;
     use twigpine_core::cid::sha256_hex;
@@ -538,15 +538,16 @@ mod tests {
         git(dir, &["rev-parse", "HEAD"])
     }
 
-    async fn seed_repo(db: &crate::db::Db, id: &str, public: bool, disk: &std::path::Path) {
+    /// The row's `disk_path` names no real directory: only the repo store knows
+    /// where the tree is.
+    async fn seed_repo(db: &crate::db::Db, id: &str, public: bool) {
         sqlx::query(
             "INSERT INTO repos (id, name, owner_did, is_public, default_branch,
                                 created_at, updated_at, disk_path)
-             VALUES ($1,'m','did:owner',$2,'main','t','t',$3)",
+             VALUES ($1,'m','did:owner',$2,'main','t','t','/nonexistent/m')",
         )
         .bind(id)
         .bind(public)
-        .bind(disk.to_str().unwrap())
         .execute(db.pool())
         .await
         .expect("seed repo");
@@ -633,8 +634,7 @@ mod tests {
     #[sqlx::test]
     async fn enqueue_full_set_idempotent(pool: sqlx::PgPool) {
         let state = test_state_with(pool.clone(), |_| {}).await;
-        let dir = tempfile::tempdir().unwrap();
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
         let b1 = sha256_hex(b"one");
         let b2 = sha256_hex(b"two");
         let rec = sha256_hex(b"rec");
@@ -691,8 +691,7 @@ mod tests {
     #[sqlx::test]
     async fn backfill_enqueues_published_missing_only(pool: sqlx::PgPool) {
         let state = test_state_with(pool.clone(), |_| {}).await;
-        let dir = tempfile::tempdir().unwrap();
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
         let published = seed_release(
             &state.db,
             "r1",
@@ -745,7 +744,8 @@ mod tests {
 
         let block_sha = put_block(&store, &block_bytes).await;
         seed_block_row(&state.db, &block_sha, block_bytes.len() as u64).await;
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",
@@ -890,7 +890,8 @@ mod tests {
 
         let block_sha = put_block(&store, &block_bytes).await;
         seed_block_row(&state.db, &block_sha, block_bytes.len() as u64).await;
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",
@@ -1005,7 +1006,8 @@ mod tests {
         state.block_store = Some(store.clone());
 
         seed_block_row(&state.db, &block_sha, block_bytes.len() as u64).await;
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",
@@ -1114,7 +1116,8 @@ mod tests {
             crate::blockstore::fs::FsBlockStore::new(block_dir.path().to_path_buf()).unwrap(),
         ));
 
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",

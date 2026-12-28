@@ -156,15 +156,24 @@ async fn load_manifest(
     record: &RepoRecord,
     release: &ReleaseRow,
 ) -> Result<Manifest, AppError> {
-    let disk = std::path::Path::new(&record.disk_path);
-    let bytes = git_show(&state.git_bin, disk, &release.commit_sha, MANIFEST_PATH)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!(
-                "published release {} has no manifest at its commit",
-                release.id
-            ))
-        })?;
+    let disk_path = state
+        .repo_store
+        .acquire(&record.owner_did, &record.name)
+        .await
+        .map_err(crate::api::repos::acquire_app_error)?;
+    let bytes = git_show(
+        &state.git_bin,
+        &disk_path,
+        &release.commit_sha,
+        MANIFEST_PATH,
+    )
+    .await?
+    .ok_or_else(|| {
+        AppError::Internal(anyhow::anyhow!(
+            "published release {} has no manifest at its commit",
+            release.id
+        ))
+    })?;
     if twigpine_core::cid::sha256_hex(&bytes) != release.manifest_sha256 {
         return Err(AppError::Internal(anyhow::anyhow!(
             "manifest sha mismatch for release {}",
@@ -498,20 +507,20 @@ pub async fn hf_resolve(
         StorageKind::Git => {
             // Git-stored files are under the chunking threshold, so one
             // blob read is bounded by definition; a ranged answer slices it.
-            let bytes = git_show(
-                &state.git_bin,
-                std::path::Path::new(&record.disk_path),
-                &release.commit_sha,
-                &file.path,
-            )
-            .await?
-            .ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!(
-                    "release {} file {} missing from git",
-                    release.id,
-                    file.path
-                ))
-            })?;
+            let disk_path = state
+                .repo_store
+                .acquire(&record.owner_did, &record.name)
+                .await
+                .map_err(crate::api::repos::acquire_app_error)?;
+            let bytes = git_show(&state.git_bin, &disk_path, &release.commit_sha, &file.path)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!(
+                        "release {} file {} missing from git",
+                        release.id,
+                        file.path
+                    ))
+                })?;
             match spec {
                 RangeSpec::Full => Body::from(bytes),
                 RangeSpec::Single { start, .. } => {
