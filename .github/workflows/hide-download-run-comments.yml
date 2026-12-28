@@ -30,9 +30,11 @@ jobs:
             const outsider = ["NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"];
             if (issue.pull_request || !outsider.includes(comment.author_association)) return;
 
-            // The install commands from README.md and install.sh, exactly.
+            // The installers from README.md and install.sh. Paraphrases drop or
+            // change curl flags, so any options are accepted; the URL and the
+            // shell are not.
             const OUR_INSTALLERS =
-              /\bcurl -fsSL https:\/\/twigpine\.com\/install\.sh \| sh\b(?: -s -- --version v?\d+\.\d+\.\d+)?|\birm https:\/\/twigpine\.com\/install\.ps1 \| iex\b/g;
+              /\bcurl(?:\s+-\S+)*\s+https:\/\/twigpine\.com\/install\.sh\s*\|\s*sh\b(?: -s -- --version v?\d+\.\d+\.\d+)?|\birm\s+https:\/\/twigpine\.com\/install\.ps1\s*\|\s*iex\b/g;
             // Each needs an argument, so prose about "curl | sh" is left alone.
             const SHELL_DOWNLOAD = /\b(?:curl|wget)(?:\.exe)?\s+\S/i;
             const PS_DOWNLOAD =
@@ -76,9 +78,10 @@ jobs:
               const exempt = !/_CHECKSUMS_URL\b/i.test(body);
               const lines = body
                 .replace(/\r\n?/g, "\n")
-                // Table cells are separate text, and \| in one is a literal pipe.
-                .replace(/^[ \t]*\|.*\|[ \t]*$/gm, (row) =>
-                  row.split(/(?<!\\)\|/).join("\n").replaceAll("\\|", "|"))
+                // A table row is one line of text: keep the cell pipes and only
+                // turn \| into a literal pipe, so a download in one cell and a
+                // shell in the next are matched as they are outside a table.
+                .replace(/^[ \t]*\|(.*)\|[ \t]*$/gm, (_, row) => row.replaceAll("\\|", "|"))
                 // Join lines continued with \, a PowerShell backtick, or a final pipe.
                 .replace(/\\\n|[ \t]`\n/g, " ")
                 .replace(/`/g, "")

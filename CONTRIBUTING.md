@@ -78,8 +78,10 @@ link alone never triggers closure; that label stays advisory. Closed PRs can be 
 time once updated.
 
 Issue comments from accounts new to this repo are hidden automatically if they pipe a download into
-a shell (`curl ... | sh`, `irm ... | iex`). Our own install commands are exempt. If yours was hidden
-by mistake, say so on the issue and a maintainer will unhide it.
+a shell (`curl ... | sh`, `irm ... | iex`). Our own install commands (`twigpine.com/install.sh`
+piped to `sh`, `install.ps1` piped to `iex`) are exempt. If yours was hidden by mistake, say so on
+the issue and a maintainer will unhide it; a later edit that still matches hides it again, so ask
+for another unhide if that happens.
 
 ## Development environment
 
