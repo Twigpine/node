@@ -11,14 +11,14 @@
 
 [advisories]
 ignore = [
-    # lru 0.16.3 (use-after-free in pop()). Reachable via alloy. The
-    # lockfile holds only 0.16.3 — the aws-sdk-s3 path that once pulled
-    # 0.12.5 no longer does. The RUSTSEC-2026-0253 advisory covers this
-    # range, so the ignore stays load-bearing until a fixed 0.16.x lands;
-    # REMOVE when the locked version is fixed or lru leaves the tree.
+    # lru 0.16.3 (use-after-free in pop()). Reachable via alloy-provider only.
+    # The lockfile also holds the fixed 0.18.5 for aws-sdk-s3, so
+    # the ignore is load-bearing for the 0.16.3 copy only. The RUSTSEC-2026-0253
+    # advisory covers below 0.18.2; REMOVE when no locked version is below
+    # 0.18.2 or lru leaves the tree.
     # Retirement owner: node maintainers, enforced by the weekly
     # audit-schedule drift guard ("Fail if lru moved while its ignore
-    # remains"), which fails if either locked version moves or lru
+    # remains"), which fails if the pinned version set changes or lru
     # leaves the tree. No separate tracking issue exists; file one
     # against the lru upgrade if this waiver needs discussion outside
     # the schedule job.
@@ -31,21 +31,19 @@ ignore = [
     # have silently re-accepted the advisory if h2 dropped back to
     # 0.4.13. Removed.
     # crypto-bigint 0.5.5 (secret-dependent branches in operations meant
-    # to be constant-time). REACHABLE accepted risk, on two paths:
+    # to be constant-time). REACHABLE accepted risk on one path (the
+    # aws-sigv4 path retired with the aws SDK refresh):
     # - alloy-signer -> elliptic-curve 0.13 -> crypto-bigint 0.5: the k256
     #   PrivateKeySigner that signs transactions in `twigpine name`
     #   (crates/twigpine-cli/src/name.rs) and the node operator
     #   (crates/twigpine-node/src/operator.rs).
-    # - aws-sigv4 (`sigv4a` feature, crates/twigpine-node/Cargo.toml) ->
-    #   crypto-bigint 0.5 (directly and via p256 0.13): SigV4a key
-    #   derivation, used only for requests to endpoints that require SigV4a
-    #   (e.g. S3 Multi-Region Access Points).
+    # - (retired) aws-sigv4 (`sigv4a` feature, crates/twigpine-node/Cargo.toml):
+    #   the aws SDK refresh moved it to aws-sigv4 1.7.2 -> p256 0.14 ->
+    #   crypto-bigint 0.7.12, so only the alloy-signer path remains on 0.5.x.
     # Exploiting it needs local timing observation of those signing operations.
-    # The fix is crypto-bigint >=0.7.6, and no compatible dependent uses it:
+    # The fix is crypto-bigint >=0.7.6, and no compatible alloy-signer uses it:
     # every alloy-signer release (through 2.5.0) requires elliptic-curve ^0.13,
-    # and the locked aws-sigv4 1.4.5 still requires ^0.5.4 (1.6.4 is the first
-    # release on crypto-bigint 0.7; that bump is a later dependency upgrade, not
-    # blocked by the 1.94.1 MSRV). REMOVE only when Cargo.lock has no
+    # which pins crypto-bigint 0.5. REMOVE only when Cargo.lock has no
     # crypto-bigint below 0.7.6: `grep -A1 'name = "crypto-bigint"' Cargo.lock`.
     "RUSTSEC-2026-0387", # crypto-bigint timing variability (no compatible fix)
 
