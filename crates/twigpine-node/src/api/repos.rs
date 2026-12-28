@@ -5083,34 +5083,38 @@ fn branch_from_ref(ref_name: &str) -> Option<&str> {
 /// A repo that is not on this node's disk at all yields no candidates: the
 /// drain replays effects for pushes whose objects live only in cold storage,
 /// and a missing repo dir is that case, not a failure the pass should retry.
-/// `read_ref` errors inside a repo that IS present (the `git` subprocess
-/// itself failed) propagate: the caller treats them as transient and retries
-/// the effect.
+/// Errors inside a repo that IS present (git did not start, or ran past
+/// `deadline`) propagate: the caller treats them as transient and retries the
+/// effect.
+///
+/// Blocks on git, so async callers run it on a blocking thread.
 pub(crate) fn heads_still_at_tip(
+    git_bin: &str,
     disk_path: &std::path::Path,
     updates: &[RefUpdate],
+    deadline: std::time::Instant,
 ) -> anyhow::Result<Vec<(String, String)>> {
     if !disk_path.is_dir() {
         return Ok(Vec::new());
     }
-    let mut heads = Vec::new();
-    for update in updates {
-        // A deletion carries an all-zero new SHA. Storing it would hand the
-        // rollup a target that resolves to no commit, so leave the last real
-        // head standing.
-        if is_zero_oid(&update.new_sha) {
-            continue;
-        }
-        let Some(branch) = branch_from_ref(&update.ref_name) else {
-            continue;
-        };
-        if crate::git::store::read_ref(disk_path, &update.ref_name)?.as_deref()
-            == Some(update.new_sha.as_str())
-        {
-            heads.push((branch.to_string(), update.new_sha.clone()));
-        }
-    }
-    Ok(heads)
+    // A deletion carries an all-zero new SHA. Storing it would hand the
+    // rollup a target that resolves to no commit, so leave the last real
+    // head standing.
+    let candidates: Vec<(&str, &RefUpdate)> = updates
+        .iter()
+        .filter(|update| !is_zero_oid(&update.new_sha))
+        .filter_map(|update| Some((branch_from_ref(&update.ref_name)?, update)))
+        .collect();
+    let names: Vec<&str> = candidates
+        .iter()
+        .map(|(_, update)| update.ref_name.as_str())
+        .collect();
+    let tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
+    Ok(candidates
+        .into_iter()
+        .filter(|(_, update)| tips.get(&update.ref_name) == Some(&update.new_sha))
+        .map(|(branch, update)| (branch.to_string(), update.new_sha.clone()))
+        .collect())
 }
 
 /// Point every open pull request fed by this push at the branch's new tip.
@@ -11322,11 +11326,19 @@ mod tests {
         (dir, sha)
     }
 
+    fn tips_of(
+        dir: &std::path::Path,
+        updates: &[RefUpdate],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        heads_still_at_tip("git", dir, updates, deadline)
+    }
+
     /// A landing that still sits at the branch's tip yields the head pair.
     #[test]
     fn heads_still_at_tip_returns_the_current_landing() {
         let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "tip object");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
         )
@@ -11341,7 +11353,7 @@ mod tests {
     #[test]
     fn heads_still_at_tip_skips_a_landing_the_branch_moved_past() {
         let (dir, _sha) = bare_repo_with_ref("refs/heads/feature", "newer tip");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)],
         )
@@ -11358,7 +11370,7 @@ mod tests {
     #[test]
     fn heads_still_at_tip_skips_a_same_named_tag() {
         let (dir, sha) = bare_repo_with_ref("refs/tags/feature", "tag tip");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/tags/feature", PR_SHA_OLD, &sha)],
         )
@@ -11380,7 +11392,7 @@ mod tests {
             .expect("git runs");
         assert!(out.status.success(), "git init failed");
 
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[
                 ref_update("refs/heads/feature", PR_SHA_OLD, ZERO_SHA),
@@ -11392,6 +11404,80 @@ mod tests {
             heads.is_empty(),
             "a deletion and an absent ref both yield no head write"
         );
+    }
+
+    /// However many branches a push moves, checking them takes one git process,
+    /// and a wide push gets the same answers as a narrow one: a branch that
+    /// moved on, one that is gone, and one that is only the prefix of another
+    /// branch's name all yield no head.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_runs_git_once_for_any_number_of_branches() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/b0", "tip");
+        for i in 1..60 {
+            u5_git(
+                dir.path(),
+                &["update-ref", &format!("refs/heads/b{i}"), &sha],
+            );
+        }
+        u5_git(dir.path(), &["update-ref", "refs/heads/dir/leaf", &sha]);
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+
+        for width in [3usize, 60] {
+            let _ = std::fs::remove_file(&log);
+            let mut updates: Vec<RefUpdate> = (0..width)
+                .map(|i| ref_update(&format!("refs/heads/b{i}"), PR_SHA_OLD, &sha))
+                .collect();
+            updates[1].new_sha = PR_SHA_NEW.to_string();
+            updates.push(ref_update("refs/heads/gone", PR_SHA_OLD, &sha));
+            updates.push(ref_update("refs/heads/dir", PR_SHA_OLD, &sha));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let heads = heads_still_at_tip(&git_bin, dir.path(), &updates, deadline).unwrap();
+
+            let want: Vec<(String, String)> = (0..width)
+                .filter(|i| *i != 1)
+                .map(|i| (format!("b{i}"), sha.clone()))
+                .collect();
+            assert_eq!(heads, want, "width {width}");
+            let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+            assert_eq!(runs, 1, "width {width}");
+        }
+    }
+
+    /// A git that hangs is an error at the deadline, which the caller retries,
+    /// and not a push that never gets its answer.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_gives_up_on_a_hung_git() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "tip");
+        let shim = tempfile::TempDir::new().unwrap();
+        let git_bin = write_fake_git(shim.path(), "#!/bin/sh\nexec sleep 60\n");
+        let start = std::time::Instant::now();
+        let got = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            start + std::time::Duration::from_millis(300),
+        );
+        assert!(got.is_err(), "got {got:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// A directory that is not a repository yields no heads rather than an
+    /// error, so it cannot hold up the rest of the push's records.
+    #[test]
+    fn heads_still_at_tip_yields_nothing_when_git_cannot_read_the_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let updates = [ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)];
+        assert!(tips_of(dir.path(), &updates).unwrap().is_empty());
     }
 
     /// The scenario tests above drive `update_open_pr_heads` directly, because a

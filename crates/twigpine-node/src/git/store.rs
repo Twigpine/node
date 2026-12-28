@@ -887,6 +887,50 @@ pub fn read_ref(repo_path: &Path, ref_name: &str) -> Result<Option<String>> {
     Ok(Some(sha))
 }
 
+/// Above this many names, [`branch_tips_bounded`] lists every branch instead.
+/// `for-each-ref` compares each ref with each name it is given, so thousands of
+/// names against a repo with many branches take far longer than a full listing.
+const MAX_NAMED_BRANCHES: usize = 16;
+
+/// The current target of each of `ref_names` (all under `refs/heads/`) that
+/// exists, from one git process however many are asked for. The map may also
+/// hold branches that were not asked for. Targets are not checked for a
+/// readable object.
+///
+/// A git failure reads as "no such branch", as in [`read_ref`]. A failed spawn
+/// or an expired deadline is an error.
+pub(crate) fn branch_tips_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    ref_names: &[&str],
+    deadline: Instant,
+) -> Result<std::collections::HashMap<String, String>> {
+    if ref_names.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    if ref_names.len() <= MAX_NAMED_BRANCHES {
+        args.extend(ref_names);
+    } else {
+        args.push("refs/heads/");
+    }
+    let (status, stdout, stderr) =
+        crate::git::visibility_pack::run_bounded_git_raw(git_bin, &args, repo_path, b"", deadline)?;
+    if !status.success() {
+        tracing::warn!(
+            repo = %repo_path.display(),
+            stderr = %String::from_utf8_lossy(&stderr).trim(),
+            "could not list branch tips"
+        );
+        return Ok(Default::default());
+    }
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(sha, name)| (name.to_string(), sha.to_string()))
+        .collect())
+}
+
 /// #26 Split PR 1 step 5 — compute the marker ref value for a
 /// `request_bytes_hash`. Git's `update-ref` rejects arbitrary
 /// 64-char hex; it only accepts 40-char SHA-1 hex that resolves

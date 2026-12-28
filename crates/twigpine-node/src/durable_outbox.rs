@@ -1355,8 +1355,16 @@ async fn run_effect_bundle(
             ref_name: c.ref_name.clone(),
         })
         .collect();
-    let heads =
-        crate::api::repos::heads_still_at_tip(std::path::Path::new(&repo.disk_path), &landed)?;
+    let heads = {
+        let git_bin = state.git_bin.clone();
+        let disk_path = std::path::PathBuf::from(&repo.disk_path);
+        let landed = landed.clone();
+        let deadline = std::time::Instant::now() + reconcile_git_timeout(state);
+        tokio::task::spawn_blocking(move || {
+            crate::api::repos::heads_still_at_tip(&git_bin, &disk_path, &landed, deadline)
+        })
+        .await??
+    };
     if let Err(e) = crate::api::repos::update_open_pr_heads(&state.db, &req.repo_id, &heads).await {
         return Ok(EffectsOutcome::Retry {
             last_error: format!("stored pr heads: {e}"),
