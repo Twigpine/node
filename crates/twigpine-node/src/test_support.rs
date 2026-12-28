@@ -2350,7 +2350,33 @@ mod tests {
                 .await
                 .expect("lock row");
             locked_tx.send(()).ok();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Hold the lock until production `finish_task` is blocked on it.
+            // By then its pre-read has run, so the UPDATE's assignee predicate
+            // is the only thing that can deny: a fixed sleep instead races the
+            // pre-read and occasionally returns the Rust pre-check's denial.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let myxid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("own xid");
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks \
+                     WHERE NOT granted AND locktype = 'transactionid' AND transactionid::text = $1",
+                )
+                .bind(&myxid)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("lock waiter probe");
+                if waiting > 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "finish_task never blocked on the row lock"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             sqlx::query(
                 "UPDATE agent_tasks SET assignee_did = $2 WHERE id = $1 AND status = 'claimed'",
             )
