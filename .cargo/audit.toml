@@ -12,7 +12,7 @@
 [advisories]
 ignore = [
     # lru 0.16.3 (use-after-free in pop()). Reachable via alloy-provider only.
-    # The lockfile also holds the fixed 0.18.5 for aws-smithy-http-client, so
+    # The lockfile also holds the fixed 0.18.5 for aws-sdk-s3, so
     # the ignore is load-bearing for the 0.16.3 copy only. The RUSTSEC-2026-0253
     # advisory covers below 0.18.2; REMOVE when no locked version is below
     # 0.18.2 or lru leaves the tree.
@@ -31,7 +31,8 @@ ignore = [
     # have silently re-accepted the advisory if h2 dropped back to
     # 0.4.13. Removed.
     # crypto-bigint 0.5.5 (secret-dependent branches in operations meant
-    # to be constant-time). REACHABLE accepted risk, on two paths:
+    # to be constant-time). REACHABLE accepted risk on one path (the
+    # aws-sigv4 path retired with the aws SDK refresh):
     # - alloy-signer -> elliptic-curve 0.13 -> crypto-bigint 0.5: the k256
     #   PrivateKeySigner that signs transactions in `twigpine name`
     #   (crates/twigpine-cli/src/name.rs) and the node operator

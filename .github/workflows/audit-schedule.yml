@@ -89,7 +89,7 @@ jobs:
 
       # Drift guard: the RUSTSEC-2026-0253 (lru) ignore is only valid while
       # the lockfile holds exactly the versions it was written for (0.16.3
-      # via alloy-provider, 0.18.5 via aws-smithy-http-client). Any move — an
+      # via alloy-provider, 0.18.5 via aws-sdk-s3). Any move — an
       # upgrade that may carry the upstream fix, or removal of the dependency
       # — must revisit the ignore. Retirement
       # owner: node maintainers, via this weekly job (no separate tracking
