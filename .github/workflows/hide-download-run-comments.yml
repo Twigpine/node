@@ -71,6 +71,9 @@ jobs:
             }
 
             function runsDownload(body) {
+              // The installers refuse any build missing from the checksum list,
+              // so pointing them at another list is what makes them unsafe.
+              const exempt = !/_CHECKSUMS_URL\b/i.test(body);
               const lines = body
                 .replace(/\r\n?/g, "\n")
                 // Table cells are separate text, and \| in one is a literal pipe.
@@ -88,7 +91,7 @@ jobs:
                   // that shell too, so then nothing is exempt.
                   const rest = command.replace(OUR_INSTALLERS, (match, offset) => {
                     const before = command.slice(0, offset);
-                    return SHELL_DOWNLOAD.test(before) || PS_DOWNLOAD.test(before)
+                    return !exempt || SHELL_DOWNLOAD.test(before) || PS_DOWNLOAD.test(before)
                       ? match
                       : match.slice(match.indexOf("|"));
                   });
