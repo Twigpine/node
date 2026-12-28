@@ -2355,7 +2355,7 @@ mod tests {
             // is the only thing that can deny: a fixed sleep instead races the
             // pre-read and occasionally returns the Rust pre-check's denial.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let myxid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+            let myxid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::xid::text")
                 .fetch_one(&mut *tx)
                 .await
                 .expect("own xid");
@@ -2389,12 +2389,13 @@ mod tests {
         });
         locked_rx.await.expect("row lock held before finish");
 
-        let err = state
-            .db
-            .finish_task(id, "completed", None, assignee)
-            .await
-            .expect_err("assignee slot race must fail production finish_task");
+        let result = state.db.finish_task(id, "completed", None, assignee).await;
+        // Join the hog before asserting on the result: a timed-out waiter probe
+        // panics in the hog, and its rollback releases the lock so finish_task
+        // succeeds, which would otherwise mask the probe failure behind a
+        // misleading `expect_err`.
         hog.await.expect("hog task");
+        let err = result.expect_err("assignee slot race must fail production finish_task");
 
         assert!(
             err.to_string().contains("not in claimed state"),
