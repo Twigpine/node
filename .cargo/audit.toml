@@ -49,23 +49,31 @@ ignore = [
     # crypto-bigint below 0.7.6: `grep -A1 'name = "crypto-bigint"' Cargo.lock`.
     "RUSTSEC-2026-0387", # crypto-bigint timing variability (no compatible fix)
 
-    # curve25519-dalek 4.1.3 (AVX-512 backend scalar-multiplication arithmetic
+    # curve25519-dalek 4.x (AVX-512 backend scalar-multiplication arithmetic
     # bug; RUSTSEC-2026-0620, upstream dalek-cryptography/curve25519-dalek#934).
     # Reached through ed25519-dalek 2.2.0 and crypto_box 0.9.1 (twigpine-core,
-    # twigpine-attest, twigpine-cli, twigpine-node). Only 5.1.0 is patched and
-    # nothing on the 4.x line is, and crypto_box has no stable release after
-    # 0.9.1 that could move us to dalek 5 (verified 2026-11-30: only
-    # 0.10.0-pre.0 exists). NOT REACHABLE in our builds: on 4.0.0 to 4.1.3 the
-    # AVX-512 backend needs a nightly compiler, and every build and CI path here
-    # uses stable Rust (Dockerfile and Dockerfile.bins pin rust:1.94.1; CI uses
-    # stable, 1.94.1 and beta; no RUSTFLAGS, target-cpu or nightly anywhere in the
-    # repo). Impact if it were reachable is incorrect scalar-multiplication
-    # output on an attacker-chosen point (worst case a valid signature read as
-    # invalid), not key or secret disclosure. The other copy (5.0.0 via
-    # libp2p-identity) is fixed in Cargo.lock by the 5.1.0 bump, so this ignore
-    # applies to 4.1.3 only. REMOVE when Cargo.lock has no curve25519-dalek
-    # below 5.1.0: `grep -A1 'name = "curve25519-dalek"' Cargo.lock`.
+    # twigpine-attest, twigpine-cli, twigpine-node), and in the fuzz graph
+    # (fuzz/Cargo.lock, resolved fresh: 4.1.4) through twigpine-core. Only 5.1.0
+    # is patched and nothing on the 4.x line is, and crypto_box has no stable
+    # release after 0.9.1 that could move us to dalek 5 (verified 2026-11-30:
+    # only 0.10.0-pre.0 exists). NOT REACHABLE in shipped or CI builds: the
+    # AVX-512 backend is compiled only under nightly, and every build and CI
+    # path here uses stable Rust (Dockerfile and Dockerfile.bins pin
+    # rust:1.94.1; CI uses stable, 1.94.1 and beta; no RUSTFLAGS or target-cpu
+    # anywhere). The one nightly consumer is the fuzz crate (cargo-fuzz,
+    # fuzz/README.md): on x86_64 dalek's build script defaults to the simd
+    # backend, so a local nightly fuzz build on an AVX-512 machine can compile
+    # and select the buggy path. That stays contained: the fuzz targets only
+    # parse attacker input (no signature verification), so no attacker-chosen
+    # point reaches scalar multiplication, and the worst case would be
+    # incorrect output inside the harness, not key or secret disclosure.
+    # The fuzz graph's dalek version is pinned by the fuzz drift guard in the
+    # weekly audit-schedule job, so this waiver cannot silently cover a newer
+    # version. REMOVE when neither Cargo.lock nor fuzz/Cargo.lock has
+    # curve25519-dalek below 5.1.0: `grep -A1 'name = "curve25519-dalek"'`
+    # on each lockfile.
     # Retirement owner: node maintainers, enforced by the weekly audit-schedule
-    # drift guard ("Fail if curve25519-dalek moved while its ignore remains").
-    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 bug (4.1.3 needs nightly; no 4.x fix)
+    # drift guards ("Fail if curve25519-dalek moved while its ignore remains"
+    # and "Fail if the fuzz graph's curve25519-dalek moved").
+    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 bug (4.x needs nightly; no 4.x fix)
 ]

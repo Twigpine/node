@@ -142,3 +142,27 @@ jobs:
 
       - name: cargo-deny policy check
         run: cargo deny check
+
+      # Kept LAST on purpose: GitHub skips later steps after a failure, so an
+      # unignored fuzz advisory here must not hide the workspace drift guards or
+      # the cargo-deny policy check above. The fuzz crate is outside the
+      # workspace and has no committed lockfile, so the workspace scan never
+      # sees its dependency graph. Resolve it fresh and audit it from the repo
+      # root so the .cargo/audit.toml waivers apply.
+      #
+      # The root waivers are shared with this graph, so the RUSTSEC-2026-0620
+      # waiver documents the fuzz graph explicitly (curve25519-dalek 4.1.4
+      # under the nightly fuzz toolchain, see .cargo/audit.toml). This guard
+      # keeps that documentation honest: the shared waiver must never silently
+      # cover a different dalek version here.
+      - name: Audit the fuzz crate dependency graph
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          versions="$(grep -A1 'name = "curve25519-dalek"' fuzz/Cargo.lock | grep '^version' | cut -d'"' -f2 | sort -u | tr '\n' ' ' || true)"
+          echo "curve25519-dalek versions in fuzz/Cargo.lock: ${versions:-not present}"
+          if [ "${versions}" != "4.1.4 " ]; then
+            echo "::error::fuzz graph curve25519-dalek versions are [${versions:-absent from fuzz/Cargo.lock}] but the RUSTSEC-2026-0620 waiver documents 4.1.4. Re-triage the waiver against the advisory's patched range (>=5.1.0) and update the pinned set."
+            exit 1
+          fi
+          cargo audit -f fuzz/Cargo.lock
