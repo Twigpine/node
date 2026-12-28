@@ -3037,7 +3037,14 @@ struct NotifyRetryPolicy {
     /// by the ref count) would make each share too small to ride out anything.
     /// Refs that do not land are reported, not silently dropped.
     budget: std::time::Duration,
+    /// How long one peer may take over a whole push. Past it, no further ref
+    /// is sent to that peer, so one that answers each request slowly cannot
+    /// hold its place in the fan-out for as long as the push is wide.
+    per_peer: std::time::Duration,
 }
+
+/// How many peers a push notifies at once.
+const NOTIFY_PEER_CONCURRENCY: usize = 16;
 
 /// Backoff before each retry of a retryable `/sync/notify` rejection.
 const NOTIFY_RETRY_BACKOFF: [std::time::Duration; 2] = [
@@ -3051,6 +3058,7 @@ const NOTIFY_RETRY_BACKOFF: [std::time::Duration; 2] = [
 const NOTIFY_RETRY_POLICY: NotifyRetryPolicy = NotifyRetryPolicy {
     backoff: &NOTIFY_RETRY_BACKOFF,
     budget: std::time::Duration::from_secs(60),
+    per_peer: std::time::Duration::from_secs(600),
 };
 
 /// What a peer's response status says the sender should do next.
@@ -3092,6 +3100,8 @@ enum NotifyAttempt {
     Delivered,
     Retryable(String),
     Fatal(String),
+    /// No answer came back at all.
+    Unreachable(String),
 }
 
 fn classify_notify_status(status: reqwest::StatusCode, code: Option<&str>) -> NotifyDisposition {
@@ -3227,7 +3237,7 @@ async fn notify_peer_of_ref(
         // signature ledger exists to stop.
         Err(e) => {
             tracing::warn!(peer = %peer_did, ref_name = %ref_name, err = %e, "failed to notify peer");
-            NotifyAttempt::Fatal(format!("transport error: {e}"))
+            NotifyAttempt::Unreachable(format!("transport error: {e}"))
         }
     }
 }
@@ -3243,6 +3253,19 @@ struct FanOutSummary {
     /// Why the last failing ref failed, as `"<status> <code>"` or a transport
     /// message. Empty when nothing failed.
     last_reason: String,
+}
+
+/// Take `wait` out of the shared retry budget, or leave it alone and return
+/// false when less than that is left.
+fn take_sleep(budget: &std::sync::Mutex<std::time::Duration>, wait: std::time::Duration) -> bool {
+    let mut left = budget.lock().unwrap_or_else(|e| e.into_inner());
+    match left.checked_sub(wait) {
+        Some(rest) => {
+            *left = rest;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Notify a single peer of every ref in a push — one request per ref.
@@ -3265,6 +3288,9 @@ struct FanOutSummary {
 /// They are counted and reported in one summary line — a per-ref warning inside
 /// a 600-ref loop is not something an operator will ever correlate back to the
 /// push — and returned to the caller so a test can assert on them.
+///
+/// A peer that does not answer gets no more refs from this push: each would
+/// cost another full HTTP timeout. The same goes for one past `retry.per_peer`.
 #[allow(clippy::too_many_arguments)]
 async fn notify_peer_of_refs(
     http_client: &reqwest::Client,
@@ -3278,12 +3304,18 @@ async fn notify_peer_of_refs(
     owner_did: &str,
     origin_timestamp: &str,
     retry: &NotifyRetryPolicy,
-    shared_sleep_budget: &mut std::time::Duration,
+    shared_sleep_budget: &std::sync::Mutex<std::time::Duration>,
 ) -> FanOutSummary {
     let mut failed: Vec<&str> = Vec::new();
     let mut last_reason = String::new();
+    let started = std::time::Instant::now();
 
-    for (ref_name, old_sha, new_sha) in ref_updates {
+    'refs: for (i, (ref_name, old_sha, new_sha)) in ref_updates.iter().enumerate() {
+        if started.elapsed() >= retry.per_peer {
+            failed.extend(ref_updates[i..].iter().map(|(name, ..)| name.as_str()));
+            last_reason = "peer took too long over this push".to_string();
+            break;
+        }
         let mut attempt = 0usize;
         loop {
             let outcome = notify_peer_of_ref(
@@ -3305,14 +3337,18 @@ async fn notify_peer_of_refs(
             let reason = match outcome {
                 NotifyAttempt::Delivered => break,
                 NotifyAttempt::Fatal(reason) => reason,
+                NotifyAttempt::Unreachable(reason) => {
+                    failed.extend(ref_updates[i..].iter().map(|(name, ..)| name.as_str()));
+                    last_reason = reason;
+                    break 'refs;
+                }
                 NotifyAttempt::Retryable(reason) => {
                     // Two bounds, both required. `backoff` caps the attempts
                     // for this ref; `shared_sleep_budget` caps the sleeping for
                     // the whole fan-out across every peer and ref. Either one
                     // running out ends this ref here.
                     match retry.backoff.get(attempt) {
-                        Some(&wait) if wait <= *shared_sleep_budget => {
-                            *shared_sleep_budget -= wait;
+                        Some(&wait) if take_sleep(shared_sleep_budget, wait) => {
                             attempt += 1;
                             tokio::time::sleep(wait).await;
                             continue;
@@ -5517,10 +5553,10 @@ struct PinataTaskCtx {
 /// the withheld walk here over both current refs and its own non-zero new tips,
 /// before any pin permit, keeps only the bool and drops the set. A failed walk
 /// means no announce, the same fail-closed answer the walk gives everywhere
-/// else. Gossip, GraphQL broadcast and peer notify all fire
-/// before acquiring `pin_semaphore`; only after fanout does
-/// a push that may announce on a node with a Pinata JWT and pin work take a pin
-/// permit and upsert `branch_cids` for newly confirmed pairs.
+/// else. Gossip and the GraphQL broadcast fire before acquiring
+/// `pin_semaphore`. Peer notify and the pin then run side by side: a push that
+/// may announce on a node with a Pinata JWT and pin work takes a pin permit and
+/// upserts `branch_cids` for newly confirmed pairs.
 async fn run_pinata_task(ctx: PinataTaskCtx) {
     let new_tips: Vec<String> = ctx
         .ref_updates
@@ -5592,48 +5628,67 @@ async fn run_pinata_task(ctx: PinataTaskCtx) {
                 owner_did: ctx.owner_did.clone(),
             });
         }
-
-        // HTTP peer notification — notify all known peers to pull from us.
-        // This is the reliable fallback when Gossipsub p2p is not yet connected.
-        // Suppressed for repos the public cannot read. Runs after local GraphQL
-        // broadcast so a slow or unreachable peer cannot delay it.
-        if let Ok(peers) = ctx.db.list_peers().await {
-            let mut shared_retry_sleep = NOTIFY_RETRY_POLICY.budget;
-            for peer in peers {
-                if peer.http_url.is_empty() {
-                    continue;
-                }
-                let peer_url = peer.http_url.trim_end_matches('/');
-                if let Some(self_url) = ctx.self_public_url.as_deref() {
-                    if peer_url == self_url.trim_end_matches('/') {
-                        continue;
-                    }
-                }
-                let notify_url = format!("{peer_url}{SYNC_NOTIFY_PATH}");
-                notify_peer_of_refs(
-                    &ctx.http_client,
-                    ctx.node_keypair.as_ref(),
-                    &peer.did,
-                    &notify_url,
-                    &ctx.repo_slug,
-                    &ctx.ref_updates,
-                    &ctx.node_did,
-                    &ctx.pusher_did,
-                    &ctx.owner_did,
-                    &ctx.origin_timestamp,
-                    &NOTIFY_RETRY_POLICY,
-                    &mut shared_retry_sleep,
-                )
-                .await;
-            }
-        }
     }
 
+    // Side by side, so a slow or unreachable peer cannot hold back the pin.
+    tokio::join!(
+        async {
+            if announce {
+                notify_peers(&ctx, &NOTIFY_RETRY_POLICY).await;
+            }
+        },
+        pin_and_record_cids(&ctx, announce, !new_tips.is_empty()),
+    );
+}
+
+/// HTTP peer notification: tell all known peers to pull from us. This is the
+/// reliable fallback when Gossipsub p2p is not yet connected. Only for a push
+/// that may announce.
+async fn notify_peers(ctx: &PinataTaskCtx, retry: &NotifyRetryPolicy) {
+    let Ok(mut peers) = ctx.db.list_peers().await else {
+        return;
+    };
+    let self_url = ctx.self_public_url.as_deref();
+    peers.retain(|peer| {
+        !peer.http_url.is_empty()
+            && self_url.map(|url| url.trim_end_matches('/'))
+                != Some(peer.http_url.trim_end_matches('/'))
+    });
+    // Peers that answered their last ping go first. The rest still get a turn,
+    // because a peer that has only just announced has not been pinged yet.
+    peers.sort_by_key(|peer| !peer.last_ping_ok);
+
+    let sleep_budget = &std::sync::Mutex::new(retry.budget);
+    stream::iter(peers)
+        .for_each_concurrent(NOTIFY_PEER_CONCURRENCY, |peer| async move {
+            let peer_url = peer.http_url.trim_end_matches('/');
+            notify_peer_of_refs(
+                &ctx.http_client,
+                ctx.node_keypair.as_ref(),
+                &peer.did,
+                &format!("{peer_url}{SYNC_NOTIFY_PATH}"),
+                &ctx.repo_slug,
+                &ctx.ref_updates,
+                &ctx.node_did,
+                &ctx.pusher_did,
+                &ctx.owner_did,
+                &ctx.origin_timestamp,
+                retry,
+                sleep_budget,
+            )
+            .await;
+        })
+        .await;
+}
+
+/// Pin what the push brought in, when it may announce and Pinata is configured,
+/// then record branch→CID for the confirmed pins.
+async fn pin_and_record_cids(ctx: &PinataTaskCtx, announce: bool, has_new_tips: bool) {
     // A deletion-only push has no new tip to pin from, so it takes no pin permit
     // and walks nothing; only the full-scan kill switch still scans for it.
-    let has_pin_work = !new_tips.is_empty() || crate::git::push_delta::force_full_scan();
+    let has_pin_work = has_new_tips || crate::git::push_delta::force_full_scan();
     let pinned = if announce && ctx.pin_backend.is_enabled() && has_pin_work {
-        pin_to_pinata_under_permit(&ctx).await
+        pin_to_pinata_under_permit(ctx).await
     } else {
         PinBatchOutcome::default()
     };
@@ -7349,7 +7404,7 @@ mod tests {
         origin_timestamp: &str,
         retry: &NotifyRetryPolicy,
     ) -> FanOutSummary {
-        let mut sleep_budget = retry.budget;
+        let sleep_budget = std::sync::Mutex::new(retry.budget);
         notify_peer_of_refs(
             http_client,
             node_keypair,
@@ -7362,7 +7417,7 @@ mod tests {
             owner_did,
             origin_timestamp,
             retry,
-            &mut sleep_budget,
+            &sleep_budget,
         )
         .await
     }
@@ -10533,6 +10588,7 @@ mod tests {
     const FAST_POLICY: NotifyRetryPolicy = NotifyRetryPolicy {
         backoff: &FAST_BACKOFF,
         budget: std::time::Duration::from_millis(30),
+        per_peer: std::time::Duration::from_secs(60),
     };
 
     fn refs(n: usize) -> Vec<(String, String, String)> {
@@ -10590,7 +10646,7 @@ mod tests {
             .create_async()
             .await;
 
-        let mut shared_sleep = FAST_POLICY.budget;
+        let shared_sleep = std::sync::Mutex::new(FAST_POLICY.budget);
         notify_peer_of_refs(
             &http_client,
             &keypair,
@@ -10603,7 +10659,7 @@ mod tests {
             "did:key:zOwner",
             "2026-08-16T00:00:00Z",
             &FAST_POLICY,
-            &mut shared_sleep,
+            &shared_sleep,
         )
         .await;
         notify_peer_of_refs(
@@ -10618,7 +10674,7 @@ mod tests {
             "did:key:zOwner",
             "2026-08-16T00:00:00Z",
             &FAST_POLICY,
-            &mut shared_sleep,
+            &shared_sleep,
         )
         .await;
 
@@ -10897,6 +10953,7 @@ mod tests {
         const SLOW_POLICY: NotifyRetryPolicy = NotifyRetryPolicy {
             backoff: &SLOW_BACKOFF,
             budget: std::time::Duration::from_secs(60),
+            per_peer: std::time::Duration::from_secs(60),
         };
 
         let keypair = Keypair::generate();
@@ -10925,6 +10982,76 @@ mod tests {
             "a transport error slept on the backoff, so it was retried: {:?}",
             started.elapsed(),
         );
+    }
+
+    // The refs after a transport error are never sent, so they have to be
+    // reported along with the one that failed.
+    #[tokio::test]
+    async fn notify_peer_reports_every_ref_an_unreachable_peer_missed() {
+        let summary = notify_peer_with_budget(
+            &reqwest::Client::new(),
+            &Keypair::generate(),
+            "did:key:zPeer",
+            &format!("http://127.0.0.1:1{SYNC_NOTIFY_PATH}"),
+            "owner/repo",
+            &refs(3),
+            "did:key:zNode",
+            "did:key:zPusher",
+            "did:key:zOwner",
+            "2026-08-16T00:00:00Z",
+            &FAST_POLICY,
+        )
+        .await;
+        assert_eq!(
+            summary.unfederated,
+            ["refs/heads/b0", "refs/heads/b1", "refs/heads/b2"]
+        );
+        assert!(summary.last_reason.contains("transport error"));
+    }
+
+    // A peer that does answer, but slowly, is cut off by time instead. The refs
+    // it was never sent are reported with the rest.
+    #[tokio::test]
+    async fn notify_peer_stops_once_the_peer_has_used_its_time() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", SYNC_NOTIFY_PATH)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let policy = NotifyRetryPolicy {
+            per_peer: std::time::Duration::from_nanos(1),
+            ..FAST_POLICY
+        };
+        let notify = |policy: NotifyRetryPolicy| {
+            let url = format!("{}{SYNC_NOTIFY_PATH}", server.url());
+            async move {
+                notify_peer_with_budget(
+                    &reqwest::Client::new(),
+                    &Keypair::generate(),
+                    "did:key:zPeer",
+                    &url,
+                    "owner/repo",
+                    &refs(3),
+                    "did:key:zNode",
+                    "did:key:zPusher",
+                    "did:key:zOwner",
+                    "2026-08-16T00:00:00Z",
+                    &policy,
+                )
+                .await
+            }
+        };
+        let cut_off = notify(policy).await;
+        assert_eq!(cut_off.unfederated.len(), 3);
+        assert!(cut_off.last_reason.contains("too long"));
+        assert!(
+            !mock.matched_async().await,
+            "nothing is sent past the limit"
+        );
+
+        let in_time = notify(FAST_POLICY).await;
+        assert_eq!(in_time.unfederated, Vec::<String>::new());
     }
 
     // The happy path must not gain a single extra request: N refs, N POSTs.
@@ -24661,6 +24788,131 @@ exit 0
         .await;
         assert_eq!(mapped[0].sha, c2);
         assert_eq!(mapped[0].cid, cid);
+    }
+
+    /// A listener that takes connections and never answers, and a count of the
+    /// connections it took.
+    #[cfg(unix)]
+    async fn black_hole() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        (url, taken)
+    }
+
+    /// Straight into the table: `upsert_peer` refuses the loopback URLs a test
+    /// has to use.
+    #[cfg(unix)]
+    async fn seed_notify_peer(
+        pool: &sqlx::PgPool,
+        did: &str,
+        url: &str,
+        last_seen: &str,
+        ping_ok: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
+             VALUES ($1, $2, $3, $4, $3)",
+        )
+        .bind(did)
+        .bind(url)
+        .bind(last_seen)
+        .bind(ping_ok)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Peers that never answer must not stop a live one hearing about a push,
+    /// even when there are more of them than fan-out slots and they were seen
+    /// more recently. Each costs the push one request, not one per ref.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn unanswering_peers_do_not_hold_up_a_live_one(pool: sqlx::PgPool) {
+        const DEAD: usize = 20;
+        const REFS: usize = 20;
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+        let repo = tempfile::TempDir::new().unwrap();
+        let (state, rec) = f2a_state(pool.clone(), "git", "z6deadpeer", "d1", false).await;
+        let (dead_url, dead_requests) = black_hole().await;
+        for i in 0..DEAD {
+            let did = format!("did:key:zDead{i}");
+            seed_notify_peer(&pool, &did, &dead_url, "2026-02-01T00:00:00Z", false).await;
+        }
+        let mut live = mockito::Server::new_async().await;
+        let notified = live
+            .mock("POST", SYNC_NOTIFY_PATH)
+            .expect(REFS)
+            .create_async()
+            .await;
+        let last_seen = "2026-01-01T00:00:00Z";
+        seed_notify_peer(&pool, "did:key:zLive", &live.url(), last_seen, true).await;
+
+        let budget = std::time::Duration::from_secs(5);
+        let mut ctx = p287_pinata_ctx(&state, &rec, repo.path(), ZERO_SHA, None, budget);
+        ctx.ref_updates = refs(REFS);
+        ctx.http_client = Arc::new(reqwest::Client::builder().timeout(TIMEOUT).build().unwrap());
+        let task = tokio::spawn(run_pinata_task(ctx));
+
+        let start = std::time::Instant::now();
+        while !notified.matched_async().await {
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "the live peer must not wait for the dead ones to time out"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(TIMEOUT * 4, task)
+            .await
+            .expect("the fan-out must end soon after the dead peers time out")
+            .unwrap();
+        assert_eq!(
+            dead_requests.load(std::sync::atomic::Ordering::SeqCst),
+            DEAD,
+            "each dead peer gets a turn, and only one request"
+        );
+    }
+
+    /// The Pinata pin does not wait for the peers either.
+    #[cfg(feature = "ipfs")]
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn an_unanswering_peer_does_not_hold_up_the_pin(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let (mut state, rec) = f2a_state(pool.clone(), "git", "z6deadpin", "d2", false).await;
+        let (_server, cid) = f2a_pinata(&mut state).await;
+        let (dead_url, dead_requests) = black_hole().await;
+        seed_notify_peer(
+            &pool,
+            "did:key:zDead",
+            &dead_url,
+            "2026-02-01T00:00:00Z",
+            true,
+        )
+        .await;
+
+        // The client has no timeout, so the notify never ends on its own.
+        let budget = std::time::Duration::from_secs(30);
+        let ctx = p287_pinata_ctx(&state, &rec, repo.path(), &c1, Some(Vec::new()), budget);
+        let task = tokio::spawn(run_pinata_task(ctx));
+
+        let mapped =
+            f2a_wait_for_branch_cid(&state.db, &f2a_slug(&rec), "a pin beside a stuck notify")
+                .await;
+        assert_eq!(mapped[0].cid, cid);
+        assert_eq!(dead_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!task.is_finished(), "the notify must still be stuck");
+        task.abort();
     }
 
     /// #287: a coalesced push's announce withheld walk must classify the push's
