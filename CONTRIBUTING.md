@@ -79,9 +79,10 @@ time once updated.
 
 Issue comments from accounts new to this repo are hidden automatically if they pipe a download into
 a shell (`curl ... | sh`, `irm ... | iex`). Our own install commands (`twigpine.com/install.sh`
-piped to `sh`, `install.ps1` piped to `iex`) are exempt. If yours was hidden by mistake, say so on
-the issue and a maintainer will unhide it; a later edit that still matches hides it again, so ask
-for another unhide if that happens.
+piped to `sh`, `install.ps1` piped to `iex`) are exempt unless the comment also mentions
+`_CHECKSUMS_URL` (including `TWIGPINE_CHECKSUMS_URL` or `GITLAWB_CHECKSUMS_URL`). If yours was
+hidden by mistake, say so on the issue and a maintainer will unhide it; a later edit that still
+matches hides it again, so ask for another unhide if that happens.
 
 ## Development environment
 

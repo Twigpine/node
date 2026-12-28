@@ -31,10 +31,15 @@ jobs:
             if (issue.pull_request || !outsider.includes(comment.author_association)) return;
 
             // The installers from README.md and install.sh. Paraphrases drop or
-            // change curl flags, so any options are accepted; the URL and the
-            // shell are not.
-            const OUR_INSTALLERS =
-              /\bcurl(?:\s+-\S+)*\s+https:\/\/twigpine\.com\/install\.sh\s*\|\s*sh\b(?: -s -- --version v?\d+\.\d+\.\d+)?|\birm\s+https:\/\/twigpine\.com\/install\.ps1\s*\|\s*iex\b/g;
+            // change curl flags, so allow ordinary flags and safe retry/timeout
+            // options, but never options that can add URLs or load config. The
+            // URL and the shell are fixed.
+            const SAFE_CURL_OPTION =
+              String.raw`(?:-[fsSLqv46g]+|--(?:silent|show-error|fail|fail-with-body|location|compressed|globoff|ipv4|ipv6|tlsv1\.[23]|retry-connrefused|retry-all-errors)|--(?:retry|retry-delay|retry-max-time|connect-timeout|max-time)(?:=|\s+)\d+|-m(?:\s+|=)?\d+)`;
+            const OUR_INSTALLERS = new RegExp(
+              String.raw`\bcurl(?:\s+${SAFE_CURL_OPTION})*\s+https:\/\/twigpine\.com\/install\.sh\s*\|\s*sh\b(?: -s -- --version v?\d+\.\d+\.\d+)?|\birm\s+https:\/\/twigpine\.com\/install\.ps1\s*\|\s*iex\b`,
+              "g"
+            );
             // Each needs an argument, so prose about "curl | sh" is left alone.
             const SHELL_DOWNLOAD = /\b(?:curl|wget)(?:\.exe)?\s+\S/i;
             const PS_DOWNLOAD =
