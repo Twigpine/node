@@ -3290,7 +3290,9 @@ fn take_sleep(budget: &std::sync::Mutex<std::time::Duration>, wait: std::time::D
 /// push — and returned to the caller so a test can assert on them.
 ///
 /// A peer that does not answer gets no more refs from this push: each would
-/// cost another full HTTP timeout. The same goes for one past `retry.per_peer`.
+/// cost another full HTTP timeout. The same goes for one past `retry.per_peer`,
+/// which cuts the request in flight and every retry sleep at the time left, so
+/// the bound holds even for a peer that answers each request slowly.
 #[allow(clippy::too_many_arguments)]
 async fn notify_peer_of_refs(
     http_client: &reqwest::Client,
@@ -3311,14 +3313,18 @@ async fn notify_peer_of_refs(
     let started = std::time::Instant::now();
 
     'refs: for (i, (ref_name, old_sha, new_sha)) in ref_updates.iter().enumerate() {
-        if started.elapsed() >= retry.per_peer {
-            failed.extend(ref_updates[i..].iter().map(|(name, ..)| name.as_str()));
-            last_reason = "peer took too long over this push".to_string();
-            break;
-        }
         let mut attempt = 0usize;
         loop {
-            let outcome = notify_peer_of_ref(
+            // The deadline is enforced per attempt, not only per ref: the
+            // request in flight is cut at the time left, so one that starts
+            // just under the limit cannot run a whole HTTP timeout past it.
+            let remaining = retry.per_peer.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                failed.extend(ref_updates[i..].iter().map(|(name, ..)| name.as_str()));
+                last_reason = "peer took too long over this push".to_string();
+                break 'refs;
+            }
+            let request = notify_peer_of_ref(
                 http_client,
                 node_keypair,
                 peer_did,
@@ -3331,8 +3337,13 @@ async fn notify_peer_of_refs(
                 pusher_did,
                 owner_did,
                 origin_timestamp,
-            )
-            .await;
+            );
+            let outcome = match tokio::time::timeout(remaining, request).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    NotifyAttempt::Unreachable("peer took too long over this push".to_string())
+                }
+            };
 
             let reason = match outcome {
                 NotifyAttempt::Delivered => break,
@@ -3347,8 +3358,9 @@ async fn notify_peer_of_refs(
                     // for this ref; `shared_sleep_budget` caps the sleeping for
                     // the whole fan-out across every peer and ref. Either one
                     // running out ends this ref here.
-                    match retry.backoff.get(attempt) {
-                        Some(&wait) if take_sleep(shared_sleep_budget, wait) => {
+                    let left = retry.per_peer.saturating_sub(started.elapsed());
+                    match retry.backoff.get(attempt).map(|wait| (*wait).min(left)) {
+                        Some(wait) if !wait.is_zero() && take_sleep(shared_sleep_budget, wait) => {
                             attempt += 1;
                             tokio::time::sleep(wait).await;
                             continue;
@@ -11052,6 +11064,44 @@ mod tests {
 
         let in_time = notify(FAST_POLICY).await;
         assert_eq!(in_time.unfederated, Vec::<String>::new());
+    }
+
+    // The deadline must also bite during a request, not only between refs: a
+    // peer that accepts the connection and never answers is cut at the time
+    // left instead of the client's own timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notify_peer_cuts_a_request_that_outlives_the_peer_deadline() {
+        let (url, taken) = black_hole().await;
+        let policy = NotifyRetryPolicy {
+            per_peer: std::time::Duration::from_millis(150),
+            ..FAST_POLICY
+        };
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            notify_peer_with_budget(
+                &reqwest::Client::new(),
+                &Keypair::generate(),
+                "did:key:zPeer",
+                &format!("{url}{SYNC_NOTIFY_PATH}"),
+                "owner/repo",
+                &refs(3),
+                "did:key:zNode",
+                "did:key:zPusher",
+                "did:key:zOwner",
+                "2026-08-16T00:00:00Z",
+                &policy,
+            ),
+        )
+        .await
+        .expect("the per-peer deadline must end the request");
+        assert_eq!(summary.unfederated.len(), 3);
+        assert!(summary.last_reason.contains("too long"));
+        assert_eq!(
+            taken.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one request, then the peer is dropped"
+        );
     }
 
     // The happy path must not gain a single extra request: N refs, N POSTs.
