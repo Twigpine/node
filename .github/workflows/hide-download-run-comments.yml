@@ -1,0 +1,95 @@
+# Hides new or edited issue comments that tell the reader to pipe a download
+# into a shell, when the author has no history in this repo. Hiding is
+# reversible: a maintainer can unhide the comment from its menu.
+#
+# This catches the common copy-paste forms only. Fetching a file and running it
+# in a second step, for example, is not detected.
+#
+# Comment text is only ever read as data, and nothing is checked out.
+# scripts/test-hide-download-run-comments.mjs runs the script below in CI.
+name: Hide download-and-run comments
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  hide:
+    name: Hide download-and-run comment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the comment
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const { issue, comment } = context.payload;
+            const outsider = ["NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"];
+            if (issue.pull_request || !outsider.includes(comment.author_association)) return;
+
+            // The install commands from README.md and install.sh, exactly.
+            const OUR_INSTALLERS =
+              /\bcurl -fsSL https:\/\/twigpine\.com\/install\.sh \| sh\b(?: -s -- --version v?\d+\.\d+\.\d+)?|\birm https:\/\/twigpine\.com\/install\.ps1 \| iex\b/g;
+            // Each needs an argument, so prose about "curl | sh" is left alone.
+            const SHELL_DOWNLOAD = /\b(?:curl|wget)(?:\.exe)?\s+\S/i;
+            const PS_DOWNLOAD =
+              /\b(?:irm|iwr|curl|wget|invoke-restmethod|invoke-webrequest)\s+\S|\.download(?:string|file)\s*\(/i;
+            const SHELL = /^(?:(?:(?:sudo|env)\s+(?:-\S+\s+)*)|\w+=\S*\s+)*(?:\/\S*\/)?(?:ba|da|z|k)?sh\b/;
+            // bash -c "$(curl ...)", bash <(curl ...), eval "$(curl ...)"
+            const SHELL_ARGUMENT =
+              /\b(?:(?:ba|da|z|k)?sh\s+(?:-\w+\s+)*|eval\s+|source\s+)["']?[$<]\(\s*(?:curl|wget)(?:\.exe)?\s+\S/;
+            const PS_EXECUTE = /^(?:iex|invoke-expression)\b/i;
+            const PS_EXECUTE_ARGUMENT = /\b(?:iex|invoke-expression)\s*(?:-command\s+)?["($]/i;
+
+            function runsDownload(body) {
+              const lines = body
+                .replace(/\r\n?/g, "\n")
+                // Table cells are separate text, and \| in one is a literal pipe.
+                .replace(/^[ \t]*\|.*\|[ \t]*$/gm, (row) =>
+                  row.split(/(?<!\\)\|/).join("\n").replaceAll("\\|", "|"))
+                // Join lines continued with \, a PowerShell backtick, or a final pipe.
+                .replace(/\\\n|[ \t]`\n/g, " ")
+                .replace(/`/g, "")
+                .replace(/\|[ \t]*\n/g, "| ")
+                .split("\n");
+              for (const line of lines) {
+                for (const command of line.split(/;\s|&&|\|\|/)) {
+                  // Drop only our download, so arguments to its shell are still
+                  // checked. An earlier download in the same command would feed
+                  // that shell too, so then nothing is exempt.
+                  const rest = command.replace(OUR_INSTALLERS, (match, offset) => {
+                    const before = command.slice(0, offset);
+                    return SHELL_DOWNLOAD.test(before) || PS_DOWNLOAD.test(before)
+                      ? match
+                      : match.slice(match.indexOf("|"));
+                  });
+                  if (SHELL_ARGUMENT.test(rest)) return true;
+                  let shellDownload = false;
+                  let psDownload = false;
+                  for (const part of rest.split("|")) {
+                    const stage = part.trim();
+                    if (shellDownload && SHELL.test(stage)) return true;
+                    if (psDownload && PS_EXECUTE.test(stage)) return true;
+                    const argument = stage.search(PS_EXECUTE_ARGUMENT);
+                    if (argument !== -1 && PS_DOWNLOAD.test(stage.slice(argument))) return true;
+                    shellDownload ||= SHELL_DOWNLOAD.test(stage);
+                    psDownload ||= PS_DOWNLOAD.test(stage);
+                  }
+                }
+              }
+              return false;
+            }
+
+            if (!runsDownload(comment.body ?? "")) return;
+            await github.graphql(
+              `mutation($id: ID!) {
+                minimizeComment(input: { subjectId: $id, classifier: SPAM }) {
+                  minimizedComment { isMinimized }
+                }
+              }`,
+              { id: comment.node_id }
+            );
+            core.warning(`Hid ${comment.html_url}: it pipes a download into a shell.`);

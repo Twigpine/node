@@ -77,6 +77,10 @@ inactivity gets a stale warning, and is closed 7 days later if still untouched. 
 link alone never triggers closure; that label stays advisory. Closed PRs can be reopened at any
 time once updated.
 
+Issue comments from accounts new to this repo are hidden automatically if they pipe a download into
+a shell (`curl ... | sh`, `irm ... | iex`). Our own install commands are exempt. If yours was hidden
+by mistake, say so on the issue and a maintainer will unhide it.
+
 ## Development environment
 
 **Requirements:**
