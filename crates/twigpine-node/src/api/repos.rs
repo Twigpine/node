@@ -24910,6 +24910,17 @@ exit 0
             f2a_wait_for_branch_cid(&state.db, &f2a_slug(&rec), "a pin beside a stuck notify")
                 .await;
         assert_eq!(mapped[0].cid, cid);
+        // The pin does not wait for the notify, so it can finish before the
+        // notify task has sent its first request. Wait for that request
+        // (bounded) before asserting the fan-out is stuck on it.
+        let start = std::time::Instant::now();
+        while dead_requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the notify must reach the unanswering peer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert_eq!(dead_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!task.is_finished(), "the notify must still be stuck");
         task.abort();
