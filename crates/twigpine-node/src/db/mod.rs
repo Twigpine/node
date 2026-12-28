@@ -3976,7 +3976,7 @@ fn repo_slug_case_sql(col: &str) -> String {
 /// Every stored spelling [`repo_slug_case_sql`] maps to the same key as `repo`:
 /// the canonical slug and, when its owner half is a bare key, the `did:key:` form.
 /// Equality on these can use an index on the column; the CASE cannot.
-fn stored_repo_slugs(repo: &str) -> Vec<String> {
+pub(crate) fn stored_repo_slugs(repo: &str) -> Vec<String> {
     let key = normalize_repo_slug(repo);
     let long = match key.split_once('/') {
         Some((owner, _)) if !owner.contains(':') => Some(format!("did:key:{key}")),

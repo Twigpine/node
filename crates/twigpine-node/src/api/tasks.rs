@@ -312,7 +312,28 @@ pub(crate) async fn collect_visible_tasks(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let quarantined_repos = db.quarantined_repo_ids_in(&referenced).await?;
+        // `repos.id` keeps whichever spelling the writer used and quarantine
+        // is set on the row a slug resolves to, so a task spelling its repo
+        // `did:key:`-prefixed must still see quarantine stored on the short
+        // row (and the reverse). Map a quarantined alias back to the task's
+        // stored id: `task_visible` decides on the id the task carries.
+        let spellings_by_repo: HashMap<String, Vec<String>> = referenced
+            .iter()
+            .map(|id| (id.clone(), crate::db::stored_repo_slugs(id)))
+            .collect();
+        let all_spellings: Vec<String> = spellings_by_repo
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let quarantined_ids = db.quarantined_repo_ids_in(&all_spellings).await?;
+        let quarantined_repos: HashSet<String> = spellings_by_repo
+            .into_iter()
+            .filter(|(_, spellings)| spellings.iter().any(|s| quarantined_ids.contains(s)))
+            .map(|(id, _)| id)
+            .collect();
         let repos_by_id: HashMap<String, RepoRecord> = db
             .list_repos_deduped_by_ids(&referenced)
             .await?
@@ -3234,6 +3255,72 @@ mod visible_tasks_tests {
             Some(&async_graphql::Value::Null),
             "quarantined-repo task must read as null in GraphQL query"
         );
+    }
+
+    /// The list path must resolve quarantine the same way the individual read
+    /// does: through every stored spelling of a task's repo id. `repos.id`
+    /// keeps whichever spelling the writer used, so quarantine on the short
+    /// `owner/mirror` row must also withhold a task spelled
+    /// `did:key:owner/mirror` from `GET /tasks` for its delegator and
+    /// assignee, not just from `GET /tasks/{id}`.
+    #[sqlx::test]
+    async fn quarantined_repo_task_withheld_from_list_for_every_stored_spelling(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .upsert_mirror_repo(DELEGATOR, "mirror", "/tmp/mirror", None, false)
+            .await
+            .unwrap();
+        let short = format!("{}/mirror", DELEGATOR.rsplit(':').next().unwrap());
+        let prefixed = format!("{DELEGATOR}/mirror");
+        let touched = state.db.set_repo_quarantine(&short, true).await.unwrap();
+        assert_eq!(touched, 1, "the mirror row must exist to be quarantined");
+
+        for (id, repo_id) in [
+            ("t-quar-short", short.as_str()),
+            ("t-quar-prefixed", prefixed.as_str()),
+        ] {
+            let mut t = task(id, Some(repo_id), DELEGATOR);
+            t.assignee_did = Some(ASSIGNEE.to_string());
+            state.db.create_task(&t).await.unwrap();
+        }
+
+        for caller in [DELEGATOR, ASSIGNEE] {
+            for id in ["t-quar-short", "t-quar-prefixed"] {
+                // The individual read is the reference behavior: opaque 404.
+                let resp = list_router(state.clone())
+                    .oneshot(signed_request_as(
+                        caller,
+                        Method::GET,
+                        &format!("/api/v1/tasks/{id}"),
+                        Body::empty(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{caller} get {id}");
+            }
+            let resp = list_router(state.clone())
+                .oneshot(signed_request_as(
+                    caller,
+                    Method::GET,
+                    "/api/v1/tasks",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_json(resp).await;
+            let ids: Vec<&str> = body["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["id"].as_str())
+                .collect();
+            assert!(
+                ids.is_empty(),
+                "{caller} list leaked quarantined tasks: {ids:?}"
+            );
+        }
     }
 }
 
