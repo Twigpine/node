@@ -66,6 +66,14 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # The fuzz crate is outside the workspace and has no committed lockfile, so
+      # the workspace scan above never sees its dependency graph. Resolve it fresh
+      # and audit it from the repo root so the .cargo/audit.toml waivers apply.
+      - name: Audit the fuzz crate dependency graph
+        run: |
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          cargo audit -f fuzz/Cargo.lock
+
       # Drift guard: the hickory ignores are only valid while hickory-proto is
       # pinned at 0.25.x. If the lockfile has moved past that, the upstream fix
       # is in and the ignores in .cargo/audit.toml must be removed. Fail loudly.
