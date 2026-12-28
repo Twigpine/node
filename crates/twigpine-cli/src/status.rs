@@ -6,7 +6,8 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 use crate::http::{
-    decode_success_json, repo_api_path, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+    decode_success_json, may_sign_to, repo_api_path, sanitize_node_msg, NodeClient,
+    API_JSON_BODY_CAP,
 };
 use crate::identity::load_keypair_from_dir;
 
@@ -26,14 +27,15 @@ pub async fn run(args: StatusArgs) -> Result<()> {
     let dir = args.dir.as_deref();
 
     // ── Identity + trust score ─────────────────────────────────────────────
-    let maybe_did = match load_keypair_from_dir(dir) {
-        Ok(kp) => {
+    let keypair = load_keypair_from_dir(dir).ok();
+    let maybe_did = match &keypair {
+        Some(kp) => {
             let did = kp.did().to_string();
             let short = did.chars().take(40).collect::<String>();
             println!("  identity  {short}…");
             Some(did)
         }
-        Err(_) => {
+        None => {
             println!("  identity  ✗ not found — run `twigpine identity new`");
             None
         }
@@ -83,7 +85,13 @@ pub async fn run(args: StatusArgs) -> Result<()> {
     if let Some((owner_did, repo_name)) = &remote {
         let short_owner = owner_did.split(':').next_back().unwrap_or(owner_did);
         let repo_path = repo_api_path(short_owner, repo_name)?;
-        let pr_resp = client.get(&format!("{repo_path}/pulls")).await;
+        // Read as the caller, or a private repo looks missing to its owner. A
+        // plain-http remote node refuses signatures, so read it unsigned: its
+        // public repos still show.
+        let repo_client = NodeClient::new(&args.node, keypair.filter(|_| may_sign_to(&args.node)));
+        let pr_resp = repo_client
+            .get_maybe_signed(&format!("{repo_path}/pulls"))
+            .await;
         if let Some(line) = section_unavailable_line("PRs", &pr_resp) {
             println!("{line}");
         } else if let Ok(r) = pr_resp {
@@ -128,7 +136,7 @@ pub async fn run(args: StatusArgs) -> Result<()> {
                     cursor.as_deref(),
                 );
 
-                let response = match client.get(&path).await {
+                let response = match repo_client.get_maybe_signed(&path).await {
                     Ok(r) if r.status().is_success() => r,
                     Ok(r) => {
                         println!("  issues    unavailable ({})", r.status());
