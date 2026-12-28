@@ -1121,6 +1121,10 @@ pub(crate) enum IngestOutcome {
     /// event whose row never landed would make the outcome an observability
     /// lie.
     WriteFailed(String),
+    /// The sender's peer record could not be read, so the event was dropped
+    /// undecided. Not `Rejected`: a local database error says nothing about
+    /// the message, and rejecting it would penalize the forwarding peer.
+    LookupFailed(String),
     /// The event was dropped. Nothing is stored, so the reason exists only to
     /// be logged and counted.
     Rejected(String),
@@ -1176,6 +1180,7 @@ impl IngestOutcome {
             IngestOutcome::Accepted => "accepted",
             IngestOutcome::UnsignedAdmitted => "unsigned_admitted",
             IngestOutcome::WriteFailed(_) => "write_failed",
+            IngestOutcome::LookupFailed(_) => "lookup_failed",
             IngestOutcome::Rejected(_) => "rejected",
             IngestOutcome::SourceRateLimited => "source_rate_limited",
             IngestOutcome::AuthorRateLimited(_) => "author_rate_limited",
@@ -1309,6 +1314,7 @@ fn ref_update_message_acceptance(outcome: &IngestOutcome) -> gossipsub::MessageA
             gossipsub::MessageAcceptance::Reject
         }
         IngestOutcome::WriteFailed(_)
+        | IngestOutcome::LookupFailed(_)
         | IngestOutcome::SourceRateLimited
         | IngestOutcome::AuthorRateLimited(_)
         | IngestOutcome::UnsignedSourceRateLimited(_)
@@ -1692,7 +1698,7 @@ pub(crate) async fn ingest_ref_update(
         Ok(false) => {
             return IngestOutcome::Rejected(format!("unknown peer DID: {}", event.node_did));
         }
-        Err(e) => return IngestOutcome::Rejected(format!("peer lookup failed: {e}")),
+        Err(e) => return IngestOutcome::LookupFailed(format!("peer lookup failed: {e}")),
     }
 
     // The tight budget, and the only one keyed on an identity the sender had to
@@ -2554,6 +2560,11 @@ pub async fn start(
                                     from = %propagation_source,
                                     reason = %sanitize_for_log(&reason),
                                     "admitted gossip ref-update but a write failed"
+                                ),
+                                IngestOutcome::LookupFailed(reason) => warn!(
+                                    from = %propagation_source,
+                                    reason = %sanitize_for_log(&reason),
+                                    "dropped gossip ref-update: peer lookup failed"
                                 ),
                                 // The reason can carry fields read off the wire
                                 // before any signature bound them (the claimed
@@ -6274,6 +6285,9 @@ mod tests {
             IngestOutcome::WriteFailed(reason) => {
                 panic!("{context}: the event must be rejected by a guard, not admitted and then failed to write: {reason}")
             }
+            IngestOutcome::LookupFailed(reason) => {
+                panic!("{context}: the event must be rejected by a guard, not dropped undecided: {reason}")
+            }
             IngestOutcome::SourceRateLimited
             | IngestOutcome::AuthorRateLimited(_)
             | IngestOutcome::UnsignedSourceRateLimited(_) => {
@@ -7216,6 +7230,31 @@ mod tests {
         );
     }
 
+    /// A database error says nothing about the message, so the forwarding peer
+    /// must not be penalized for it.
+    #[sqlx::test]
+    async fn a_failed_peer_lookup_is_ignored_not_rejected(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let keypair = Keypair::generate();
+        let mut event = event_for(&keypair);
+        sign_ref_update(&keypair, &mut event).unwrap();
+        sqlx::query("DROP TABLE peers CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop the peer table so its lookup genuinely fails");
+
+        let outcome =
+            ingest_with_fresh_limiter(&db, true, true, &bytes_of(&event), &PeerId::random()).await;
+
+        assert_eq!(
+            ref_update_message_acceptance(&outcome),
+            gossipsub::MessageAcceptance::Ignore,
+            "got {outcome:?}"
+        );
+        assert_eq!(count(&pool, "sync_queue").await, 0);
+        assert_eq!(count(&pool, "received_ref_updates").await, 0);
+    }
+
     // ── Durable-write failure ─────────────────────────────────────────────
     //
     // `WriteFailed` is unreachable from every other test here: a rejection stops
@@ -7439,6 +7478,7 @@ mod tests {
             IngestOutcome::Accepted.metric_label(),
             IngestOutcome::UnsignedAdmitted.metric_label(),
             IngestOutcome::WriteFailed("db down".into()).metric_label(),
+            IngestOutcome::LookupFailed("db down".into()).metric_label(),
             IngestOutcome::Rejected("malformed".into()).metric_label(),
             IngestOutcome::SourceRateLimited.metric_label(),
             IngestOutcome::AuthorRateLimited("did:key:a".into()).metric_label(),
@@ -7452,6 +7492,7 @@ mod tests {
                 "accepted",
                 "unsigned_admitted",
                 "write_failed",
+                "lookup_failed",
                 "rejected",
                 "source_rate_limited",
                 "author_rate_limited",
@@ -11204,6 +11245,7 @@ mod tests {
         }
         for outcome in [
             IngestOutcome::WriteFailed("db".into()),
+            IngestOutcome::LookupFailed("db".into()),
             IngestOutcome::SourceRateLimited,
             IngestOutcome::AuthorRateLimited("author".into()),
             IngestOutcome::UnsignedSourceRateLimited("source".into()),
