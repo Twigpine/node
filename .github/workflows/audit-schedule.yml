@@ -88,9 +88,10 @@ jobs:
           echo "No drift: ignore list is consistent with the pinned hickory-proto version."
 
       # Drift guard: the RUSTSEC-2026-0253 (lru) ignore is only valid while
-      # the lockfile holds exactly the version it was written for (0.16.3
-      # via alloy). Any move — an upgrade that may carry the upstream fix,
-      # or removal of the dependency — must revisit the ignore. Retirement
+      # the lockfile holds exactly the versions it was written for (0.16.3
+      # via alloy-provider, 0.18.5 via aws-smithy-http-client). Any move — an
+      # upgrade that may carry the upstream fix, or removal of the dependency
+      # — must revisit the ignore. Retirement
       # owner: node maintainers, via this weekly job (no separate tracking
       # issue; see the waiver comment in .cargo/audit.toml).
       - name: Fail if lru moved while its ignore remains
@@ -105,7 +106,7 @@ jobs:
           # Drift = the lockfile no longer matches what the ignore assumes:
           # the version moved (possible fix) or lru left the tree
           # (dead ignore). Both must fail for explicit re-triage.
-          if [ "$lru_ignore_present" = true ] && [ "${versions}" != "0.16.3 " ]; then
+          if [ "$lru_ignore_present" = true ] && [ "${versions}" != "0.16.3 0.18.5 " ]; then
             echo "::error::lru versions are [${versions:-absent from Cargo.lock}] but the RUSTSEC-2026-0253 ignore is still in .cargo/audit.toml. Re-triage the waiver against the advisory's fixed range and either drop the ignore or update the pinned set."
             exit 1
           fi
