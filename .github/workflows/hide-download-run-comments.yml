@@ -44,6 +44,32 @@ jobs:
             const PS_EXECUTE = /^(?:iex|invoke-expression)\b/i;
             const PS_EXECUTE_ARGUMENT = /\b(?:iex|invoke-expression)\s*(?:-command\s+)?["($]/i;
 
+            // Split on unquoted ; && || only: a separator inside an argument (a
+            // header or a URL) is part of one command, and a separator with no
+            // following space still ends one.
+            function commands(line) {
+              const parts = [];
+              let start = 0;
+              let quote = "";
+              for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (quote) {
+                  if (ch === "\\" && quote === '"') i++;
+                  else if (ch === quote) quote = "";
+                  continue;
+                }
+                if (ch === "'" || ch === '"') quote = ch;
+                else if (ch === "\\") i++;
+                else if (ch === ";" || (ch === "&" && line[i + 1] === "&") || (ch === "|" && line[i + 1] === "|")) {
+                  parts.push(line.slice(start, i));
+                  if (ch !== ";") i++;
+                  start = i + 1;
+                }
+              }
+              parts.push(line.slice(start));
+              return parts;
+            }
+
             function runsDownload(body) {
               const lines = body
                 .replace(/\r\n?/g, "\n")
@@ -56,7 +82,7 @@ jobs:
                 .replace(/\|[ \t]*\n/g, "| ")
                 .split("\n");
               for (const line of lines) {
-                for (const command of line.split(/;\s|&&|\|\|/)) {
+                for (const command of commands(line)) {
                   // Drop only our download, so arguments to its shell are still
                   // checked. An earlier download in the same command would feed
                   // that shell too, so then nothing is exempt.
