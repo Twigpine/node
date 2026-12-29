@@ -132,8 +132,12 @@ pub struct Config {
     /// signature on gossip ref-update events.
     /// Keep false during rolling upgrades so existing live nodes can still gossip.
     /// An unsigned gossip ref-update is only forwarded on the mesh: it never
-    /// queues a sync and is never recorded in the ref-update feeds. An unsigned
-    /// HTTP /api/v1/sync/notify gets a 200 but is ignored in the same way.
+    /// queues a sync and is never recorded in the ref-update feeds. When this
+    /// flag is false and a request is well-formed and names a known peer, an
+    /// unsigned HTTP /api/v1/sync/notify gets a 200 with `"queued": false` and
+    /// is ignored the same way: it queues and records nothing. Malformed fields
+    /// or an unknown peer still return 400, and with this flag true an unsigned
+    /// request is rejected by authentication.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNED_PEER_WRITES",
