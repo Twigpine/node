@@ -2662,17 +2662,22 @@ fn acquire_write_retry_error(err: &anyhow::Error, repo: &str) -> Option<AppError
     }
 }
 
-/// Map a read-side `acquire` failure to the right `AppError`. A typed storage
-/// refusal ([`RepoUnavailable`]: a HEAD or download that failed on a cache miss,
-/// or a quarantined tree that could not be reconciled) is the retryable 503 with
-/// a fixed body; anything else stays on the git 500 path.
+/// Map a read-side `acquire` failure to the right `AppError`. Transient acquire
+/// failures are the retryable 503s with fixed bodies: lock contention
+/// ([`RepoBusy`]) and a typed storage refusal ([`RepoUnavailable`], a HEAD or
+/// download that failed on a cache miss, or a quarantined tree that could not be
+/// reconciled). Anything else stays on the git 500 path.
 ///
+/// [`RepoBusy`]: crate::git::repo_store::RepoBusy
 /// [`RepoUnavailable`]: crate::git::repo_store::RepoUnavailable
 pub(crate) fn acquire_app_error(err: anyhow::Error) -> AppError {
-    if err.is::<crate::git::repo_store::RepoUnavailable>() {
-        AppError::RepoUnavailable
+    if !is_expected_transient_acquire_failure(&err) {
+        return AppError::Git(err.to_string());
+    }
+    if err.is::<crate::git::repo_store::RepoBusy>() {
+        AppError::RepoBusy
     } else {
-        AppError::Git(err.to_string())
+        AppError::RepoUnavailable
     }
 }
 
@@ -8855,6 +8860,23 @@ mod tests {
             map(anyhow::anyhow!("unexpected disk failure")),
             AppError::SmartHttpGit(_)
         ));
+    }
+
+    #[test]
+    fn acquire_app_error_maps_transient_markers_to_retryable_503() {
+        let busy = anyhow::Error::new(crate::git::repo_store::RepoBusy)
+            .context("another write is in progress for alice/demo");
+        assert!(matches!(acquire_app_error(busy), AppError::RepoBusy));
+
+        let unavailable = anyhow::Error::new(crate::git::repo_store::RepoUnavailable)
+            .context("could not read the archive HEAD for alice/demo");
+        assert!(matches!(
+            acquire_app_error(unavailable),
+            AppError::RepoUnavailable
+        ));
+
+        let other = anyhow::anyhow!("disk on fire");
+        assert!(matches!(acquire_app_error(other), AppError::Git(_)));
     }
 
     #[test]

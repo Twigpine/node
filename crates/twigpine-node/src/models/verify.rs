@@ -530,10 +530,11 @@ fn store_error(e: crate::blockstore::BlockStoreError) -> AppError {
     AppError::Internal(anyhow::Error::new(e).context(message))
 }
 
-/// Whether verification stopped because storage did not answer.
+/// Whether verification stopped because storage or repo-store contention did
+/// not answer.
 fn is_storage_outage(e: &AppError) -> bool {
     match e {
-        AppError::RepoUnavailable | AppError::Db(_) => true,
+        AppError::RepoBusy | AppError::RepoUnavailable | AppError::Db(_) => true,
         AppError::Internal(e) => e.is::<crate::blockstore::BlockStoreError>(),
         _ => false,
     }
@@ -1026,6 +1027,32 @@ mod tests {
         }
         state.block_store = Some(store.clone());
         (state, store, release_id, [rec_sha, sha])
+    }
+
+    /// Lock contention in the repo store says nothing about the release, so it
+    /// stays `verifying` with backoff and publishes after the contention clears.
+    #[sqlx::test]
+    async fn repo_busy_does_not_reject_the_release(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, _commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        let mut failing = std::collections::HashMap::new();
+        for _ in 0..2 * MAX_ERRORS {
+            verify_pass(&state, &mut failing).await;
+            assert_eq!(release_state(&pool, release_id).await.0, "verifying");
+            let f = failing.get_mut(&release_id).expect("failure recorded");
+            assert_eq!(
+                f.errors, 0,
+                "repo contention must not count as a release error"
+            );
+            assert!(f.retry_at > std::time::Instant::now(), "retries back off");
+            f.retry_at = std::time::Instant::now();
+        }
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        verify_pass(&state, &mut failing).await;
+        let (state_str, reason) = release_state(&pool, release_id).await;
+        assert_eq!(state_str, "published", "{reason:?}");
     }
 
     /// An unreachable block store says nothing about the release, so it stays

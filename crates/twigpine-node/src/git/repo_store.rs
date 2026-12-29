@@ -108,6 +108,10 @@ pub struct RepoStore {
     /// One lock per repo for the cold download in [`RepoStore::acquire`], so a
     /// burst of readers of a repo that is not on disk shares one download.
     cold_downloads: ColdDownloadLocks,
+    /// Test-only seam: when set, [`RepoStore::acquire`] fails as if the repo
+    /// lock were held. Never set outside tests.
+    #[cfg(test)]
+    acquire_busy: bool,
     /// Test-only seam: armed here, copied into every `RepoWriteGuard` this store
     /// hands out, so a test that only holds the `AppState` (not the guard) can
     /// still park `release` at its pre-unlock point. See
@@ -231,6 +235,14 @@ impl RepoStore {
         self
     }
 
+    /// Test-only: make [`RepoStore::acquire`] fail with [`RepoBusy`], as when
+    /// another writer holds the repo lock.
+    #[cfg(test)]
+    pub fn with_acquire_busy(mut self, busy: bool) -> Self {
+        self.acquire_busy = busy;
+        self
+    }
+
     /// Test-only: every guard from this store parks in `release` right before the
     /// `pg_advisory_unlock` await, until `gate` is notified. Dropping the future
     /// while it is parked reproduces a client disconnect inside `release`.
@@ -283,6 +295,8 @@ impl RepoStore {
             migrated: Arc::new(Mutex::new(HashSet::new())),
             cold_downloads: ColdDownloadLocks::default(),
             #[cfg(test)]
+            acquire_busy: false,
+            #[cfg(test)]
             pre_unlock_gate: None,
             #[cfg(test)]
             pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -302,6 +316,10 @@ impl RepoStore {
     /// cancelled download is never handed to the waiters; the next one re-checks
     /// and downloads for itself.
     pub async fn acquire(&self, owner_did: &str, repo_name: &str) -> Result<PathBuf> {
+        #[cfg(test)]
+        if self.acquire_busy {
+            return Err(anyhow::Error::new(RepoBusy).context("test: repo is busy"));
+        }
         // Validate at the sink CodeQL watches (`rust/path-injection`), not only inside
         // `local_path()`, so `exists` and every later filesystem touch share one barrier.
         let local_path = validated_repo_disk_path(&self.repos_dir, owner_did, repo_name)?;
