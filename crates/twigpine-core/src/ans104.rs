@@ -90,7 +90,6 @@ use sha2::{Digest, Sha256, Sha384};
 /// slice support Ed25519 (sigtype 2) only. The golden vector is
 /// Ed25519 (see `scripts/ans104_golden_output.txt`).
 pub const SIGNATURE_TYPE_ED25519: u8 = 2;
-#[allow(dead_code)] // used by the binary golden-vector test; clippy sees no caller at the bin-build level
 pub const SIGNATURE_TYPE_ETHEREUM: u8 = 3;
 
 /// Length, in bytes, of the signature field for a given signature
@@ -187,7 +186,6 @@ impl DataItem {
     /// The constructor handles the base64url encoding for the on-wire
     /// representation. The deep-hash path decodes the on-wire bytes
     /// back to raw bytes, which is the identity.
-    #[allow(dead_code)] // production caller is the bundler upload, the next slice
     pub fn new_unsigned(
         owner_pubkey: &[u8; PUBLIC_KEY_LENGTH],
         target: &str,
@@ -224,9 +222,6 @@ impl DataItem {
     }
 
     /// Decode the data payload to raw bytes.
-    // Vertical-slice API: no production caller on this head (the
-    // probe/endpoint slice is next); pinned by the unit tests.
-    #[allow(dead_code)]
     pub fn data_bytes(&self) -> Result<Vec<u8>> {
         URL_SAFE_NO_PAD
             .decode(self.data.as_bytes())
@@ -237,9 +232,6 @@ impl DataItem {
     /// must be exactly `owner_size(signature_type)` bytes; shorter
     /// or longer owners are rejected rather than truncated, so junk
     /// trailing bytes can never pass verification unnoticed.
-    // Vertical-slice API: no production caller on this head (the
-    // probe/endpoint slice is next); pinned by the unit tests.
-    #[allow(dead_code)]
     pub fn owner_pubkey(&self) -> Result<Vec<u8>> {
         let owner_bytes = URL_SAFE_NO_PAD
             .decode(self.owner.as_bytes())
@@ -261,9 +253,6 @@ impl DataItem {
     /// pubkey bytes (the 64-byte owner is the Arweave/RSA sigtype-1
     /// format, not Ed25519). The returned bytes are the raw 32-byte
     /// public key, suitable for `VerifyingKey::from_bytes`.
-    // Vertical-slice API: no production caller on this head (the
-    // probe/endpoint slice is next); pinned by the unit tests.
-    #[allow(dead_code)]
     pub fn owner_pubkey_ed25519(&self) -> Result<[u8; PUBLIC_KEY_LENGTH]> {
         if self.signature_type != SIGNATURE_TYPE_ED25519 {
             bail!(
@@ -287,9 +276,6 @@ impl DataItem {
     ///
     /// Returns `Err` if the signature is empty (the item was not
     /// signed) or not valid base64url.
-    // Vertical-slice API: no production caller on this head (the
-    // probe/endpoint slice is next); pinned by the unit tests.
-    #[allow(dead_code)]
     pub fn id(&self) -> Result<String> {
         if self.signature.is_empty() {
             bail!("cannot derive id from an unsigned data item");
@@ -454,7 +440,6 @@ impl DataItem {
 
     /// Parse the ANS-104 binary wire frame into a `DataItem`. See
     /// the module-level documentation for the exact byte layout.
-    #[allow(dead_code)] // consumed by the golden-vector test in the next slice
     pub fn from_binary(bytes: &[u8]) -> Result<Self> {
         let mut cur = 0usize;
         // Helper that returns the next `n` bytes, or bails if the
@@ -561,7 +546,6 @@ impl DataItem {
     /// `sign -> to_binary -> from_binary -> verify` preserves a valid
     /// signature without re-signing after parse. An unsigned item
     /// (empty `signature`) encodes a zeroed slot as a placeholder.
-    #[allow(dead_code)] // consumed by the golden-vector test in the next slice
     pub fn to_binary(&self) -> Result<Vec<u8>> {
         let sig_len = signature_size(self.signature_type);
         let own_len = owner_size(self.signature_type);
@@ -669,7 +653,6 @@ impl DataItem {
 /// the `(name, value)` pairs as raw bytes. `expected_count` is the
 /// pre-parsed u64 tag count from the frame; used to validate that
 /// the block contains the right number of items.
-#[allow(dead_code)] // only used inside `from_binary`; clippy sees no caller at the bin-build level
 fn decode_tags(payload: &[u8], expected_count: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     // Empty payload is the arbundles encoding for zero tags:
     // `serializeTags` returns an empty buffer when there are no tags,
@@ -777,7 +760,6 @@ fn decode_tags(payload: &[u8], expected_count: usize) -> Result<Vec<(Vec<u8>, Ve
 /// as an empty buffer (zero tag bytes in the frame), otherwise a
 /// single block whose count equals `tags.len()` followed by a
 /// zero-count terminator.
-#[allow(dead_code)] // only used inside `to_binary`; clippy sees no caller at the bin-build level
 fn encode_tags_block(tags: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     if tags.is_empty() {
         return Vec::new();
@@ -799,7 +781,6 @@ fn encode_tags_block(tags: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
 /// Read a ZigZag-encoded variable-length integer from `buf` at `pos`.
 /// Returns the decoded signed value and the position immediately
 /// after the VInt.
-#[allow(dead_code)] // only used inside `decode_tags`; clippy sees no caller at the bin-build level
 fn read_zigzag_vint(buf: &[u8], pos: usize) -> Result<(i64, usize)> {
     let mut val: u64 = 0;
     let mut shift: u32 = 0;
@@ -824,7 +805,6 @@ fn read_zigzag_vint(buf: &[u8], pos: usize) -> Result<(i64, usize)> {
 }
 
 /// Write a ZigZag-encoded variable-length integer into `out`.
-#[allow(dead_code)] // only used inside `encode_tags_block`; clippy sees no caller at the bin-build level
 fn write_zigzag_vint(out: &mut Vec<u8>, n: i64) {
     let encoded = ((n << 1) ^ (n >> 63)) as u64;
     let mut val = encoded;
@@ -843,7 +823,6 @@ fn write_zigzag_vint(out: &mut Vec<u8>, n: i64) {
 
 /// Compute the deep-hash of a [`DeepHashChunk`] tree. A `Blob` is a
 /// leaf; a `List` folds left over its children.
-#[allow(dead_code)] // consumed by `deep_hash` on `DataItem`; kept public for downstream callers
 pub fn deep_hash_chunk(chunk: &DeepHashChunk) -> [u8; 48] {
     match chunk {
         DeepHashChunk::Blob(b) => deep_hash_blob(b),
@@ -889,7 +868,6 @@ fn sha384(data: &[u8]) -> [u8; 48] {
 /// only signing type on this slice; sigtype is forced to 2). Sets
 /// `signature` to the base64url-encoded Ed25519 signature over the
 /// 48-byte deep-hash. Does NOT mutate the rest of the item.
-#[allow(dead_code)] // production caller is the bundler upload, the next slice
 pub fn sign_data_item(item: &mut DataItem, keypair: &crate::identity::Keypair) -> Result<()> {
     // Ed25519 is sigtype 2 in the on-wire frame. Signing always
     // produces Ed25519, so the sigtype is set BEFORE hashing: the
@@ -913,9 +891,6 @@ pub fn sign_data_item(item: &mut DataItem, keypair: &crate::identity::Keypair) -
 /// `Err` otherwise. The error chain names the specific failure mode
 /// (bad base64, wrong key, malformed signature) so a probe of the
 /// verification endpoint can surface a useful reason to the caller.
-// Vertical-slice API: no production caller on this head (the
-// probe/endpoint slice is next); pinned by the unit tests.
-#[allow(dead_code)]
 pub fn verify_data_item(item: &DataItem, expected_pubkey: &[u8; PUBLIC_KEY_LENGTH]) -> Result<()> {
     if item.signature_type != SIGNATURE_TYPE_ED25519 {
         bail!(

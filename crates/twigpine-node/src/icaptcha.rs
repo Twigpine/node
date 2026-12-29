@@ -384,18 +384,6 @@ fn decide(v: &Verifier, headers: &HeaderMap, did: &str, now: i64) -> Decision {
     }
 }
 
-/// Header-extracting wrapper over [`verify_token`] (enforces expiry). The
-/// production path inlines this in [`decide`]; retained as the unit-test entry
-/// point that also exercises header extraction.
-#[cfg(test)]
-fn verify(v: &Verifier, headers: &HeaderMap, did: &str, now: i64) -> Result<ProofClaims, String> {
-    let proof = headers
-        .get(PROOF_HEADER)
-        .and_then(|h| h.to_str().ok())
-        .ok_or("missing proof header")?;
-    verify_token(v, proof, did, now, true)
-}
-
 /// Core verification of a raw proof token, separated for testability and reuse.
 /// Checks the Ed25519 signature, the required level, and the DID binding. `exp`
 /// is only enforced when `check_exp` is true: the direct request path enforces
@@ -554,27 +542,27 @@ mod tests {
     #[test]
     fn accepts_a_real_proof() {
         let v = verifier(3);
-        assert!(verify(&v, &headers_with(PROOF), SUB, IAT).is_ok());
+        assert!(verify_token(&v, PROOF, SUB, IAT, true).is_ok());
     }
 
     #[test]
     fn rejects_expired_proof() {
         let v = verifier(3);
-        let err = verify(&v, &headers_with(PROOF), SUB, 9_999_999_999).unwrap_err();
+        let err = verify_token(&v, PROOF, SUB, 9_999_999_999, true).unwrap_err();
         assert!(err.contains("expired"), "{err}");
     }
 
     #[test]
     fn rejects_wrong_did() {
         let v = verifier(3);
-        let err = verify(&v, &headers_with(PROOF), "did:key:zsomeoneelse", IAT).unwrap_err();
+        let err = verify_token(&v, PROOF, "did:key:zsomeoneelse", IAT, true).unwrap_err();
         assert!(err.contains("subject"), "{err}");
     }
 
     #[test]
     fn rejects_insufficient_level() {
         let v = verifier(5); // proof is level 3
-        let err = verify(&v, &headers_with(PROOF), SUB, IAT).unwrap_err();
+        let err = verify_token(&v, PROOF, SUB, IAT, true).unwrap_err();
         assert!(err.contains("below required"), "{err}");
     }
 
@@ -586,14 +574,7 @@ mod tests {
         let mut chars: Vec<char> = sig.chars().collect();
         chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
         let tampered = format!("{}.{}", payload, chars.into_iter().collect::<String>());
-        assert!(verify(&v, &headers_with(&tampered), SUB, IAT).is_err());
-    }
-
-    #[test]
-    fn rejects_missing_header() {
-        let v = verifier(3);
-        let err = verify(&v, &HeaderMap::new(), SUB, IAT).unwrap_err();
-        assert!(err.contains("missing"), "{err}");
+        assert!(verify_token(&v, &tampered, SUB, IAT, true).is_err());
     }
 
     #[test]

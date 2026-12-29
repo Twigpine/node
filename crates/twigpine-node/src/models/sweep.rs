@@ -16,23 +16,14 @@ const STALE_VERIFY_SECS: i64 = 6 * 3600;
 /// runs, and a wedged backend would otherwise hold that lock forever.
 const BLOCK_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Debug, Default)]
-pub struct SweepStats {
-    pub sessions_expired: u64,
-    pub blocks_marked: u64,
-    pub blocks_deleted: u64,
-}
-
-/// One sweep pass. Exposed for tests; the worker calls it on a tick.
+/// One sweep pass. The worker calls it on a tick.
 #[tracing::instrument(skip_all)]
-pub async fn sweep_once(state: &AppState) -> Result<SweepStats, AppError> {
+pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
     let db = &state.db;
-    let mut stats = SweepStats::default();
 
     // Expire sessions past TTL, then drop their block links: an expired
     // session no longer confers liveness.
-    let expired = db.model_expire_sessions().await?;
-    stats.sessions_expired = expired.len() as u64;
+    db.model_expire_sessions().await?;
     db.model_drop_sessions_blocks().await?;
 
     // A `verifying` row that outlived its window wedges the publisher's
@@ -43,7 +34,7 @@ pub async fn sweep_once(state: &AppState) -> Result<SweepStats, AppError> {
 
     // Re-mark liveness both ways: blocks that lost every live reference get
     // an unreferenced_since stamp; blocks that regained one clear theirs.
-    stats.blocks_marked = db.model_remark_liveness().await?;
+    db.model_remark_liveness().await?;
 
     // Delete blocks past the grace period. The store object goes first so a
     // crash leaves a dangling row (an honest "missing" at next claim) rather
@@ -51,7 +42,7 @@ pub async fn sweep_once(state: &AppState) -> Result<SweepStats, AppError> {
     let grace = state.config.model_unclaimed_ttl_secs as i64;
     let stale = db.model_stale_blocks(grace, 128).await?;
     let Some(store) = state.block_store.clone() else {
-        return Ok(stats);
+        return Ok(());
     };
     for sha in stale {
         // Re-check liveness under the row lock the claim path also takes,
@@ -83,9 +74,8 @@ pub async fn sweep_once(state: &AppState) -> Result<SweepStats, AppError> {
         }
         db.model_tx_delete_block_row(&mut tx, &sha).await?;
         tx.commit().await?;
-        stats.blocks_deleted += 1;
     }
-    Ok(stats)
+    Ok(())
 }
 
 /// Periodic sweep; spawned once when model hosting is enabled and exits on

@@ -2423,7 +2423,7 @@ fn os_from_raw_refname(raw: &[u8]) -> std::ffi::OsString {
 /// Marker for mirror-prune failures: the clone/fetch succeeded, so the
 /// mirror is on disk, but a non-exempt `refs/gitlawb/*` ref may still be
 /// imported. Local-git conditions are transient (a retry can succeed), while
-/// `mark_sync_failed` is terminal until the next peer announcement — and a
+/// A `failed` row is terminal until the next peer announcement — and a
 /// failed row would leave a possibly-wedged mirror unretried in the
 /// meantime. The batch error arm downcasts to this and defers the row
 /// (stays `pending`, retried on the next 30s tick, where fetch+prune are
@@ -5681,7 +5681,7 @@ git "$@"
 
     #[sqlx::test]
     async fn process_batch_does_not_repick_a_failed_row(pool: PgPool) {
-        // `mark_sync_failed` is terminal: `dequeue_pending_syncs` selects only
+        // A `failed` row is terminal: `dequeue_pending_syncs` selects only
         // pending rows, so a rejected slug never becomes a poison item.
         let state = crate::test_support::test_state(pool.clone()).await;
         let home = TempDir::new().unwrap();
