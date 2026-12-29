@@ -32,7 +32,7 @@ pub async fn resolve_did(
     Path(did): Path<String>,
 ) -> Result<Json<serde_json::Value>> {
     // 1. Check local peers table
-    if let Ok(Some(peer)) = state.db.get_peer_by_did(&did).await {
+    if let Some(peer) = state.db.get_peer_by_did(&did).await? {
         return Ok(Json(serde_json::json!({
             "did": did,
             "http_url": peer.http_url,
