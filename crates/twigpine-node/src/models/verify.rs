@@ -1743,9 +1743,13 @@ mod tests {
             second[0], ids[batch],
             "an unattempted later release must enter the batch once older ones are attempted: {second:?}"
         );
+        assert_eq!(
+            second[1], ids[0],
+            "the earliest attempted entry stays next in line: {second:?}"
+        );
         assert!(
-            !second.contains(&ids[0]),
-            "the earliest attempted entry rotates behind the rest: {second:?}"
+            !second.contains(&ids[batch - 1]),
+            "the most recently attempted entry rotates behind the rest: {second:?}"
         );
     }
 
@@ -1886,6 +1890,7 @@ mod tests {
         state.repo_store = state
             .repo_store
             .clone()
+            .with_acquire_busy(false)
             .with_acquire_delay(std::time::Duration::from_millis(0));
         cleanup_rejected_release_ref(&state, release_id, &owner_did, "model", &commit).await;
         assert!(
