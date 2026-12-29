@@ -11502,7 +11502,7 @@ mod tests {
         .expect("run_effect_bundle not found (renamed or removed?)");
 
         assert!(
-            body.contains("heads_still_at_tip("),
+            body.contains("heads_still_at_tip_bounded("),
             "the stored-head update must go through the tip check: the effect \
              executor runs after the repo write lock is released, so only a \
              landing that still sits at the branch's current target may move a \
