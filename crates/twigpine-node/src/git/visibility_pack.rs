@@ -1178,10 +1178,13 @@ pub(crate) fn non_commit_ref_sets(
         };
         // An annotated tag object at the tip is structural metadata
         // (pinned like a commit by sweep candidates); its referent is
-        // classified by the arms below. The chain behind the tip is
-        // walked too: on git 2.50 the peel atoms report only the final
-        // referent, so inner tags would otherwise be invisible here
-        // despite naming part of the reachable graph.
+        // classified by the arms below. Inner tag objects in the chain are
+        // collected only by sweep callers (`TagChains::Collect`): on git 2.50
+        // the peel atoms report only the final referent, so inner tags would
+        // otherwise be invisible there despite naming part of the reachable
+        // graph. Deny/serve walks (`TagChains::Skip`) rely on the peel atoms
+        // and the peeled-`tag` fallback for blob/tree classification without
+        // paying for `cat-file tag` chain walks.
         if kind == "tag" {
             tag_oids.push(oid.to_string());
             if tag_chains == TagChains::Collect {
