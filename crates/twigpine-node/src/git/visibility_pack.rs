@@ -971,7 +971,7 @@ fn blob_paths(repo_path: &Path, git_bin: &str, timeout: Duration) -> Result<Vec<
 fn blob_paths_until(repo_path: &Path, git_bin: &str, deadline: Instant) -> Result<Vec<ObjectPath>> {
     let mut out = object_paths(repo_path, git_bin, deadline, false)?.blobs;
     let mut budget = WalkBudget::unbounded();
-    let nc = non_commit_ref_sets(repo_path, git_bin, deadline, &mut budget)?;
+    let nc = non_commit_ref_sets(repo_path, git_bin, deadline, &mut budget, TagChains::Skip)?;
     out.extend(nc.blobs);
     out.extend(nc.trees);
     Ok(out.into_iter().collect())
@@ -1069,7 +1069,7 @@ fn blob_paths_ls_tree(
     // Unbounded budget: serve-path walks keep their deadline-only
     // bounds; ceilings apply to the sweep's windowed walks.
     let mut budget = WalkBudget::unbounded();
-    let nc = non_commit_ref_sets(repo_path, git_bin, deadline, &mut budget)?;
+    let nc = non_commit_ref_sets(repo_path, git_bin, deadline, &mut budget, TagChains::Skip)?;
     out.extend(nc.blobs);
     out.extend(nc.trees);
     Ok(out.into_iter().collect())
@@ -1128,11 +1128,21 @@ pub(crate) struct NonCommitRefSets {
     pub tag_oids: Vec<String>,
 }
 
+/// Whether [`non_commit_ref_sets`] follows each annotated tag to the tags
+/// inside it, at one or more git processes per tag.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TagChains {
+    Collect,
+    /// For callers that do not use `tag_oids`.
+    Skip,
+}
+
 pub(crate) fn non_commit_ref_sets(
     repo_path: &Path,
     git_bin: &str,
     deadline: Instant,
     budget: &mut WalkBudget,
+    tag_chains: TagChains,
 ) -> Result<NonCommitRefSets> {
     let mut blobs: HashSet<ObjectPath> = HashSet::new();
     let mut trees: HashSet<ObjectPath> = HashSet::new();
@@ -1168,13 +1178,18 @@ pub(crate) fn non_commit_ref_sets(
         };
         // An annotated tag object at the tip is structural metadata
         // (pinned like a commit by sweep candidates); its referent is
-        // classified by the arms below. The chain behind the tip is
-        // walked too: on git 2.50 the peel atoms report only the final
-        // referent, so inner tags would otherwise be invisible here
-        // despite naming part of the reachable graph.
+        // classified by the arms below. Inner tag objects in the chain are
+        // collected only by sweep callers (`TagChains::Collect`): on git 2.50
+        // the peel atoms report only the final referent, so inner tags would
+        // otherwise be invisible there despite naming part of the reachable
+        // graph. Deny/serve walks (`TagChains::Skip`) rely on the peel atoms
+        // and the peeled-`tag` fallback for blob/tree classification without
+        // paying for `cat-file tag` chain walks.
         if kind == "tag" {
             tag_oids.push(oid.to_string());
-            collect_tag_chain_oids(repo_path, git_bin, oid, deadline, &mut tag_oids);
+            if tag_chains == TagChains::Collect {
+                collect_tag_chain_oids(repo_path, git_bin, oid, deadline, &mut tag_oids);
+            }
         }
         // Commit tips are already covered by the rev-list walk above.
         // Direct blob tips (lightweight tag of a blob, raw blobref) are
@@ -1640,7 +1655,7 @@ pub(crate) fn enumerate_commit_window(
 ) -> Result<WindowEnumeration> {
     let (blob_set, tree_set) =
         ls_tree_sets_for_commits(repo_path, git_bin, deadline, commits, budget)?;
-    let nc = non_commit_ref_sets(repo_path, git_bin, deadline, budget)?;
+    let nc = non_commit_ref_sets(repo_path, git_bin, deadline, budget, TagChains::Collect)?;
     let mut blob_pairs: Vec<ObjectPath> = blob_set.into_iter().collect();
     let mut tree_pairs: Vec<ObjectPath> = tree_set.into_iter().collect();
     blob_pairs.extend(nc.blobs);
@@ -6101,7 +6116,8 @@ esac\n";
 
         let deadline = Instant::now() + WALK_TIMEOUT;
         let mut walk_budget = WalkBudget::bounded();
-        let sets = non_commit_ref_sets(bare, "git", deadline, &mut walk_budget).unwrap();
+        let sets = non_commit_ref_sets(bare, "git", deadline, &mut walk_budget, TagChains::Collect)
+            .unwrap();
         assert!(
             sets.tag_oids.contains(&outer) && sets.tag_oids.contains(&inner),
             "both tag objects collected with refs present, not just the tip"
@@ -6121,7 +6137,9 @@ esac\n";
         run(&["update-ref", "-d", "refs/tags/innerref"]);
         run(&["update-ref", "-d", "refs/tags/innerref2"]);
         let mut walk_budget2 = WalkBudget::bounded();
-        let sets2 = non_commit_ref_sets(bare, "git", deadline, &mut walk_budget2).unwrap();
+        let sets2 =
+            non_commit_ref_sets(bare, "git", deadline, &mut walk_budget2, TagChains::Collect)
+                .unwrap();
         for oid in [&outer, &inner, &inner2] {
             assert!(
                 sets2.tag_oids.contains(oid),
@@ -6132,6 +6150,14 @@ esac\n";
             sets2.blobs.iter().any(|(o, _)| o == &blob),
             "peeled blob still classified after inner-ref deletion"
         );
+
+        // The pin sweep's enumeration keeps the chains.
+        let window =
+            enumerate_commit_window(bare, "git", deadline, &[], &mut WalkBudget::bounded())
+                .unwrap();
+        for oid in [&outer, &inner, &inner2] {
+            assert!(window.tag_oids.contains(oid), "sweep must pin tag {oid}");
+        }
     }
 
     /// #218 review round 9 (guidance #2 — preserve Git path bytes):
@@ -6514,6 +6540,42 @@ esac\n";
              own object type is `tag`, so only the peeled referent puts it in the deny \
              set, while `git rev-list --objects --all` (which DOES peel tags) serves it"
         );
+    }
+
+    /// The deny side needs a tag's referent, which `for-each-ref` already
+    /// reports, so it must not start a git process per annotated tag.
+    #[cfg(unix)]
+    #[test]
+    fn blob_paths_does_not_read_each_annotated_tag() {
+        let (_td, bare, _secret, _public) = fixture();
+        let orphan = orphan_blob(&bare, "tag-only\n");
+        for args in [
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "t"],
+            &["tag", "-a", "-m", "one", "one", &orphan],
+            &["tag", "-a", "-m", "two", "two", "HEAD"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&bare)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("calls");
+        let git_bin = write_fake_git(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> {}\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let paths = blob_paths(&bare, &git_bin, WALK_TIMEOUT).unwrap();
+        assert!(paths.iter().any(|(oid, _)| *oid == orphan));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("for-each-ref"), "{calls}");
+        assert!(!calls.contains("cat-file tag"), "{calls}");
     }
 
     /// #218 review round 8 P1: the peel must survive a NESTED annotated tag
