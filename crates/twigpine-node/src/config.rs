@@ -132,9 +132,12 @@ pub struct Config {
     /// signature on gossip ref-update events.
     /// Keep false during rolling upgrades so existing live nodes can still gossip.
     /// An unsigned gossip ref-update is only forwarded on the mesh: it never
-    /// queues a sync and is never recorded in the ref-update feeds. HTTP
-    /// /api/v1/sync/notify is separate: an unsigned notify can always queue a
-    /// sync hint, without a feed row, regardless of TWIGPINE_AUTO_SYNC.
+    /// queues a sync and is never recorded in the ref-update feeds. When this
+    /// flag is false and a request is well-formed and names a known peer, an
+    /// unsigned HTTP /api/v1/sync/notify gets a 200 with `"queued": false` and
+    /// is ignored the same way: it queues and records nothing. Malformed fields
+    /// or an unknown peer still return 400, and with this flag true an unsigned
+    /// request is rejected by authentication.
     #[arg(
         long,
         env = "TWIGPINE_REQUIRE_SIGNED_PEER_WRITES",
@@ -530,10 +533,11 @@ pub struct Config {
     pub sync_trigger_rate_limit: usize,
 
     /// Per-client-IP rate limit for the peer-write routes (`/peers/announce`,
-    /// `/sync/notify`), in requests per hour. These accept unsigned requests from
-    /// known peers and run at higher frequency, so the bucket is generous. Keeping
-    /// it separate from the trigger bucket stops an unsigned notify flood from
-    /// draining the signed trigger caller's quota. `0` disables. Default: 600.
+    /// `/sync/notify`), in requests per hour. Peers call these often, so the
+    /// bucket is generous. Unsigned requests count against it too, including an
+    /// unsigned `/sync/notify`, which gets a 200 but queues and records nothing.
+    /// Keeping it separate from the trigger bucket stops an unsigned notify flood
+    /// from draining the signed trigger caller's quota. `0` disables. Default: 600.
     #[arg(long, env = "TWIGPINE_PEER_WRITE_RATE_LIMIT", default_value_t = 600)]
     pub peer_write_rate_limit: usize,
 

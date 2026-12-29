@@ -981,9 +981,8 @@ pub(crate) enum IngestOutcome {
     Accepted,
     /// The event was admitted WITHOUT authentication, through the rolling-upgrade
     /// window. It is forwarded on the mesh and nothing else: it queues no sync
-    /// and is never stored as a ref-update row.
-    /// HTTP `/api/v1/sync/notify` is separate: an unsigned notify can always
-    /// queue a sync hint, without a feed row, regardless of `TWIGPINE_AUTO_SYNC`.
+    /// and is never stored as a ref-update row. An unsigned HTTP
+    /// `/api/v1/sync/notify` queues and stores nothing either.
     ///
     /// Deliberately a distinct outcome from `Accepted`: a valid signature proves
     /// who the sender is, an unsigned event proves nothing, and counting the two
@@ -1428,9 +1427,8 @@ pub(crate) async fn ingest_ref_update(
             }
             verified = true;
         }
-        // Rolling-upgrade window, same posture and same pointer at the flag as
-        // the HTTP twin's unsigned-notify warning. The require_signed refusal
-        // lives above the did-method gate now, so reaching this arm already
+        // Rolling-upgrade window: the event is still forwarded, and the warning
+        // points at the flag. The require_signed refusal lives above the did-method gate now, so reaching this arm already
         // means the flag was off.
         None => {
             unsigned = true;
