@@ -355,11 +355,31 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
         return Ok(());
     }
     write_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await?;
-    match state
+    let publish = match state
         .db
         .model_publish_if_public(release_id, &release.repo_id)
-        .await?
+        .await
     {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // The row may have been settled as rejected after the fence above
+            // while this pass wrote the ref. Make sure the rejected row's pin
+            // stays eligible for the sweep's cleanup instead of leaking.
+            if let Err(mark_err) = state
+                .db
+                .model_mark_rejected_ref_cleanup_pending(release_id)
+                .await
+            {
+                tracing::warn!(
+                    release_id,
+                    err = %mark_err,
+                    "could not re-arm rejected release ref cleanup after a publish error"
+                );
+            }
+            return Err(AppError::from(e));
+        }
+    };
+    match publish {
         crate::db::model_queries::PublishOutcome::Published => {}
         crate::db::model_queries::PublishOutcome::NoLongerPublic => {
             reject_release(state, release_id, "repository is no longer fully public").await?;
@@ -373,8 +393,22 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
                 .model_release_by_id(release_id)
                 .await?
                 .is_some_and(|r| r.state == "rejected");
-            if rejected {
-                remove_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await;
+            if rejected
+                && !remove_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await
+            {
+                // The reject's first cleanup may already have cleared the
+                // pending flag; put the pin back on the sweep's work list.
+                if let Err(mark_err) = state
+                    .db
+                    .model_mark_rejected_ref_cleanup_pending(release_id)
+                    .await
+                {
+                    tracing::warn!(
+                        release_id,
+                        err = %mark_err,
+                        "could not re-arm rejected release ref cleanup after a failed removal"
+                    );
+                }
             }
             return Ok(());
         }
@@ -580,11 +614,12 @@ pub(crate) async fn cleanup_rejected_release_ref(
         );
     }
     // A stalled archive HEAD/GET can hold acquire for minutes, and the sweep
-    // runs this cleanup serially before reclamation: bound the wait and retry
-    // on a later sweep instead of delaying the whole pass.
-    let acquire_deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
+    // runs this cleanup serially before reclamation: bound the wait (and the
+    // repo-slug lock below) by the configured acquire timeout and retry on a
+    // later sweep instead of delaying the whole pass.
+    let acquire_budget = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
     let disk_path = match tokio::time::timeout(
-        acquire_deadline,
+        acquire_budget,
         state.repo_store.acquire(owner_did, repo_name),
     )
     .await
@@ -611,8 +646,13 @@ pub(crate) async fn cleanup_rejected_release_ref(
     // (its repo was purged) or settled as something other than rejected, the
     // repository now reached by this owner/name may not own this commit's pin.
     // Validate under the repo-slug lock that purge and repo creation take, so
-    // neither can interleave between the check and the deletion.
-    let tx = match state.db.lock_repo_slug_tx(owner_did, repo_name).await {
+    // neither can interleave between the check and the deletion. The reads run
+    // on the lock's own transaction so a saturated pool cannot stall the check.
+    let mut tx = match state
+        .db
+        .lock_repo_slug_tx(owner_did, repo_name, acquire_budget)
+        .await
+    {
         Ok(tx) => tx,
         Err(e) => {
             tracing::warn!(
@@ -623,7 +663,7 @@ pub(crate) async fn cleanup_rejected_release_ref(
             return;
         }
     };
-    let release = match state.db.model_release_by_id(release_id).await {
+    let release = match crate::db::Db::model_release_by_id_tx(&mut tx, release_id).await {
         Ok(Some(release)) => release,
         Ok(None) => {
             let _ = tx.rollback().await;
@@ -659,7 +699,7 @@ pub(crate) async fn cleanup_rejected_release_ref(
         }
         return;
     }
-    match state.db.get_repo_by_id(&release.repo_id).await {
+    match crate::db::Db::get_repo_by_id_tx(&mut tx, &release.repo_id).await {
         Ok(Some(repo)) if repo.owner_did == owner_did && repo.name == repo_name => {}
         Ok(_) => {
             let _ = tx.rollback().await;
@@ -797,7 +837,10 @@ async fn verify_pass(state: &AppState, failing: &mut std::collections::HashMap<i
     failing.retain(|id, f| ids.contains(id) || f.rejection.is_some());
     for id in ids {
         let now = std::time::Instant::now();
-        if failing.get(&id).is_some_and(|f| now < f.retry_at) {
+        if failing
+            .get(&id)
+            .is_some_and(|f| f.rejection.is_some() || now < f.retry_at)
+        {
             continue;
         }
         let Err(e) = verify_release(state, id).await else {
@@ -1868,6 +1911,7 @@ mod tests {
         state.repo_store = state
             .repo_store
             .clone()
+            .with_acquire_busy(false)
             .with_acquire_delay(std::time::Duration::from_secs(5));
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -1896,6 +1940,63 @@ mod tests {
         assert!(
             !ref_exists(dir.path(), &commit).await,
             "cleanup completes once the repo answers"
+        );
+    }
+
+    /// A holder of the repo-slug advisory lock must not stall ref cleanup past
+    /// the configured acquire budget; cleanup stays pending and a later sweep
+    /// removes the pin once the lock is free.
+    #[sqlx::test]
+    async fn ref_cleanup_bounds_the_repo_slug_lock_wait(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("write ref");
+        let owner_did = state
+            .db
+            .get_repo_by_id("r1")
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_did;
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        reject_release(&state, release_id, "test")
+            .await
+            .expect("reject");
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+
+        let mut cfg = (*state.config).clone();
+        cfg.git_acquire_timeout_secs = 1;
+        state.config = std::sync::Arc::new(cfg);
+        let held = state
+            .db
+            .lock_repo_slug_tx(&owner_did, "model", std::time::Duration::from_secs(60))
+            .await
+            .expect("hold the repo-slug lock");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            cleanup_rejected_release_ref(&state, release_id, &owner_did, "model", &commit),
+        )
+        .await
+        .expect("the repo-slug lock wait must be bounded by git_acquire_timeout_secs");
+        held.rollback().await.expect("release the repo-slug lock");
+        assert!(
+            ref_exists(dir.path(), &commit).await,
+            "cleanup stays pending after the lock timeout"
+        );
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(pending);
+        cleanup_rejected_release_ref(&state, release_id, &owner_did, "model", &commit).await;
+        assert!(
+            !ref_exists(dir.path(), &commit).await,
+            "cleanup completes once the repo-slug lock is free"
         );
     }
 
@@ -2054,18 +2155,19 @@ mod tests {
             verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
         state.git_bin = "/nonexistent/git".to_string();
 
-        // Fill the oldest batch window with unschedulable rows so the pending
-        // reject sits outside `ids`.
-        for i in 0..VERIFY_BATCH {
+        // Fill the oldest batch window with rows strictly older than the
+        // pending rejection so the pending reject sits outside `ids`.
+        for i in 0..=VERIFY_BATCH {
             sqlx::query(
                 "INSERT INTO model_releases
                      (repo_id, commit_sha, branch, publisher_did, state, manifest_sha256,
                       claim_signature, claim_signature_input, claim_signing_string,
                       claim_body, claim_request_digest, created_at)
                  VALUES ('r1', $1, 'main', $1, 'verifying', 'x', 's', 'i', 'ss',
-                         decode('00','hex'), $1, '2020-01-01T00:00:00Z')",
+                         decode('00','hex'), $1, $2)",
             )
             .bind(format!("older-{i}"))
+            .bind(format!("2019-01-01T00:00:{i:02}Z"))
             .execute(&pool)
             .await
             .expect("older verifying row");
@@ -2092,6 +2194,15 @@ mod tests {
                 retry_at: std::time::Instant::now(),
                 rejection: Some("verification failed repeatedly".to_string()),
             },
+        );
+        let selected = state
+            .db
+            .model_verifying_ids(VERIFY_BATCH + failing.len() as i64)
+            .await
+            .expect("selected verifying ids");
+        assert!(
+            !selected.contains(&pending_id),
+            "the pending reject must start outside the selection window: {selected:?}"
         );
         verify_pass(&state, &mut failing).await;
         assert_eq!(

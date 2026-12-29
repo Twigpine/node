@@ -4650,6 +4650,24 @@ impl Db {
         Ok(row.map(row_to_repo))
     }
 
+    /// Transaction-scoped form of [`Db::get_repo_by_id`], for a caller that
+    /// must read the repo while holding a transaction (and its locks) rather
+    /// than checking out a second pool connection.
+    pub async fn get_repo_by_id_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: &str,
+    ) -> Result<Option<RepoRecord>> {
+        let row = sqlx::query(
+            "SELECT id, name, owner_did, description, is_public, default_branch,
+                    created_at, updated_at, disk_path, forked_from, machine_id
+             FROM repos WHERE id = $1 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.map(row_to_repo))
+    }
+
     /// One keyset page of raw repo rows for the IPFS object scan (`api::ipfs`) —
     /// NOT deduped (a mirror row and its canonical row both appear), since that
     /// scan must see every physical row. Listing surfaces dedupe via

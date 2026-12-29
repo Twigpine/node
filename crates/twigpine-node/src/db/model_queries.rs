@@ -438,6 +438,20 @@ impl Db {
         Ok(())
     }
 
+    /// Re-arm a rejected release's hidden pin cleanup. Used when a publish path
+    /// wrote the ref after the reject's cleanup flag was already cleared, so
+    /// the sweep has another chance to remove it.
+    pub async fn model_mark_rejected_ref_cleanup_pending(&self, release_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE model_releases SET ref_cleanup_pending = TRUE
+             WHERE id = $1 AND state = 'rejected'",
+        )
+        .bind(release_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// The reconstruction object sha a release was claimed with, if any.
     /// The reconstruction GET serves by this stored ref: the manifest it
     /// names is immutable under the pinned commit and was verified at claim.
@@ -461,6 +475,22 @@ impl Db {
         Ok(row.map(Into::into))
     }
 
+    /// Transaction-scoped form of [`Db::model_release_by_id`], for a caller
+    /// that must read the release while holding a transaction (and its locks)
+    /// rather than checking out a second pool connection.
+    pub async fn model_release_by_id_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        id: i64,
+    ) -> Result<Option<ModelRelease>> {
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
+            "SELECT {RELEASE_COLS} FROM model_releases WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
     pub async fn model_begin(&self) -> Result<Transaction<'_, Postgres>> {
         Ok(self.pool.begin().await?)
     }
@@ -468,13 +498,20 @@ impl Db {
     /// Begin a transaction holding the repository-slug advisory lock that
     /// `delete_repo_by_id` and repository creation take, so a caller can
     /// re-validate a repo row and act on it without a purge or replacement
-    /// interleaving.
+    /// interleaving. `lock_timeout` bounds the wait for the slug lock so a
+    /// long-running holder cannot stall the caller past its acquisition budget.
     pub async fn lock_repo_slug_tx(
         &self,
         owner_did: &str,
         name: &str,
+        lock_timeout: std::time::Duration,
     ) -> Result<Transaction<'_, Postgres>> {
         let mut tx = self.pool.begin().await?;
+        let timeout_ms = lock_timeout.as_millis().clamp(1, i64::MAX as u128) as i64;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{timeout_ms}ms"))
+            .execute(&mut *tx)
+            .await?;
         let slug = format!("{}/{}", super::normalize_owner_key(owner_did), name);
         super::lock_repo_slug(&mut tx, &slug).await?;
         Ok(tx)
