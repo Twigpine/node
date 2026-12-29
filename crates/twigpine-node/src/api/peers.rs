@@ -1878,8 +1878,8 @@ mod tests {
 
     #[sqlx::test]
     async fn sync_trigger_bounds_ignore_ref_update_rows(pool: PgPool) {
-        // `/sync/notify` accepts unsigned requests, so its rows must not use up
-        // the room of the peer they name.
+        // `/sync/notify` queues a row per ref update, and those rows must not
+        // use up the trigger's room for the same peer.
         let (server, _mock) = paged_peer(3).await;
         let state = test_state(pool.clone()).await;
         let did = "did:key:z6MkNamed";

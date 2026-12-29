@@ -274,8 +274,8 @@ impl FirstSyncOrigins {
     /// The URL has to answer as `node_did`. Without that, a peer that announced
     /// its own DID with a listed node's URL would be recorded as the origin, and
     /// could then move its row to a server it controls. The node also has to
-    /// host the repo: a listed node serves the mirrors it holds too, and an
-    /// unsigned notify can name any known node.
+    /// host the repo: a listed node serves the mirrors it holds too, and a queued
+    /// sync names a node without showing that it hosts the repo.
     ///
     /// `origin_dids` keeps the first answer of each URL for the batch, `None`
     /// for no usable answer, so a dead origin costs one request, not one per

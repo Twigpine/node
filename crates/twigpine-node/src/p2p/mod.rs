@@ -1552,9 +1552,8 @@ pub(crate) async fn ingest_ref_update(
             }
             verified = true;
         }
-        // Rolling-upgrade window, same posture and same pointer at the flag as
-        // the HTTP twin's unsigned-notify warning. The require_signed refusal
-        // lives above the did-method gate now, so reaching this arm already
+        // Rolling-upgrade window: the event is still forwarded, and the warning
+        // points at the flag. The require_signed refusal lives above the did-method gate now, so reaching this arm already
         // means the flag was off.
         None => {
             unsigned = true;
