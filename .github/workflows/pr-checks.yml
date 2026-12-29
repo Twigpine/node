@@ -264,6 +264,11 @@ jobs:
       - name: Test inline-test detector
         run: node scripts/test-pr-triage-detect.mjs
 
+      # issue_comment workflows run only from the default branch, so this
+      # script is likewise exercised here.
+      - name: Test download-and-run comment check
+        run: node scripts/test-hide-download-run-comments.mjs
+
   test:
     name: test (${{ matrix.toolchain }})
     needs: changes
