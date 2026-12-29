@@ -2136,7 +2136,7 @@ impl IdentifyAddressBook {
 #[derive(NetworkBehaviour)]
 #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
 struct TwigpineBehaviour {
-    kademlia: kad::Behaviour<kad::store::MemoryStore>,
+    kademlia: kad::Behaviour<did_records::DidRecordStore>,
     gossipsub: gossipsub::Behaviour,
     identify: identify::Behaviour,
 }
@@ -2217,7 +2217,7 @@ pub async fn start(
         did_negative: Arc::new(DidNegativeCache::default()),
     };
 
-    let kad_store = kad::store::MemoryStore::new(local_peer_id);
+    let kad_store = did_records::DidRecordStore::new(local_peer_id);
     let mut kad_config = kad::Config::new(kad::PROTOCOL_NAME);
     // Leave time to return the best verified record before the caller times out.
     kad_config
