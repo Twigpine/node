@@ -5110,9 +5110,22 @@ pub(crate) fn heads_still_at_tip(
         .map(|(_, update)| update.ref_name.as_str())
         .collect();
     let tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
-    Ok(candidates
+    let matched: Vec<(&str, &RefUpdate)> = candidates
         .into_iter()
         .filter(|(_, update)| tips.get(&update.ref_name) == Some(&update.new_sha))
+        .collect();
+    // A ref file can name the landed SHA while its object is gone (a corrupt or
+    // half-restored repo). `show-ref --verify` rejected that ref, and a stored
+    // head must keep resolving to a commit, so check the matched targets in one
+    // batched process and drop any that are missing.
+    let oids: Vec<&str> = matched
+        .iter()
+        .map(|(_, update)| update.new_sha.as_str())
+        .collect();
+    let present = crate::git::store::present_objects_bounded(git_bin, disk_path, &oids, deadline)?;
+    Ok(matched
+        .into_iter()
+        .filter(|(_, update)| present.contains(&update.new_sha))
         .map(|(branch, update)| (branch.to_string(), update.new_sha.clone()))
         .collect())
 }
@@ -11406,13 +11419,40 @@ mod tests {
         );
     }
 
-    /// However many branches a push moves, checking them takes one git process,
-    /// and a wide push gets the same answers as a narrow one: a branch that
-    /// moved on, one that is gone, and one that is only the prefix of another
-    /// branch's name all yield no head.
+    /// A ref file can name the pushed SHA while its object is gone (a corrupt
+    /// or half-restored repo). The old per-ref `show-ref --verify` path
+    /// rejected that ref, and a stored head that resolves to no commit would
+    /// pin the rollup to nothing, so the matched tips are verified and the
+    /// dangling one is dropped.
+    #[test]
+    fn heads_still_at_tip_skips_a_ref_whose_object_is_missing() {
+        let (dir, _sha) = bare_repo_with_ref("refs/heads/feature", "tip");
+        // A well-formed id with no object behind it, written straight into the
+        // ref file the way a lost object leaves it.
+        std::fs::write(
+            dir.path().join("refs/heads/feature"),
+            format!("{PR_SHA_NEW}\n"),
+        )
+        .unwrap();
+        let heads = tips_of(
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)],
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "a tip whose object is missing must not yield a head write"
+        );
+    }
+
+    /// However many branches a push moves, checking them takes a constant
+    /// number of git processes (one listing, plus one object check for the
+    /// matched tips), and a wide push gets the same answers as a narrow one: a
+    /// branch that moved on, one that is gone, and one that is only the prefix
+    /// of another branch's name all yield no head.
     #[cfg(unix)]
     #[test]
-    fn heads_still_at_tip_runs_git_once_for_any_number_of_branches() {
+    fn heads_still_at_tip_runs_a_constant_number_of_git_processes() {
         let (dir, sha) = bare_repo_with_ref("refs/heads/b0", "tip");
         for i in 1..60 {
             u5_git(
@@ -11448,7 +11488,7 @@ mod tests {
                 .collect();
             assert_eq!(heads, want, "width {width}");
             let runs = std::fs::read_to_string(&log).unwrap().lines().count();
-            assert_eq!(runs, 1, "width {width}");
+            assert_eq!(runs, 2, "width {width}: one listing and one object check");
         }
     }
 

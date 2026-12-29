@@ -931,6 +931,47 @@ pub(crate) fn branch_tips_bounded(
         .collect())
 }
 
+/// The members of `oids` that name an object present in `repo_path`, from one
+/// `git cat-file --batch-check` process however many are asked for. A missing
+/// object is left out, which is how [`read_ref`] treats a ref whose object is
+/// gone: a caller that stores a head must not store one that resolves to no
+/// commit. A failed spawn or an expired deadline is an error.
+pub(crate) fn present_objects_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    oids: &[&str],
+    deadline: Instant,
+) -> Result<std::collections::HashSet<String>> {
+    if oids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut stdin_bytes = Vec::new();
+    for oid in oids {
+        stdin_bytes.extend_from_slice(oid.as_bytes());
+        stdin_bytes.push(b'\n');
+    }
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin,
+        &["cat-file", "--batch-check"],
+        repo_path,
+        &stdin_bytes,
+        deadline,
+    )?;
+    if !status.success() {
+        anyhow::bail!(
+            "git cat-file --batch-check failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .filter_map(|line| {
+            let (oid, kind) = line.split_once(' ')?;
+            (kind != "missing").then(|| oid.to_string())
+        })
+        .collect())
+}
+
 /// #26 Split PR 1 step 5 — compute the marker ref value for a
 /// `request_bytes_hash`. Git's `update-ref` rejects arbitrary
 /// 64-char hex; it only accepts 40-char SHA-1 hex that resolves
