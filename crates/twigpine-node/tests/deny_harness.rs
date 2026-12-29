@@ -1418,7 +1418,10 @@ mod completeness {
         // Post-lock push authorization helper called by git_receive_pack: it
         // read-gates the repo via visibility_check before the write lands, but
         // it is a write-path helper, not a 404-deny GET. Its denies are driven
-        // by the signed_* push tests.
+        // by the parked_* lib tests
+        // (`parked_delegated_push_is_refused_when_branch_protected_before_lease`,
+        // `parked_push_is_refused_when_keygraft_identity_revoked_before_lease`),
+        // not by the stranger denial tests.
         (
             "recheck_receive_pack_after_lock",
             NotDrivenReason::ReadGatingMutation,

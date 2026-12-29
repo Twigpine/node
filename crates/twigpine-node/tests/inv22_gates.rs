@@ -947,12 +947,14 @@ fn issue_26_namespace_gate_and_refusal_wiring() {
     );
 
     // P1 (cont): every explicit pre-git refusal must call refuse_receive_pack_before_git
-    // to terminalize the intent. Exactly 8 occurrences: the seven inline call
-    // sites (lease cap, per-source cap, write pool, acquire timeout, acquire
-    // error, and the two expired lock-hold deadline sheds, one before the
-    // tree is handed out and one at the receive-pack re-clamp) plus the
-    // drop-guard's own pre-git spawn. The post-git guard phase calls mark_receive_pack_interrupted (a
-    // different name), so deleting any one inline site drops the count to 7
+    // to terminalize the intent. Exactly 12 occurrences: the eleven inline call
+    // sites (the lease waiter cap, per-source cap, write pool, acquire timeout,
+    // acquire error, the two post-lock/recheck deadline sheds, the post-lock
+    // recheck timeout, the post-lock authorization/keygraft denials, and the
+    // two expired lock-hold deadline sheds, one before the tree is handed out
+    // and one at the receive-pack re-clamp) plus the drop-guard's own pre-git
+    // spawn. The post-git guard phase calls mark_receive_pack_interrupted (a
+    // different name), so deleting any one inline site drops the count to 11
     // and turns this red. The parse and namespace refusals correctly carry no
     // call: they return before the intent insert, so there is no aggregate to
     // terminalize.
@@ -963,9 +965,13 @@ fn issue_26_namespace_gate_and_refusal_wiring() {
          inline refusal sites + guard pre-git spawn); deleting any inline site \
          must turn this red"
     );
-    // Pin the inline sites by their reason literals, so a site that stops
+    // Pin every inline refusal site by its reason literal, so a site that stops
     // terminalizing (or is renumbered away) fails by name, not just by count.
+    // The post-lock recheck literals live in `recheck_receive_pack_after_lock`
+    // (`PostLockPushDenial::App` / `Keygraft`) and are handed to the same
+    // refusal call by the match arms in `git_receive_pack`.
     for reason in [
+        "source write-lease waiter cap reached",
         "repo write-lease waiter cap reached",
         "admission per-source cap reached",
         "git write pool saturated",
@@ -973,8 +979,18 @@ fn issue_26_namespace_gate_and_refusal_wiring() {
         "acquire_write failed",
         "write-lock hold deadline expired before authorization recheck",
         "authorization recheck timed out before git",
-        "branch protection denied push before write",
+        "repository recheck failed before write",
+        "repository changed or removed before write",
+        "quarantine recheck failed before write",
+        "repository quarantined before write",
+        "visibility recheck failed before write",
+        "visibility denied push before write",
+        "invalid authenticated DID before write",
         "keygraft identity rejected before write",
+        "keygraft delegator identity rejected before write",
+        "UCAN chain no longer valid before write",
+        "owner push authorization changed before write",
+        "branch protection denied push before write",
         "write-lock hold deadline expired before git",
         "handler dropped before git started",
     ] {

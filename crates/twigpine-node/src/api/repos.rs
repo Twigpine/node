@@ -12236,9 +12236,18 @@ mod tests {
         let bound = body
             .find("parse_ref_updates(&body)")
             .expect("the receive-pack handler must parse (and cap) the declared refs");
+        let lock = body
+            .find("acquire_write(")
+            .expect("the receive-pack handler must take the write lock");
+        let recheck = body
+            .find("recheck_receive_pack_after_lock(")
+            .expect("the post-lock authorization recheck must run in receive-pack");
         let protection = body
             .find("check_branch_protection(")
             .expect("branch protection check not found (renamed or removed?)");
+        let handoff = body
+            .find("guard.path()")
+            .expect("the tree handoff call not found (renamed or removed?)");
         let accept = body
             .find("smart_http::receive_pack_raw_with_reflog(")
             .expect("receive_pack call not found (renamed or removed?)");
@@ -12248,6 +12257,12 @@ mod tests {
             "the ref bound must precede the per-ref protection queries and the \
              receive-pack call; a bound applied after git has accepted the refs \
              is a report, not a refusal"
+        );
+        assert!(
+            lock < recheck && recheck < handoff && recheck < accept,
+            "the post-lock authorization recheck must run after the write lock is \
+             held and before the repo tree is handed to git (`guard.path()`) or \
+             receive-pack starts; a reorder silently reopens the parked-push race"
         );
     }
 
