@@ -122,6 +122,11 @@ pub struct RepoStore {
     /// other's uploads. See [`RepoStore::tigris_upload_site_reached`].
     #[cfg(test)]
     upload_site_reached: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: notified whenever `lock_repo_blocking_on` finds the repo lock
+    /// held, so a test can wait for a caller to reach the lock boundary instead
+    /// of sleeping.
+    #[cfg(test)]
+    lock_contended: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Per-repo locks for the cold download in [`RepoStore::acquire`].
@@ -231,6 +236,14 @@ impl RepoStore {
         self
     }
 
+    /// Test-only: notify this gate whenever a blocking repo-lock attempt finds
+    /// the lock held.
+    #[cfg(test)]
+    pub fn with_lock_contended_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.lock_contended = Some(gate);
+        self
+    }
+
     /// Test-only: every guard from this store parks in `release` right before the
     /// `pg_advisory_unlock` await, until `gate` is notified. Dropping the future
     /// while it is parked reproduces a client disconnect inside `release`.
@@ -288,6 +301,8 @@ impl RepoStore {
             pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            lock_contended: None,
         }
     }
 
@@ -1513,6 +1528,10 @@ impl RepoStore {
         for attempt in 0..30 {
             if let Some(g) = self.try_lock_repo_on(pool, owner_did, repo_name).await? {
                 return Ok(Some(g));
+            }
+            #[cfg(test)]
+            if let Some(gate) = &self.lock_contended {
+                gate.notify_one();
             }
             if attempt < 29 {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -10553,10 +10572,16 @@ pub(crate) mod tests {
     async fn an_unresolved_fork_is_taken_again_after_a_visibility_change_during_the_retry(
         pool: PgPool,
     ) {
-        let fork = UnresolvedFork::with_source(&pool, true).await;
+        let mut fork = UnresolvedFork::with_source(&pool, true).await;
         fork.land_as(&fork.attempt);
         let source = source_repo(&fork.state).await;
 
+        let contended = Arc::new(tokio::sync::Notify::new());
+        fork.state.repo_store = fork
+            .state
+            .repo_store
+            .clone()
+            .with_lock_contended_gate(Arc::clone(&contended));
         let held = fork
             .state
             .repo_store
@@ -10568,8 +10593,11 @@ pub(crate) mod tests {
         let retry = tokio::spawn(async move {
             do_fork(&state, UNRESOLVED_SOURCE, "src", UNRESOLVED_FORKER, "kept").await
         });
-        // Let the retry pass source acquire and block on the fork name lock.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Wait until the retry has passed source acquire and found the fork
+        // name lock held.
+        tokio::time::timeout(Duration::from_secs(5), contended.notified())
+            .await
+            .expect("the retry must reach the fork name lock");
 
         fork.state
             .db
