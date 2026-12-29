@@ -49,7 +49,7 @@ pub(crate) async fn test_state(pool: PgPool) -> AppState {
 
 /// Make `state.repo_store` hand out `tree`, a repo already initialised there, as
 /// the local copy of `owner_did`/`name`.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn serve_repo_from(
     state: &mut AppState,
     pool: &PgPool,
