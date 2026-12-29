@@ -271,8 +271,8 @@ pub struct AppState {
     pub sync_trigger_rate_limiter: RateLimiter,
     /// Per-client-IP limiter for the peer-write routes (`/peers/announce`,
     /// `/sync/notify`) (generous). `/sync/notify` reaches the same `enqueue_sync`
-    /// sink as trigger and accepts unsigned requests from known peers, so it is
-    /// braked too; each peer's distinct IP gets its own bucket.
+    /// sink as trigger, and an unsigned request still costs a peer lookup, so it
+    /// is braked too; each peer's distinct IP gets its own bucket.
     pub peer_write_rate_limiter: RateLimiter,
     /// Per-client-IP federation budget: 12 requests per minute, with at most
     /// 10,000 tracked source keys. Shared by router instances and swept below.

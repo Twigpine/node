@@ -674,7 +674,8 @@ async fn queue_peer_repos(state: &AppState, peer: &PeerRecord, tally: &SyncTrigg
 ///
 /// Receive a targeted push notification from a peer node. The peer calls this
 /// after a successful push so we can immediately enqueue just that repo for sync
-/// rather than waiting for the 30s polling cycle or a manual trigger.
+/// rather than waiting for the 30s polling cycle or a manual trigger. Only a
+/// request signed by `node_did` queues anything; an unsigned one is ignored.
 #[derive(Debug, Deserialize)]
 pub struct NotifyRequest {
     pub repo: String,
@@ -754,12 +755,6 @@ pub async fn notify_sync(
     if let Err(e) = crate::db::validate_ref_update_transport_fields(&wire) {
         return Err(AppError::BadRequest(e));
     }
-    if unsigned {
-        tracing::warn!(
-            did = %req.node_did,
-            "accepted unsigned sync notify as a sync hint only; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
-        );
-    }
 
     // Only accept notifications from known peers
     let peers = state.db.list_peers().await?;
@@ -769,6 +764,21 @@ pub async fn notify_sync(
             "unknown peer DID: {}",
             req.node_did
         )));
+    }
+
+    // An unsigned notify does not prove `node_did` sent it, so it may not make
+    // this node fetch from that peer or add to its push history. Still 200: a
+    // sender too old to sign treats anything else as a failed delivery.
+    if unsigned {
+        tracing::warn!(
+            did = %req.node_did,
+            "ignored unsigned sync notify; the sender must upgrade to a build that signs it"
+        );
+        return Ok(Json(serde_json::json!({
+            "status": "ok",
+            "queued": false,
+            "repo": req.repo,
+        })));
     }
 
     state
@@ -783,51 +793,49 @@ pub async fn notify_sync(
         )
         .await?;
 
-    // Mirror the gossipsub-receive handler: a signed notify stores the same
-    // record we'd get from the libp2p path, so /api/v1/events/ref-updates
-    // reflects pushes that arrive over either transport. An unsigned one does
-    // not prove `node_did` sent it, so it only queues the sync above.
-    if !unsigned {
-        // Use the same row id as gossip so repeated delivery of one event
-        // stores a single row. The HTTP sender signs the request itself, not
-        // a gossip event, so reconstruct the current gossip event form.
-        let event = crate::ref_update_event::RefUpdateEvent {
-            v: crate::ref_update_event::CURRENT_REF_UPDATE_VERSION,
-            node_did: req.node_did.clone(),
-            pusher_did: req.pusher_did.clone().unwrap_or_default(),
-            repo: req.repo.clone(),
-            owner_did: req.owner_did.clone(),
-            ref_name: req.ref_name.clone(),
-            old_sha: req.old_sha.clone().unwrap_or_default(),
-            new_sha: req.new_sha.clone(),
-            timestamp: effective_timestamp.to_string(),
-            lag_origin: req.lag_origin.clone(),
-            cert_id: req.cert_id.clone(),
-            cid: None,
-            sig: None,
-        };
-        let key = crate::ref_update_event::replay_key(&event).map_err(|e| {
-            AppError::Internal(anyhow::anyhow!(
-                "cannot derive replay key for ref-update event: {e}"
-            ))
-        })?;
-        let update = crate::db::ReceivedRefUpdate {
-            id: crate::ref_update_event::ref_update_id(&key),
-            node_did: req.node_did.clone(),
-            pusher_did: req.pusher_did.clone().unwrap_or_default(),
-            repo: req.repo.clone(),
-            owner_did: req.owner_did.clone(),
-            ref_name: req.ref_name.clone(),
-            old_sha: req.old_sha.clone().unwrap_or_default(),
-            new_sha: req.new_sha.clone(),
-            timestamp: effective_timestamp.to_string(),
-            cert_id: req.cert_id.clone(),
-            received_at: now,
-            from_peer: format!("http:{}", req.node_did),
-        };
-        if let Err(e) = state.db.insert_ref_update(&update).await {
-            tracing::warn!(err = %e, repo = %req.repo, "failed to insert ref-update from sync notify");
-        }
+    // Mirror the gossipsub-receive handler: store the same record we'd get from
+    // the libp2p path, so /api/v1/events/ref-updates reflects pushes that
+    // arrive over either transport. An unsigned notify returned above, so only a
+    // signed one reaches this write.
+    // Use the same row id as gossip so repeated delivery of one event
+    // stores a single row. The HTTP sender signs the request itself, not
+    // a gossip event, so reconstruct the current gossip event form.
+    let event = crate::ref_update_event::RefUpdateEvent {
+        v: crate::ref_update_event::CURRENT_REF_UPDATE_VERSION,
+        node_did: req.node_did.clone(),
+        pusher_did: req.pusher_did.clone().unwrap_or_default(),
+        repo: req.repo.clone(),
+        owner_did: req.owner_did.clone(),
+        ref_name: req.ref_name.clone(),
+        old_sha: req.old_sha.clone().unwrap_or_default(),
+        new_sha: req.new_sha.clone(),
+        timestamp: effective_timestamp.to_string(),
+        lag_origin: req.lag_origin.clone(),
+        cert_id: req.cert_id.clone(),
+        cid: None,
+        sig: None,
+    };
+    let key = crate::ref_update_event::replay_key(&event).map_err(|e| {
+        AppError::Internal(anyhow::anyhow!(
+            "cannot derive replay key for ref-update event: {e}"
+        ))
+    })?;
+    let update = crate::db::ReceivedRefUpdate {
+        id: crate::ref_update_event::ref_update_id(&key),
+        node_did: req.node_did.clone(),
+        pusher_did: req.pusher_did.clone().unwrap_or_default(),
+        repo: req.repo.clone(),
+        owner_did: req.owner_did.clone(),
+        ref_name: req.ref_name.clone(),
+        old_sha: req.old_sha.clone().unwrap_or_default(),
+        new_sha: req.new_sha.clone(),
+        timestamp: effective_timestamp.to_string(),
+        cert_id: req.cert_id.clone(),
+        received_at: now,
+        from_peer: format!("http:{}", req.node_did),
+    };
+    if let Err(e) = state.db.insert_ref_update(&update).await {
+        tracing::warn!(err = %e, repo = %req.repo, "failed to insert ref-update from sync notify");
     }
 
     tracing::info!(
@@ -1846,8 +1854,8 @@ mod tests {
 
     #[sqlx::test]
     async fn sync_trigger_bounds_ignore_ref_update_rows(pool: PgPool) {
-        // `/sync/notify` accepts unsigned requests, so its rows must not use up
-        // the room of the peer they name.
+        // `/sync/notify` queues a row per ref update, and those rows must not
+        // use up the trigger's room for the same peer.
         let (server, _mock) = paged_peer(3).await;
         let state = test_state(pool.clone()).await;
         let did = "did:key:z6MkNamed";
@@ -2259,7 +2267,7 @@ mod tests {
     async fn sync_notify_unsigned_flood_is_throttled(pool: PgPool) {
         // notify still accepts an unsigned known-peer notification (rolling-upgrade
         // compat), but a flood from one IP is now braked. brake limit 1: first
-        // enqueues (200), second from the same IP → 429.
+        // is accepted (200), second from the same IP → 429.
         let mut state = test_state(pool).await;
         state.peer_write_rate_limiter = RateLimiter::new(1, Duration::from_secs(3600));
         state.push_limiter_trust = TrustedProxy::None;
@@ -2390,14 +2398,16 @@ mod tests {
     async fn sync_notify_rejects_malformed_repo_slugs(pool: PgPool) {
         let state = test_state(pool).await;
         let db = state.db.clone();
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let router = crate::server::build_router(state);
         for (i, slug) in MALFORMED_SLUGS.iter().enumerate() {
             // Distinct source IPs so the per-IP brake never masks the 400.
             let ip = format!("198.51.100.{}:5000", i + 1);
             let resp = router
                 .clone()
-                .oneshot(unsigned_post(
+                .oneshot(real_signed_post(
+                    &peer,
                     "/api/v1/sync/notify",
                     &notify_body(slug, &peer_did),
                     &ip,
@@ -2504,10 +2514,11 @@ mod tests {
         );
     }
 
-    /// The gossip twin of this is
-    /// `an_unsigned_event_naming_a_known_peer_never_reaches_the_public_feeds`.
+    /// The gossip twins of this are
+    /// `an_unsigned_event_naming_a_known_peer_never_reaches_the_public_feeds` and
+    /// `an_unsigned_event_never_queues_a_sync_from_the_peer_it_names`.
     #[sqlx::test]
-    async fn sync_notify_unsigned_queues_the_sync_but_writes_no_ref_update(pool: PgPool) {
+    async fn sync_notify_unsigned_queues_nothing_and_writes_no_ref_update(pool: PgPool) {
         let state = test_state(pool.clone()).await;
         let db = state.db.clone();
         let victim = seed_signing_peer(&state).await;
@@ -2524,7 +2535,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(db.dequeue_pending_syncs(100).await.unwrap().len(), 1);
+        assert!(
+            db.dequeue_pending_syncs(100).await.unwrap().is_empty(),
+            "an unsigned notify must not queue a sync from the peer it names"
+        );
+        let answer = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
+            serde_json::json!({"status":"ok","queued":false,"repo":"z6Mkfoo/hello"})
+        );
         let feed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
             .fetch_one(&pool)
             .await
@@ -2550,6 +2571,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(feed, 0, "a mismatched signer must write no feed row");
+        assert!(db.dequeue_pending_syncs(100).await.unwrap().is_empty());
     }
 
     #[sqlx::test]
@@ -2596,7 +2618,8 @@ mod tests {
     #[sqlx::test]
     async fn sync_notify_queues_canonical_collision_for_the_workers_decision(pool: PgPool) {
         let state = test_state(pool.clone()).await;
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let now = chrono::Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
@@ -2614,7 +2637,8 @@ mod tests {
         .unwrap();
         let router = crate::server::build_router(state);
         let resp = router
-            .oneshot(unsigned_post(
+            .oneshot(real_signed_post(
+                &peer,
                 "/api/v1/sync/notify",
                 &notify_body("z6Mkfoo/hello", &peer_did),
                 "198.51.100.25:5000",
@@ -2635,7 +2659,8 @@ mod tests {
     #[sqlx::test]
     async fn sync_notify_response_does_not_distinguish_mirror_state(pool: PgPool) {
         let state = test_state(pool.clone()).await;
-        let peer_did = seed_peer(&state).await;
+        let peer = seed_signing_peer(&state).await;
+        let peer_did = peer.did().to_string();
         let router = crate::server::build_router(state.clone());
         let mut responses = Vec::new();
         for (i, ip) in [
@@ -2678,7 +2703,8 @@ mod tests {
             }
             let resp = router
                 .clone()
-                .oneshot(unsigned_post(
+                .oneshot(real_signed_post(
+                    &peer,
                     "/api/v1/sync/notify",
                     &notify_body("z6Mkfoo/states", &peer_did),
                     ip,

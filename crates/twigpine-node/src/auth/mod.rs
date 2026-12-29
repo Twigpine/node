@@ -296,7 +296,7 @@ async fn keygraft_snapshot(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeygraftAuthFailure {
+pub(crate) enum KeygraftAuthFailure {
     Forked,
     Revoked,
     Invalid,
@@ -308,7 +308,7 @@ enum KeygraftAuthFailure {
 /// not an error because legacy Ed25519-only actors have none. Stored logs are
 /// still verified on every use: rotation and revocation must take effect without
 /// trusting a cached key set.
-async fn resolve_keygraft_identity(
+pub(crate) async fn resolve_keygraft_identity(
     state: &AppState,
     did: &Did,
 ) -> Result<Option<keygraft::verify::VerifyOutput>, KeygraftAuthFailure> {
@@ -346,7 +346,7 @@ async fn resolve_keygraft_identity(
     Ok(Some(output))
 }
 
-fn keygraft_auth_rejection(failure: KeygraftAuthFailure) -> Response {
+pub(crate) fn keygraft_auth_rejection(failure: KeygraftAuthFailure) -> Response {
     let (status, error, message) = match failure {
         KeygraftAuthFailure::Forked => (
             StatusCode::FORBIDDEN,

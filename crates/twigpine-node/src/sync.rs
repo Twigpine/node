@@ -274,8 +274,8 @@ impl FirstSyncOrigins {
     /// The URL has to answer as `node_did`. Without that, a peer that announced
     /// its own DID with a listed node's URL would be recorded as the origin, and
     /// could then move its row to a server it controls. The node also has to
-    /// host the repo: a listed node serves the mirrors it holds too, and an
-    /// unsigned notify can name any known node.
+    /// host the repo: a listed node serves the mirrors it holds too, and a queued
+    /// sync names a node without showing that it hosts the repo.
     ///
     /// `origin_dids` keeps the first answer of each URL for the batch, `None`
     /// for no usable answer, so a dead origin costs one request, not one per
@@ -5453,9 +5453,9 @@ git "$@"
 
     #[sqlx::test]
     async fn notify_to_mirror_still_works_end_to_end_for_a_valid_slug(pool: PgPool) {
-        // Positive control for the two #272 attack tests: the same unsigned
-        // notify route an attacker reaches still carries a well-formed slug all
-        // the way to a mirror on disk. Without it, both attack tests could be
+        // Positive control for the two #272 attack tests: the same notify
+        // route still carries a well-formed slug from a signing peer all the way
+        // to a mirror on disk. Without it, both attack tests could be
         // green because the chain is broken rather than because the guards hold.
         use tower::ServiceExt as _;
 
@@ -5465,9 +5465,10 @@ git "$@"
         std::fs::create_dir_all(&repos_dir).unwrap();
 
         let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
-        let did = "did:key:z6MkOrigin";
+        let peer = twigpine_core::identity::Keypair::generate();
+        let did = peer.did().to_string();
         // Direct insert for the same reason as above: upsert_peer rejects file://.
-        seed_local_peer(&pool, did, &peer_url).await;
+        seed_local_peer(&pool, &did, &peer_url).await;
 
         let body = serde_json::json!({
             "repo": "z6Mkfoo/hello",
@@ -5476,9 +5477,18 @@ git "$@"
             "node_did": did,
         })
         .to_string();
+        let signed = twigpine_core::http_sig::sign_request(
+            &peer,
+            "POST",
+            "/api/v1/sync/notify",
+            body.as_bytes(),
+        );
         let mut req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/api/v1/sync/notify")
+            .header("content-digest", signed.content_digest)
+            .header("signature-input", signed.signature_input)
+            .header("signature", signed.signature)
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body))
             .unwrap();
@@ -5509,34 +5519,6 @@ git "$@"
         (td, root)
     }
 
-    async fn unsigned_notify(state: &crate::state::AppState, repo: &str, did: &str) {
-        use tower::ServiceExt as _;
-
-        let body = serde_json::json!({
-            "repo": repo,
-            "ref_name": "refs/heads/main",
-            "new_sha": "0".repeat(40),
-            "node_did": did,
-        })
-        .to_string();
-        let mut req = axum::http::Request::builder()
-            .method(axum::http::Method::POST)
-            .uri("/api/v1/sync/notify")
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        req.extensions_mut().insert(axum::extract::ConnectInfo(
-            "198.51.100.50:5000"
-                .parse::<std::net::SocketAddr>()
-                .unwrap(),
-        ));
-        let resp = crate::server::build_router(state.clone())
-            .oneshot(req)
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    }
-
     async fn recorded_origin(pool: &PgPool, id: &str) -> Option<String> {
         sqlx::query_scalar("SELECT origin_node_did FROM repos WHERE id = $1")
             .bind(id)
@@ -5565,7 +5547,7 @@ git "$@"
             attacker.set_nonblocking(true).unwrap();
             let attacker_url = format!("http://{}", attacker.local_addr().unwrap());
             seed_local_peer(&pool, squatted, &attacker_url).await;
-            unsigned_notify(&state, repo, squatted).await;
+            enqueue(&state.db, repo, squatted).await;
             run_batch_listing(&state, &repos_dir, &[&genuine_url]).await;
 
             assert_eq!(recorded_origin(&pool, repo).await, None, "{squatted}");
@@ -5584,7 +5566,7 @@ git "$@"
             .execute(&pool)
             .await
             .unwrap();
-        unsigned_notify(&state, repo, genuine).await;
+        enqueue(&state.db, repo, genuine).await;
         run_batch_listing(&state, &repos_dir, &[&genuine_url]).await;
         assert_eq!(sync_status(&pool, repo).await, "done");
         assert_eq!(recorded_origin(&pool, repo).await.as_deref(), Some(genuine));
@@ -5631,7 +5613,7 @@ git "$@"
         assert_eq!(recorded_origin(&pool, repo).await.as_deref(), Some(genuine));
     }
 
-    /// #885: a listed node also serves the mirrors it holds. An unsigned notify
+    /// #885: a listed node also serves the mirrors it holds. A queued sync
     /// naming it must not record it as the origin of a repo hosted elsewhere.
     #[sqlx::test]
     async fn first_sync_refuses_a_listed_node_that_does_not_host_the_repo(pool: PgPool) {
@@ -5651,7 +5633,7 @@ git "$@"
 
         for (did, url) in [(mirror, &mirror_url), (absent, &absent_url)] {
             seed_local_peer(&pool, did, url).await;
-            unsigned_notify(&state, repo, did).await;
+            enqueue(&state.db, repo, did).await;
             run_batch_listing(&state, &repos_dir, &listed).await;
             assert_eq!(
                 recorded_origin(&pool, repo).await,
@@ -5663,14 +5645,14 @@ git "$@"
         }
 
         seed_local_peer(&pool, host, &host_url).await;
-        unsigned_notify(&state, repo, host).await;
+        enqueue(&state.db, repo, host).await;
         run_batch_listing(&state, &repos_dir, &listed).await;
         assert_eq!(sync_status_for(&pool, repo, host).await, "done");
         assert_eq!(recorded_origin(&pool, repo).await.as_deref(), Some(host));
     }
 
     /// #885: a listed origin that is down costs one request per batch, however
-    /// many repo names an unsigned caller queued under it.
+    /// many repo names are queued under it.
     #[sqlx::test]
     async fn first_syncs_ask_an_unanswering_origin_once_per_batch(pool: PgPool) {
         let state = crate::test_support::test_state(pool.clone()).await;
@@ -5688,7 +5670,7 @@ git "$@"
         seed_local_peer(&pool, did, &node.url()).await;
         let repos = ["z6Mkfoo/one", "z6Mkfoo/two", "z6Mkfoo/three"];
         for repo in repos {
-            unsigned_notify(&state, repo, did).await;
+            enqueue(&state.db, repo, did).await;
         }
         run_batch_listing(&state, &repos_dir, &[&node.url()]).await;
         info.assert_async().await;
