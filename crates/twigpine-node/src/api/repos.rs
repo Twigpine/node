@@ -5083,9 +5083,9 @@ fn branch_from_ref(ref_name: &str) -> Option<&str> {
 /// A repo that is not on this node's disk at all yields no candidates: the
 /// drain replays effects for pushes whose objects live only in cold storage,
 /// and a missing repo dir is that case, not a failure the pass should retry.
-/// Errors inside a repo that IS present (git did not start, or ran past
-/// `deadline`) propagate: the caller treats them as transient and retries the
-/// effect.
+/// Errors inside a repo that IS present (git did not start, failed to read
+/// the refs, or ran past `deadline`) propagate: the caller treats them as
+/// transient and retries the effect.
 ///
 /// Blocks on git, so async callers run it on a blocking thread.
 pub(crate) fn heads_still_at_tip(
@@ -11511,13 +11511,24 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 
-    /// A directory that is not a repository yields no heads rather than an
-    /// error, so it cannot hold up the rest of the push's records.
+    /// A directory that is not a repo cannot be read at all, and that is an
+    /// error, not an empty result: the outbox retries it, so a repaired repo
+    /// still gets its head write. `for-each-ref` exits 0 for names that match
+    /// nothing, so an absent branch is still `Ok(empty)` (see
+    /// `heads_still_at_tip_skips_deletions_and_absent_refs`).
     #[test]
-    fn heads_still_at_tip_yields_nothing_when_git_cannot_read_the_repo() {
+    fn heads_still_at_tip_fails_when_git_cannot_read_the_repo() {
         let dir = tempfile::TempDir::new().unwrap();
+        // A TempDir can live under a parent git repository (a test runner whose TMPDIR is inside
+        // one). Point .git at a missing directory so git fails to read this repo there too.
+        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
         let updates = [ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)];
-        assert!(tips_of(dir.path(), &updates).unwrap().is_empty());
+        let err = tips_of(dir.path(), &updates)
+            .expect_err("an unreadable repo must not read as no heads");
+        assert!(
+            err.to_string().contains("for-each-ref failed"),
+            "expected the enumeration failure to surface, got {err}"
+        );
     }
 
     /// The scenario tests above drive `update_open_pr_heads` directly, because a

@@ -897,8 +897,10 @@ const MAX_NAMED_BRANCHES: usize = 16;
 /// hold branches that were not asked for. Targets are not checked for a
 /// readable object.
 ///
-/// A git failure reads as "no such branch", as in [`read_ref`]. A failed spawn
-/// or an expired deadline is an error.
+/// A git failure is an error, as in [`present_objects_bounded`]: `for-each-ref`
+/// exits 0 when the names match nothing, so a non-zero exit is an unreadable
+/// repo, and the caller retries rather than freezing a stored head. A failed
+/// spawn or an expired deadline is an error too.
 pub(crate) fn branch_tips_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -917,12 +919,15 @@ pub(crate) fn branch_tips_bounded(
     let (status, stdout, stderr) =
         crate::git::visibility_pack::run_bounded_git_raw(git_bin, &args, repo_path, b"", deadline)?;
     if !status.success() {
-        tracing::warn!(
-            repo = %repo_path.display(),
-            stderr = %String::from_utf8_lossy(&stderr).trim(),
-            "could not list branch tips"
+        // `for-each-ref` exits 0 when the names match nothing, so a non-zero
+        // exit means the repo could not be read at all. Surface it like
+        // `present_objects_bounded` does: the outbox retries the effect, and a
+        // stored head is not self-healing, so silently writing nothing would
+        // freeze it forever even after the repo is repaired.
+        anyhow::bail!(
+            "git for-each-ref failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
         );
-        return Ok(Default::default());
     }
     Ok(String::from_utf8_lossy(&stdout)
         .lines()
