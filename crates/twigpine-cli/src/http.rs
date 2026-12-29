@@ -241,6 +241,11 @@ fn ensure_signing_transport(node_base: &str, allow_insecure: bool) -> Result<()>
     )
 }
 
+/// Whether [`NodeClient::get_maybe_signed`] would accept this node with a key.
+pub(crate) fn may_sign_to(node: &str) -> bool {
+    ensure_signing_transport(node, insecure_http_allowed()).is_ok()
+}
+
 /// Refuse a keygraft publish to a cleartext hop off this machine unless the
 /// operator has opted in. The publish is unsigned by design (the log envelopes
 /// are self-verifying), but its acknowledgment is load-bearing: the operator
