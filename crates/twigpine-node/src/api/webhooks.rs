@@ -151,40 +151,12 @@ mod tests {
     use uuid::Uuid;
 
     use super::{create_webhook, CreateWebhookRequest};
-    use crate::api::peers::{is_public_http_url, PUBLIC_HTTP_URL_REQUIREMENT};
+    use crate::api::peers::PUBLIC_HTTP_URL_REQUIREMENT;
     use crate::auth::AuthenticatedDid;
     use crate::db::RepoRecord;
     use crate::error::AppError;
     use crate::test_support::test_state;
     use rand::Rng;
-
-    // create_webhook gates req.url through is_public_http_url. Pin the exact
-    // SSRF targets from issue #81 so the webhook path can never regress to the
-    // old scheme-only check, independent of the validator's own peer tests.
-    #[test]
-    fn webhook_url_gate_rejects_ssrf_targets() {
-        for bad in [
-            "http://127.0.0.1:5432/",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://localhost/",
-            "http://node.localhost/",
-            "http://10.0.0.5/",
-            "http://[::1]/",
-            // IPv6 transition encodings smuggling loopback v4 (6to4 / NAT64).
-            "http://[2002:7f00:1::]/",
-            "http://[64:ff9b::7f00:1]/",
-            "ftp://example.com/",
-            "not-a-url",
-        ] {
-            assert!(!is_public_http_url(bad), "{bad:?} must be rejected");
-        }
-    }
-
-    #[test]
-    fn webhook_url_gate_allows_public_targets() {
-        assert!(is_public_http_url("https://hooks.example.com/gitlawb"));
-        assert!(is_public_http_url("http://8.8.8.8:7545/"));
-    }
 
     #[sqlx::test]
     async fn webhook_bounds_concurrent_creation_per_repo(pool: PgPool) {

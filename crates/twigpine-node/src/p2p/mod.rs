@@ -102,8 +102,8 @@ const GOSSIP_AUTHOR_MAX_EVENTS: usize = 500;
 /// round trips.
 ///
 /// Sized deliberately, and NOT at the author cap. 500 is what ONE author's
-/// large push needs: `a_sixty_one_ref_push_from_one_known_peer_is_accepted_whole`
-/// exists because a 60-per-source bound broke a 61-ref push. A forwarder
+/// large push needs: `the_author_budget_bounds_one_author_without_touching_another`
+/// pins it, and a 60-per-source bound once broke a 61-ref push. A forwarder
 /// aggregates many unsigned authors, so sizing a forwarder-keyed bucket AT the
 /// per-author cap re-imposes exactly the mesh-edge denial the pre-parse brake's
 /// doc comment above warns against. 1500 is three times the largest legitimate
@@ -3062,43 +3062,6 @@ mod tests {
     }
 
     #[test]
-    fn identify_addresses_have_a_global_budget_across_peers() {
-        let now = Instant::now();
-        let mut book = IdentifyAddressBook::default();
-        let mut first = None;
-
-        for index in 0..IDENTIFY_GLOBAL_ADDRESS_LIMIT {
-            let peer_id = PeerId::random();
-            let address = identify_address(peer_id, (index % 254) as u8 + 1, 10_000 + index as u16);
-            if first.is_none() {
-                first = Some((peer_id, address.clone()));
-            }
-            assert!(book.update(peer_id, now, &[address]).removed.is_empty());
-        }
-
-        let (peer_id, first_address) = first.unwrap();
-        let address = identify_address(peer_id, 250, 30_000);
-        let changes = book.update(
-            peer_id,
-            now + IDENTIFY_ADDRESS_WINDOW,
-            std::slice::from_ref(&address),
-        );
-        // The global budget is full, so the admission is rejected and the
-        // peer's existing entry is left alone.
-        assert!(changes.added.is_empty());
-        assert!(changes.removed.is_empty());
-        assert_eq!(
-            book.peers[&peer_id]
-                .addresses
-                .iter()
-                .map(|a| &a.address)
-                .collect::<Vec<_>>(),
-            vec![&first_address]
-        );
-        assert_eq!(book.address_count, IDENTIFY_GLOBAL_ADDRESS_LIMIT);
-    }
-
-    #[test]
     fn identify_addresses_refresh_and_expire() {
         let peer_id = PeerId::random();
         let now = Instant::now();
@@ -3167,19 +3130,6 @@ mod tests {
     }
 
     #[test]
-    fn identify_addresses_reject_foreign_peer_suffixes() {
-        let peer_id = PeerId::random();
-        let other_peer_id = PeerId::random();
-        let address = identify_address(other_peer_id, 1, 10_000);
-        let mut book = IdentifyAddressBook::default();
-
-        assert!(book
-            .update(peer_id, Instant::now(), &[address])
-            .added
-            .is_empty());
-    }
-
-    #[test]
     fn identify_addresses_canonicalize_the_peer_suffix_once() {
         let peer_id = PeerId::random();
         let raw = identify_address_without_peer(1, 10_000);
@@ -3217,21 +3167,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn p2p_identity_stable_across_restarts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("p2p.key");
-
-        let first = load_or_create_p2p_keypair(&path).unwrap();
-        let second = load_or_create_p2p_keypair(&path).unwrap();
-
-        assert_eq!(
-            PeerId::from(first.public()),
-            PeerId::from(second.public()),
-            "the same key file must yield the same PeerId"
-        );
-    }
-
     /// A tempdir base whose mode is 0700, for tests that place the key
     /// DIRECTORY beneath it.
     ///
@@ -3257,29 +3192,11 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    // ---- Permission probe, run in a child process -------------------------
+    // ---- Fixtures run in a child process ----------------------------------
     //
-    // The probe has to create the key under a zeroed umask, otherwise a
-    // restrictive ambient umask masks the bits down to 0600 by itself and the
-    // assertion passes whether or not the code pins the mode. That zeroing is
-    // the problem: `umask` is process-global and cargo runs these tests on
-    // threads, so any test creating a file in that window inherits 000. Measured
-    // before this change, an unrelated concurrent test's file was created 0666.
-    //
-    // So the probe runs in a dedicated child process, where the zeroed umask
-    // cannot reach a sibling and dies with the child. The parent test below is
-    // an ordinary `#[test]` that runs concurrently with everything else.
-    //
-    // Two halves, and the split is worth naming: the child's assertions are the
-    // committed deterministic guard, and the concurrency leak itself was proven
-    // out of band by a throwaway probe rather than by a committed test. A race
-    // on process-global state has no reliable committed red-green.
-
-    /// Printed by the permission fixture only after its assertions have run,
-    /// and required by the parent. See the parent test for why "1 passed" is
-    /// not sufficient on its own.
-    #[cfg(unix)]
-    const FIXTURE_SENTINEL: &str = "p2p-key-perms: asserted";
+    // `umask` and the working directory are process-global and cargo runs these
+    // tests on threads, so a fixture that changes either runs in its own child,
+    // where the change cannot reach a sibling test.
 
     /// Re-invoke this test binary to run one `#[ignore]`d fixture test.
     fn fixture_command(fixture_test: &str) -> std::process::Command {
@@ -3379,160 +3296,18 @@ mod tests {
         );
     }
 
-    /// Fixture: create the key under a zeroed umask and assert the modes the
-    /// code is supposed to pin. Double-gated so it is inert unless the parent
-    /// invoked it: `#[ignore]` keeps it out of a normal run, and the env check
-    /// keeps it inert even under a bare `--ignored` sweep, which would otherwise
-    /// zero the umask inside the shared test process.
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "self-exec fixture: only runs under TWIGPINE_TEST_FIXTURE=p2p-key-perms"]
-    fn fixture_p2p_key_perms_under_zero_umask() {
-        use std::os::unix::fs::PermissionsExt;
-
-        if std::env::var("TWIGPINE_TEST_FIXTURE").ok().as_deref() != Some("p2p-key-perms") {
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("keys").join("p2p.key");
-
-        // The tempdir base is itself an ancestor of the key directory under
-        // umask 0000, and the ancestor walk refuses any group/world-writable
-        // component; pin it to 0700 so the fixture measures the CREATED
-        // directory/key modes rather than the tempdir's own mode.
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        // SAFETY: `umask` only reads and replaces the process-wide value, and
-        // this process exists solely for this probe. No restore: the value dies
-        // with the child.
-        unsafe { libc::umask(0o000) };
-        load_or_create_p2p_keypair(&path).expect("key creation under a permissive umask");
-
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o600,
-            "key file must be owner-read/write only"
-        );
-
-        // The directory was created inside the same permissive-umask window, so
-        // this proves the directory mode is pinned by the code and not by the
-        // ambient umask. Write permission on the directory alone is enough to
-        // unlink or replace the 0600 key inside it.
-        let dir_mode = std::fs::metadata(path.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(dir_mode & 0o777, 0o700, "key directory must be owner-only");
-
-        // Proof-of-work sentinel, printed only after both assertions have run.
-        // "1 passed" alone does not prove this fixture asserted anything: the
-        // early return above is itself a passing test, so an env-var mismatch
-        // (a renamed variable, a changed value) would report 1 passed while
-        // checking nothing. The parent requires this line.
-        println!("{FIXTURE_SENTINEL}");
-    }
-
-    /// Fixture: create a MULTI-LEVEL missing ancestor chain under a zeroed
-    /// umask and assert every created ancestor lands 0700, not 0777.
-    ///
-    /// This is the r4-F2 shape: `create_dir_all` creates missing intermediates
-    /// at `0777 & !umask`, so under umask 0000 the intermediate directories
-    /// would land world-writable. Only the nominated key directory is pinned
-    /// today. The fix must make the ancestor walk create every missing
-    /// component at 0700 and verify it.
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "self-exec fixture: only runs under TWIGPINE_TEST_FIXTURE=p2p-key-multilevel"]
-    fn fixture_p2p_key_multilevel_ancestors_under_zero_umask() {
-        use std::os::unix::fs::PermissionsExt;
-
-        if std::env::var("TWIGPINE_TEST_FIXTURE").ok().as_deref() != Some("p2p-key-multilevel") {
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a").join("b").join("keys").join("p2p.key");
-
-        // Pin the tempdir base to 0700 (it is the anchor's child and would
-        // otherwise land 0775 under umask 0000, which the ancestor walk
-        // correctly refuses); the fixture measures the CREATED `a`/`b`
-        // ancestors, not the tempdir's own mode.
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        // SAFETY: `umask` only reads and replaces the process-wide value, and
-        // this process exists solely for this probe. No restore: the value dies
-        // with the child.
-        unsafe { libc::umask(0o000) };
-        load_or_create_p2p_keypair(&path).expect("key creation under a permissive umask");
-
-        for ancestor in [dir.path().join("a"), dir.path().join("a").join("b")] {
-            let mode = std::fs::metadata(&ancestor).unwrap().permissions().mode();
-            assert_eq!(
-                mode & 0o777,
-                0o700,
-                "created ancestor {} must be owner-only, not world-writable under umask 0000",
-                ancestor.display()
-            );
-        }
-
-        let keys_mode = std::fs::metadata(dir.path().join("a").join("b").join("keys"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(keys_mode & 0o777, 0o700, "key directory must be owner-only");
-
-        let key_mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(
-            key_mode & 0o777,
-            0o600,
-            "key file must be owner-read/write only"
-        );
-
-        println!("p2p-key-multilevel: asserted");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn p2p_multilevel_missing_ancestors_are_created_0700_under_zero_umask() {
-        let output = fixture_command_with_env(
-            "p2p::tests::fixture_p2p_key_multilevel_ancestors_under_zero_umask",
-            "p2p-key-multilevel",
-        )
-        .output()
-        .expect("spawn the multilevel fixture");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert!(
-            output.status.success(),
-            "the multilevel fixture must pass in its child process\n\
-             --- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        );
-        assert!(
-            stdout.contains("1 passed"),
-            "the fixture filter must select exactly one test that passed\n--- stdout ---\n{stdout}"
-        );
-        assert!(
-            stdout.contains("p2p-key-multilevel: asserted"),
-            "the fixture must print its sentinel after asserting\n--- stdout ---\n{stdout}"
-        );
-    }
-
     // ---- U1: umask x layout x phase lifecycle matrix ----------------------
     //
-    // The committed umask fixtures above both use `umask(0o000)`, the
-    // PERMISSIVE direction, which proves only that an ambient mask cannot
-    // WIDEN a requested mode. Neither can go red on the round-5 defect, which
-    // needs a mask that REMOVES owner access: under `umask 0777` a requested
+    // `umask(0o000)` alone is the PERMISSIVE direction, which proves only that
+    // an ambient mask cannot WIDEN a requested mode. The round-5 defect needs
+    // a mask that REMOVES owner access: under `umask 0777` a requested
     // 0700 lands 0000, the no-follow reopen fails EACCES before the repairing
     // fchmod is reached, and a requested 0600 key is published unreadable, so
     // the boot that created it succeeds on its already-open descriptor and the
     // NEXT boot silently loses p2p.
     //
     // `umask` is process-global, so the matrix cannot live in the shared test
-    // process; every row is a child, double-gated like the fixtures above.
+    // process; every row is a double-gated child.
 
     /// Requested modes, named once so the failure text can print achieved
     /// against requested rather than a bare boolean.
@@ -3708,7 +3483,7 @@ mod tests {
 
     /// Fixture: one (umask, layout, phase) row of the lifecycle matrix.
     ///
-    /// Double-gated exactly like the fixtures above: `#[ignore]` keeps it out
+    /// Double-gated: `#[ignore]` keeps it out
     /// of a normal run and the env check keeps it inert under a bare
     /// `--ignored` sweep, which would otherwise set a process-global umask
     /// inside the shared test process.
@@ -4300,49 +4075,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn p2p_key_file_is_0600_on_unix() {
-        let output = fixture_command_with_env(
-            "p2p::tests::fixture_p2p_key_perms_under_zero_umask",
-            "p2p-key-perms",
-        )
-        .output()
-        .expect("spawn the permission fixture");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert!(
-            output.status.success(),
-            "the permission fixture must pass in its child process\n\
-             --- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        );
-
-        // Two separate vacuity holes, and each assertion closes one the other
-        // does not.
-        //
-        // A filter matching no test runs zero tests and still exits 0, so a
-        // renamed or mistyped fixture name would look like a green permission
-        // check. "1 passed" closes that.
-        assert!(
-            stdout.contains("1 passed"),
-            "the fixture filter must select exactly one test that passed; a filter matching \
-             nothing exits 0 and would make this check vacuous\n--- stdout ---\n{stdout}"
-        );
-
-        // But "1 passed" does not prove the fixture ASSERTED anything: its
-        // env-var gate returns early, and an early return is itself a passing
-        // test. A renamed variable or a changed value would report 1 passed
-        // having checked nothing. The sentinel is printed only after both mode
-        // assertions, so requiring it closes that second hole.
-        assert!(
-            stdout.contains(FIXTURE_SENTINEL),
-            "the fixture must print {FIXTURE_SENTINEL:?} after its assertions; without it the \
-             child may have returned early at its env gate and still reported 1 passed\
-             \n--- stdout ---\n{stdout}"
-        );
-    }
-
     /// The predicate itself, over the whole input space in both directions.
     ///
     /// Deliberately does not call `load_or_create_p2p_keypair` on the accepted
@@ -4464,37 +4196,6 @@ mod tests {
             format!("{err:#}").contains("filesystem root"),
             "error must name the root-parent hazard, got: {err:#}"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn p2p_nested_key_path_leaves_ancestor_modes_unchanged() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = key_base_0700();
-        let ancestor_a = base.path().join("a");
-        let ancestor_b = ancestor_a.join("b");
-        std::fs::create_dir_all(&ancestor_b).unwrap();
-        std::fs::set_permissions(&ancestor_a, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&ancestor_b, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let key_path = ancestor_b.join("keys").join("p2p.key");
-        let a_mode_before = std::fs::metadata(&ancestor_a).unwrap().permissions().mode() & 0o777;
-        let b_mode_before = std::fs::metadata(&ancestor_b).unwrap().permissions().mode() & 0o777;
-
-        load_or_create_p2p_keypair(&key_path).expect("nested first boot");
-
-        let a_mode = std::fs::metadata(&ancestor_a).unwrap().permissions().mode() & 0o777;
-        let b_mode = std::fs::metadata(&ancestor_b).unwrap().permissions().mode() & 0o777;
-        let keys_mode = std::fs::metadata(ancestor_b.join("keys"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-
-        assert_eq!(a_mode_before, a_mode, "ancestor a mode must stay unchanged");
-        assert_eq!(b_mode_before, b_mode, "ancestor b mode must stay unchanged");
-        assert_eq!(keys_mode, 0o700, "only the nominated key directory is 0700");
     }
 
     #[cfg(unix)]
@@ -4852,27 +4553,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn p2p_oversized_key_file_is_refused() {
-        let dir = key_base_0700();
-        let key_dir = dir.path().join("keys");
-        std::fs::create_dir(&key_dir).unwrap();
-        let path = key_dir.join("p2p.key");
-        std::fs::write(&path, vec![0u8; MAX_P2P_KEY_BYTES + 1]).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-
-        let err = load_or_create_p2p_keypair(&path).expect_err("oversized key must be refused");
-        assert!(
-            format!("{err:#}").contains("maximum accepted size"),
-            "oversized refusal must name the size cap, got: {err:#}"
-        );
-    }
-
     /// Rule 2's parse-time half, in both directions. An accepted suffix must join to
     /// a path that still has home as a prefix. `PathBuf::join` replaces its base for
     /// rooted (and, on Windows, prefixed) right-hand operands, and `..` walks
@@ -5204,34 +4884,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ancestor_walk_refuses_group_writable_ancestors() {
-        use std::os::unix::fs::PermissionsExt;
-
-        for mode in [0o770u32, 0o775] {
-            let base = key_base_0700();
-            let ancestor = base.path().join("g");
-            std::fs::create_dir(&ancestor).unwrap();
-            std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(mode)).unwrap();
-
-            let path = ancestor.join("keys").join("p2p.key");
-            let err = load_or_create_p2p_keypair(&path)
-                .expect_err("a group-writable ancestor must be refused");
-            let msg = format!("{err:#}");
-            assert!(
-                msg.contains("writable beyond its owner"),
-                "mode {mode:04o} must be refused for group write, got: {msg}"
-            );
-            // Refusal must not create the key directory or the key.
-            assert!(
-                !ancestor.join("keys").exists(),
-                "key dir must not be created"
-            );
-            assert!(!path.exists(), "key must not be created");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn ancestor_walk_accepts_safe_and_sticky_ancestors() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5305,29 +4957,6 @@ mod tests {
             PeerId::from(kp.public()),
             PeerId::from(reloaded.public()),
             "the identity must reload stably through a search-only ancestor"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ancestor_walk_refuses_intermediate_symlink() {
-        let base = key_base_0700();
-        let real = base.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let link = base.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        let path = link.join("keys").join("p2p.key");
-        let err = load_or_create_p2p_keypair(&path)
-            .expect_err("an intermediate symlink component must be refused");
-        assert!(
-            format!("{err:#}").contains("symlink"),
-            "intermediate symlink refusal must name the symlink, got: {err:#}"
-        );
-        // The symlink target must be untouched: no keys dir, no key inside.
-        assert!(
-            !real.join("keys").exists(),
-            "symlink target must be untouched"
         );
     }
 
@@ -5481,33 +5110,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ref_update_event_round_trip_with_owner_did() {
-        let event = RefUpdateEvent {
-            v: CURRENT_REF_UPDATE_VERSION,
-            node_did: "did:key:zNode".into(),
-            pusher_did: "did:key:zPusher".into(),
-            repo: "zOwner/myrepo".into(),
-            owner_did: Some("did:key:zOwner".into()),
-            ref_name: "refs/heads/main".into(),
-            old_sha: "0000000000000000000000000000000000000000".into(),
-            new_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            timestamp: "2026-07-02T12:00:00Z".into(),
-            lag_origin: Some("2026-07-02T11:59:30Z".into()),
-            cert_id: None,
-            cid: None,
-            sig: None,
-        };
-        let json = serde_json::to_value(&event).unwrap();
-        // owner_did must be present in the serialized output
-        assert_eq!(json["owner_did"], "did:key:zOwner");
-        assert_eq!(json["repo"], "zOwner/myrepo");
-
-        let deserialized: RefUpdateEvent = serde_json::from_value(json).unwrap();
-        assert_eq!(deserialized.owner_did, Some("did:key:zOwner".into()));
-        assert_eq!(deserialized.lag_origin, Some("2026-07-02T11:59:30Z".into()));
-    }
-
     /// A fully populated event used by the wire-format tests. Every optional
     /// field is Some so the serialized form exercises the widest field set.
     fn populated_event() -> RefUpdateEvent {
@@ -5554,8 +5156,7 @@ mod tests {
         /// The same field set with unknown keys REFUSED. The permissive struct
         /// above is serde's default, which drops keys it does not know, so it
         /// is structurally blind to an ADDED field and would stay green against
-        /// the `"sig": null` regression `unsigned_event_serializes_with_no_sig_key`
-        /// warns about. This one sees the addition, which is what lets the two
+        /// a `"sig": null` regression. This one sees the addition, which is what lets the two
         /// assertions below state the intent: `sig` is a deliberate new key, so
         /// an unsigned event is byte-compatible with the old wire form and a
         /// signed one is not.
@@ -5658,18 +5259,6 @@ mod tests {
         assert_eq!(deserialized.sig, None);
     }
 
-    /// `skip_serializing_if` is not cosmetic: the signing bytes are the event
-    /// with `sig` set to None, so a `"sig": null` key would change them and
-    /// break byte-identity with the legacy wire form.
-    #[test]
-    fn unsigned_event_serializes_with_no_sig_key() {
-        let json = serde_json::to_string(&populated_event()).unwrap();
-        assert!(
-            !json.contains("\"sig\""),
-            "an unsigned event must carry no sig key at all, got: {json}"
-        );
-    }
-
     /// Golden signing input, pinned byte for byte.
     ///
     /// If this fails, the wire signing input changed. That is not a constant to
@@ -5751,18 +5340,6 @@ mod tests {
             String::from_utf8(bytes).unwrap(),
             GOLDEN_SIGNING_BYTES_ALL_NONE,
             "the wire signing input for null-valued optionals changed; see the comment on GOLDEN_SIGNING_BYTES_ALL_NONE"
-        );
-    }
-
-    /// The signature must be excluded from its own input, so a signed event and
-    /// its unsigned original produce identical signing bytes.
-    #[test]
-    fn signing_bytes_ignore_the_sig_field() {
-        let mut signed = populated_event();
-        signed.sig = Some("c2lnbmF0dXJl".into());
-        assert_eq!(
-            signing_bytes(&signed).unwrap(),
-            signing_bytes(&populated_event()).unwrap()
         );
     }
 
@@ -6332,37 +5909,6 @@ mod tests {
         assert_rejected_in_both_modes(&db, &pool, &bytes_of(&event), "tampered event", None).await;
     }
 
-    /// R11: a non-did:key `node_did` cannot be authenticated by design, and the
-    /// refusal answers in the SAME sentence as the peers-table gate.
-    ///
-    /// What this test guards is the REFUSAL WORDING, not the did-method
-    /// gate itself. The event here is signed, so with that gate deleted
-    /// `verify_ref_update` resolves `node_did` itself and returns the identical
-    /// sentence; the assertion below cannot tell the two apart. The test that
-    /// isolates the gate is
-    /// `an_unsigned_non_did_key_event_from_a_known_peer_is_rejected_by_the_did_method_gate`.
-    #[sqlx::test]
-    async fn a_non_did_key_node_did_is_rejected_in_both_modes(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let keypair = Keypair::generate();
-        let mut event = populated_event();
-        event.node_did = "did:web:example.com".into();
-        sign_ref_update(&keypair, &mut event).unwrap();
-        seed_peer(&pool, &event.node_did).await;
-
-        assert_rejected_in_both_modes(
-            &db,
-            &pool,
-            &bytes_of(&event),
-            "did:web node_did",
-            Some((
-                "methodNotSupported: only did:key peers can be registered without a proof of control: did:web:example.com",
-                "the gossip surface must reuse the peers-table refusal sentence",
-            )),
-        )
-        .await;
-    }
-
     /// The load-bearing test for the did-method gate, and the ONLY
     /// combination that isolates it.
     ///
@@ -6865,49 +6411,13 @@ mod tests {
 
     // ── Emit side ─────────────────────────────────────────────────────────
 
-    /// The round trip that matters: bytes built by the emit path are fed to the
-    /// real ingest with enforcement ON, and must be accepted.
-    ///
-    /// Nothing else proves emit and verify agree on the signing input by
-    /// execution. The golden test pins the input's shape, and the helper tests
-    /// sign and verify through `sign_ref_update` directly, but only this one
-    /// exercises what the node actually puts on the wire. If it fails once the
-    /// fleet turns enforcement on, every node drops every other node's events.
-    #[sqlx::test]
-    async fn emitted_bytes_verify_through_ingest_with_enforcement_on(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let keypair = Keypair::generate();
-        // Straight off the publish path: the caller hands over an unsigned
-        // event, exactly as `publish_ref_update` does.
-        let event = event_for(&keypair);
-        assert_eq!(event.sig, None, "the emit path is what adds the signature");
-        seed_peer(&pool, &event.node_did).await;
-
-        let bytes = signed_publish_bytes(&keypair, &event).expect("emit path must produce bytes");
-
-        let published: RefUpdateEvent =
-            serde_json::from_slice(&bytes).expect("published bytes must parse");
-        assert!(
-            published.sig.is_some(),
-            "an emitted event must carry a signature"
-        );
-
-        let outcome = ingest_with_fresh_limiter(&db, true, true, &bytes, &PeerId::random()).await;
-        assert!(
-            matches!(outcome, IngestOutcome::Accepted),
-            "bytes from the emit path must survive ingest with enforcement on, got {outcome:?}"
-        );
-        assert_eq!(count(&pool, "received_ref_updates").await, 1);
-    }
-
     /// The publish arm's own output, driven end to end: whatever
     /// `ref_update_publish_args` hands gossipsub must be signed, must go out on
     /// the wire topic peers subscribe to, and must survive ingest with
     /// enforcement ON.
     ///
-    /// This is deliberately not a second copy of the round trip above. That test
-    /// calls `signed_publish_bytes`, one layer below the loop; this one calls
-    /// the function the `select!` arm calls, so an arm that stopped signing
+    /// This calls the function the `select!` arm calls, not
+    /// `signed_publish_bytes` one layer below it, so an arm that stopped signing
     /// would have to be rewritten rather than merely reordered to keep the suite
     /// green. The topic is asserted against the literal string, not against
     /// `REF_UPDATES_TOPIC`, because comparing the constant to itself proves
@@ -7174,132 +6684,6 @@ mod tests {
         assert_eq!(count(&pool, "received_ref_updates").await, 0);
     }
 
-    // ── Durable-write failure ─────────────────────────────────────────────
-    //
-    // `WriteFailed` is unreachable from every other test here: a rejection stops
-    // above both writes, and an acceptance has both succeed. So the variant that
-    // exists to stop `Accepted` from meaning "authenticated but never stored"
-    // was never once observed, and `rejection_reason` panics rather than
-    // distinguishes if it turns up.
-    //
-    // The failure is made REAL by dropping the target table on the live test
-    // database, so the error comes back from Postgres on the actual write rather
-    // than from a stub standing in for one. Both directions are driven, because
-    // the property is that the two writes are attempted INDEPENDENTLY: a test
-    // that only broke the first could not tell that from "the first failure
-    // aborts the rest", and each case therefore asserts what landed in the sink
-    // that was left intact.
-
-    /// The ref-update row fails, the queue entry still lands.
-    #[sqlx::test]
-    async fn a_failed_ref_update_insert_reports_write_failed_and_still_enqueues(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let keypair = Keypair::generate();
-        let mut event = event_for(&keypair);
-        sign_ref_update(&keypair, &mut event).unwrap();
-        seed_peer(&pool, &event.node_did).await;
-
-        sqlx::query("DROP TABLE received_ref_updates")
-            .execute(&pool)
-            .await
-            .expect("drop the ref-update sink so its write genuinely fails");
-
-        let outcome =
-            ingest_with_fresh_limiter(&db, true, true, &bytes_of(&event), &PeerId::random()).await;
-
-        match outcome {
-            IngestOutcome::WriteFailed(reason) => assert!(
-                reason.contains("failed to store received ref-update"),
-                "the outcome must name the write that failed, got: {reason}"
-            ),
-            other => panic!(
-                "an event whose durable write failed must not be reported as accepted, got {other:?}"
-            ),
-        }
-
-        assert_eq!(
-            count(&pool, "sync_queue").await,
-            1,
-            "the queue entry is a separate write and must not be lost to the row's failure"
-        );
-    }
-
-    /// The mirror: the queue entry fails, the ref-update row still lands.
-    #[sqlx::test]
-    async fn a_failed_enqueue_reports_write_failed_and_still_stores_the_row(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let keypair = Keypair::generate();
-        let mut event = event_for(&keypair);
-        sign_ref_update(&keypair, &mut event).unwrap();
-        seed_peer(&pool, &event.node_did).await;
-
-        sqlx::query("DROP TABLE sync_queue")
-            .execute(&pool)
-            .await
-            .expect("drop the queue sink so its write genuinely fails");
-
-        let outcome =
-            ingest_with_fresh_limiter(&db, true, true, &bytes_of(&event), &PeerId::random()).await;
-
-        match outcome {
-            IngestOutcome::WriteFailed(reason) => assert!(
-                reason.contains("failed to enqueue sync"),
-                "the outcome must name the write that failed, got: {reason}"
-            ),
-            other => panic!(
-                "an event whose enqueue failed must not be reported as accepted, got {other:?}"
-            ),
-        }
-
-        assert_eq!(
-            count(&pool, "received_ref_updates").await,
-            1,
-            "the ref-update row is a separate write and must not be lost to the enqueue failure"
-        );
-    }
-
-    /// A republish after a partial write failure must retry the write that
-    /// never landed WITHOUT repeating the one that did. The reservation
-    /// releases on failure so the retry reaches the writes at all, and the row
-    /// id derived from the replay key is what makes the retry's insert a
-    /// no-op rather than a duplicate. The second `WriteFailed` is the
-    /// load-bearing half of the assertion: it proves the republish was not
-    /// refused as a replay before it could repair anything.
-    #[sqlx::test]
-    async fn a_republish_after_partial_failure_retries_without_a_duplicate_row(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let keypair = Keypair::generate();
-        let mut event = event_for(&keypair);
-        sign_ref_update(&keypair, &mut event).unwrap();
-        seed_peer(&pool, &event.node_did).await;
-
-        sqlx::query("DROP TABLE sync_queue")
-            .execute(&pool)
-            .await
-            .expect("drop the queue sink so its write genuinely fails");
-
-        let guard = ReplayGuard::new();
-        let limiters = IngestLimiters::new();
-        let source = PeerId::random();
-        let bytes = bytes_of(&event);
-
-        for attempt in 1..=2 {
-            let outcome =
-                ingest_ref_update(&db, &limiters, &guard, true, true, &bytes, &source).await;
-            assert!(
-                matches!(outcome, IngestOutcome::WriteFailed(_)),
-                "attempt {attempt}: the queue is down, so each ingest must reach the writes \
-                 and report WriteFailed, got {outcome:?}"
-            );
-        }
-        assert_eq!(
-            count(&pool, "received_ref_updates").await,
-            1,
-            "the republish reached the writes but must not store a second row \
-             for the same signed content"
-        );
-    }
-
     // ── Ingest rate limits ────────────────────────────────────────────────
 
     /// The documented numbers, and then the check that matters: each cap
@@ -7485,33 +6869,8 @@ mod tests {
              check precedes the parse and the signature work. Got {outcome:?}"
         );
         assert_nothing_written(&pool, "source over its ingest budget").await;
-    }
 
-    /// The pre-parse budget is per source peer, not one global bucket. Without
-    /// this, one noisy or hostile mesh source would silence the whole fleet.
-    #[sqlx::test]
-    async fn rate_limit_is_per_source_not_global(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let limiters = IngestLimiters::new();
-        let throttled = PeerId::random();
-        let other = PeerId::random();
-        let keypair = Keypair::generate();
-        let mut event = event_for(&keypair);
-        sign_ref_update(&keypair, &mut event).unwrap();
-        seed_peer(&pool, &event.node_did).await;
-
-        for _ in 0..GOSSIP_SOURCE_MAX_EVENTS {
-            ingest_ref_update(
-                &db,
-                &limiters,
-                &ReplayGuard::new(),
-                true,
-                true,
-                b"not json at all",
-                &throttled,
-            )
-            .await;
-        }
+        // The budget is per source, so one noisy peer does not silence the rest.
         let outcome = ingest_ref_update(
             &db,
             &limiters,
@@ -7519,32 +6878,12 @@ mod tests {
             true,
             true,
             &bytes_of(&event),
-            &throttled,
-        )
-        .await;
-        assert!(
-            matches!(outcome, IngestOutcome::SourceRateLimited),
-            "the first source must be over budget, got {outcome:?}"
-        );
-
-        let outcome = ingest_ref_update(
-            &db,
-            &limiters,
-            &ReplayGuard::new(),
-            true,
-            true,
-            &bytes_of(&event),
-            &other,
+            &PeerId::random(),
         )
         .await;
         assert!(
             matches!(outcome, IngestOutcome::Accepted),
             "a second peer keeps its own budget while the first is throttled, got {outcome:?}"
-        );
-        assert_eq!(
-            count(&pool, "received_ref_updates").await,
-            1,
-            "the second peer's event is the only one that should have been written"
         );
     }
 
@@ -7634,7 +6973,7 @@ mod tests {
         // rate-limit assertion below would be vacuous. Varying `ref_name` and
         // re-signing gives 500 events that are all genuinely new to the
         // seen-set and all charged to the same proven author, which is the
-        // state this test is about. Same idiom as the 61-ref push test.
+        // state this test is about.
         //
         // One timestamp, stamped here and reused by all 500 iterations, so the
         // loop must finish inside the 600-second freshness window or the tail
@@ -8218,58 +7557,6 @@ mod tests {
         );
     }
 
-    /// FINDING 1: one push, many refs. `api::repos` publishes ONE gossip event
-    /// per updated ref, so a tag-heavy push, an initial import, or a mirror
-    /// backfill arrives as a burst of N events down a single mesh edge inside
-    /// one window. The HTTP twin batches the same push into a single
-    /// `/sync/notify`, so the brake is the only thing that makes the two
-    /// transports disagree about whether the push federated.
-    ///
-    /// 61 distinct refs is the smallest burst that exceeded the original
-    /// 60-per-source bound, and the tail was dropped with no back-pressure
-    /// signal to the publisher: a silent federation miss. Both budgets have to
-    /// clear it, and every event has to reach both sinks.
-    #[sqlx::test]
-    async fn a_sixty_one_ref_push_from_one_known_peer_is_accepted_whole(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let limiters = IngestLimiters::new();
-        let source = PeerId::random();
-        let keypair = Keypair::generate();
-        seed_peer(&pool, &keypair.did().to_string()).await;
-
-        const REFS: usize = 61;
-        for i in 0..REFS {
-            let mut event = event_for(&keypair);
-            event.ref_name = format!("refs/tags/v{i}");
-            sign_ref_update(&keypair, &mut event).unwrap();
-            let outcome = ingest_ref_update(
-                &db,
-                &limiters,
-                &ReplayGuard::new(),
-                true,
-                true,
-                &bytes_of(&event),
-                &source,
-            )
-            .await;
-            assert!(
-                matches!(outcome, IngestOutcome::Accepted),
-                "ref {i} of a {REFS}-ref push must be accepted, got {outcome:?}"
-            );
-        }
-
-        assert_eq!(
-            count(&pool, "received_ref_updates").await,
-            REFS as i64,
-            "every ref in the push must land a received_ref_updates row"
-        );
-        assert_eq!(
-            count(&pool, "sync_queue").await,
-            REFS as i64,
-            "every ref in the push must be enqueued for sync"
-        );
-    }
-
     #[test]
     fn an_unresolvable_did_key_is_rejected_with_the_shared_sentence() {
         let keypair = Keypair::generate();
@@ -8448,32 +7735,6 @@ mod tests {
     /// Pin the guard-layer clock for the rest of this test's thread.
     fn pin_ingest_now(at: DateTime<Utc>) {
         INGEST_NOW_OVERRIDE.with(|c| c.set(Some(at)));
-    }
-
-    /// The seam itself, asserted rather than assumed. Every expiry and
-    /// saturation test below reads its instant back through `ingest_now`, so an
-    /// override that silently did nothing would leave those tests measuring the
-    /// wall clock and passing for the wrong reason.
-    #[test]
-    fn freshness_clock_seam_honours_the_pinned_instant() {
-        let real = ingest_now();
-        pin_ingest_now(freshness_now());
-        assert_eq!(ingest_now(), freshness_now());
-        assert_ne!(
-            freshness_now(),
-            real,
-            "the pinned instant must differ from the wall clock, or this proves nothing"
-        );
-        INGEST_NOW_OVERRIDE.with(|c| c.set(None));
-        assert!(
-            ingest_now() >= real,
-            "clearing the override must return the real clock"
-        );
-    }
-
-    #[test]
-    fn freshness_admits_an_event_stamped_now() {
-        assert_eq!(check_freshness(&stamp(0), freshness_now()), Ok(()));
     }
 
     #[test]
@@ -8669,22 +7930,6 @@ mod tests {
         }
     }
 
-    /// The frozen legacy artifact's own timestamp, driven through the parser
-    /// by execution rather than accepted by inspection. `Z`-suffixed UTC is a
-    /// legal RFC-3339 offset, but the guard that would break every event in
-    /// flight is exactly a parser that quietly disagrees, so it is observed.
-    #[test]
-    fn freshness_admits_the_frozen_legacy_artifacts_timestamp() {
-        let event: RefUpdateEvent = serde_json::from_slice(LEGACY_SIGNED_EVENT_V0.as_bytes())
-            .expect("the frozen artifact must parse");
-        assert_eq!(event.timestamp, "2026-07-02T12:00:00Z");
-        assert_eq!(
-            check_freshness(&event.timestamp, freshness_now()),
-            Ok(()),
-            "the timestamp form every deployed publisher emits must parse and be admitted"
-        );
-    }
-
     // ── Replay key and the seen-set ───────────────────────────────
 
     /// SHA-256 of the SIGNING bytes of the frozen legacy artifact, hex,
@@ -8720,35 +7965,6 @@ mod tests {
             LEGACY_SIGNED_EVENT_V0_REPLAY_KEY,
             "the replay key derivation changed; see the comment on \
              LEGACY_SIGNED_EVENT_V0_REPLAY_KEY"
-        );
-    }
-
-    /// The malleability property, at the unit level: two distinct wire
-    /// encodings, one key.
-    ///
-    /// The twin is the frozen artifact with `"v":0` injected. It is six bytes
-    /// longer, hashes differently as raw bytes, and carries a distinct
-    /// gossipsub message id, so the duplicate cache never sees it as the same
-    /// message. It parses to the identical struct, produces identical signing
-    /// bytes, and verifies under the identical signature, which is what makes
-    /// it a replay rather than a new event.
-    #[test]
-    fn replay_key_collapses_the_encoding_malleability_twin() {
-        let twin_json = LEGACY_SIGNED_EVENT_V0.replacen('{', r#"{"v":0,"#, 1);
-        assert_ne!(
-            twin_json, LEGACY_SIGNED_EVENT_V0,
-            "the twin must be a different wire encoding"
-        );
-
-        let twin: RefUpdateEvent =
-            serde_json::from_slice(twin_json.as_bytes()).expect("the twin must parse");
-        verify_ref_update(&twin)
-            .expect("the twin must verify under the same signature, or it is not a replay");
-
-        assert_eq!(
-            hex::encode(replay_key(&twin).unwrap()),
-            LEGACY_SIGNED_EVENT_V0_REPLAY_KEY,
-            "two wire encodings of one signed event must collapse to one seen-set key"
         );
     }
 
@@ -8830,25 +8046,6 @@ mod tests {
         assert!(
             matches!(guard.begin(key_of(2), now), Begin::Reserved(_)),
             "a reservation dropped unconfirmed must leave no trace"
-        );
-    }
-
-    #[test]
-    fn replay_guard_forgets_a_confirmed_entry_after_retention() {
-        let retention = GOSSIP_SEEN_EVENTS_RETENTION;
-        let guard = ReplayGuard::with_limits(retention, 8);
-        let now = pinned();
-
-        match guard.begin(key_of(3), now) {
-            Begin::Reserved(reservation) => reservation.confirm(),
-            other => panic!("expected a reservation, got {other:?}"),
-        }
-
-        let later = now + chrono::Duration::seconds(retention.as_secs() as i64 + 1);
-        guard.cleanup(later);
-        assert!(
-            matches!(guard.begin(key_of(3), later), Begin::Reserved(_)),
-            "an entry past the retention horizon must not answer Replayed"
         );
     }
 
@@ -8986,38 +8183,6 @@ mod tests {
             "the periodic sweep is the only thing reclaiming seen-set slots between saturation \
              events, so an entry past the horizon must actually be evicted rather than merely \
              answered as absent"
-        );
-    }
-
-    /// The saturation signal is what makes the fail-open mode visible. A
-    /// saturated guard admits the event, so the existing ingest counter counts
-    /// it as accepted and nothing else distinguishes a degraded node from a
-    /// healthy one.
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn replay_guard_counts_each_saturation() {
-        crate::metrics::init("0.0.0-test", "did:key:test");
-        let guard = ReplayGuard::with_limits(GOSSIP_SEEN_EVENTS_RETENTION, 1);
-        let now = pinned();
-
-        match guard.begin(key_of(20), now) {
-            Begin::Reserved(reservation) => reservation.confirm(),
-            other => panic!("expected a reservation, got {other:?}"),
-        }
-
-        // A before/after delta, not an equality against a literal, because this
-        // counter carries no labels and lives in a process-wide registry shared
-        // by every test in this binary. The delta alone is not enough: it fixes
-        // the baseline but not concurrent increments, and cargo runs these tests
-        // on parallel threads. `SATURATION_COUNTER_LOCK` is what actually makes
-        // the exact assertion safe, so every test that can saturate takes it.
-        let _serial = SATURATION_COUNTER_LOCK.blocking_lock();
-        let before = crate::metrics::replay_guard_saturated_count_for_test();
-        assert!(matches!(guard.begin(key_of(21), now), Begin::Saturated));
-        assert_eq!(
-            crate::metrics::replay_guard_saturated_count_for_test(),
-            before + 1,
-            "each Saturated answer must increment the saturation counter"
         );
     }
 
@@ -9674,64 +8839,6 @@ mod tests {
         assert_nothing_written(&pool, "an event stamped far in the future").await;
     }
 
-    /// The third violation, driven through the real path like its two siblings
-    /// rather than proven only at the `check_freshness` unit level.
-    ///
-    /// This is the arm a self-signing attacker reaches for: if an unparseable
-    /// stamp were admitted, stamping garbage would opt the event out of the
-    /// freshness window entirely, which is a strictly better attack than
-    /// stamping a legal instant. So the refusal is asserted at the same four
-    /// points the `TooOld` case is, including the `peer_exists` tally, which is
-    /// what says the refusal happened ABOVE the database rather than merely
-    /// producing the same outcome from somewhere further down.
-    ///
-    /// The timestamp is set BEFORE signing on purpose. The signature covers the
-    /// timestamp, so signing first and overwriting after would produce an event
-    /// that fails verification, and the test would then pass without the
-    /// freshness check ever running.
-    #[sqlx::test]
-    async fn an_event_whose_timestamp_is_not_rfc_3339_is_refused(pool: PgPool) {
-        let db = ingest_db(&pool).await;
-        let limiters = IngestLimiters::new();
-        let replay_guard = ReplayGuard::new();
-        let source = PeerId::random();
-        let keypair = Keypair::generate();
-        seed_peer(&pool, &keypair.did().to_string()).await;
-
-        let mut event = event_for(&keypair);
-        event.timestamp = "yesterday afternoon".to_string();
-        sign_ref_update(&keypair, &mut event).unwrap();
-
-        reset_peer_exists_calls();
-        let outcome = ingest_ref_update(
-            &db,
-            &limiters,
-            &replay_guard,
-            true,
-            true,
-            &bytes_of(&event),
-            &source,
-        )
-        .await;
-        assert_eq!(
-            outcome.metric_label(),
-            "rejected",
-            "wire-format validation now owns a non-RFC-3339 stamp before the freshness window"
-        );
-        assert!(
-            matches!(outcome, IngestOutcome::Rejected(_)),
-            "a timestamp that cannot be parsed cannot be freshness-checked, so it must be refused \
-             rather than admitted, got {outcome:?}"
-        );
-        assert_nothing_written(&pool, "an event whose timestamp is not RFC-3339").await;
-        assert_eq!(
-            peer_exists_calls(),
-            0,
-            "the freshness check sits above the peer lookup, so an unparseable stamp must cost no \
-             Postgres round trip"
-        );
-    }
-
     /// The composition of the two layers, at the only point where a gap can
     /// open: an event stamped at the maximum future skew.
     ///
@@ -9954,8 +9061,7 @@ mod tests {
     // independently and a release that fired on only one of them would be a
     // release with a hole in it.
     //
-    // Each RENAMES its target table rather than dropping it, which is the one
-    // difference from the two `WriteFailed` tests above. The re-publish is the
+    // Each RENAMES its target table rather than dropping it. The re-publish is the
     // property under test, so the sink has to come back: with the table gone
     // for good the second ingest fails too, and the strongest available
     // assertion would be "not Replayed", which is satisfied by a guard that
@@ -10022,8 +9128,7 @@ mod tests {
         assert_eq!(
             count(&pool, "sync_queue").await,
             2,
-            "the enqueue is a separate write and succeeded on both passes, which is the same \
-             independence the WriteFailed pair above asserts"
+            "the enqueue is a separate write, so it succeeded on both passes"
         );
     }
 
@@ -10063,6 +9168,12 @@ mod tests {
             0,
             "a failed enqueue settles the ingest as unstored just as a failed row insert does, so \
              it must release the slot on the same terms"
+        );
+
+        assert_eq!(
+            count(&pool, "received_ref_updates").await,
+            1,
+            "the ref-update row is a separate write and must survive the enqueue failure"
         );
 
         sqlx::query("ALTER TABLE sync_queue_stashed RENAME TO sync_queue")

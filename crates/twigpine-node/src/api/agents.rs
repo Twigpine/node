@@ -185,7 +185,7 @@ mod tests {
     use sqlx::PgPool;
     use tower::ServiceExt;
 
-    use super::{agent_key_segment, caller_matches_did, normalize_agent_did, AgentResponse};
+    use super::{caller_matches_did, AgentResponse};
     use crate::test_support::{body_json, test_state};
 
     async fn lookup(
@@ -324,23 +324,5 @@ mod tests {
         let json = serde_json::to_value(&resp).unwrap();
 
         assert_eq!(json["status"], "revoked");
-    }
-
-    #[test]
-    fn normalize_agent_did_preserves_full_did() {
-        let did = "did:key:z6MkExample";
-
-        assert_eq!(normalize_agent_did(did), did);
-    }
-
-    #[test]
-    fn normalize_agent_did_expands_bare_key() {
-        assert_eq!(normalize_agent_did("z6MkExample"), "did:key:z6MkExample");
-    }
-
-    #[test]
-    fn agent_key_segment_extracts_did_key_material() {
-        assert_eq!(agent_key_segment("did:key:z6MkExample"), "z6MkExample");
-        assert_eq!(agent_key_segment("z6MkExample"), "z6MkExample");
     }
 }

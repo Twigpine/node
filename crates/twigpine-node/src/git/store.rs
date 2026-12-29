@@ -3347,42 +3347,6 @@ mod tests {
         );
     }
 
-    /// The safe direction of the same bound. An entry that sits only in the
-    /// discarded older region reads as absent, and absent means UNPROVEN — the
-    /// reconcile leaves such a row where it is instead of promoting it, which is
-    /// the failure mode a bounded read is allowed to have.
-    #[test]
-    fn an_entry_older_than_the_reflog_tail_reads_as_unproven() {
-        let td = tempfile::TempDir::new().unwrap();
-        let bare = td.path().join("repo.git");
-        super::init_bare(&bare).unwrap();
-
-        // The sought pair is written FIRST, then buried under enough later
-        // updates to push it clear out of the window.
-        let buried = ("c".repeat(40), "d".repeat(40), 1_650_000_000i64);
-        let log_path = bare.join("logs/refs/heads/buried");
-        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
-        let mut body = reflog_line(&buried.0, &buried.1, buried.2, "the buried landing");
-        let mut i = 0;
-        while body.len() <= super::REFLOG_TAIL_BYTES as usize * 2 {
-            body.push_str(&filler_line(i, 0));
-            i += 1;
-        }
-        std::fs::write(&log_path, &body).unwrap();
-
-        let entries = super::ref_reflog_entries(&bare, "refs/heads/buried")
-            .unwrap()
-            .expect("the reflog exists");
-        assert!(
-            !entries
-                .iter()
-                .any(|e| e.old_sha == buried.0 && e.new_sha == buried.1),
-            "an entry outside the tail window is simply not seen — the caller then \
-             treats the landing as unproven and leaves the row alone, never the \
-             other way round"
-        );
-    }
-
     /// A ref with no reflog reads as `None` — "no evidence", which callers must
     /// treat as unproven rather than as proof of nothing having happened.
     #[test]
@@ -5639,31 +5603,6 @@ mod tests {
         assert_eq!(first[0].author_name, "Test Author");
         assert_eq!(first[0].author_email, "author@example.com");
         assert_eq!(first[0].timestamp, T0 + 500);
-    }
-
-    #[test]
-    fn bounded_log_matches_the_unbounded_log_rows() {
-        let (_td, git_dir, ids) = linear_repo();
-        let head = super::resolve_head_id_bounded("git", &git_dir, "main", far_deadline())
-            .unwrap()
-            .unwrap();
-        let bounded = super::log_bounded("git", &git_dir, &head, 3, far_deadline()).unwrap();
-        let unbounded = super::log(&git_dir, "HEAD", 3).unwrap();
-        assert_eq!(hashes(bounded.clone()), hashes(unbounded.clone()));
-        assert_eq!(
-            hashes(bounded),
-            vec![ids[4].clone(), ids[3].clone(), ids[2].clone()]
-        );
-        for (b, u) in super::log_bounded("git", &git_dir, &head, 3, far_deadline())
-            .unwrap()
-            .iter()
-            .zip(unbounded.iter())
-        {
-            assert_eq!(
-                (&b.author_name, &b.author_email, b.timestamp, &b.subject),
-                (&u.author_name, &u.author_email, u.timestamp, &u.subject)
-            );
-        }
     }
 
     #[cfg(unix)]

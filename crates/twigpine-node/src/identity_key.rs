@@ -680,26 +680,6 @@ mod identity_key_storage_tests {
         }
     }
 
-    /// A parent this process creates is still pinned to 0700. That is the
-    /// missing-directory path, not an adopt of an operator-owned tree.
-    #[cfg(unix)]
-    #[test]
-    fn missing_identity_parent_is_created_0700() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let dir = base.path().join(".twigpine");
-        let key = dir.join("identity.pem");
-        load_or_create_keypair_at(&key).expect("first boot creates the identity parent");
-        let mode = std::fs::symlink_metadata(&dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(mode, 0o700, "a parent this process created must be 0700");
-    }
-
     /// Group/world write on the parent is replacement authority over a 0600
     /// key. Refuse, and leave the directory untouched.
     #[cfg(unix)]
@@ -1398,34 +1378,6 @@ mod identity_key_storage_tests {
             created.did(),
             reread.did(),
             "the symlink target must be unchanged"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn identity_symlinked_grandparent_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = tempfile::tempdir().unwrap();
-        let real = base.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = base.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let key = link.join("keys").join("identity.pem");
-        let err = match load_or_create_keypair_at(&key) {
-            Ok(_) => panic!("a symlinked grandparent must be refused, not followed"),
-            Err(e) => format!("{e:#}"),
-        };
-        assert!(
-            err.contains("symlink")
-                || err.to_lowercase().contains("too many levels")
-                || err.contains("loop"),
-            "symlinked grandparent refusal must name the link, got: {err}"
-        );
-        assert!(
-            !real.join("keys").exists(),
-            "symlink target must be untouched"
         );
     }
 

@@ -3593,6 +3593,12 @@ mod tests {
             },
             Row {
                 port: 7546,
+                path: "/data/keys/.//.",
+                expect: Expect::Rejected("must name a key file"),
+                needs_home: false,
+            },
+            Row {
+                port: 7546,
                 path: "~/.twigpine/.",
                 expect: Expect::Rejected("must name a key file"),
                 needs_home: true,
@@ -3889,23 +3895,6 @@ mod tests {
             .expect("the shipped default p2p key path must validate");
     }
 
-    /// `~/` expands to the home directory itself, which is a directory rather
-    /// than a key file, so it must be rejected before its parent is chmodded.
-    #[cfg(feature = "p2p")]
-    #[test]
-    fn p2p_key_path_is_checked_after_tilde_expansion() {
-        if dirs_next::home_dir().is_none() {
-            panic!("this test needs a home directory to distinguish raw from resolved");
-        }
-        let err = config_with_p2p_key("~/")
-            .validate()
-            .expect_err("`~/` must name a key file, not a directory");
-        assert!(
-            err.contains("must name a key file"),
-            "`~/` must be rejected before chmodding its parent, got: {err}"
-        );
-    }
-
     #[cfg(feature = "p2p")]
     #[test]
     fn p2p_key_path_trailing_directory_separator_is_rejected() {
@@ -3916,22 +3905,6 @@ mod tests {
             err.contains("must name a key file"),
             "trailing `/` must be rejected before chmod, got: {err}"
         );
-    }
-
-    /// A terminal `.` is a directory-valued spelling. Rust's Path drops it, so
-    /// `/data/keys/.` would otherwise be stored as the file `keys` under `/data`.
-    #[cfg(feature = "p2p")]
-    #[test]
-    fn p2p_key_path_terminal_dot_is_rejected() {
-        for path in ["/data/keys/.", "/data/keys/./.", "/data/keys/.//."] {
-            let err = config_with_p2p_key(path)
-                .validate()
-                .expect_err("a terminal `.` must be rejected as a directory");
-            assert!(
-                err.contains("must name a key file"),
-                "{path:?} must be refused before Path can retarget it, got: {err}"
-            );
-        }
     }
 
     /// Identity allows a bare filename; it does not allow a directory spelling

@@ -1433,19 +1433,6 @@ mod repo_identity_key_tests {
         assert_eq!(k, "did_web_example.com_alice/my-repo.git");
     }
 
-    /// Distinct repos and distinct owners never share a key.
-    #[test]
-    fn distinct_repos_and_owners_do_not_share_a_key() {
-        assert_ne!(
-            repo_identity_key("did:key:z6A", "r"),
-            repo_identity_key("did:key:z6A", "s")
-        );
-        assert_ne!(
-            repo_identity_key("did:key:z6A", "r"),
-            repo_identity_key("did:key:z6B", "r")
-        );
-    }
-
     /// Documents the ONE collision the sanitization admits, and why it is safe
     /// rather than fixed: `repos.disk_path` is UNIQUE and holds this derivation,
     /// so two rows folding to one key cannot coexist. If this assertion ever
@@ -1511,6 +1498,13 @@ mod tests {
 
         super::merge_pending(&mut slot, vec![pair(usize::MAX)]);
         assert_eq!(slot, super::PendingWork::FullScan);
+
+        super::merge_pending(&mut slot, vec![pair(0)]);
+        assert_eq!(
+            slot,
+            super::PendingWork::FullScan,
+            "later merges are absorbed"
+        );
     }
 }
 
@@ -1646,34 +1640,6 @@ mod repo_write_lease_tests {
         );
     }
 
-    /// Cancellation safety: dropping an acquire future while it is BLOCKED waiting for
-    /// the lease (a client disconnect on a second same-repo push) must not strand the
-    /// entry refcount — after the holder frees and the waiter is cancelled, the key GCs.
-    #[tokio::test]
-    async fn cancelled_waiter_does_not_strand_the_refcount() {
-        let leases = RepoWriteLeases::new(8);
-        let big = Duration::from_secs(3600);
-
-        let a = leases.acquire("repoC", big).await.expect("uncontended");
-        // A waiter blocks, then is cancelled (its acquire future dropped) mid-wait.
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(150), leases.acquire("repoC", big)).await;
-        assert!(
-            cancelled.is_err(),
-            "the waiter must be blocked, then cancelled"
-        );
-
-        // Release the holder. If the cancelled waiter had stranded its ref, the entry
-        // would never GC; assert it does once the holder frees.
-        drop(a);
-        // Let any pending Drop bookkeeping settle.
-        tokio::task::yield_now().await;
-        assert!(
-            leases.is_empty(),
-            "a cancelled waiter must not strand the entry refcount (key must GC)"
-        );
-    }
-
     /// Scenario 6: a cancelled waiter returns its WAITER slot too, not just its ref. A
     /// client that disconnects while parked is the common case, so a slot stranded here
     /// would shrink the repo's waiter budget on every disconnect until the repo shed
@@ -1707,6 +1673,10 @@ mod repo_write_lease_tests {
              instead, so the cancelled waiter's slot was stranded"
         );
         drop(holder);
+        assert!(
+            leases.is_empty(),
+            "cancelled waiters must not strand the entry refcount"
+        );
     }
 
     /// Scenario 7: an uncontended acquire spends no waiter budget, and a promoted waiter

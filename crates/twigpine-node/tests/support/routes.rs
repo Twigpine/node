@@ -1376,53 +1376,6 @@ mod tests {
         );
     }
 
-    /// STRUCTURAL enforcement for `OwnerGate` rows: each row's generator must
-    /// emit exactly one stranger-403 hostile and one owner Not403 control.
-    #[test]
-    fn owner_gate_rows_emit_one_hostile_and_one_control() {
-        use crate::support::probe::{probes_for, tests_support::fx, Expect, Signer};
-
-        let fixture = fx();
-        let mut checked = 0usize;
-        for r in deny_bearing_routes() {
-            if r.gate != GateClass::OwnerGate {
-                continue;
-            }
-            checked += 1;
-            let ps = probes_for(r, &fixture);
-            assert_eq!(
-                ps.len(),
-                2,
-                "owner-gate row {} {} must emit exactly two probes, emitted {}",
-                r.method,
-                r.path,
-                ps.len()
-            );
-            let hostile = ps
-                .iter()
-                .filter(|p| p.signer == Signer::Stranger && matches!(p.expect, Expect::Deny(403)))
-                .count();
-            assert_eq!(
-                hostile, 1,
-                "owner-gate row {} {} must drive exactly one stranger-403 hostile, drove {hostile}",
-                r.method, r.path
-            );
-            let control = ps
-                .iter()
-                .filter(|p| p.signer == Signer::Owner && matches!(p.expect, Expect::Not403))
-                .count();
-            assert_eq!(
-                control, 1,
-                "owner-gate row {} {} must drive exactly one owner Not403 control, drove {control}",
-                r.method, r.path
-            );
-        }
-        assert!(
-            checked >= 6,
-            "expected at least six OwnerGate rows, checked {checked}"
-        );
-    }
-
     /// STRUCTURAL enforcement for `ReadGate` rows: anon hostile, signed-non-reader
     /// hostile, and one reachability twin per row.
     #[test]

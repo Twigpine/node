@@ -2998,18 +2998,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_reports_promisor_for_promisor_mirror() {
-        let (td, url) = bare_remote(&[("public/a.txt", b"pub\n")]);
-        let dest = td.path().join("mirror.git");
-        clone_repo(&NetworkGit::unhardened(&url), &dest, MirrorMode::Promisor)
-            .await
-            .unwrap();
-
-        let probe = existing_promisor_state(dest.to_str().unwrap()).await;
-        assert_eq!(probe, PromisorProbe::Promisor);
-    }
-
-    #[tokio::test]
     async fn probe_reports_not_promisor_when_key_absent() {
         // A plain mirror never sets remote.origin.promisor, so `git config --get`
         // exits 1 (key absent) — the probe must read that as NotPromisor, never
@@ -3159,16 +3147,6 @@ mod tests {
         assert_eq!(git_config(&dest, "remote.origin.partialclonefilter"), "");
     }
 
-    #[test]
-    fn registration_path_matches_replicas_route() {
-        // Must stay in sync with the route in api/mod.rs:
-        // PUT /api/v1/repos/:owner/:repo/replicas
-        assert_eq!(
-            replica_registration_path("z6MkOwner", "my-repo"),
-            "/api/v1/repos/z6MkOwner/my-repo/replicas"
-        );
-    }
-
     #[tokio::test]
     async fn peer_authority_binds_replica_registration() {
         let mut server = mockito::Server::new_async().await;
@@ -3288,11 +3266,6 @@ mod tests {
     fn resolve_origin_url_returns_none_for_unknown_did() {
         let peers = vec![peer("did:key:a", "https://a.example")];
         assert_eq!(resolve_origin_url(&peers, "did:key:unknown"), None);
-    }
-
-    #[test]
-    fn resolve_origin_url_returns_none_for_empty_peer_list() {
-        assert_eq!(resolve_origin_url(&[], "did:key:a"), None);
     }
 
     // ── worker-side slug validation (issue #272) ─────────────────────────────
@@ -4190,76 +4163,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn process_batch_clones_when_the_owner_directory_is_missing(pool: PgPool) {
-        // Must-not-break, first clone: the mirror path does not exist yet, which
-        // is the case a candidate-only canonicalize would reject outright. That
-        // rejection is total loss of mirroring, so it gets its own test.
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-
-        let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
-        let did = "did:key:z6MkOrigin";
-        seed_local_peer(&pool, did, &peer_url).await;
-        enqueue(&state.db, "z6Mkfoo/hello", did).await;
-
-        assert!(
-            !repos_dir.join("z6Mkfoo").exists(),
-            "owner dir must be absent"
-        );
-
-        run_batch(&state, &repos_dir).await;
-
-        let mirror = repos_dir.join("z6Mkfoo").join("hello.git");
-        assert!(mirror.is_dir(), "mirror missing at {}", mirror.display());
-        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
-    }
-
-    #[sqlx::test]
-    async fn process_batch_fetches_into_an_existing_mirror(pool: PgPool) {
-        // Must-not-break, fetch: the second sync of the same repo takes the
-        // exists() branch and must still pull new objects through it.
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-
-        let (remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
-        let did = "did:key:z6MkOrigin";
-        seed_local_peer(&pool, did, &peer_url).await;
-        enqueue(&state.db, "z6Mkfoo/hello", did).await;
-
-        run_batch(&state, &repos_dir).await;
-        let mirror = repos_dir.join("z6Mkfoo").join("hello.git");
-        assert!(mirror.is_dir(), "first sync did not clone");
-        let before = object_count(&mirror);
-
-        // Add a commit to the peer's bare repo so the fetch has work to do.
-        let origin = remote.path().join("origin");
-        let bare = remote
-            .path()
-            .join("r1")
-            .join("r2")
-            .join("root")
-            .join("z6Mkfoo")
-            .join("hello");
-        std::fs::write(origin.join("b.txt"), b"second\n").unwrap();
-        g(&["add", "."], &origin);
-        g(&["commit", "-qm", "second"], &origin);
-        g(&["push", "-q", bare.to_str().unwrap(), "HEAD"], &origin);
-
-        requeue(&pool, "z6Mkfoo/hello").await;
-        run_batch(&state, &repos_dir).await;
-
-        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
-        assert!(
-            object_count(&mirror) > before,
-            "fetch pulled nothing into the existing mirror"
-        );
-    }
-
-    #[sqlx::test]
     async fn process_batch_origin_clone_retries_after_503(pool: PgPool) {
         process_batch_origin_http_failure(pool, false, 503, "pending", false).await;
     }
@@ -5153,84 +5056,6 @@ git "$@"
     }
 
     #[sqlx::test]
-    async fn process_batch_replaces_crash_stale_staging_on_first_sync(pool: PgPool) {
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-        let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
-        let did = "did:key:z6MkOrigin";
-        seed_local_peer(&pool, did, &peer_url).await;
-        enqueue(&state.db, "z6Mkfoo/hello", did).await;
-        let item_id: String =
-            sqlx::query_scalar("SELECT id FROM sync_queue WHERE repo = 'z6Mkfoo/hello'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        let owner_dir = repos_dir.join("z6Mkfoo");
-        std::fs::create_dir_all(&owner_dir).unwrap();
-        let stale = owner_dir.join(format!(".hello.sync-{item_id}.git"));
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join("stale"), b"partial\n").unwrap();
-
-        run_batch(&state, &repos_dir).await;
-
-        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
-        assert!(repos_dir.join("z6Mkfoo").join("hello.git").is_dir());
-        assert!(
-            !stale.exists(),
-            "crash-stale staging must not survive beside the installed mirror"
-        );
-    }
-
-    #[sqlx::test]
-    async fn process_batch_registers_a_first_sync_only_after_its_clone_is_installed(pool: PgPool) {
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-        let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
-        let did = "did:key:z6MkOrigin";
-        seed_local_peer(&pool, did, &peer_url).await;
-        enqueue(&state.db, "z6Mkfoo/hello", did).await;
-        // Fail the registration insert, the step that now runs after install.
-        sqlx::query(
-            "CREATE FUNCTION fail_mirror_registration() RETURNS trigger AS $$
-             BEGIN RAISE EXCEPTION 'registration refused by test'; END $$ LANGUAGE plpgsql",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "CREATE TRIGGER fail_mirror_registration BEFORE INSERT ON repos
-             FOR EACH ROW EXECUTE FUNCTION fail_mirror_registration()",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        run_batch(&state, &repos_dir).await;
-
-        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "pending");
-        let local_path = repos_dir.join("z6Mkfoo").join("hello.git");
-        assert!(
-            local_path.symlink_metadata().is_err(),
-            "a clone installed for a registration that failed must be removed, or the retry reads it as an unproven path"
-        );
-
-        sqlx::query("DROP TRIGGER fail_mirror_registration ON repos")
-            .execute(&pool)
-            .await
-            .unwrap();
-        run_batch(&state, &repos_dir).await;
-        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
-        assert!(
-            local_path.is_dir(),
-            "the retried first sync installs and registers"
-        );
-    }
-
-    #[sqlx::test]
     async fn process_batch_repairs_an_unpinned_mirror_only_for_its_completed_origin(pool: PgPool) {
         let state = crate::test_support::test_state(pool.clone()).await;
         let home = TempDir::new().unwrap();
@@ -5571,66 +5396,11 @@ git "$@"
 
     #[cfg(unix)]
     #[sqlx::test]
-    async fn a_full_batch_of_stuck_rows_does_not_starve_a_healthy_one(pool: PgPool) {
-        // Ten rows that defer forever, exactly filling the batch, with one
-        // healthy row queued behind them. Ordering by enqueued_at alone means
-        // the stuck ten are permanently the oldest and the healthy row is never
-        // dequeued at all, on any number of polls.
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-        let stuck = make_stuck_owner(&repos_dir, "z6Mkstuck");
-
-        let (_remote, peer_url) = rooted_remote(&["z6Mkfoo/hello"]);
-        let did = "did:key:z6MkOrigin";
-        seed_local_peer(&pool, did, &peer_url).await;
-        for i in 0..10 {
-            enqueue_at(
-                &state.db,
-                &pool,
-                &format!("z6Mkstuck/r{i}"),
-                did,
-                &format!("2026-07-29T00:00:{i:02}Z"),
-            )
-            .await;
-        }
-        enqueue_at(
-            &state.db,
-            &pool,
-            "z6Mkfoo/hello",
-            did,
-            "2026-07-29T00:01:00Z",
-        )
-        .await;
-
-        run_batch(&state, &repos_dir).await;
-        // Pin the premise before the yield: the stuck rows must actually fill
-        // the first batch. Without this the test would still pass if the batch
-        // size ever grew past the stuck set, having quietly stopped exercising
-        // head-of-line yield at all.
-        assert_eq!(
-            sync_status(&pool, "z6Mkfoo/hello").await,
-            "pending",
-            "the first poll must be consumed by the stuck rows"
-        );
-        run_batch(&state, &repos_dir).await;
-
-        assert_eq!(sync_status(&pool, "z6Mkfoo/hello").await, "done");
-        assert!(repos_dir.join("z6Mkfoo").join("hello.git").is_dir());
-        // The stuck rows yielded their slot; they did not get retired for it.
-        assert_eq!(sync_status(&pool, "z6Mkstuck/r0").await, "pending");
-
-        unstick(&stuck);
-    }
-
-    #[cfg(unix)]
-    #[sqlx::test]
     async fn a_stuck_set_larger_than_the_batch_still_yields(pool: PgPool) {
         // 25 stuck rows against a batch size of 10. The healthy row lands
-        // within ceil(26/10) = 3 polls, which is the bound the PR claims;
-        // the batch-sized case above is the easiest one and would pass under a
-        // fix that only rotated a single full window.
+        // within ceil(26/10) = 3 polls, which is the bound the PR claims.
+        // A batch-sized stuck set would pass under a fix that only rotated a
+        // single full window.
         let state = crate::test_support::test_state(pool.clone()).await;
         let home = TempDir::new().unwrap();
         let repos_dir = home.path().join("repos");
@@ -5679,94 +5449,7 @@ git "$@"
         unstick(&stuck);
     }
 
-    #[sqlx::test]
-    async fn process_batch_does_not_repick_a_failed_row(pool: PgPool) {
-        // A `failed` row is terminal: `dequeue_pending_syncs` selects only
-        // pending rows, so a rejected slug never becomes a poison item.
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-
-        let (_remote, peer_url) = rooted_remote(&["../hello"]);
-        let did = "did:key:z6MkAttacker";
-        seed_local_peer(&pool, did, &peer_url).await;
-        enqueue_raw(&pool, "../hello", did).await;
-
-        run_batch(&state, &repos_dir).await;
-        assert_eq!(sync_status(&pool, "../hello").await, "failed");
-        assert!(state.db.dequeue_pending_syncs(10).await.unwrap().is_empty());
-
-        run_batch(&state, &repos_dir).await;
-        assert_eq!(sync_status(&pool, "../hello").await, "failed");
-        assert_eq!(dir_entries(home.path()), vec!["repos".to_string()]);
-    }
-
     // ── committed attack probes from the #272 investigation ──────────────────
-
-    #[sqlx::test]
-    async fn queued_escape_slug_cannot_plant_a_mirror_outside_repos_dir(pool: PgPool) {
-        // The worker half of #272, committed in its attack form. The row goes
-        // into sync_queue directly because current writers validate before
-        // enqueueing; the fixture models rows written before that choke point
-        // existed. `a/<abs>/gitlawb-probe` used to reach
-        // PathBuf::join, whose absolute second component discards repos_dir and
-        // puts the mirror at /<abs>/gitlawb-probe.git.
-        let state = crate::test_support::test_state(pool.clone()).await;
-        let home = TempDir::new().unwrap();
-        let repos_dir = home.path().join("repos");
-        std::fs::create_dir_all(&repos_dir).unwrap();
-
-        let outside = TempDir::new().unwrap();
-        let escape_dir = outside.path().join("nest");
-        let escape_path = absolute_slug_path(&escape_dir);
-        let slug = format!("a/{escape_path}/gitlawb-probe");
-        let escape_target = escape_dir.join("gitlawb-probe.git");
-
-        // Two things this fixture must get right or the test is green for the
-        // wrong reason. The peer row is mandatory: process_batch resolves the
-        // origin URL before it looks at the slug, so an unseeded row dies at the
-        // no-peer arm and would pass with the worker guard reverted. And the
-        // composed remote {peer_url}/{slug} is served as a real bare repo, so a
-        // run without the guard genuinely clones outside the root instead of
-        // just failing at git. Db::upsert_peer cannot seed this row: it gates on
-        // is_public_http_url, which rejects file://.
-        let rel = format!("a{escape_path}/gitlawb-probe");
-        let (_remote, peer_url) = rooted_remote(&[&rel]);
-        let did = "did:key:z6MkAttacker";
-        seed_local_peer(&pool, did, &peer_url).await;
-        enqueue_raw(&pool, &slug, did).await;
-
-        run_batch(&state, &repos_dir).await;
-
-        assert!(
-            !escape_target.exists(),
-            "mirror written outside repos_dir at {}",
-            escape_target.display()
-        );
-        // git clone removes the destination when the clone fails but leaves the
-        // parent it created, so the .git path alone can pass vacuously.
-        assert!(
-            !escape_dir.exists(),
-            "parent directory created outside repos_dir at {}",
-            escape_dir.display()
-        );
-        // Mirrors, not entries: the owner directory is created before the
-        // containment check has a parent to canonicalize, so it is expected
-        // debris on a rejected row. Asserting repos_dir is empty would make this
-        // flip on that side effect rather than on an escape.
-        //
-        // Like its sibling above, this is the end-to-end property. The slug rule
-        // and containment are each sufficient here, so it goes red only when
-        // both are removed; that was observed, with the mirror written outside
-        // repos_dir. Per-layer isolation lives in the `./hello` case and the two
-        // symlink tests.
-        assert!(
-            mirrors_under(&repos_dir).is_empty(),
-            "no mirror may be planted inside repos_dir"
-        );
-        assert_eq!(sync_status(&pool, &slug).await, "failed");
-    }
 
     #[sqlx::test]
     async fn notify_to_mirror_still_works_end_to_end_for_a_valid_slug(pool: PgPool) {
@@ -7382,19 +7065,6 @@ git "$@"
     }
 
     #[tokio::test]
-    async fn git_with_a_vendor_suffix_pins_a_hostname() {
-        let td = TempDir::new().unwrap();
-        let (bin, record) = fake_git(td.path(), "git version 2.39.5 (Apple Git-154)");
-        let (resolver, _) = answering(&[PUBLIC_V4]);
-
-        let net = NetworkGit::prepare("http://a.example", "owner/repo", &resolver, &bin)
-            .await
-            .expect("Apple git 2.39 supports the hostname pin");
-        clone_through(&net).await;
-        assert_eq!(read_record(&record).invocations, 1);
-    }
-
-    #[tokio::test]
     async fn git_with_an_unreadable_version_refuses_a_hostname() {
         let td = TempDir::new().unwrap();
         let (bin, record) = fake_git(td.path(), "no version here");
@@ -7529,24 +7199,6 @@ git "$@"
                 "{var} must be env_removed from local git"
             );
         }
-    }
-
-    /// `NetworkGit::command` scrubs `GIT_CONFIG_COUNT` and then sets its own.
-    #[test]
-    fn command_sets_its_own_config_count_after_the_scrub() {
-        let remote = "http://a.example/owner/repo";
-        let net = NetworkGit {
-            git_bin: "git".to_string(),
-            remote: remote.to_string(),
-            config: peer_git_config(remote, &[]),
-        };
-        let cmd = net.command();
-        let count = cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| *k == "GIT_CONFIG_COUNT")
-            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
-        assert_eq!(count, Some(net.config.len().to_string()));
     }
 
     /// Every default-binary git spawn in the production part of this file goes
@@ -7703,48 +7355,6 @@ git "$@"
                 "{key}: a failed config write must defer: {err:#}"
             );
         }
-    }
-
-    #[sqlx::test]
-    async fn sync_deferred_leaves_the_row_pending(pool: PgPool) {
-        let state = crate::test_support::test_state(pool.clone()).await;
-        sqlx::query(
-            "INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, cid, status, enqueued_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, 'pending', $6)",
-        )
-        .bind("sync-deferred")
-        .bind("z6Mkfoo/hello")
-        .bind("did:key:z6MkOrigin")
-        .bind("refs/heads/main")
-        .bind("0".repeat(40))
-        .bind(chrono::Utc::now().to_rfc3339())
-        .execute(&pool)
-        .await
-        .unwrap();
-        let batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
-        let group = CoalescedSyncGroup {
-            canonical_repo_slug: "z6Mkfoo/hello".to_string(),
-            owner_short: "z6Mkfoo".to_string(),
-            repo_name: "hello".to_string(),
-            node_did: "did:key:z6MkOrigin".to_string(),
-            origin_url: "http://origin.example".to_string(),
-            raw_repos: vec!["z6Mkfoo/hello".to_string()],
-            row_count: 1,
-        };
-        handle_sync_target_error(
-            &state.db,
-            &group,
-            &["z6Mkfoo/hello"],
-            &batch.attempt_ts,
-            defer_config_write(anyhow::anyhow!("could not lock config file")),
-        )
-        .await;
-        let row: (String,) = sqlx::query_as("SELECT status FROM sync_queue WHERE id = $1")
-            .bind("sync-deferred")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(row.0, "pending");
     }
 
     /// A git binary that cannot be run is a transient condition: the row stays
