@@ -1106,9 +1106,8 @@ pub(crate) enum IngestOutcome {
     Accepted,
     /// The event was admitted WITHOUT authentication, through the rolling-upgrade
     /// window. It is forwarded on the mesh and nothing else: it queues no sync
-    /// and is never stored as a ref-update row.
-    /// HTTP `/api/v1/sync/notify` is separate: an unsigned notify can always
-    /// queue a sync hint, without a feed row, regardless of `TWIGPINE_AUTO_SYNC`.
+    /// and is never stored as a ref-update row. An unsigned HTTP
+    /// `/api/v1/sync/notify` queues and stores nothing either.
     ///
     /// Deliberately a distinct outcome from `Accepted`: a valid signature proves
     /// who the sender is, an unsigned event proves nothing, and counting the two
