@@ -788,8 +788,31 @@ pub async fn notify_sync(
     // reflects pushes that arrive over either transport. An unsigned one does
     // not prove `node_did` sent it, so it only queues the sync above.
     if !unsigned {
+        // Use the same row id as gossip so repeated delivery of one event
+        // stores a single row. The HTTP sender signs the request itself, not
+        // a gossip event, so reconstruct the current gossip event form.
+        let event = crate::ref_update_event::RefUpdateEvent {
+            v: crate::ref_update_event::CURRENT_REF_UPDATE_VERSION,
+            node_did: req.node_did.clone(),
+            pusher_did: req.pusher_did.clone().unwrap_or_default(),
+            repo: req.repo.clone(),
+            owner_did: req.owner_did.clone(),
+            ref_name: req.ref_name.clone(),
+            old_sha: req.old_sha.clone().unwrap_or_default(),
+            new_sha: req.new_sha.clone(),
+            timestamp: effective_timestamp.to_string(),
+            lag_origin: req.lag_origin.clone(),
+            cert_id: req.cert_id.clone(),
+            cid: None,
+            sig: None,
+        };
+        let key = crate::ref_update_event::replay_key(&event).map_err(|e| {
+            AppError::Internal(anyhow::anyhow!(
+                "cannot derive replay key for ref-update event: {e}"
+            ))
+        })?;
         let update = crate::db::ReceivedRefUpdate {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: crate::ref_update_event::ref_update_id(&key),
             node_did: req.node_did.clone(),
             pusher_did: req.pusher_did.clone().unwrap_or_default(),
             repo: req.repo.clone(),
@@ -3934,5 +3957,163 @@ mod tests {
             snapshot(&db, &owner_did).await.expect("row vanished").1,
             MOVED_URL
         );
+    }
+
+    #[sqlx::test]
+    async fn sync_notify_stores_repeated_ref_update_once(pool: PgPool) {
+        let state = test_state(pool).await;
+        let peer_kp = Keypair::generate();
+        let peer_did = peer_kp.did().to_string();
+        let owner_did = Keypair::generate().did().to_string();
+        let owner_short = owner_did.split(':').next_back().unwrap().to_string();
+        let repo = format!("{owner_short}/dup-repo");
+
+        state
+            .db
+            .upsert_peer(
+                &peer_did,
+                "https://peer.example",
+                crate::db::PeerWriteAuthority::Proven(&peer_did),
+            )
+            .await
+            .expect("register peer");
+
+        let ts = chrono::Utc::now().to_rfc3339();
+        let make_req = || super::NotifyRequest {
+            repo: repo.clone(),
+            node_did: peer_did.clone(),
+            ref_name: "refs/heads/main".to_string(),
+            new_sha: "1111111111111111111111111111111111111111".to_string(),
+            pusher_did: Some(owner_did.clone()),
+            owner_did: Some(owner_did.clone()),
+            old_sha: Some("0000000000000000000000000000000000000000".to_string()),
+            timestamp: Some(ts.clone()),
+            cert_id: None,
+            lag_origin: None,
+        };
+
+        // Call notify_sync twice with the exact same signed ref-update payload.
+        for _ in 0..2 {
+            let res = super::notify_sync(
+                axum::extract::State(state.clone()),
+                Some(Extension(crate::auth::AuthenticatedDid(peer_did.clone()))),
+                axum::Json(make_req()),
+            )
+            .await;
+            let body = res.expect("notify_sync should accept the notification").0;
+            assert_eq!(
+                body,
+                serde_json::json!({"status":"ok","queued":true,"repo":repo})
+            );
+        }
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM received_ref_updates WHERE node_did = $1 AND repo = $2 AND ref_name = $3 AND new_sha = $4",
+        )
+        .bind(&peer_did)
+        .bind(&repo)
+        .bind("refs/heads/main")
+        .bind("1111111111111111111111111111111111111111")
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "expected one row for a repeated sync notification"
+        );
+    }
+    #[cfg(feature = "p2p")]
+    #[sqlx::test]
+    async fn sync_notify_and_gossip_store_the_same_ref_update_once(pool: PgPool) {
+        for gossip_first in [true, false] {
+            let state = test_state(pool.clone()).await;
+            let peer_kp = Keypair::generate();
+            let peer_did = peer_kp.did().to_string();
+            let owner_did = Keypair::generate().did().to_string();
+            let owner_short = owner_did.split(':').next_back().unwrap().to_string();
+            let repo = format!("{owner_short}/dup-repo");
+            state
+                .db
+                .upsert_peer(
+                    &peer_did,
+                    "https://peer.example",
+                    crate::db::PeerWriteAuthority::Proven(&peer_did),
+                )
+                .await
+                .expect("register peer");
+
+            let ts = chrono::Utc::now().to_rfc3339();
+            let mut event = crate::p2p::RefUpdateEvent {
+                v: crate::p2p::CURRENT_REF_UPDATE_VERSION,
+                node_did: peer_did.clone(),
+                pusher_did: owner_did.clone(),
+                repo: repo.clone(),
+                owner_did: Some(owner_did.clone()),
+                ref_name: "refs/heads/main".into(),
+                old_sha: "0".repeat(40),
+                new_sha: "1".repeat(40),
+                timestamp: ts.clone(),
+                lag_origin: Some(ts.clone()),
+                cert_id: None,
+                cid: None,
+                sig: None,
+            };
+            event.sig =
+                Some(peer_kp.sign_b64(&crate::ref_update_event::signing_bytes(&event).unwrap()));
+            let bytes = serde_json::to_vec(&event).unwrap();
+            let guard = crate::p2p::ReplayGuard::new();
+            let limiters = crate::p2p::IngestLimiters::new();
+            let source = libp2p_core::PeerId::random();
+
+            let http = |timestamp: String| {
+                let req = super::NotifyRequest {
+                    repo: repo.clone(),
+                    ref_name: "refs/heads/main".into(),
+                    new_sha: "1".repeat(40),
+                    node_did: peer_did.clone(),
+                    pusher_did: Some(owner_did.clone()),
+                    old_sha: Some("0".repeat(40)),
+                    timestamp: Some(timestamp),
+                    lag_origin: Some(ts.clone()),
+                    cert_id: None,
+                    owner_did: Some(owner_did.clone()),
+                };
+                super::notify_sync(
+                    axum::extract::State(state.clone()),
+                    Some(Extension(crate::auth::AuthenticatedDid(peer_did.clone()))),
+                    axum::Json(req),
+                )
+            };
+            let count = || async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM received_ref_updates WHERE node_did = $1",
+                )
+                .bind(&peer_did)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap()
+            };
+
+            if !gossip_first {
+                let _ = http(ts.clone()).await.expect("HTTP notification");
+                assert_eq!(count().await, 1);
+            }
+            let outcome = crate::p2p::ingest_ref_update(
+                &state.db, &limiters, &guard, true, false, &bytes, &source,
+            )
+            .await;
+            assert!(
+                matches!(outcome, crate::p2p::IngestOutcome::Accepted),
+                "{outcome:?}"
+            );
+            assert_eq!(count().await, 1);
+            let _ = http(ts.clone()).await.expect("duplicate HTTP notification");
+            assert_eq!(count().await, 1, "gossip_first={gossip_first}");
+
+            // A later publication of the same SHA is a distinct event.
+            let later = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+            let _ = http(later).await.expect("distinct HTTP notification");
+            assert_eq!(count().await, 2);
+        }
     }
 }

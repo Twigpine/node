@@ -10545,6 +10545,59 @@ pub(crate) mod tests {
         fork.mock.shutdown();
     }
 
+    /// A visibility change that lands while the retry is waiting on the fork
+    /// name lock must still discard the kept clone: the policy epoch is read
+    /// after the lock, not before the request's acquire work.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_taken_again_after_a_visibility_change_during_the_retry(
+        pool: PgPool,
+    ) {
+        let fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+
+        let held = fork
+            .state
+            .repo_store
+            .try_lock_repo(UNRESOLVED_FORKER, "kept")
+            .await
+            .unwrap()
+            .expect("the fork name lock is free");
+        let state = fork.state.clone();
+        let retry = tokio::spawn(async move {
+            do_fork(&state, UNRESOLVED_SOURCE, "src", UNRESOLVED_FORKER, "kept").await
+        });
+        // Let the retry pass source acquire and block on the fork name lock.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        held.release().await;
+
+        let (status, id) = retry
+            .await
+            .unwrap()
+            .expect("a fresh fork after the visibility change");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the clone taken while the source was private was published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        assert_ne!(id, fork.attempt);
+        assert_eq!(fork.mock.deletes(), 1, "the old archive is removed");
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        fork.mock.shutdown();
+    }
+
     /// With the database gone, background recovery owns the attempt and may delete
     /// its clone and archive, so a later retry must not resume the same attempt.
     #[cfg(feature = "s3")]

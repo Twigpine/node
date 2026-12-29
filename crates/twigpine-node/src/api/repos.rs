@@ -6461,10 +6461,6 @@ pub async fn fork_repo(
 
     let forker_short = crate::db::normalize_owner_key(&forker_did);
 
-    // Read before the source's content is, so a clone is never taken to belong to
-    // a newer policy than the one it was made under.
-    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
-
     // Ensure source repo is on local disk (downloads from Tigris on cache miss)
     // BEFORE taking the target lock: a cache-miss acquire takes a nested
     // lock-pool connection for the source's own namespace, and running it under
@@ -6493,6 +6489,12 @@ pub async fn fork_repo(
             "you already have a repo named {fork_name}"
         )));
     }
+
+    // Read the source's policy epoch once the source is on disk and the fork
+    // name lock is held. Both the discard decision and any ambiguous-outcome
+    // stamp below use this value, so a visibility change that lands while this
+    // request waits is never compared against an older snapshot.
+    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
 
     // An earlier attempt whose upload may have landed kept its clone. Finish that
     // attempt rather than cloning over it, but only for the same source: the
