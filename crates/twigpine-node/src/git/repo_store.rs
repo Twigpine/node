@@ -1627,15 +1627,21 @@ fn fork_attempt_path(disk_path: &Path) -> Option<PathBuf> {
 /// Stamp a freshly cloned fork mirror with the attempt that created it. Written
 /// before the archive upload, so every later cleanup can ask "is this still
 /// mine?" of the directory as well as of the object.
-pub(crate) fn claim_fork_disk_path(disk_path: &Path, attempt: &PublishAttemptId) {
+pub(crate) fn claim_fork_disk_path(
+    disk_path: &Path,
+    attempt: &PublishAttemptId,
+) -> std::io::Result<()> {
     let Some(path) = fork_attempt_path(disk_path) else {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "fork disk path has no stamp location",
+        ));
     };
     // The stamp may be claimed BEFORE the mirror clone starts, when the owner
     // directory does not exist yet; create it so the claim is not silently lost
     // (a missing stamp makes every later ownership check refuse to clean).
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     if let Err(e) = std::fs::write(&path, attempt.as_str()) {
         warn!(
@@ -1644,7 +1650,9 @@ pub(crate) fn claim_fork_disk_path(disk_path: &Path, attempt: &PublishAttemptId)
             "failed to stamp the fork clone with its attempt id — cleanup will refuse to \
              remove it rather than risk removing a successor's clone"
         );
+        return Err(e);
     }
+    Ok(())
 }
 
 /// Second line of the stamp on a clone kept because its upload may have landed.
@@ -9522,7 +9530,7 @@ pub(crate) mod tests {
         let disk_path = repos_dir.join("owner").join("repo.git");
         std::fs::create_dir_all(&disk_path).unwrap();
         std::fs::write(disk_path.join("HEAD"), b"successor").unwrap();
-        claim_fork_disk_path(&disk_path, &successor);
+        claim_fork_disk_path(&disk_path, &successor).unwrap();
 
         // The failed attempt resumes its compensation.
         store
@@ -9579,7 +9587,7 @@ pub(crate) mod tests {
         .expect("this attempt published");
         let disk_path = repos_dir.join("owner").join("repo.git");
         std::fs::create_dir_all(&disk_path).unwrap();
-        claim_fork_disk_path(&disk_path, &attempt);
+        claim_fork_disk_path(&disk_path, &attempt).unwrap();
 
         store
             .compensate_fork_archive("owner", "repo", &disk_path, &attempt)
@@ -10568,6 +10576,74 @@ pub(crate) mod tests {
         fork.mock.shutdown();
     }
 
+    /// If the unresolved stamp cannot be reset before scheduling recovery, the
+    /// earlier mark stays on disk. A later retry could then resume this attempt
+    /// while recovery is deleting its clone and archive, so the handler must
+    /// refuse without starting recovery.
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn a_stamp_reset_failure_does_not_schedule_recovery(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fork = UnresolvedFork::new(&pool).await;
+        let stamp = fork_attempt_path(&fork.clone).unwrap();
+        std::fs::set_permissions(&stamp, std::fs::Permissions::from_mode(0o444)).unwrap();
+        fork.land_as(&fork.attempt);
+
+        fork.mock.park_next_put();
+        let hide_database = async {
+            while fork.mock.captured_put().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sqlx::query("ALTER TABLE repos RENAME TO repos_hidden_for_test")
+                .execute(&pool)
+                .await
+                .unwrap();
+            loop {
+                fork.mock.open_gate();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = fork.retry() => result,
+            () = hide_database => unreachable!("the gate loop never ends"),
+        };
+        sqlx::query("ALTER TABLE repos_hidden_for_test RENAME TO repos")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let err = result.expect_err("the row could not be written");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+
+        // A scheduled recovery would now delete the archive and clone.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while fork.mock.deletes() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            fork.mock.deletes(),
+            0,
+            "recovery must not be scheduled when the stamp reset fails"
+        );
+        assert!(
+            fork.clone.join("marker").exists(),
+            "the kept clone must survive"
+        );
+        assert!(
+            fork.mock
+                .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+                .is_some(),
+            "the stored archive must survive"
+        );
+        let kept = unresolved_fork(&fork.clone).expect("the mark stays for a later retry");
+        assert_eq!(kept.attempt.to_string(), fork.attempt);
+        fork.mock.shutdown();
+    }
+
     /// Only a clone marked unresolved is resumed. A stamp alone can also mean a
     /// clone that a crash cut short.
     #[test]
@@ -10575,7 +10651,7 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let disk = dir.path().join("fork.git");
         let attempt = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &attempt);
+        claim_fork_disk_path(&disk, &attempt).unwrap();
         let kept = UnresolvedForkClone {
             attempt: attempt.clone(),
             source_id: "source-id".to_string(),
@@ -10589,7 +10665,7 @@ pub(crate) mod tests {
         assert!(fork_clone_is_ours(&disk, &attempt));
         assert!(!fork_clone_is_ours(&disk, &PublishAttemptId::new()));
 
-        claim_fork_disk_path(&disk, &attempt);
+        claim_fork_disk_path(&disk, &attempt).unwrap();
         assert!(unresolved_fork(&disk).is_none(), "a plain stamp");
         remove_fork_clone_if_ours(&disk, &attempt, "test");
         assert!(!disk.exists());
@@ -11648,7 +11724,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&disk).unwrap();
         let failed = PublishAttemptId::new();
         let successor = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &failed);
+        claim_fork_disk_path(&disk, &failed).unwrap();
 
         let claim = begin_fork_removal(&disk, &failed, "test").expect("A owns the clone");
         assert!(claim.remove_tree(), "the tree removal must succeed");
@@ -11656,7 +11732,7 @@ pub(crate) mod tests {
         // The successor clones into the freed name and stamps it before the
         // failed attempt finishes its cleanup.
         std::fs::create_dir_all(&disk).unwrap();
-        claim_fork_disk_path(&disk, &successor);
+        claim_fork_disk_path(&disk, &successor).unwrap();
 
         claim.finish();
 
@@ -11682,7 +11758,7 @@ pub(crate) mod tests {
         let disk = repos.path().join("owner").join("claimed.git");
         std::fs::create_dir_all(&disk).unwrap();
         let attempt = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &attempt);
+        claim_fork_disk_path(&disk, &attempt).unwrap();
 
         let _claim = begin_fork_removal(&disk, &attempt, "test").expect("this attempt owns it");
 
@@ -11704,7 +11780,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
         let failed = PublishAttemptId::new();
         let successor = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &successor);
+        claim_fork_disk_path(&disk, &successor).unwrap();
 
         remove_fork_clone_if_ours(&disk, &failed, "test");
 
@@ -11729,7 +11805,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&disk).unwrap();
         let successor = PublishAttemptId::new();
         let failed = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &successor);
+        claim_fork_disk_path(&disk, &successor).unwrap();
 
         let stamp = fork_attempt_path(&disk).unwrap();
         let ctime_before = std::fs::metadata(&stamp).unwrap().ctime();
