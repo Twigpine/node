@@ -223,6 +223,18 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
             state.db.model_durability_done(job.id, &cid).await?;
             Ok(())
         }
+        Err(e) if is_transient_acquire_error(&e) => {
+            // Repo-store contention says nothing about the job's object:
+            // like a deferred job, it stays pending with its attempt budget
+            // intact and is retried on the next pass.
+            tracing::warn!(
+                job_id = job.id,
+                release_id = job.release_id,
+                err = %e,
+                "model durability job deferred: repo store is busy"
+            );
+            Ok(())
+        }
         Err(e) => {
             let attempts = state
                 .db
@@ -237,6 +249,13 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
             Ok(())
         }
     }
+}
+
+/// Whether the job stopped on repo-store contention rather than a fault in
+/// its own object. Same transient acquire contract as the verify worker:
+/// these are deferred, never counted toward `MAX_ATTEMPTS`.
+fn is_transient_acquire_error(e: &AppError) -> bool {
+    matches!(e, AppError::RepoBusy | AppError::RepoUnavailable)
 }
 
 enum JobOutcome {
@@ -1097,6 +1116,90 @@ mod tests {
             assert_eq!(st, "done", "{kind} not done: {states:?}");
         }
         irys_done.assert_async().await;
+    }
+
+    /// Repo-store contention says nothing about the pin job's object: the job
+    /// stays pending with its attempt budget intact, and completes once the
+    /// contention clears.
+    #[cfg(feature = "ipfs")]
+    #[sqlx::test]
+    async fn repo_busy_defers_a_pin_job_without_spending_attempts(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = br#"{"schema":"gitlawb/model-release/v1","repo":"did:owner/m","publisher_did":"did:owner","license":"MIT","files":[]}"#.to_vec();
+        let commit = make_release_git(dir.path(), &manifest, "sig");
+
+        let mut state = test_state_with(pool.clone(), |cfg| {
+            cfg.ipfs_api = kubo.url();
+            cfg.irys_url = String::new();
+        })
+        .await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
+        let release_id = seed_release(
+            &state.db,
+            "r1",
+            &commit,
+            "published",
+            &sha256_hex(&manifest),
+            None,
+            &[],
+        )
+        .await;
+
+        enqueue_for_release(&state, release_id).await.unwrap();
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        for _ in 0..2 * MAX_ATTEMPTS {
+            durability_pass(&state).await.unwrap();
+        }
+        let states = job_states(&state.db, release_id).await;
+        assert!(
+            states.iter().all(|(_, s)| s == "pending"),
+            "contention must not fail a job: {states:?}"
+        );
+        let attempts: Vec<(i32, Option<String>)> = sqlx::query_as(
+            "SELECT attempts, last_error FROM model_durability_jobs WHERE release_id = $1",
+        )
+        .bind(release_id)
+        .fetch_all(state.db.pool())
+        .await
+        .unwrap();
+        assert!(
+            attempts.iter().all(|(a, e)| *a == 0 && e.is_none()),
+            "contention must not spend the attempt budget: {attempts:?}"
+        );
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        kubo.mock("POST", mockito::Matcher::Regex(r"^/api/v0/add".to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|req| {
+                let body: &[u8] = req.body().map(|b| b.as_slice()).unwrap_or(&[]);
+                let start = body
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(0);
+                let end = body
+                    .windows(2)
+                    .rposition(|w| w == b"\r\n")
+                    .unwrap_or(body.len());
+                let object = &body[start..end];
+                format!(
+                    r#"{{"Hash":"{}"}}"#,
+                    twigpine_core::cid::Cid::from_git_object_bytes(object)
+                )
+                .into_bytes()
+            })
+            .create_async()
+            .await;
+        for _ in 0..4 {
+            durability_pass(&state).await.unwrap();
+        }
+        let states = job_states(&state.db, release_id).await;
+        for (kind, st) in &states {
+            assert_eq!(st, "done", "{kind} not done: {states:?}");
+        }
     }
 
     /// A repo that stops being fully public fails every pending job for

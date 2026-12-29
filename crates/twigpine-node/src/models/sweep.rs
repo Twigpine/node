@@ -38,7 +38,14 @@ pub async fn sweep_once(state: &AppState) -> Result<SweepStats, AppError> {
     // A `verifying` row that outlived its window wedges the publisher's
     // one-verifying slot; reject it (which also frees the reservation).
     for id in db.model_stale_verifying(STALE_VERIFY_SECS).await? {
-        crate::models::verify::reject_release(state, id, "verification timed out").await?;
+        // A transient repo-store failure defers this release's reject (the
+        // row stays `verifying` for the next sweep) and must not stall the
+        // rest of reclamation.
+        if let Err(e) =
+            crate::models::verify::reject_release(state, id, "verification timed out").await
+        {
+            tracing::warn!(release_id = id, "stale release reject deferred: {e}");
+        }
     }
 
     // Re-mark liveness both ways: blocks that lost every live reference get

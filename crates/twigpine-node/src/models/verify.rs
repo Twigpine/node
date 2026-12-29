@@ -476,33 +476,57 @@ pub async fn write_release_ref(
 
 /// Reject a release: drop its block refs, release the quota it reserved for
 /// blocks no other live release still references, and record the reason.
+///
+/// The repo tree is resolved before the row settles: a busy or unavailable
+/// repo store returns the retryable error and leaves the release `verifying`
+/// so the worker (or the stale sweep) retries the reject, and the hidden pin
+/// is still dropped. Only a non-transient acquire failure falls through to a
+/// plain reject, since an unreachable tree has no pin to remove.
 pub async fn reject_release(
     state: &AppState,
     release_id: i64,
     reason: &str,
 ) -> Result<(), AppError> {
+    let Some(release) = state.db.model_release_by_id(release_id).await? else {
+        return Ok(());
+    };
+    // Only a release that is (or becomes) rejected carries the pin-removal
+    // duty; a published one keeps its ref.
+    let disk_path = if matches!(release.state.as_str(), "verifying" | "rejected") {
+        match state.db.get_repo_by_id(&release.repo_id).await? {
+            Some(record) => match state
+                .repo_store
+                .acquire(&record.owner_did, &record.name)
+                .await
+            {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    let err = crate::api::repos::acquire_app_error(e);
+                    if matches!(err, AppError::RepoBusy | AppError::RepoUnavailable) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        release_id,
+                        err = %err,
+                        "could not reach the repo to drop a rejected release's ref"
+                    );
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
     state.db.model_reject_release(release_id, reason).await?;
     tracing::info!(release_id, %reason, "model release rejected");
     // A rejected release must not keep its hidden pin: the ref may exist if
     // a pass wrote it and then errored before the state flip. Remove it only
     // when the row really settled as rejected, never for a published one.
-    if let Some(release) = state.db.model_release_by_id(release_id).await? {
-        if release.state == "rejected" {
-            if let Some(record) = state.db.get_repo_by_id(&release.repo_id).await? {
-                match state
-                    .repo_store
-                    .acquire(&record.owner_did, &record.name)
-                    .await
-                {
-                    Ok(disk_path) => {
-                        remove_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await
-                    }
-                    Err(e) => tracing::warn!(
-                        release_id,
-                        err = %e,
-                        "could not reach the repo to drop a rejected release's ref"
-                    ),
-                }
+    if let Some(disk_path) = disk_path {
+        if let Some(settled) = state.db.model_release_by_id(release_id).await? {
+            if settled.state == "rejected" {
+                remove_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await;
             }
         }
     }
@@ -531,10 +555,12 @@ fn store_error(e: crate::blockstore::BlockStoreError) -> AppError {
 }
 
 /// Whether verification stopped because storage or repo-store contention did
-/// not answer.
+/// not answer. Only pool/transport database failures are outages; a query
+/// error still counts toward the reject limit.
 fn is_storage_outage(e: &AppError) -> bool {
     match e {
-        AppError::RepoBusy | AppError::RepoUnavailable | AppError::Db(_) => true,
+        AppError::RepoBusy | AppError::RepoUnavailable => true,
+        AppError::Db(e) => crate::error::db_unavailable(e),
         AppError::Internal(e) => e.is::<crate::blockstore::BlockStoreError>(),
         _ => false,
     }
@@ -621,6 +647,27 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Only pool/transport database failures are outages: a permanent SQL
+    /// error must still count toward the reject limit.
+    #[test]
+    fn is_storage_outage_counts_only_unavailable_db_errors() {
+        assert!(is_storage_outage(&AppError::Db(sqlx::Error::PoolTimedOut)));
+        assert!(is_storage_outage(&AppError::Db(sqlx::Error::PoolClosed)));
+        assert!(is_storage_outage(&AppError::RepoBusy));
+        assert!(is_storage_outage(&AppError::RepoUnavailable));
+        assert!(is_storage_outage(&store_error(BlockStoreError::Backend(
+            "store is down".into()
+        ))));
+        assert!(
+            !is_storage_outage(&AppError::Db(sqlx::Error::Protocol(
+                "error returned from database: column does not exist".into()
+            ))),
+            "a query error must count toward the reject limit"
+        );
+        assert!(!is_storage_outage(&AppError::Db(sqlx::Error::RowNotFound)));
+        assert!(!is_storage_outage(&AppError::Git("git exited 128".into())));
     }
 
     /// A `verifying` release whose publish step fails every pass (a stale
@@ -1301,6 +1348,39 @@ mod tests {
             .status()
             .expect("git runs")
             .success()
+    }
+
+    /// A repo store that is busy does not settle the reject: the release stays
+    /// `verifying` so the worker retries, and once the contention clears the
+    /// reject lands and the hidden pin is dropped.
+    #[sqlx::test]
+    async fn a_busy_repo_defers_the_reject_until_the_pin_can_be_dropped(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("write ref");
+        assert!(ref_exists(dir.path(), &commit).await);
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        let err = reject_release(&state, release_id, "test")
+            .await
+            .expect_err("a busy repo defers the reject");
+        assert!(matches!(err, AppError::RepoBusy), "{err:?}");
+        assert_eq!(
+            release_state(&pool, release_id).await.0,
+            "verifying",
+            "the reject must wait for the repo store"
+        );
+        assert!(ref_exists(dir.path(), &commit).await, "the pin waits too");
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        reject_release(&state, release_id, "test")
+            .await
+            .expect("the retried reject succeeds");
+        assert_eq!(release_state(&pool, release_id).await.0, "rejected");
+        assert!(!ref_exists(dir.path(), &commit).await, "pin must be gone");
     }
 
     /// Rejecting a release removes the hidden pin a failed pass left behind,
