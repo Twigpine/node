@@ -6461,6 +6461,10 @@ pub async fn fork_repo(
 
     let forker_short = crate::db::normalize_owner_key(&forker_did);
 
+    // Read before the source's content is, so a clone kept for a retry is never
+    // recorded under a newer policy than the one it was taken under.
+    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
+
     // Ensure source repo is on local disk (downloads from Tigris on cache miss)
     // BEFORE taking the target lock: a cache-miss acquire takes a nested
     // lock-pool connection for the source's own namespace, and running it under
@@ -6494,8 +6498,8 @@ pub async fn fork_repo(
     // attempt rather than cloning over it, but only for the same source: the
     // clone holds the first source's content.
     let unresolved = crate::git::repo_store::unresolved_fork(disk_path.as_path());
-    if let Some((_, kept_source)) = &unresolved {
-        if *kept_source != source.id {
+    if let Some(kept) = &unresolved {
+        if kept.source_id != source.id {
             return Err(AppError::Conflict(format!(
                 "an unfinished fork of another repository is using the name {fork_name}; \
                  retry that fork or choose another name"
@@ -6505,6 +6509,29 @@ pub async fn fork_repo(
 
     // Request is admissible — spend the proof now, immediately before the write.
     let verified_proof = proof.consume(&state.db).await?;
+
+    // The source's visibility changed since the kept clone was taken, and this
+    // fork would get the new one. Drop that attempt and fork again.
+    let unresolved = match unresolved {
+        Some(kept) if kept.source_policy != source_policy => {
+            tracing::info!(
+                fork = %fork_name,
+                attempt = %kept.attempt,
+                "discarding an unresolved fork: the source's visibility has changed"
+            );
+            state
+                .repo_store
+                .compensate_fork_archive(
+                    &forker_did,
+                    &fork_name,
+                    disk_path.as_path(),
+                    &kept.attempt,
+                )
+                .await;
+            None
+        }
+        unresolved => unresolved,
+    };
 
     // ONE identity for the whole workflow: the DB row id this request will
     // insert is also the attempt id stamped into the object's metadata and onto
@@ -6518,7 +6545,7 @@ pub async fn fork_repo(
     // attempt's upload is still recognised as this fork's own.
     let resuming = unresolved.is_some();
     let attempt = match unresolved {
-        Some((attempt, _)) => attempt,
+        Some(kept) => kept.attempt,
         None => crate::git::publish::PublishAttemptId::new(),
     };
     let record_id = attempt.as_str().to_string();
@@ -6675,8 +6702,11 @@ pub async fn fork_repo(
                         clone_guard.disarm();
                         crate::git::repo_store::mark_fork_unresolved(
                             disk_path.as_path(),
-                            &attempt,
-                            &source.id,
+                            &crate::git::repo_store::UnresolvedForkClone {
+                                attempt: attempt.clone(),
+                                source_id: source.id.clone(),
+                                source_policy,
+                            },
                         );
                         tracing::warn!(
                             forker = %forker_did,

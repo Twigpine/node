@@ -1650,17 +1650,31 @@ pub(crate) fn claim_fork_disk_path(disk_path: &Path, attempt: &PublishAttemptId)
 /// Second line of the stamp on a clone kept because its upload may have landed.
 const UNRESOLVED_FORK_SOURCE: &str = "unresolved-fork-of ";
 
-/// Record that `attempt`'s complete clone of `source_id` was kept because its
-/// upload may have landed, so a retry can finish it instead of replacing it.
+/// A complete fork clone kept because its upload may have landed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct UnresolvedForkClone {
+    pub attempt: PublishAttemptId,
+    pub source_id: String,
+    /// The source's `policy_epoch` from before it was cloned. A fork takes the
+    /// source's visibility when its row is inserted, so a clone from an earlier
+    /// policy could expose content that was private at the time.
+    pub source_policy: i64,
+}
+
+/// Record on a kept clone's stamp what a retry needs to finish the fork instead
+/// of replacing it.
 ///
 /// Written aside and renamed: a failed write must not cost the clone the stamp
 /// it already has.
-pub(crate) fn mark_fork_unresolved(disk_path: &Path, attempt: &PublishAttemptId, source_id: &str) {
+pub(crate) fn mark_fork_unresolved(disk_path: &Path, fork: &UnresolvedForkClone) {
     let Some(path) = fork_attempt_path(disk_path) else {
         return;
     };
     let staged = path.with_extension("fork-attempt.new");
-    let stamp = format!("{attempt}\n{UNRESOLVED_FORK_SOURCE}{source_id}\n");
+    let stamp = format!(
+        "{}\n{UNRESOLVED_FORK_SOURCE}{} {}\n",
+        fork.attempt, fork.source_id, fork.source_policy
+    );
     if let Err(e) = std::fs::write(&staged, stamp).and_then(|()| std::fs::rename(&staged, &path)) {
         warn!(
             path = %disk_path.display(),
@@ -1670,16 +1684,23 @@ pub(crate) fn mark_fork_unresolved(disk_path: &Path, attempt: &PublishAttemptId,
     }
 }
 
-/// The attempt and source id of a clone `mark_fork_unresolved` kept, if it is
-/// still on disk. Read under the repo lock.
-pub(crate) fn unresolved_fork(disk_path: &Path) -> Option<(PublishAttemptId, String)> {
+/// The clone `mark_fork_unresolved` kept, if it is still on disk. Read under the
+/// repo lock.
+pub(crate) fn unresolved_fork(disk_path: &Path) -> Option<UnresolvedForkClone> {
     if !disk_path.is_dir() {
         return None;
     }
     let stamp = std::fs::read_to_string(fork_attempt_path(disk_path)?).ok()?;
     let (attempt, rest) = stamp.split_once('\n')?;
-    let source_id = rest.trim_end().strip_prefix(UNRESOLVED_FORK_SOURCE)?;
-    Some((PublishAttemptId::from_owned(attempt), source_id.to_string()))
+    let (source_id, source_policy) = rest
+        .trim_end()
+        .strip_prefix(UNRESOLVED_FORK_SOURCE)?
+        .rsplit_once(' ')?;
+    Some(UnresolvedForkClone {
+        attempt: PublishAttemptId::from_owned(attempt),
+        source_id: source_id.to_string(),
+        source_policy: source_policy.parse().ok()?,
+    })
 }
 
 /// Drop the attempt stamp once the fork's row has committed and no cleanup may
@@ -10236,11 +10257,40 @@ pub(crate) mod tests {
     const UNRESOLVED_FORKER: &str = "did:key:z6MkForkerRetryAAAAAAAAAAAAAAAAAAAAAAAA";
 
     #[cfg(feature = "s3")]
+    async fn source_repo(state: &crate::state::AppState) -> crate::db::RepoRecord {
+        state
+            .db
+            .get_repo(crate::db::normalize_owner_key(UNRESOLVED_SOURCE), "src")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[cfg(feature = "s3")]
     impl UnresolvedFork {
         async fn new(pool: &PgPool) -> Self {
+            Self::with_source(pool, false).await
+        }
+
+        /// `private` makes the source readable by the forker only.
+        async fn with_source(pool: &PgPool, private: bool) -> Self {
             let mock = S3Mock::start().await;
             let repos = TempDir::new().unwrap();
             let state = fork_state(&mock, pool, repos.path(), UNRESOLVED_SOURCE, "src").await;
+            if private {
+                let source = source_repo(&state).await;
+                state
+                    .db
+                    .set_visibility_rule(
+                        &source.id,
+                        "/",
+                        crate::db::VisibilityMode::A,
+                        &[UNRESOLVED_FORKER.to_string()],
+                        UNRESOLVED_SOURCE,
+                    )
+                    .await
+                    .unwrap();
+            }
             mock.fail_next_put_after_delivery();
             let err = do_fork(&state, UNRESOLVED_SOURCE, "src", UNRESOLVED_FORKER, "kept")
                 .await
@@ -10409,6 +10459,37 @@ pub(crate) mod tests {
         fork.mock.shutdown();
     }
 
+    /// The kept clone was taken while the source was private. Its owner has since
+    /// made the source public, maybe after removing content, so the fork must be
+    /// taken again: the old clone and archive would expose what was private.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_taken_again_after_a_visibility_change(pool: PgPool) {
+        let fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+
+        let (status, id) = fork.retry().await.expect("a fresh fork");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the clone taken while the source was private was published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        assert_ne!(id, fork.attempt);
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        fork.mock.shutdown();
+    }
+
     /// With the database gone, background recovery owns the attempt and may delete
     /// its clone and archive, so a later retry must not resume the same attempt.
     #[cfg(feature = "s3")]
@@ -10448,12 +10529,16 @@ pub(crate) mod tests {
         let disk = dir.path().join("fork.git");
         let attempt = PublishAttemptId::new();
         claim_fork_disk_path(&disk, &attempt);
-        mark_fork_unresolved(&disk, &attempt, "source-id");
+        let kept = UnresolvedForkClone {
+            attempt: attempt.clone(),
+            source_id: "source-id".to_string(),
+            source_policy: 7,
+        };
+        mark_fork_unresolved(&disk, &kept);
         assert!(unresolved_fork(&disk).is_none(), "no clone on disk");
 
         std::fs::create_dir_all(&disk).unwrap();
-        let (found, source) = unresolved_fork(&disk).expect("a kept clone");
-        assert_eq!((found, source.as_str()), (attempt.clone(), "source-id"));
+        assert_eq!(unresolved_fork(&disk), Some(kept));
         assert!(fork_clone_is_ours(&disk, &attempt));
         assert!(!fork_clone_is_ours(&disk, &PublishAttemptId::new()));
 
