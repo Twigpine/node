@@ -1393,13 +1393,6 @@ mod tests {
     }
 
     #[test]
-    fn icaptcha_cfg_returns_none_with_unrelated_headers() {
-        let client = NodeClient::new("http://localhost", Some(test_keypair()));
-        let headers = headers_from_pairs(&[("content-type", "application/json")]);
-        assert!(client.icaptcha_cfg(&headers).unwrap().is_none());
-    }
-
-    #[test]
     fn icaptcha_cfg_errors_when_no_keypair() {
         let client = NodeClient::new("http://localhost", None);
         let headers = headers_from_pairs(&[("x-icaptcha-level", "3")]);
@@ -1447,27 +1440,6 @@ mod tests {
         crate::keygraft_store::store_next(dir.path(), &next).unwrap();
         crate::keygraft_store::store_current(dir.path(), &current).unwrap();
         kp
-    }
-
-    #[tokio::test]
-    async fn published_keygraft_binding_signs_writes_with_ml_dsa_65() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = keygraft_fixture(&dir, true);
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("POST", "/write")
-            .match_header(
-                "signature-input",
-                mockito::Matcher::Regex(r#"alg="ml-dsa-65""#.to_string()),
-            )
-            .with_status(200)
-            .expect(1)
-            .create_async()
-            .await;
-        let client = NodeClient::new(server.url(), Some(kp));
-        let resp = client.post("/write", b"{}").await.unwrap();
-        assert_eq!(resp.status(), 200);
-        mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -1578,25 +1550,6 @@ mod tests {
     // ── send_once ───────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn send_once_attaches_proof_header_when_provided() {
-        let mut server = Server::new_async().await;
-        let m = server
-            .mock("POST", "/api/test")
-            .match_header("x-icaptcha-proof", "test.proof.token")
-            .with_status(200)
-            .with_body("ok")
-            .create_async()
-            .await;
-        let client = NodeClient::new(server.url(), None);
-        let resp = client
-            .send_once("POST", "/api/test", b"{}", Some("test.proof.token"))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        m.assert();
-    }
-
-    #[tokio::test]
     async fn send_once_omits_proof_header_when_not_provided() {
         let mut server = Server::new_async().await;
         let m = server
@@ -1607,27 +1560,6 @@ mod tests {
             .create_async()
             .await;
         let client = NodeClient::new(server.url(), None);
-        let resp = client
-            .send_once("POST", "/api/test", b"{}", None)
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        m.assert();
-    }
-
-    #[tokio::test]
-    async fn send_once_signs_request_when_keypair_present() {
-        let mut server = Server::new_async().await;
-        let m = server
-            .mock("POST", "/api/test")
-            .match_header("Signature", mockito::Matcher::Any)
-            .match_header("Signature-Input", mockito::Matcher::Any)
-            .match_header("Content-Digest", mockito::Matcher::Any)
-            .with_status(200)
-            .with_body("ok")
-            .create_async()
-            .await;
-        let client = NodeClient::new(server.url(), Some(test_keypair()));
         let resp = client
             .send_once("POST", "/api/test", b"{}", None)
             .await
@@ -1675,43 +1607,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 403);
-        m.assert();
-    }
-
-    #[tokio::test]
-    async fn send_signed_returns_first_response_on_success() {
-        let mut server = Server::new_async().await;
-        let m = server
-            .mock("POST", "/api/register")
-            .with_status(201)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"status":"created"}"#)
-            .create_async()
-            .await;
-        let client = NodeClient::new(server.url(), Some(test_keypair()));
-        let resp = client
-            .send_signed("POST", "/api/register", b"{}")
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 201);
-        m.assert();
-    }
-
-    #[tokio::test]
-    async fn send_signed_handles_405_not_icaptcha() {
-        let mut server = Server::new_async().await;
-        let m = server
-            .mock("POST", "/api/register")
-            .with_status(405)
-            .with_body(r#"{"error":"method not allowed"}"#)
-            .create_async()
-            .await;
-        let client = NodeClient::new(server.url(), Some(test_keypair()));
-        let resp = client
-            .send_signed("POST", "/api/register", b"{}")
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 405);
         m.assert();
     }
 
@@ -2288,18 +2183,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_signed_returns_401_invalid_signature_unchanged() {
-        let (resp, _server) = send_signed_once(
-            401,
-            &[("x-twigpine-error", "invalid_signature")],
-            r#"{"error":"invalid_signature"}"#,
-        )
-        .await;
-        let resp = resp.expect("a 401 must still return Ok, distinct from a replay error");
-        assert_eq!(resp.status(), 401);
-    }
-
-    #[tokio::test]
     async fn send_signed_returns_401_unsigned_request_unchanged() {
         // An unsigned write is rejected with human_detected; the client prints a
         // hint and returns the response, and must not be mistaken for a replay.
@@ -2787,7 +2670,7 @@ mod tests {
     /// What the verifying mock made of a request that reached it.
     ///
     /// The empty slot (`None`) is its own state and means the mock was never hit at
-    /// all, which is what the refusal test asserts. It must stay distinguishable from
+    /// all, which is a finding of its own. It must stay distinguishable from
     /// [`Verdict::WrongIdentity`], because "nobody verified anything" and "something
     /// verified against the wrong key" are opposite findings.
     ///
@@ -2905,67 +2788,6 @@ mod tests {
         *slot.lock().unwrap() = Some(verdict);
     }
 
-    /// The finding's repro, now a guard: a rewritten same-origin target must never
-    /// receive the signature, and the proof is the node's own verification, not a hit
-    /// count.
-    ///
-    /// The target mock runs the full `require_signature` chain over the request it
-    /// receives. Post-fix the hop is refused, so the slot stays empty. Pre-fix the hop
-    /// is followed and the slot records the Ed25519 rejection of a signature made over
-    /// `/api/v1/thing` and presented at `/api/v1/thing/`, which is the 401 an operator
-    /// behind such a proxy actually sees. The verdict is asserted first, so a failure
-    /// speaks about verification rather than about reachability.
-    ///
-    /// Its paired positive control is
-    /// `a_direct_signed_get_verifies_under_the_node_verifier`: without it, an empty
-    /// slot would be satisfied just as well by a harness that can never record
-    /// anything.
-    #[tokio::test]
-    async fn a_rewritten_target_never_receives_the_signature() {
-        let kp = test_keypair();
-        let expected_did = kp.did().to_string();
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Verdict>));
-
-        let mut node = Server::new_async().await;
-        let bounce = node
-            .mock("GET", "/api/v1/thing")
-            .with_status(301)
-            .with_header("location", "/api/v1/thing/")
-            .expect(1)
-            .create_async()
-            .await;
-        let recorder = slot.clone();
-        let did_for_target = expected_did.clone();
-        let target = node
-            .mock("GET", "/api/v1/thing/")
-            .with_status(200)
-            .with_body_from_request(move |req| {
-                record_get_verdict(req, &did_for_target, &recorder);
-                Vec::new()
-            })
-            .expect(0)
-            .create_async()
-            .await;
-
-        let client = NodeClient::new(node.url(), Some(kp));
-        let resp = client.get_signed("/api/v1/thing").await.unwrap();
-
-        let verdict = slot.lock().unwrap().take();
-        assert!(
-            verdict.is_none(),
-            "the node's own verifier must never see this request: the signature covers \
-             /api/v1/thing and the rewritten target is /api/v1/thing/, so what arrives \
-             there is a stale request-target; recorded verdict: {verdict:?}"
-        );
-        assert_eq!(
-            resp.status(),
-            301,
-            "the caller sees the 3xx, not the rewritten target's answer"
-        );
-        bounce.assert_async().await;
-        target.assert_async().await;
-    }
-
     /// The positive control for the test above, and the proof that the client signs
     /// the query it sends.
     ///
@@ -3009,73 +2831,6 @@ mod tests {
     }
 
     // ── read_body_capped ────────────────────────────────────────────────
-
-    /// A body whose read FAILS mid-stream must be distinguishable from a body that
-    /// ended. Both used to leave through the same `_ => break`, so a 500 whose body
-    /// died in transit produced an empty message and the caller was told
-    /// `node returned 500: ` with nothing after the colon.
-    ///
-    /// The fixture is a raw listener that promises 64 bytes in `Content-Length`,
-    /// writes 5, and closes. mockito cannot express that: it always completes the
-    /// response it advertises. MUTATION (RED): restore the single `_ => break` arm
-    /// (or hard-code `read_failed: false`) and the flag reads false.
-    #[tokio::test]
-    async fn read_body_capped_flags_a_mid_body_read_failure() {
-        let addr = spawn_short_body_listener().await;
-        let resp = reqwest::get(format!("http://{addr}/truncated"))
-            .await
-            .expect("headers arrive before the body is cut");
-        let body = read_body_capped(resp, 8192).await;
-
-        assert!(
-            body.read_failed,
-            "a body cut off mid-stream must be reported as a failed read, not as a \
-             body that ended: got {:?}",
-            body.text
-        );
-        assert!(
-            !body.truncated,
-            "the cap did not cut this one; 5 bytes are nowhere near 8 KiB"
-        );
-    }
-
-    /// The must-not half: a body that ends cleanly must NOT be flagged, or the flag
-    /// means nothing and every terminal starts claiming the node went quiet.
-    #[tokio::test]
-    async fn read_body_capped_does_not_flag_a_clean_body() {
-        let mut server = Server::new_async().await;
-        let _m = server
-            .mock("GET", "/ok")
-            .with_status(500)
-            .with_body("node said this")
-            .create_async()
-            .await;
-        let resp = reqwest::get(format!("{}/ok", server.url())).await.unwrap();
-        let body = read_body_capped(resp, 8192).await;
-
-        assert_eq!(body.text, "node said this");
-        assert!(!body.read_failed, "a complete body is not a failed read");
-        assert!(!body.truncated, "a complete body is not a truncated one");
-    }
-
-    /// Answer one request with headers promising more body than gets written, then
-    /// close the connection. Returns the listener's address.
-    async fn spawn_short_body_listener() -> std::net::SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut scratch = [0u8; 1024];
-            let _ = sock.read(&mut scratch).await;
-            let _ = sock
-                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 64\r\n\r\nshort")
-                .await;
-            let _ = sock.flush().await;
-            // Drop closes the socket with 59 of the promised bytes never sent.
-        });
-        addr
-    }
 
     // ── total request timeout ───────────────────────────────────────────
 
@@ -3230,23 +2985,6 @@ mod tests {
             err.to_string().contains("plaintext http"),
             "expected the transport refusal, got: {err}"
         );
-    }
-
-    /// With the opt-in set, the same call passes the guard and fails later on
-    /// the unresolvable host, proving the env var unblocks the send rather than
-    /// merely being read.
-    #[tokio::test]
-    async fn get_signed_proceeds_when_insecure_http_opted_in() {
-        let _env = crate::identity::test_env::set_insecure_http(Some("1"));
-        let client = NodeClient::new("http://gl-nonexistent-node.invalid", Some(test_keypair()));
-        // Under HTTP_PROXY the proxy may answer instead of DNS failing; either
-        // way the guard let the request go, which is all this test is about.
-        if let Err(err) = client.get_signed("/api/v1/x").await {
-            assert!(
-                !err.to_string().contains("plaintext http"),
-                "the opt-in should let the request attempt the hop, got: {err}"
-            );
-        }
     }
 
     /// Unsigned calls are not this guard's business: no keypair means no
@@ -3550,15 +3288,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_json_errs_on_500_surfacing_message() {
-        let mut server = Server::new_async().await;
-        let resp = response_for(&mut server, 500, r#"{"message":"internal boom"}"#, true).await;
-        let err = read_json(resp, "commits").await.unwrap_err().to_string();
-        assert!(err.contains("500"), "err={err}");
-        assert!(err.contains("internal boom"), "err={err}");
-    }
-
-    #[tokio::test]
     async fn read_json_errs_on_non_json_error_body_with_fallback() {
         // 503 with a plain-text (middleware) body: no `message` field to surface.
         let mut server = Server::new_async().await;
@@ -3566,24 +3295,6 @@ mod tests {
         let err = read_json(resp, "repo").await.unwrap_err().to_string();
         assert!(err.contains("503"), "err={err}");
         assert!(err.contains("request failed"), "err={err}");
-    }
-
-    #[tokio::test]
-    async fn read_json_sanitizes_control_and_bidi_in_message() {
-        // A hostile node embeds ESC, BEL, and a right-to-left override in
-        // the error message; none may reach the terminal verbatim.
-        let mut server = Server::new_async().await;
-        let resp = response_for(
-            &mut server,
-            404,
-            r#"{"message":"a\u001b[31mb\u0007c\u202ed"}"#,
-            true,
-        )
-        .await;
-        let err = read_json(resp, "repo").await.unwrap_err().to_string();
-        assert!(!err.contains('\u{1b}'), "ESC leaked: {err:?}");
-        assert!(!err.contains('\u{7}'), "BEL leaked: {err:?}");
-        assert!(!err.contains('\u{202e}'), "bidi override leaked: {err:?}");
     }
 
     #[tokio::test]

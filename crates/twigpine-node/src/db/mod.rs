@@ -1954,7 +1954,7 @@ const MIGRATIONS: &[Migration] = &[
             // whole) so `did:key:X` and `did:gitlawb:X` no longer collapse. Swap
             // the index that backs it: drop the last-segment one from v1 and build
             // the matching expression index. The CASE must stay byte-for-byte in
-            // sync with DEDUP_CTE / count_repos_deduped or Postgres won't use it.
+            // sync with DEDUP_CTE or Postgres won't use it.
             "DROP INDEX IF EXISTS idx_repos_owner_short_name",
             // Keep byte-identical to OWNER_KEY_CASE_SQL so Postgres uses the index.
             "CREATE INDEX IF NOT EXISTS idx_repos_owner_key_name ON repos ((CASE WHEN owner_did LIKE 'did:key:%' AND position(':' in substr(owner_did, 9)) = 0 THEN substr(owner_did, 9) ELSE owner_did END), name)",
@@ -4650,20 +4650,6 @@ impl Db {
         Ok(row.map(row_to_repo))
     }
 
-    #[allow(dead_code)]
-    pub async fn list_repos(&self, owner_did: &str) -> Result<Vec<RepoRecord>> {
-        let rows = sqlx::query(
-            "SELECT id, name, owner_did, description, is_public, default_branch,
-                    created_at, updated_at, disk_path, forked_from, machine_id
-             FROM repos WHERE owner_did = $1 ORDER BY updated_at DESC",
-        )
-        .bind(owner_did)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.into_iter().map(row_to_repo).collect())
-    }
-
     /// One keyset page of raw repo rows for the IPFS object scan (`api::ipfs`) —
     /// NOT deduped (a mirror row and its canonical row both appear), since that
     /// scan must see every physical row. Listing surfaces dedupe via
@@ -4759,8 +4745,7 @@ impl Db {
     /// otherwise keep the full DID. That is the exact normalization in
     /// `crate::api::did_matches`, so `did:key:X` and a bare `X` collapse while
     /// distinct DID methods (`did:gitlawb:X`) never merge. The
-    /// CASE is repeated verbatim in `count_repos_deduped` and the v7 index and must
-    /// stay byte-identical or Postgres stops using the index.
+    /// CASE is repeated verbatim in the v7 index and must stay byte-identical or Postgres stops using the index.
     /// The canonical row wins (mirror rows carry a slash-form `id` written only by
     /// `upsert_mirror_repo`), ties broken by earliest `created_at` then `id` so a
     /// full tie still picks a deterministic survivor. `list_all_repos_deduped_with_stars`,
@@ -5140,27 +5125,6 @@ impl Db {
             }
         }
         Ok(out)
-    }
-
-    /// Count of distinct logical repos (mirror + canonical collapsed). Uses the
-    /// same did:key-aware owner-key grouping as `DEDUP_CTE` (the CASE must stay
-    /// byte-identical); the marker/tiebreak only decide which row would survive,
-    /// not the group count, so they are not needed here.
-    ///
-    /// `/api/v1/stats` no longer calls this — it counts only anonymously-listable
-    /// repos to avoid a count oracle (#104). Retained as the tested reference
-    /// implementation of the unfiltered dedup count: its tests pin the `DEDUP_CTE`
-    /// CASE that the live list paths depend on. Allowed dead outside tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn count_repos_deduped(&self) -> Result<i64> {
-        let sql = format!(
-            "SELECT COUNT(DISTINCT ({key}, name)) AS cnt FROM repos",
-            key = OWNER_KEY_CASE_SQL
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.get::<i64, _>("cnt"))
     }
 
     pub async fn touch_repo(&self, id: &str) -> Result<()> {
@@ -6804,24 +6768,6 @@ impl Db {
                 }
             }
         }
-    }
-
-    pub async fn mark_sync_done(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE sync_queue SET status = 'done', processed_at = $1 WHERE id = $2")
-            .bind(Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn mark_sync_failed(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE sync_queue SET status = 'failed', processed_at = $1 WHERE id = $2")
-            .bind(Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 }
 
@@ -8584,8 +8530,8 @@ impl Db {
             // still blocks the page.
             let merge = async {
                 let mut tx = self.pool.begin().await?;
-                let existing: Option<(serde_json::Value, Option<i32>, String)> = sqlx::query_as(
-                    r#"SELECT parsed_report, accepted_ordinal, state FROM receive_pack_requests
+                let existing: Option<(serde_json::Value, String)> = sqlx::query_as(
+                    r#"SELECT parsed_report, state FROM receive_pack_requests
                        WHERE id = $1 AND state IN ($2, $3, $4, $5)
                        FOR UPDATE"#,
                 )
@@ -8596,7 +8542,7 @@ impl Db {
                 .bind(request_state::QUARANTINED)
                 .fetch_optional(&mut *tx)
                 .await?;
-                let Some((stored_report, stored_ordinal, stored_state)) = existing else {
+                let Some((stored_report, stored_state)) = existing else {
                     return Ok(0);
                 };
                 if stored_state == request_state::COMPLETE
@@ -8629,8 +8575,7 @@ impl Db {
                 .await?;
                 tx.commit().await?;
                 // accepted_ordinal intentionally untouched: the stored value
-                // (captured above as stored_ordinal) remains the event key.
-                let _ = stored_ordinal;
+                // remains the event key.
                 Ok(update_res.rows_affected())
             };
             match tokio::time::timeout(std::time::Duration::from_secs(10), merge).await {
@@ -9176,42 +9121,6 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
-    }
-
-    /// Delete a row by id. Called by the recovery drain AFTER the push
-    /// event, the cert, and the anchor job have all landed. A subsequent
-    /// drain pass is a no-op for the same transition because the row is
-    /// gone and the deterministic artifact ids collide on `ON CONFLICT`.
-    #[allow(dead_code)] // wired by the handler refactor in the next slice
-    pub async fn delete_pending_ref_transition(&self, id: &str) -> Result<u64> {
-        let res = sqlx::query("DELETE FROM pending_ref_transitions WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Look up the deterministic `id` of a `pending_ref_transitions`
-    /// row by `(request_id, ref_name)`. Returns `Ok(None)` if no
-    /// such row exists (e.g. a ref that the report-status excluded
-    /// from the durable effects). The live handler uses this to
-    /// target per-ref cleanup after effects land so it can delete
-    /// only the rows whose required writes succeeded.
-    #[allow(dead_code)]
-    pub async fn lookup_pending_ref_transition_id(
-        &self,
-        request_id: &str,
-        ref_name: &str,
-    ) -> Result<Option<String>> {
-        let row = sqlx::query(
-            "SELECT id FROM pending_ref_transitions
-             WHERE request_id = $1 AND ref_name = $2",
-        )
-        .bind(request_id)
-        .bind(ref_name)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| r.get::<String, _>("id")))
     }
 
     /// Delete specific applied children by id after their effects
@@ -17131,11 +17040,17 @@ mod migration_tests {
                 .await
                 .unwrap();
         for (repo, id) in &ids {
-            if repo.ends_with("failed") {
-                db.mark_sync_failed(id).await.unwrap();
+            let status = if repo.ends_with("failed") {
+                "failed"
             } else {
-                db.mark_sync_done(id).await.unwrap();
-            }
+                "done"
+            };
+            sqlx::query("UPDATE sync_queue SET status = $1 WHERE id = $2")
+                .bind(status)
+                .bind(id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
         }
 
         assert!(db.dequeue_pending_syncs(10).await.unwrap().is_empty());
@@ -20665,8 +20580,7 @@ mod dedup_db_tests {
 
     /// Same name and base58 id but different DID methods (`did:key` vs
     /// `did:gitlawb`) must NOT collapse: the grouping key strips only `did:key:`
-    /// and leaves other methods whole, matching crate::api::did_matches. Both the
-    /// list (DEDUP_CTE) and count (count_repos_deduped) paths must agree.
+    /// and leaves other methods whole, matching crate::api::did_matches.
     #[sqlx::test]
     async fn deduped_keeps_distinct_did_methods_apart(pool: PgPool) {
         let db = db(pool).await;
@@ -20693,11 +20607,6 @@ mod dedup_db_tests {
 
         let out = db.list_all_repos_deduped().await.unwrap();
         assert_eq!(out.len(), 2, "distinct DID methods are distinct owners");
-        assert_eq!(
-            db.count_repos_deduped().await.unwrap(),
-            2,
-            "count path agrees with the list path",
-        );
     }
 
     /// SQL residual-colon guard: a malformed `did:key:did:gitlawb:X` strips to a
@@ -20733,11 +20642,6 @@ mod dedup_db_tests {
             out.len(),
             2,
             "wrapped full DID stays distinct from the method DID"
-        );
-        assert_eq!(
-            db.count_repos_deduped().await.unwrap(),
-            2,
-            "count path agrees with the list path",
         );
     }
 
@@ -20786,11 +20690,6 @@ mod dedup_db_tests {
             2,
             "`did:key:` and the empty owner collapse on the empty key; the real id is separate"
         );
-        assert_eq!(
-            db.count_repos_deduped().await.unwrap(),
-            2,
-            "count path agrees with the list path",
-        );
     }
 
     /// Distinct repos are preserved and ordered by most recent activity.
@@ -20822,38 +20721,6 @@ mod dedup_db_tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].name, "beta", "most recently updated first");
         assert_eq!(out[1].name, "alpha");
-    }
-
-    /// count_repos_deduped counts logical repos, not raw rows.
-    #[sqlx::test]
-    async fn count_repos_deduped_counts_logical_repos(pool: PgPool) {
-        let db = db(pool).await;
-        // One logical repo (canonical + mirror) plus one standalone.
-        db.create_repo(&rec(
-            "uuid-c",
-            "did:key:z6Mkwbud",
-            "nipmod",
-            "real",
-            "2026-01-15T00:00:00Z",
-            "2026-01-15T00:00:00Z",
-        ))
-        .await
-        .unwrap();
-        db.upsert_mirror_repo("z6Mkwbud", "nipmod", "/srv/m", None, false)
-            .await
-            .unwrap();
-        db.create_repo(&rec(
-            "uuid-d",
-            "did:key:z6Other",
-            "solo",
-            "real",
-            "2026-01-16T00:00:00Z",
-            "2026-01-16T00:00:00Z",
-        ))
-        .await
-        .unwrap();
-
-        assert_eq!(db.count_repos_deduped().await.unwrap(), 2);
     }
 
     /// Full tie (same mirror-status and created_at within a group) resolves to a
@@ -20943,52 +20810,13 @@ mod dedup_db_tests {
             "a mirror-only group still yields one logical repo"
         );
         assert_eq!(out[0].id, "z6Lonely/orphan");
-        assert_eq!(db.count_repos_deduped().await.unwrap(), 1);
     }
 
-    /// Degenerate empty table: deduped list is empty and the count is 0, no error.
+    /// Degenerate empty table: deduped list is empty, no error.
     #[sqlx::test]
     async fn deduped_empty_table(pool: PgPool) {
         let db = db(pool).await;
         assert!(db.list_all_repos_deduped().await.unwrap().is_empty());
-        assert_eq!(db.count_repos_deduped().await.unwrap(), 0);
-    }
-
-    /// count_repos_deduped and list_all_repos_deduped must agree: the count is the
-    /// number of logical repos the list returns. Guards the two independent SQL
-    /// queries against drifting on the grouping key.
-    #[sqlx::test]
-    async fn deduped_count_matches_list_len(pool: PgPool) {
-        let db = db(pool).await;
-        // Two logical repos: one canonical+mirror pair, one standalone canonical.
-        db.create_repo(&rec(
-            "uuid-1",
-            "did:key:z6Pair",
-            "shared",
-            "real",
-            "2026-01-01T00:00:00Z",
-            "2026-01-01T00:00:00Z",
-        ))
-        .await
-        .unwrap();
-        db.upsert_mirror_repo("z6Pair", "shared", "/srv/m", None, false)
-            .await
-            .unwrap();
-        db.create_repo(&rec(
-            "uuid-2",
-            "did:key:z6Solo",
-            "solo",
-            "real",
-            "2026-01-02T00:00:00Z",
-            "2026-01-02T00:00:00Z",
-        ))
-        .await
-        .unwrap();
-
-        let list_len = db.list_all_repos_deduped().await.unwrap().len() as i64;
-        let count = db.count_repos_deduped().await.unwrap();
-        assert_eq!(list_len, 2);
-        assert_eq!(count, list_len, "count must equal the deduped list length");
     }
 
     /// get_repo must prefer the canonical row over the mirror row when both match,
@@ -25777,17 +25605,7 @@ mod peers_table_writer_guard {
         // bypass went RED, the identical statement split across lines
         // stayed GREEN. Offsets are mapped back to line numbers so each
         // statement is still attributed to the function that issues it.
-        let mut flat = String::with_capacity(src.len());
-        let mut starts: Vec<(usize, usize)> = Vec::new(); // (offset, line index)
-        for (idx, line) in src.lines().enumerate() {
-            starts.push((flat.len(), idx));
-            flat.push_str(&line.trim().to_lowercase());
-            flat.push(' ');
-        }
-        let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-
-        // Re-derive offsets against the collapsed text by walking it once.
-        let mut collapsed = String::with_capacity(flat.len());
+        let mut collapsed = String::with_capacity(src.len());
         let mut owners: Vec<usize> = Vec::new(); // line index per byte
         for (idx, line) in src.lines().enumerate() {
             for tok in line.trim().to_lowercase().split_whitespace() {
@@ -26399,7 +26217,9 @@ mod pending_ref_transition_tests {
 
         // After the work lands, the drain deletes the row. A third pass
         // sees nothing.
-        db.delete_pending_ref_transition(&row.id).await.unwrap();
+        db.delete_pending_ref_transitions_by_ids(std::slice::from_ref(&row.id))
+            .await
+            .unwrap();
         let third = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert!(third.is_empty(), "the row is gone after recovery");
     }
@@ -26575,40 +26395,6 @@ mod pending_ref_transition_tests {
             rows[0].cancelled_at.is_none(),
             "uncertain row must leave cancelled_at null"
         );
-    }
-
-    #[sqlx::test]
-    async fn lookup_pending_ref_transition_id_returns_named_ref(pool: PgPool) {
-        // P1 (reviewer-1 round 4): the per-ref cleanup loop needs
-        // to map (request_id, ref_name) → row_id. Verify the
-        // lookup returns the correct id for the ref it was
-        // inserted with, and `None` for an absent one.
-        let db = db(pool).await;
-        db.insert_pending_ref_transitions(
-            "req-lookup",
-            "repo-1",
-            "did:key:node",
-            "did:key:pusher",
-            &[
-                ref_update("refs/heads/main", &"a".repeat(40), &"b".repeat(40)),
-                ref_update("refs/heads/feature", &"c".repeat(40), &"d".repeat(40)),
-            ],
-            "Signature: sig=...",
-            "Signature-Input: ...",
-            "Content-Digest: ...",
-        )
-        .await
-        .unwrap();
-        let main_id = db
-            .lookup_pending_ref_transition_id("req-lookup", "refs/heads/main")
-            .await
-            .unwrap();
-        assert!(main_id.is_some(), "main row id is present");
-        let absent = db
-            .lookup_pending_ref_transition_id("req-lookup", "refs/heads/never")
-            .await
-            .unwrap();
-        assert!(absent.is_none(), "absent ref returns None");
     }
 
     #[sqlx::test]

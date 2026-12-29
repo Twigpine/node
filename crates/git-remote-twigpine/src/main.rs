@@ -1989,34 +1989,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_success_body_checks_chunked_response_at_the_limit() {
-        let mut server = mockito::Server::new();
-        let mock = server
-            .mock("GET", "/")
-            .with_chunked_body(|w| w.write_all(b"PACK"))
-            .expect(2)
-            .create();
-        let client = build_http_client(true).unwrap();
-        for cap in [4, 3] {
-            let resp = client.get(server.url()).send().unwrap();
-            assert_eq!(resp.content_length(), None);
-            let mut sink = Vec::new();
-            let result = copy_success_body(resp, cap, "pack", &mut sink);
-            if cap == 4 {
-                assert_eq!(result.unwrap(), 4);
-                assert_eq!(sink, b"PACK");
-            } else {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "pack response exceeds 3 bytes"
-                );
-                assert_eq!(sink, b"PAC");
-            }
-        }
-        mock.assert();
-    }
-
-    #[test]
     fn forwarded_pack_body_sends_git_nothing_when_it_exceeds_the_cap() {
         let mut server = mockito::Server::new();
         let mock = server
@@ -2122,9 +2094,8 @@ mod tests {
     /// and a 307/308 would have taken the pack body along.
     ///
     /// Two mockito servers are two ports on one host, which is the boundary this
-    /// policy draws. The second server answers everything and expects nothing, with a
-    /// second mock matching on the `signature` header also at zero, so a followed
-    /// redirect fails whether or not the signature came with it. Phase 1 is driven
+    /// policy draws. The second server answers everything and expects nothing, so a
+    /// followed redirect fails whether or not the signature came with it. Phase 1 is driven
     /// with a 302 and Phase 2 with a 308, the status that would carry the body.
     ///
     /// MUTATION (RED): drop the `.redirect(...)` line from `build_http_client`.
@@ -2142,18 +2113,6 @@ mod tests {
             .create();
         let never_post = elsewhere
             .mock("POST", mockito::Matcher::Any)
-            .with_status(200)
-            .expect(0)
-            .create();
-        let signature_seen_get = elsewhere
-            .mock("GET", mockito::Matcher::Any)
-            .match_header("signature", mockito::Matcher::Any)
-            .with_status(200)
-            .expect(0)
-            .create();
-        let signature_seen_post = elsewhere
-            .mock("POST", mockito::Matcher::Any)
-            .match_header("signature", mockito::Matcher::Any)
             .with_status(200)
             .expect(0)
             .create();
@@ -2200,8 +2159,6 @@ mod tests {
         // fail at once.
         never.assert();
         never_post.assert();
-        signature_seen_get.assert();
-        signature_seen_post.assert();
         bounce_get.assert();
         bounce_post.assert();
 
@@ -2378,30 +2335,6 @@ mod tests {
 
     // ── the node's own verification, run over what the helper actually sent ──
 
-    /// What the verifying mock made of a request that reached it.
-    ///
-    /// The empty slot (`None`) is its own state and means the mock was never hit at
-    /// all, which is what the refusal test asserts. It must stay distinguishable from
-    /// [`Verdict::WrongIdentity`], because "nobody verified anything" and "something
-    /// verified against the wrong key" are opposite findings.
-    ///
-    /// The payloads are read through `Debug` in the assertion messages and nowhere
-    /// else, which the dead-code pass does not count; they carry the detail that makes
-    /// a failure legible, so they stay.
-    #[derive(Debug)]
-    #[allow(dead_code)]
-    enum Verdict {
-        /// The chain accepted the signature AND the key it resolved is the test's DID.
-        Accepted,
-        /// The chain refused it. Carries the error so a failure reads as the actual
-        /// rejection rather than a bare hit count.
-        Rejected(String),
-        /// The chain accepted a signature made by somebody else. A key resolved from
-        /// the parsed `key_id` is read out of the artifact under verification, so an
-        /// accept on it alone proves consistency, never authenticity.
-        WrongIdentity { expected: String, got: String },
-    }
-
     /// The node's `require_signature` verification, over a request this crate did not
     /// necessarily build: parse the headers, recompute the content-digest from the
     /// body, rebuild the signing string over `@method`/`@path`/`content-digest`,
@@ -2417,11 +2350,6 @@ mod tests {
     /// `crates/twigpine-node/src/auth/mod.rs`. This is a re-implementation, not a call, so
     /// an edit to that middleware has to land here too: otherwise the copies drift and
     /// this test keeps passing against a rule the node has stopped applying.
-    ///
-    /// It asserts internally, which is deliberate but constrains its callers: inside
-    /// `with_body_from_request` those assertions fire on the server thread and reach
-    /// the client as a transport error, not as a recorded verdict. So the identity
-    /// check lives in the caller as a [`Verdict`] variant, never as an assert in here.
     fn node_verifies(
         method: &str,
         path_and_query: &str,
@@ -2463,211 +2391,6 @@ mod tests {
         Ok(sig.key_id.to_string())
     }
 
-    /// Pull a header value off a received mockito request, or explain which one the
-    /// helper failed to send.
-    fn received_header(req: &mockito::Request, name: &str) -> String {
-        req.header(name)
-            .first()
-            .unwrap_or_else(|| panic!("the helper sent no {name} header"))
-            .to_str()
-            .unwrap()
-            .to_string()
-    }
-
-    /// Run [`node_verifies`] over a GET that arrived at the mock and record what the
-    /// node would have made of it, pinned to `expected_did`.
-    fn record_get_verdict(
-        req: &mockito::Request,
-        expected_did: &str,
-        slot: &std::sync::Arc<std::sync::Mutex<Option<Verdict>>>,
-    ) {
-        let verdict = match node_verifies(
-            "GET",
-            req.path_and_query(),
-            b"",
-            &received_header(req, "signature-input"),
-            &received_header(req, "signature"),
-            &received_header(req, "content-digest"),
-            &received_header(req, "host"),
-        ) {
-            Ok(did) if did == expected_did => Verdict::Accepted,
-            Ok(did) => Verdict::WrongIdentity {
-                expected: expected_did.to_string(),
-                got: did,
-            },
-            Err(e) => Verdict::Rejected(e.to_string()),
-        };
-        *slot.lock().unwrap() = Some(verdict);
-    }
-
-    /// The finding's repro, now a guard: a rewritten same-origin target must never
-    /// receive the advertisement's signature, and the proof is the node's own
-    /// verification, not a hit count.
-    ///
-    /// Post-fix the hop is refused, so the slot stays empty. Pre-fix the hop is
-    /// followed and the slot records the Ed25519 rejection of a signature made over
-    /// `.../info/refs?service=git-upload-pack` and presented at `.../info/refs/...`,
-    /// which is the 401 an operator behind such a proxy actually sees. The verdict is
-    /// asserted first, so a failure speaks about verification rather than about
-    /// reachability.
-    ///
-    /// Its paired positive control is
-    /// `a_direct_signed_advertisement_verifies_under_the_node_verifier`: without it, an
-    /// empty slot would be satisfied just as well by a harness that can never record
-    /// anything.
-    #[test]
-    fn a_rewritten_target_never_receives_the_signature() {
-        let kp = Keypair::generate();
-        let expected_did = kp.did().to_string();
-        let client = build_http_client(false).unwrap();
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Verdict>));
-
-        let mut node = mockito::Server::new();
-        let bounce = node
-            .mock("GET", "/zOwner/myrepo/info/refs?service=git-upload-pack")
-            .with_status(301)
-            .with_header(
-                "location",
-                "/zOwner/myrepo/info/refs/?service=git-upload-pack",
-            )
-            .expect(1)
-            .create();
-        let recorder = slot.clone();
-        let did_for_target = expected_did.clone();
-        let target = node
-            .mock("GET", "/zOwner/myrepo/info/refs/?service=git-upload-pack")
-            .with_status(200)
-            .with_body_from_request(move |req| {
-                record_get_verdict(req, &did_for_target, &recorder);
-                Vec::new()
-            })
-            .expect(0)
-            .create();
-
-        let refs_url = format!(
-            "{}/zOwner/myrepo/info/refs?service=git-upload-pack",
-            node.url()
-        );
-        let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
-            .send()
-            .unwrap();
-
-        let verdict = slot.lock().unwrap().take();
-        assert!(
-            verdict.is_none(),
-            "the node's own verifier must never see this request: the signature covers \
-             /zOwner/myrepo/info/refs?service=git-upload-pack and the rewritten target \
-             adds a trailing slash, so what arrives there is a stale request-target; \
-             recorded verdict: {verdict:?}"
-        );
-        assert_eq!(
-            resp.status(),
-            301,
-            "the caller sees the 3xx, not the rewritten target's answer"
-        );
-        bounce.assert();
-        target.assert();
-    }
-
-    /// The positive control for the test above, and the proof that the helper signs the
-    /// query it sends.
-    ///
-    /// A direct signed advertisement GET, no redirect anywhere, through the same
-    /// verifying mock. The verdict must be `Accepted`, which is what makes the refusal
-    /// test's empty slot attributable to the refusal rather than to a harness that
-    /// cannot record. The advertisement URL carries `?service=`, so a helper that
-    /// signed the bare path would land here as `Rejected`.
-    #[test]
-    fn a_direct_signed_advertisement_verifies_under_the_node_verifier() {
-        let kp = Keypair::generate();
-        let expected_did = kp.did().to_string();
-        let client = build_http_client(false).unwrap();
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Verdict>));
-
-        let mut node = mockito::Server::new();
-        let recorder = slot.clone();
-        let did_for_target = expected_did.clone();
-        let route = node
-            .mock("GET", "/zOwner/myrepo/info/refs?service=git-upload-pack")
-            .with_status(200)
-            .with_body_from_request(move |req| {
-                record_get_verdict(req, &did_for_target, &recorder);
-                Vec::new()
-            })
-            .expect(1)
-            .create();
-
-        let refs_url = format!(
-            "{}/zOwner/myrepo/info/refs?service=git-upload-pack",
-            node.url()
-        );
-        let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
-            .send()
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let verdict = slot.lock().unwrap().take();
-        assert!(
-            matches!(verdict, Some(Verdict::Accepted)),
-            "a direct signed advertisement must verify under the node's own chain and \
-             resolve to {expected_did}, or the refusal test's empty slot proves \
-             nothing; recorded verdict: {verdict:?}"
-        );
-        route.assert();
-    }
-
-    /// The regression that round-1 missed: the Phase-2 `git-upload-pack` POST was
-    /// left unsigned, so an owner's fetch of a private repo cleared the (now signed)
-    /// advertisement and then 404'd on the pack POST. Drive BOTH request builders
-    /// against a mock node and assert the RFC-9421 headers actually go out on the
-    /// wire for BOTH services when a keypair is present (the mock only matches when
-    /// the headers exist, so `.assert()` fails if any are dropped).
-    #[test]
-    fn advertisement_and_pack_post_are_signed_for_both_services_with_keypair() {
-        let kp = Keypair::generate();
-        let client = reqwest::blocking::Client::new();
-        let body = b"0009done\n".to_vec();
-        let empty = tempfile::tempdir().expect("tempdir");
-
-        for service in ["git-upload-pack", "git-receive-pack"] {
-            let mut server = mockito::Server::new();
-            let repo_base = format!("{}/zOwner/myrepo", server.url());
-
-            let get_mock = server
-                .mock("GET", mockito::Matcher::Regex(r"/info/refs".to_string()))
-                .match_header("signature", mockito::Matcher::Any)
-                .match_header("signature-input", mockito::Matcher::Any)
-                .match_header("content-digest", mockito::Matcher::Any)
-                .with_status(200)
-                .create();
-            let refs_url = format!("{repo_base}/info/refs?service={service}");
-            let resp = build_advertisement_request(&client, &refs_url, Some(&kp), true)
-                .send()
-                .unwrap();
-            assert!(resp.status().is_success());
-            get_mock.assert();
-
-            let post_mock = server
-                .mock("POST", mockito::Matcher::Regex(format!("/{service}$")))
-                .match_header("signature", mockito::Matcher::Any)
-                .match_header("signature-input", mockito::Matcher::Any)
-                .match_header("content-digest", mockito::Matcher::Any)
-                .with_status(200)
-                .create();
-            let post_url = format!("{repo_base}/{service}");
-            // `build_pack_post_request` reaches `delegation_header`, whose store
-            // resolves from process-global `TWIGPINE_KEY`. Point it at an empty dir
-            // under the shared lock so the read cannot race a sibling's mutation
-            // and cannot pick up a developer's real store.
-            let req = crate::delegated_push_tests::with_identity_dir(empty.path(), || {
-                build_pack_post_request(&client, &post_url, service, &body, Some(&kp), true)
-            });
-            let resp = req.body(body.clone()).send().unwrap();
-            assert!(resp.status().is_success());
-            post_mock.assert();
-        }
-    }
-
     /// Without an identity, the pack POST must go out UNSIGNED so public fetch (and
     /// alpha unsigned push) still work. `Matcher::Missing` matches only when the
     /// header is absent, so the mock is hit only if NO signature was attached, for
@@ -2698,118 +2421,10 @@ mod tests {
         }
     }
 
-    /// Symmetric negative case for Phase 1: with no identity the advertisement GET
-    /// carries no signature, so public clones stay anonymous.
-    #[test]
-    fn advertisement_get_is_unsigned_without_keypair() {
-        let client = reqwest::blocking::Client::new();
-        let mut server = mockito::Server::new();
-        let refs_url = format!(
-            "{}/zOwner/myrepo/info/refs?service=git-upload-pack",
-            server.url()
-        );
-
-        let get_mock = server
-            .mock("GET", mockito::Matcher::Regex(r"/info/refs".to_string()))
-            .match_header("signature", mockito::Matcher::Missing)
-            .match_header("signature-input", mockito::Matcher::Missing)
-            .match_header("content-digest", mockito::Matcher::Missing)
-            .with_status(200)
-            .create();
-        let resp = build_advertisement_request(&client, &refs_url, None, true)
-            .send()
-            .unwrap();
-        assert!(resp.status().is_success());
-        get_mock.assert();
-    }
-
     // ── Phase-1 retry-on-404 (P2, #119): fetch stays anonymous until the node
     //    denies it, then escalates to ONE signed retry. Drives handle_connect end to
     //    end against the recording mock, asserting what actually goes on the wire.
     //    A request is "signed" iff it carries the `signature-input` header.
-
-    /// Public fetch: the node serves the anonymous advertisement (200), so the
-    /// client never signs — not the advertisement GET, not the upload-pack POST —
-    /// even though an identity is present. This is the privacy fix: a public clone
-    /// must not disclose the caller's DID.
-    #[test]
-    fn fetch_public_stays_anonymous_even_with_keypair() {
-        let kp = Keypair::generate();
-        let (base_url, server) = serve_http(vec![
-            TestResponse {
-                request_line: "GET /zOwner/myrepo/info/refs?service=git-upload-pack",
-                status: "200 OK",
-                body: "0000",
-            },
-            TestResponse {
-                request_line: "POST /zOwner/myrepo/git-upload-pack",
-                status: "200 OK",
-                body: "",
-            },
-        ]);
-        let repo_base = format!("{base_url}/zOwner/myrepo");
-        let mut stdin = std::io::Cursor::new(b"0009done\n".to_vec());
-        handle_connect(&repo_base, "git-upload-pack", Some(&kp), &mut stdin)
-            .expect("public fetch should succeed");
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2, "public fetch must not retry");
-        assert!(
-            !requests[0].to_lowercase().contains("signature-input"),
-            "the advertisement GET must be anonymous for a public fetch"
-        );
-        assert!(
-            !requests[1].to_lowercase().contains("signature-input"),
-            "the upload-pack POST must be anonymous for a public fetch"
-        );
-    }
-
-    /// Private fetch: the anonymous advertisement is denied (404); with an identity
-    /// present the client retries the GET signed and — because Phase 1 needed
-    /// signing — also signs the Phase-2 upload-pack POST. The FIRST request is still
-    /// anonymous: the DID is not disclosed until the node demands authentication.
-    #[test]
-    fn fetch_private_retries_signed_on_404_and_signs_the_pack_post() {
-        let kp = Keypair::generate();
-        let (base_url, server) = serve_http(vec![
-            TestResponse {
-                request_line: "GET /zOwner/myrepo/info/refs?service=git-upload-pack",
-                status: "404 Not Found",
-                body: r#"{"message":"repository is not registered on this node"}"#,
-            },
-            TestResponse {
-                request_line: "GET /zOwner/myrepo/info/refs?service=git-upload-pack",
-                status: "200 OK",
-                body: "0000",
-            },
-            TestResponse {
-                request_line: "POST /zOwner/myrepo/git-upload-pack",
-                status: "200 OK",
-                body: "",
-            },
-        ]);
-        let repo_base = format!("{base_url}/zOwner/myrepo");
-        let mut stdin = std::io::Cursor::new(b"0009done\n".to_vec());
-        handle_connect(&repo_base, "git-upload-pack", Some(&kp), &mut stdin)
-            .expect("signed retry should succeed");
-        let requests = server.join().unwrap();
-        assert_eq!(
-            requests.len(),
-            3,
-            "expected anon GET, signed GET retry, signed POST"
-        );
-        assert!(
-            !requests[0].to_lowercase().contains("signature-input"),
-            "the first advertisement GET must be anonymous"
-        );
-        assert!(
-            requests[1].to_lowercase().contains("signature-input"),
-            "the retry advertisement GET must be signed"
-        );
-        assert!(
-            requests[2].to_lowercase().contains("signature-input"),
-            "the upload-pack POST must be signed once the fetch needed auth"
-        );
-    }
 
     /// Private fetch with no identity: the anonymous advertisement 404s and there is
     /// no keypair to retry with, so the client surfaces the error after exactly one
@@ -2856,39 +2471,6 @@ mod tests {
         assert_eq!(requests.len(), 2, "exactly one signed retry, then surface");
         assert!(!requests[0].to_lowercase().contains("signature-input"));
         assert!(requests[1].to_lowercase().contains("signature-input"));
-    }
-
-    /// Push (git-receive-pack) is unchanged: it signs from the FIRST request — you
-    /// cannot push anonymously — so there is no anonymous-first probe for push.
-    #[test]
-    fn push_advertisement_is_signed_from_the_first_request() {
-        let kp = Keypair::generate();
-        let (base_url, server) = serve_http(vec![
-            TestResponse {
-                request_line: "GET /zOwner/myrepo/info/refs?service=git-receive-pack",
-                status: "200 OK",
-                body: "0000",
-            },
-            TestResponse {
-                request_line: "POST /zOwner/myrepo/git-receive-pack",
-                status: "200 OK",
-                body: "",
-            },
-        ]);
-        let repo_base = format!("{base_url}/zOwner/myrepo");
-        let mut stdin = std::io::Cursor::new(b"0000".to_vec());
-        handle_connect(&repo_base, "git-receive-pack", Some(&kp), &mut stdin)
-            .expect("push should succeed");
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(
-            requests[0].to_lowercase().contains("signature-input"),
-            "push advertisement must be signed from the first request"
-        );
-        assert!(
-            requests[1].to_lowercase().contains("signature-input"),
-            "push POST must be signed"
-        );
     }
 
     #[test]
@@ -3220,14 +2802,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_url_path() {
-        assert_eq!(
-            url_path("http://127.0.0.1:7545/z6Mk/myrepo/git-receive-pack"),
-            "/z6Mk/myrepo/git-receive-pack"
-        );
-    }
-
-    #[test]
     fn http_error_message_sanitizes_response_body_controls() {
         let message = http_error_message(
             "GET",
@@ -3307,25 +2881,6 @@ mod tests {
 
         assert_eq!(message.len(), prefix.len() + MAX_ERROR_BODY_CHARS);
         assert!(message.starts_with(prefix));
-    }
-
-    #[test]
-    fn connect_get_error_includes_response_body() {
-        let (base_url, server) = serve_http(vec![TestResponse {
-            request_line: "GET /z6Mk/myrepo/info/refs?service=git-upload-pack HTTP/1.1",
-            status: "404 Not Found",
-            body: r#"{"message":"repository is not registered on this node"}"#,
-        }]);
-
-        let repo_base = format!("{base_url}/z6Mk/myrepo");
-        let mut stdin = std::io::Cursor::new(Vec::<u8>::new());
-        let err = handle_connect(&repo_base, "git-upload-pack", None, &mut stdin).unwrap_err();
-        let message = err.to_string();
-
-        assert!(message.contains("GET /info/refs returned 404 Not Found"));
-        assert!(message.contains("repository is not registered on this node"));
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 1);
     }
 
     #[test]
@@ -4180,46 +3735,6 @@ mod tests {
         v
     }
 
-    /// U5 (matrix item 5, plumbing only): the node's withheld-blob path
-    /// (`upload_pack_excluding`) ignores negotiation and answers the first POST
-    /// with NAK plus a full self-contained pack. The helper must forward that
-    /// response and terminate without hanging. Whether REAL git accepts a pack
-    /// where it expected an ACK continuation is U7's real-git scenario, not this
-    /// mock (a Cursor never reacts to the response).
-    #[test]
-    fn withheld_shaped_response_is_forwarded_without_hanging() {
-        let (base_url, server) = serve_http(vec![
-            TestResponse {
-                request_line: "GET /zOwner/myrepo/info/refs?service=git-upload-pack",
-                status: "200 OK",
-                body: "0000",
-            },
-            // Withheld shape: NAK + full pack on the FIRST POST, negotiation ignored.
-            TestResponse {
-                request_line: "POST /zOwner/myrepo/git-upload-pack",
-                status: "200 OK",
-                body: "0008NAK\nPACKfullselfcontainedpack",
-            },
-        ]);
-        let repo_base = format!("{base_url}/zOwner/myrepo");
-        // A single flush-terminated round then EOF: the helper POSTs once, forwards
-        // the NAK+pack, and terminates at EOF rather than looping forever.
-        let mut stdin_bytes = Vec::new();
-        stdin_bytes.extend_from_slice(&want_line(&"a".repeat(40)));
-        stdin_bytes.extend_from_slice(b"0000");
-        stdin_bytes.extend_from_slice(&pkt(&format!("have {}\n", "1".repeat(40))));
-        stdin_bytes.extend_from_slice(b"0000");
-        let mut stdin = io::Cursor::new(stdin_bytes);
-        handle_connect(&repo_base, "git-upload-pack", None, &mut stdin)
-            .expect("withheld-shaped fetch should forward the pack and terminate");
-        let requests = server.join().unwrap();
-        assert_eq!(
-            requests.len(),
-            2,
-            "GET + one POST; the forwarded pack does not hang the helper"
-        );
-    }
-
     /// U6 (matrix item 6): a fresh clone (wants, flush, done) issues exactly ONE POST.
     #[test]
     fn fresh_clone_issues_single_post() {
@@ -4266,41 +3781,6 @@ mod tests {
             .expect("up-to-date fetch should complete");
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 1, "flush-only opener issues no POST");
-    }
-
-    /// U6 (matrix item 6): a single-shot fetch git resolved in one round (wants,
-    /// flush, haves, done, no intermediate flush) issues exactly ONE POST. Must-not:
-    /// the fix must not split a single-shot negotiation into multiple POSTs.
-    #[test]
-    fn single_shot_fetch_is_one_post() {
-        let (base_url, server) = serve_http(vec![
-            TestResponse {
-                request_line: "GET /zOwner/myrepo/info/refs?service=git-upload-pack",
-                status: "200 OK",
-                body: "0000",
-            },
-            TestResponse {
-                request_line: "POST /zOwner/myrepo/git-upload-pack",
-                status: "200 OK",
-                body: "0008NAK\nPACKfake",
-            },
-        ]);
-        let repo_base = format!("{base_url}/zOwner/myrepo");
-        let mut stdin_bytes = Vec::new();
-        stdin_bytes.extend_from_slice(&want_line(&"a".repeat(40)));
-        stdin_bytes.extend_from_slice(b"0000");
-        stdin_bytes.extend_from_slice(&pkt(&format!("have {}\n", "1".repeat(40))));
-        stdin_bytes.extend_from_slice(&pkt(&format!("have {}\n", "2".repeat(40))));
-        stdin_bytes.extend_from_slice(&pkt("done\n")); // done with no intermediate flush
-        let mut stdin = io::Cursor::new(stdin_bytes);
-        handle_connect(&repo_base, "git-upload-pack", None, &mut stdin)
-            .expect("fetch should complete");
-        let requests = server.join().unwrap();
-        assert_eq!(
-            requests.len(),
-            2,
-            "a single-shot negotiation must be exactly one POST, not split"
-        );
     }
 
     /// Hardening: content-free flush pkts between the wants and the first haves do

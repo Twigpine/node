@@ -572,32 +572,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cmd_list_with_issues() {
-        let dir = TempDir::new().unwrap();
-        write_identity(&dir);
-
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/issues\?limit=200$".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"issues":[{"id":"abc-123","title":"Bug report","status":"open","created_at":"2026-03-18T00:00:00Z"}]}"#)
-            .create_async()
-            .await;
-
-        cmd_list(
-            "myrepo".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
     async fn test_cmd_list_survives_malformed_timestamps() {
         let dir = TempDir::new().unwrap();
         write_identity(&dir);

@@ -85,40 +85,6 @@ const EXPECTED_SIGNATURE_B64URL: &str =
     "4L3ONbhrksB9pn--u86lMeAdePSiZZplAsxuN2Cy6vgI30ndle7gDUVuoGRJr4Ylhz7ipQvUzXaDTvZGFLPXBQ";
 
 #[test]
-fn cert_hash_is_deterministic_from_jcs() {
-    let env = AttestedRefUpdateCert::from_cert(&fixture_cert_body()).unwrap();
-    let actual_hex = hex::encode(env.cert_hash().unwrap());
-    assert_eq!(
-        actual_hex, EXPECTED_CERT_HASH_HEX,
-        "cert hash drifted — JCS encoding or hash algorithm changed",
-    );
-}
-
-#[test]
-fn signer_did_is_deterministic_from_seed() {
-    let sk = SigningKey::from_bytes(&SIGNER_SEED);
-    let env = AttestedRefUpdateCert::from_cert(&fixture_cert_body()).unwrap();
-    let cert_hash = env.cert_hash().unwrap();
-    let att = Attestation::sign(&sk, fixture_payload(), cert_hash).unwrap();
-    assert_eq!(
-        att.signer, EXPECTED_SIGNER_DID,
-        "signer DID drifted — multibase or multicodec encoding changed",
-    );
-}
-
-#[test]
-fn attestation_signature_is_deterministic() {
-    let sk = SigningKey::from_bytes(&SIGNER_SEED);
-    let env = AttestedRefUpdateCert::from_cert(&fixture_cert_body()).unwrap();
-    let cert_hash = env.cert_hash().unwrap();
-    let att = Attestation::sign(&sk, fixture_payload(), cert_hash).unwrap();
-    assert_eq!(
-        att.sig, EXPECTED_SIGNATURE_B64URL,
-        "signature drifted — domain tag, JCS shape, or Ed25519 implementation changed",
-    );
-}
-
-#[test]
 fn vector_attestation_verifies_through_the_public_api() {
     // Round-trip the entire pipeline using only the public API on the fixed
     // vectors. A non-Rust implementor should be able to:

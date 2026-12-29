@@ -83,11 +83,6 @@ impl OperatorClient {
         Self { cfg, node_did_hash }
     }
 
-    #[allow(dead_code)]
-    pub fn node_did_hash(&self) -> B256 {
-        self.node_did_hash
-    }
-
     /// Read the node's on-chain record. Returns a zero-ish `NodeStatus` with
     /// `registered = false` if the node has never been registered.
     pub async fn check_status(&self) -> Result<NodeStatus> {

@@ -417,8 +417,11 @@ fn f3_second_writer_leased_until_reap() {
          NOT RepoWriteGuard (which drops at the disconnect instant, reopening F3).",
     );
     let receive = repos_production
-        .find("smart_http::receive_pack_raw")
-        .expect("F3 gate stale: git_receive_pack no longer calls smart_http::receive_pack_raw");
+        .find("smart_http::receive_pack_raw_with_reflog(")
+        .expect(
+            "F3 gate stale: git_receive_pack no longer calls \
+             smart_http::receive_pack_raw_with_reflog",
+        );
     assert!(
         lease_acquire < with_lease && with_lease < receive,
         "F3 gate bypassed: the write lease must be acquired, then carried by the \
@@ -795,7 +798,7 @@ fn inv26_step4_queue_lifecycle_purge_is_wired() {
 ///    `db::get_receive_pack_requests_by_ids`, and
 ///    `db::request_state::QUARANTINED` all exist.
 /// 5. The handler writes the marker ref BEFORE calling
-///    `smart_http::receive_pack_raw` (the durability window).
+///    `smart_http::receive_pack_raw_with_reflog` (the durability window).
 #[test]
 fn inv26_step5_marker_quarantine_and_bound_are_wired() {
     let outbox = src("durable_outbox.rs");
@@ -825,17 +828,24 @@ fn inv26_step5_marker_quarantine_and_bound_are_wired() {
     );
 
     // The gate reads the marker ref and compares against the parent's
-    // `request_bytes_hash` via `git::store::read_ref` /
-    // `git::store::marker_value_for`. Reverting either reintroduces
-    // the DoS window the marker gate exists to close.
+    // `request_bytes_hash` via `git::store::read_ref_bounded` /
+    // `git::store::marker_value_for_bounded`. Reverting either reintroduces
+    // the DoS window the marker gate exists to close. Scoped to the
+    // function body: `archive_proves_publication` calls both helpers too,
+    // so a whole-file match would survive the gate losing its own calls.
+    let reconcile = production_outbox
+        .split("\nasync fn reconcile_prepared_page(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("reconcile_prepared_page must exist");
     assert!(
-        production_outbox.contains("git::store::read_ref"),
-        "reconcile_prepared_page must read the marker ref via git::store::read_ref"
+        reconcile.contains("git::store::read_ref_bounded("),
+        "reconcile_prepared_page must read the marker ref via git::store::read_ref_bounded"
     );
     assert!(
-        production_outbox.contains("marker_value_for"),
+        reconcile.contains("git::store::marker_value_for_bounded("),
         "reconcile_prepared_page must compute the expected marker value via \
-         git::store::marker_value_for"
+         git::store::marker_value_for_bounded"
     );
 
     // (2) The drain's `EffectsOutcome::Retry` arm checks the bound.
@@ -850,8 +860,8 @@ fn inv26_step5_marker_quarantine_and_bound_are_wired() {
         "git::store::read_ref must exist; the marker gate reads through it"
     );
     assert!(
-        store.contains("pub fn marker_value_for("),
-        "git::store::marker_value_for must exist; the marker gate computes the expected \
+        store.contains("pub async fn marker_value_for_bounded("),
+        "git::store::marker_value_for_bounded must exist; the marker gate computes the expected \
          value with it (and the live handler writes the value via the same helper)"
     );
 
@@ -874,18 +884,21 @@ fn inv26_step5_marker_quarantine_and_bound_are_wired() {
     );
 
     // (5) The handler writes the marker ref BEFORE the durability
-    // boundary (smart_http::receive_pack_raw). Severing the
+    // boundary (smart_http::receive_pack_raw_with_reflog). Severing the
     // ordering re-opens the marker-gate DoS window for live pushes.
     let marker_write = production_repos
-        .find("git::store::marker_value_for")
+        .find("git::store::marker_value_for_bounded(")
         .expect("U5 gate stale: the live handler no longer computes the marker value");
     let receive_raw = production_repos
-        .find("smart_http::receive_pack_raw")
-        .expect("U5 gate stale: git_receive_pack no longer calls smart_http::receive_pack_raw");
+        .find("smart_http::receive_pack_raw_with_reflog(")
+        .expect(
+            "U5 gate stale: git_receive_pack no longer calls \
+             smart_http::receive_pack_raw_with_reflog",
+        );
     assert!(
         marker_write < receive_raw,
-        "U5 gate bypassed: the marker ref must be written BEFORE receive_pack_raw so the \
-         reconcile's gate has evidence of the live push"
+        "U5 gate bypassed: the marker ref must be written BEFORE \
+         receive_pack_raw_with_reflog so the reconcile's gate has evidence of the live push"
     );
 }
 

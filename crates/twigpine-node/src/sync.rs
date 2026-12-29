@@ -2423,7 +2423,7 @@ fn os_from_raw_refname(raw: &[u8]) -> std::ffi::OsString {
 /// Marker for mirror-prune failures: the clone/fetch succeeded, so the
 /// mirror is on disk, but a non-exempt `refs/gitlawb/*` ref may still be
 /// imported. Local-git conditions are transient (a retry can succeed), while
-/// `mark_sync_failed` is terminal until the next peer announcement — and a
+/// A `failed` row is terminal until the next peer announcement — and a
 /// failed row would leave a possibly-wedged mirror unretried in the
 /// meantime. The batch error arm downcasts to this and defers the row
 /// (stays `pending`, retried on the next 30s tick, where fetch+prune are
@@ -2613,7 +2613,8 @@ async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> an
         "--",
         net.remote(),
     ])
-    .await?;
+    .await
+    .map_err(defer_config_write)?;
 
     // The fetch imports whatever the origin advertises via the stored
     // `+refs/*:refs/*` refspec; prune non-exempt `refs/gitlawb/*` refs after
@@ -2621,15 +2622,14 @@ async fn fetch_repo(local_path: &Path, net: &NetworkGit, mode: MirrorMode) -> an
     // mirror (see `prune_non_exempt_gitlawb_refs`).
     let fetch_result = match mode {
         MirrorMode::Promisor => {
-            git_run(&["-C", local_str, "config", "remote.origin.promisor", "true"]).await?;
-            git_run(&[
-                "-C",
-                local_str,
-                "config",
-                "remote.origin.partialclonefilter",
-                "blob:limit=10g",
-            ])
-            .await?;
+            for (key, value) in [
+                ("remote.origin.promisor", "true"),
+                ("remote.origin.partialclonefilter", "blob:limit=10g"),
+            ] {
+                git_run(&["-C", local_str, "config", key, value])
+                    .await
+                    .map_err(defer_config_write)?;
+            }
             git_run_net(
                 net,
                 &[
@@ -5681,7 +5681,7 @@ git "$@"
 
     #[sqlx::test]
     async fn process_batch_does_not_repick_a_failed_row(pool: PgPool) {
-        // `mark_sync_failed` is terminal: `dequeue_pending_syncs` selects only
+        // A `failed` row is terminal: `dequeue_pending_syncs` selects only
         // pending rows, so a rejected slug never becomes a poison item.
         let state = crate::test_support::test_state(pool.clone()).await;
         let home = TempDir::new().unwrap();
@@ -7641,6 +7641,68 @@ git "$@"
             err.downcast_ref::<SyncDeferred>().is_some(),
             "fetch-side config write failure must defer: {err:#}"
         );
+    }
+
+    /// Every config write before the fetch is a local, retryable failure. With
+    /// no config entries to persist, the first one is the origin URL.
+    #[tokio::test]
+    async fn a_locked_config_before_the_fetch_defers() {
+        let (_remote_td, remote) = bare_remote(&[("a.txt", b"hi\n")]);
+        let td = TempDir::new().unwrap();
+        let net = NetworkGit {
+            git_bin: "git".to_string(),
+            remote,
+            config: Vec::new(),
+        };
+        let mirror = td.path().join("m.git");
+        clone_repo(&net, &mirror, MirrorMode::Plain).await.unwrap();
+        std::fs::write(mirror.join("config.lock"), b"").unwrap();
+        for mode in [MirrorMode::Plain, MirrorMode::Promisor] {
+            let err = fetch_repo(&mirror, &net, mode)
+                .await
+                .expect_err("a locked config must fail the fetch");
+            assert!(
+                err.downcast_ref::<SyncDeferred>().is_some(),
+                "a locked config must defer: {err:#}"
+            );
+        }
+    }
+
+    /// The promisor settings follow the URL write, so lock the config only
+    /// once that write is done.
+    #[tokio::test]
+    async fn a_failed_promisor_setting_before_the_fetch_defers() {
+        for key in ["promisor", "partialclonefilter"] {
+            let (_remote_td, remote) = bare_remote(&[("a.txt", b"hi\n")]);
+            let td = TempDir::new().unwrap();
+            let net = NetworkGit {
+                git_bin: "git".to_string(),
+                remote,
+                config: Vec::new(),
+            };
+            let mirror = td.path().join("m.git");
+            clone_repo(&net, &mirror, MirrorMode::Plain).await.unwrap();
+            // Two values for the key make git refuse the plain `config` write.
+            for value in ["one", "two"] {
+                git_run(&[
+                    "-C",
+                    mirror.to_str().unwrap(),
+                    "config",
+                    "--add",
+                    &format!("remote.origin.{key}"),
+                    value,
+                ])
+                .await
+                .unwrap();
+            }
+            let err = fetch_repo(&mirror, &net, MirrorMode::Promisor)
+                .await
+                .expect_err("the setting cannot be written");
+            assert!(
+                err.downcast_ref::<SyncDeferred>().is_some(),
+                "{key}: a failed config write must defer: {err:#}"
+            );
+        }
     }
 
     #[sqlx::test]

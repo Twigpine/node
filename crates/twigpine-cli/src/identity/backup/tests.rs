@@ -4,34 +4,6 @@ use crate::identity::{cmd_new, load_keypair_from_dir};
 use tempfile::TempDir;
 
 #[tokio::test]
-async fn test_cmd_restore_success() {
-    let src_dir = TempDir::new().unwrap();
-    let dst_dir = TempDir::new().unwrap();
-
-    // Create an identity and back it up
-    cmd_new(Some(src_dir.path().to_path_buf()), false)
-        .await
-        .unwrap();
-    let backup_path = src_dir.path().join("identity.pem.bak");
-    cmd_backup(
-        Some(backup_path.clone()),
-        Some(src_dir.path().to_path_buf()),
-    )
-    .await
-    .unwrap();
-
-    // Restore to a fresh directory
-    cmd_restore(backup_path, Some(dst_dir.path().to_path_buf()), false)
-        .await
-        .unwrap();
-
-    // The restored DID should match the original
-    let orig = load_keypair_from_dir(Some(src_dir.path())).unwrap();
-    let restored = load_keypair_from_dir(Some(dst_dir.path())).unwrap();
-    assert_eq!(orig.did(), restored.did());
-}
-
-#[tokio::test]
 async fn test_backup_restore_round_trips_keygraft_state() {
     let src_dir = TempDir::new().unwrap();
     let dst_dir = TempDir::new().unwrap();

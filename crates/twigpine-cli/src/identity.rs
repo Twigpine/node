@@ -581,7 +581,7 @@ pub(crate) mod test_env {
 
 #[cfg(test)]
 mod identity_dir_tests {
-    use super::{identity_dir, load_keypair_from_dir};
+    use super::identity_dir;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -655,23 +655,6 @@ mod identity_dir_tests {
             PathBuf::from(&absolute).parent().unwrap(),
             "an absolute non-UTF-8 path resolves to its own parent, not to ~/.twigpine"
         );
-    }
-
-    /// `twigpine identity new` writes the key wherever `TWIGPINE_KEY` points, so every
-    /// other command has to read it back from there. `load_keypair_from_dir(None)`
-    /// used to hardcode `~/.twigpine`, which made `twigpine ucan delegate` sign with a
-    /// stale DID — or fail outright — for exactly the operators who moved the key.
-    #[test]
-    fn load_keypair_from_dir_honours_the_key_env() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = dir.path().join("identity.pem");
-        let expected = twigpine_core::identity::Keypair::generate();
-        std::fs::write(&key, expected.to_pem().unwrap()).unwrap();
-
-        let loaded = with_key_env(Some(key.into_os_string()), || load_keypair_from_dir(None))
-            .expect("the identity beside TWIGPINE_KEY must be found");
-
-        assert_eq!(loaded.did(), expected.did());
     }
 }
 

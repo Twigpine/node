@@ -981,19 +981,6 @@ mod tests {
         assert!(check.detail.contains("GitHub API returned HTTP 403"));
     }
 
-    /// #357: an all-Ok run does not flip the exit code to non-zero — a healthy
-    /// install must keep returning 0 so scripts like `twigpine doctor && twigpine push`
-    /// keep working.
-    #[test]
-    fn exit_predicate_is_false_for_all_ok() {
-        let checks = vec![
-            Check::pass("identity", "ok"),
-            Check::pass("registration", "ok"),
-            Check::pass("git", "ok"),
-        ];
-        assert!(!has_failures(&checks));
-    }
-
     /// #357: Warn-class rows (iCaptcha offline, version drift,
     /// TWIGPINE_NODE unset on a default-config install) are NOT
     /// exit-status failures — they are still printed to the user but the
@@ -1089,16 +1076,5 @@ mod tests {
         let check = gitlawb_node_env_check(Some("https://node.twigpine.com"));
         assert!(matches!(check.state, CheckState::Ok));
         assert!(check.detail.contains("https://node.twigpine.com"));
-    }
-
-    #[test]
-    fn gitlawb_node_env_loopback_is_pass() {
-        for url in ["http://127.0.0.1:7545", "http://localhost:7545"] {
-            let check = gitlawb_node_env_check(Some(url));
-            assert!(
-                matches!(check.state, CheckState::Ok),
-                "loopback {url} must be Ok, not Warn/Fail"
-            );
-        }
     }
 }

@@ -96,7 +96,7 @@ const GOSSIP_AUTHOR_MAX_EVENTS: usize = 500;
 /// charged to an author without handing an attacker a way to deny a chosen
 /// victim. The forwarder is the only identity available, and this is the bound
 /// that keeps an unsigned flood from buying an unlimited number of `peer_exists`
-/// round trips and durable writes.
+/// round trips.
 ///
 /// Sized deliberately, and NOT at the author cap. 500 is what ONE author's
 /// large push needs: `a_sixty_one_ref_push_from_one_known_peer_is_accepted_whole`
@@ -1105,8 +1105,8 @@ pub(crate) enum IngestOutcome {
     /// The event was authenticated AND every write it implies landed.
     Accepted,
     /// The event was admitted WITHOUT authentication, through the rolling-upgrade
-    /// window. It is a sync hint only: it queues a sync only when
-    /// `TWIGPINE_AUTO_SYNC` is on, and it is never stored as a ref-update row.
+    /// window. It is forwarded on the mesh and nothing else: it queues no sync
+    /// and is never stored as a ref-update row.
     /// HTTP `/api/v1/sync/notify` is separate: an unsigned notify can always
     /// queue a sync hint, without a feed row, regardless of `TWIGPINE_AUTO_SYNC`.
     ///
@@ -1121,6 +1121,10 @@ pub(crate) enum IngestOutcome {
     /// event whose row never landed would make the outcome an observability
     /// lie.
     WriteFailed(String),
+    /// The sender's peer record could not be read, so the event was dropped
+    /// undecided. Not `Rejected`: a local database error says nothing about
+    /// the message, and rejecting it would penalize the forwarding peer.
+    LookupFailed(String),
     /// The event was dropped. Nothing is stored, so the reason exists only to
     /// be logged and counted.
     Rejected(String),
@@ -1176,6 +1180,7 @@ impl IngestOutcome {
             IngestOutcome::Accepted => "accepted",
             IngestOutcome::UnsignedAdmitted => "unsigned_admitted",
             IngestOutcome::WriteFailed(_) => "write_failed",
+            IngestOutcome::LookupFailed(_) => "lookup_failed",
             IngestOutcome::Rejected(_) => "rejected",
             IngestOutcome::SourceRateLimited => "source_rate_limited",
             IngestOutcome::AuthorRateLimited(_) => "author_rate_limited",
@@ -1309,6 +1314,7 @@ fn ref_update_message_acceptance(outcome: &IngestOutcome) -> gossipsub::MessageA
             gossipsub::MessageAcceptance::Reject
         }
         IngestOutcome::WriteFailed(_)
+        | IngestOutcome::LookupFailed(_)
         | IngestOutcome::SourceRateLimited
         | IngestOutcome::AuthorRateLimited(_)
         | IngestOutcome::UnsignedSourceRateLimited(_)
@@ -1692,7 +1698,7 @@ pub(crate) async fn ingest_ref_update(
         Ok(false) => {
             return IngestOutcome::Rejected(format!("unknown peer DID: {}", event.node_did));
         }
-        Err(e) => return IngestOutcome::Rejected(format!("peer lookup failed: {e}")),
+        Err(e) => return IngestOutcome::LookupFailed(format!("peer lookup failed: {e}")),
     }
 
     // The tight budget, and the only one keyed on an identity the sender had to
@@ -1734,7 +1740,7 @@ pub(crate) async fn ingest_ref_update(
     if unsigned {
         warn!(
             did = %event.node_did,
-            "accepted unsigned gossip ref-update as a sync hint only; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
+            "accepted unsigned gossip ref-update without recording or syncing it; set TWIGPINE_REQUIRE_SIGNED_PEER_WRITES=true after all peers upgrade"
         );
     }
 
@@ -1753,8 +1759,7 @@ pub(crate) async fn ingest_ref_update(
     let mut write_error: Option<String> = None;
     // Only a verified event has a `seen_key`, and only a verified event becomes
     // a row. The row is served to anonymous readers as `node_did`'s push
-    // history, and an unsigned event does not prove `node_did` sent it. It can
-    // still queue a sync below.
+    // history, and an unsigned event does not prove `node_did` sent it.
     if let Some(key) = seen_key {
         // The row id is derived from the replay key, so a republish after a
         // partial write failure re-attempts only the write that never landed:
@@ -1786,7 +1791,10 @@ pub(crate) async fn ingest_ref_update(
             write_error = Some(format!("failed to store received ref-update: {e}"));
         }
     }
-    if auto_sync {
+    // Same rule for the queue: a sync fetches from `node_did`'s URL, so only a
+    // sender that proved `node_did` may ask for one. `propagation_source` is no
+    // substitute, because it is the forwarder and maps to no peer DID.
+    if verified && auto_sync {
         if let Err(e) = db
             .enqueue_sync(
                 &event.repo,
@@ -2554,6 +2562,11 @@ pub async fn start(
                                     from = %propagation_source,
                                     reason = %sanitize_for_log(&reason),
                                     "admitted gossip ref-update but a write failed"
+                                ),
+                                IngestOutcome::LookupFailed(reason) => warn!(
+                                    from = %propagation_source,
+                                    reason = %sanitize_for_log(&reason),
+                                    "dropped gossip ref-update: peer lookup failed"
                                 ),
                                 // The reason can carry fields read off the wire
                                 // before any signature bound them (the claimed
@@ -6274,6 +6287,9 @@ mod tests {
             IngestOutcome::WriteFailed(reason) => {
                 panic!("{context}: the event must be rejected by a guard, not admitted and then failed to write: {reason}")
             }
+            IngestOutcome::LookupFailed(reason) => {
+                panic!("{context}: the event must be rejected by a guard, not dropped undecided: {reason}")
+            }
             IngestOutcome::SourceRateLimited
             | IngestOutcome::AuthorRateLimited(_)
             | IngestOutcome::UnsignedSourceRateLimited(_) => {
@@ -6667,7 +6683,7 @@ mod tests {
     /// Older publishers emitted empty `pusher_did` and `old_sha` before those
     /// fields carried values. Both are bounded omission sentinels rather than
     /// amplification input, so a versionless unsigned event carrying them must
-    /// still replicate in rolling-upgrade mode. The JSON is written directly
+    /// still be admitted in rolling-upgrade mode. The JSON is written directly
     /// rather than serialized from `RefUpdateEvent` so the wire shape really is
     /// the pre-version one an un-upgraded publisher emits.
     #[sqlx::test]
@@ -6696,7 +6712,7 @@ mod tests {
         .await;
         assert!(
             matches!(outcome, IngestOutcome::UnsignedAdmitted),
-            "a legacy empty-identity event from a known peer must replicate, got {outcome:?}"
+            "a legacy empty-identity event from a known peer must be admitted, got {outcome:?}"
         );
         assert_eq!(
             count(&pool, "received_ref_updates").await,
@@ -6705,8 +6721,8 @@ mod tests {
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
-            1,
-            "the legacy event must still enqueue replication"
+            0,
+            "an unsigned event must not queue a sync"
         );
     }
 
@@ -6826,9 +6842,9 @@ mod tests {
     /// operator's step, not a code change, so this path has to keep working
     /// until they take it.
     ///
-    /// It is `UnsignedAdmitted`, not `Accepted`: the event queued a sync without
-    /// authenticating its sender, and the two must not be observably the same.
-    /// It stores no ref-update row for the same reason.
+    /// It is `UnsignedAdmitted`, not `Accepted`: nothing authenticated its
+    /// sender, and the two must not be observably the same. It stores no
+    /// ref-update row and queues no sync for the same reason.
     ///
     /// The ingest path also emits a `warn!` pointing at the flag on this
     /// branch. Nothing here asserts that, so the log line is uncovered:
@@ -6849,7 +6865,51 @@ mod tests {
             "an unsigned known-peer event must be admitted (distinct from Accepted) through the rolling-upgrade window, got {outcome:?}"
         );
         assert_eq!(count(&pool, "received_ref_updates").await, 0);
-        assert_eq!(count(&pool, "sync_queue").await, 1);
+        assert_eq!(count(&pool, "sync_queue").await, 0);
+    }
+
+    /// An unsigned event does not prove which peer sent it, so it must not make
+    /// this node fetch from the peer it names. The signed event at the end is
+    /// the control: an ingest that queued nothing at all would pass the first
+    /// half.
+    #[sqlx::test]
+    async fn an_unsigned_event_never_queues_a_sync_from_the_peer_it_names(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let victim = Keypair::generate();
+        seed_peer(&pool, &victim.did().to_string()).await;
+
+        for repo in ["zOwner/one", "zOwner/two", "zOwner/three"] {
+            let mut forged = event_for(&victim);
+            forged.repo = repo.into();
+            let outcome =
+                ingest_with_fresh_limiter(&db, false, true, &bytes_of(&forged), &PeerId::random())
+                    .await;
+            assert!(
+                matches!(outcome, IngestOutcome::UnsignedAdmitted),
+                "the event must get past every gate, or the empty queue proves nothing, got {outcome:?}"
+            );
+        }
+        assert_eq!(
+            count(&pool, "sync_queue").await,
+            0,
+            "an unsigned event must not queue a sync in the name of the peer it claims"
+        );
+
+        let mut genuine = event_for(&victim);
+        sign_ref_update(&victim, &mut genuine).unwrap();
+        let outcome =
+            ingest_with_fresh_limiter(&db, false, true, &bytes_of(&genuine), &PeerId::random())
+                .await;
+        assert!(matches!(outcome, IngestOutcome::Accepted), "{outcome:?}");
+        let queued: Vec<(String, String)> = sqlx::query_as("SELECT repo, node_did FROM sync_queue")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            queued,
+            vec![(genuine.repo.clone(), genuine.node_did.clone())],
+            "a signed event must still queue its sync"
+        );
     }
 
     /// An unsigned event proves nothing about the peer it names, so it must not
@@ -7216,6 +7276,31 @@ mod tests {
         );
     }
 
+    /// A database error says nothing about the message, so the forwarding peer
+    /// must not be penalized for it.
+    #[sqlx::test]
+    async fn a_failed_peer_lookup_is_ignored_not_rejected(pool: PgPool) {
+        let db = ingest_db(&pool).await;
+        let keypair = Keypair::generate();
+        let mut event = event_for(&keypair);
+        sign_ref_update(&keypair, &mut event).unwrap();
+        sqlx::query("DROP TABLE peers CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop the peer table so its lookup genuinely fails");
+
+        let outcome =
+            ingest_with_fresh_limiter(&db, true, true, &bytes_of(&event), &PeerId::random()).await;
+
+        assert_eq!(
+            ref_update_message_acceptance(&outcome),
+            gossipsub::MessageAcceptance::Ignore,
+            "got {outcome:?}"
+        );
+        assert_eq!(count(&pool, "sync_queue").await, 0);
+        assert_eq!(count(&pool, "received_ref_updates").await, 0);
+    }
+
     // ── Durable-write failure ─────────────────────────────────────────────
     //
     // `WriteFailed` is unreachable from every other test here: a rejection stops
@@ -7439,6 +7524,7 @@ mod tests {
             IngestOutcome::Accepted.metric_label(),
             IngestOutcome::UnsignedAdmitted.metric_label(),
             IngestOutcome::WriteFailed("db down".into()).metric_label(),
+            IngestOutcome::LookupFailed("db down".into()).metric_label(),
             IngestOutcome::Rejected("malformed".into()).metric_label(),
             IngestOutcome::SourceRateLimited.metric_label(),
             IngestOutcome::AuthorRateLimited("did:key:a".into()).metric_label(),
@@ -7452,6 +7538,7 @@ mod tests {
                 "accepted",
                 "unsigned_admitted",
                 "write_failed",
+                "lookup_failed",
                 "rejected",
                 "source_rate_limited",
                 "author_rate_limited",
@@ -7826,8 +7913,8 @@ mod tests {
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
-            GOSSIP_AUTHOR_MAX_EVENTS as i64 + 1,
-            "the victim's signed event must land its own queue entry"
+            1,
+            "the victim's signed event must land its own queue entry, and the flood none"
         );
     }
 
@@ -7975,7 +8062,6 @@ mod tests {
 
         let claim = bytes_of(&event_for(&author));
         let source = spend_unsigned_budget(&db, &limiters, &claim).await;
-        let spent = GOSSIP_UNSIGNED_SOURCE_MAX_EVENTS as i64;
         assert_eq!(
             count(&pool, "received_ref_updates").await,
             0,
@@ -7983,8 +8069,8 @@ mod tests {
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
-            spent,
-            "every admitted unsigned event must land its queue entry"
+            0,
+            "an admitted unsigned event must queue no sync"
         );
 
         let outcome = ingest_ref_update(
@@ -8012,7 +8098,7 @@ mod tests {
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
-            spent,
+            0,
             "a shed unsigned event must enqueue no sync_queue row"
         );
 
@@ -8084,11 +8170,6 @@ mod tests {
             matches!(outcome, IngestOutcome::UnsignedAdmitted),
             "the claimed DID must not carry a spent budget between forwarders, got {outcome:?}"
         );
-        assert_eq!(
-            count(&pool, "sync_queue").await,
-            GOSSIP_UNSIGNED_SOURCE_MAX_EVENTS as i64 + 1,
-            "the event from the fresh forwarder must land its own queue entry"
-        );
     }
 
     /// The honest-relay cost of keying on the forwarder, made explicit rather
@@ -8135,7 +8216,7 @@ mod tests {
         }
         assert_eq!(
             count(&pool, "sync_queue").await,
-            GOSSIP_UNSIGNED_SOURCE_MAX_EVENTS as i64,
+            0,
             "the shed event must write no queue entry"
         );
     }
@@ -8259,8 +8340,8 @@ mod tests {
         );
         assert_eq!(
             count(&pool, "sync_queue").await,
-            2,
-            "the valid unsigned event must land its queue entry"
+            1,
+            "the valid unsigned event must queue no sync beside the signed one"
         );
     }
 
@@ -9896,12 +9977,6 @@ mod tests {
                 other => panic!("delivery {i}: expected an unsigned admission, got {other:?}"),
             }
         }
-        assert_eq!(
-            count(&pool, "sync_queue").await,
-            2,
-            "both unsigned deliveries must land in the rolling-upgrade window"
-        );
-
         let mut stale = event_for(&keypair);
         stale.timestamp = (ingest_now()
             - chrono::Duration::seconds(GOSSIP_REF_UPDATE_FRESHNESS_WINDOW.as_secs() as i64 + 1))
@@ -11204,6 +11279,7 @@ mod tests {
         }
         for outcome in [
             IngestOutcome::WriteFailed("db".into()),
+            IngestOutcome::LookupFailed("db".into()),
             IngestOutcome::SourceRateLimited,
             IngestOutcome::AuthorRateLimited("author".into()),
             IngestOutcome::UnsignedSourceRateLimited("source".into()),
