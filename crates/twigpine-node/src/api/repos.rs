@@ -5131,34 +5131,67 @@ fn branch_from_ref(ref_name: &str) -> Option<&str> {
 /// A repo that is not on this node's disk at all yields no candidates: the
 /// drain replays effects for pushes whose objects live only in cold storage,
 /// and a missing repo dir is that case, not a failure the pass should retry.
-/// `read_ref` errors inside a repo that IS present (the `git` subprocess
-/// itself failed) propagate: the caller treats them as transient and retries
-/// the effect.
+/// Errors inside a repo that IS present (git did not start, failed to read
+/// the refs, or ran past `deadline`) propagate: the caller treats them as
+/// transient and retries the effect.
+///
+/// Blocks on git, so async callers run it on a blocking thread.
 pub(crate) fn heads_still_at_tip(
+    git_bin: &str,
     disk_path: &std::path::Path,
     updates: &[RefUpdate],
+    deadline: std::time::Instant,
 ) -> anyhow::Result<Vec<(String, String)>> {
     if !disk_path.is_dir() {
         return Ok(Vec::new());
     }
-    let mut heads = Vec::new();
-    for update in updates {
-        // A deletion carries an all-zero new SHA. Storing it would hand the
-        // rollup a target that resolves to no commit, so leave the last real
-        // head standing.
-        if is_zero_oid(&update.new_sha) {
-            continue;
-        }
-        let Some(branch) = branch_from_ref(&update.ref_name) else {
-            continue;
-        };
-        if crate::git::store::read_ref(disk_path, &update.ref_name)?.as_deref()
-            == Some(update.new_sha.as_str())
-        {
-            heads.push((branch.to_string(), update.new_sha.clone()));
-        }
-    }
-    Ok(heads)
+    // A deletion carries an all-zero new SHA. Storing it would hand the
+    // rollup a target that resolves to no commit, so leave the last real
+    // head standing.
+    let candidates: Vec<(&str, &RefUpdate)> = updates
+        .iter()
+        .filter(|update| !is_zero_oid(&update.new_sha))
+        .filter_map(|update| Some((branch_from_ref(&update.ref_name)?, update)))
+        .collect();
+    let names: Vec<&str> = candidates
+        .iter()
+        .map(|(_, update)| update.ref_name.as_str())
+        .collect();
+    let tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
+    let matched: Vec<(&str, &RefUpdate)> = candidates
+        .into_iter()
+        .filter(|(_, update)| tips.get(&update.ref_name) == Some(&update.new_sha))
+        .collect();
+    // The listing is a separate git process, so the branch can move or be
+    // deleted while it runs. Re-read the matched refs once more before the
+    // object check: the returned pairs must satisfy "ref on disk still names
+    // this OID" at the moment the caller writes them, not only at the first
+    // snapshot.
+    let names: Vec<&str> = matched
+        .iter()
+        .map(|(_, update)| update.ref_name.as_str())
+        .collect();
+    let final_tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
+    let still_at_tip: Vec<(&str, &RefUpdate)> = matched
+        .into_iter()
+        .filter(|(_, update)| final_tips.get(&update.ref_name) == Some(&update.new_sha))
+        .collect();
+    // A ref file can name the landed SHA while its object is gone (a corrupt or
+    // half-restored repo). `show-ref --verify` rejected that ref, and a stored
+    // head must keep resolving to a commit, so check the final matched targets
+    // in one batched process and drop any that are missing. Running this after
+    // the terminal listing makes object reachability the last git gate on the
+    // exact set returned.
+    let oids: Vec<&str> = still_at_tip
+        .iter()
+        .map(|(_, update)| update.new_sha.as_str())
+        .collect();
+    let present = crate::git::store::present_objects_bounded(git_bin, disk_path, &oids, deadline)?;
+    Ok(still_at_tip
+        .into_iter()
+        .filter(|(_, update)| present.contains(&update.new_sha))
+        .map(|(branch, update)| (branch.to_string(), update.new_sha.clone()))
+        .collect())
 }
 
 /// Point every open pull request fed by this push at the branch's new tip.
@@ -11499,11 +11532,19 @@ mod tests {
         (dir, sha)
     }
 
+    fn tips_of(
+        dir: &std::path::Path,
+        updates: &[RefUpdate],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        heads_still_at_tip("git", dir, updates, deadline)
+    }
+
     /// A landing that still sits at the branch's tip yields the head pair.
     #[test]
     fn heads_still_at_tip_returns_the_current_landing() {
         let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "tip object");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
         )
@@ -11518,7 +11559,7 @@ mod tests {
     #[test]
     fn heads_still_at_tip_skips_a_landing_the_branch_moved_past() {
         let (dir, _sha) = bare_repo_with_ref("refs/heads/feature", "newer tip");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)],
         )
@@ -11535,7 +11576,7 @@ mod tests {
     #[test]
     fn heads_still_at_tip_skips_a_same_named_tag() {
         let (dir, sha) = bare_repo_with_ref("refs/tags/feature", "tag tip");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/tags/feature", PR_SHA_OLD, &sha)],
         )
@@ -11557,7 +11598,7 @@ mod tests {
             .expect("git runs");
         assert!(out.status.success(), "git init failed");
 
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[
                 ref_update("refs/heads/feature", PR_SHA_OLD, ZERO_SHA),
@@ -11568,6 +11609,239 @@ mod tests {
         assert!(
             heads.is_empty(),
             "a deletion and an absent ref both yield no head write"
+        );
+    }
+
+    /// A ref file can name the pushed SHA while its object is gone (a corrupt
+    /// or half-restored repo). The old per-ref `show-ref --verify` path
+    /// rejected that ref, and a stored head that resolves to no commit would
+    /// pin the rollup to nothing, so the matched tips are verified and the
+    /// dangling one is dropped.
+    #[test]
+    fn heads_still_at_tip_skips_a_ref_whose_object_is_missing() {
+        let (dir, _sha) = bare_repo_with_ref("refs/heads/feature", "tip");
+        // A well-formed id with no object behind it, written straight into the
+        // ref file the way a lost object leaves it.
+        std::fs::write(
+            dir.path().join("refs/heads/feature"),
+            format!("{PR_SHA_NEW}\n"),
+        )
+        .unwrap();
+        let heads = tips_of(
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)],
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "a tip whose object is missing must not yield a head write"
+        );
+    }
+
+    /// The terminal re-read is a separate git process, so the branch can move
+    /// after the first tip snapshot and before the terminal listing finishes.
+    /// The terminal re-read must drop the pair rather than pin the superseded
+    /// tip.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_skips_a_branch_that_moves_during_the_object_check() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "landed");
+        let tree = u5_git(dir.path(), &["rev-parse", &format!("{sha}^{{tree}}")]);
+        let moved = {
+            let out = std::process::Command::new("git")
+                .args(["commit-tree", &tree, "-m", "moved past"])
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git commit-tree failed");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_ne!(moved, sha);
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        let marker = shim.path().join("moved");
+        // Run the real first listing, then move the branch before returning,
+        // so the inter-phase race is deterministic.
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"for-each-ref\" ]; then\n\
+                   echo x >> \"{log}\"\n\
+                   if [ ! -e \"{marker}\" ]; then\n\
+                     touch \"{marker}\"\n\
+                     git \"$@\"\n\
+                     rc=$?\n\
+                     git -C \"{repo}\" update-ref refs/heads/feature {moved}\n\
+                     exit $rc\n\
+                   fi\n\
+                 fi\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                marker = marker.display(),
+                repo = dir.path().display(),
+            ),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let heads = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            deadline,
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "a branch that moved before the terminal re-read must not yield a head write, got {heads:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "the terminal re-read must have run"
+        );
+    }
+
+    /// The object check is the last git gate, after the terminal ref listing.
+    /// If an object disappears between that listing and the object check (a
+    /// corrupt or half-restored repo), the pair must be dropped rather than
+    /// stored.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_skips_an_object_that_disappears_after_the_terminal_listing() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "landed");
+        let object = dir.path().join("objects").join(&sha[..2]).join(&sha[2..]);
+        assert!(object.exists(), "the test commit is a loose object");
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        // After the second (terminal) listing, delete the commit object while
+        // still returning the matching ref, so only the final object check can
+        // catch it.
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"for-each-ref\" ]; then\n\
+                   echo x >> \"{log}\"\n\
+                   n=$(wc -l < \"{log}\")\n\
+                   git \"$@\" || exit $?\n\
+                   if [ \"$n\" = \"2\" ]; then rm -f \"{object}\"; fi\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                object = object.display(),
+            ),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let heads = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            deadline,
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "an object missing after the terminal listing must not yield a head write, got {heads:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "the terminal re-read must have run before the object check"
+        );
+    }
+
+    /// However many branches a push moves, checking them takes a constant
+    /// number of git processes (one listing, one terminal listing of the
+    /// matched refs, and one batched object check on the final tips), and a
+    /// wide push gets the same answers as a narrow one: a branch that moved
+    /// on, one that is gone, and one that is only the prefix of another
+    /// branch's name all yield no head.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_runs_a_constant_number_of_git_processes() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/b0", "tip");
+        for i in 1..60 {
+            u5_git(
+                dir.path(),
+                &["update-ref", &format!("refs/heads/b{i}"), &sha],
+            );
+        }
+        u5_git(dir.path(), &["update-ref", "refs/heads/dir/leaf", &sha]);
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+
+        for width in [3usize, 60] {
+            let _ = std::fs::remove_file(&log);
+            let mut updates: Vec<RefUpdate> = (0..width)
+                .map(|i| ref_update(&format!("refs/heads/b{i}"), PR_SHA_OLD, &sha))
+                .collect();
+            updates[1].new_sha = PR_SHA_NEW.to_string();
+            updates.push(ref_update("refs/heads/gone", PR_SHA_OLD, &sha));
+            updates.push(ref_update("refs/heads/dir", PR_SHA_OLD, &sha));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let heads = heads_still_at_tip(&git_bin, dir.path(), &updates, deadline).unwrap();
+
+            let want: Vec<(String, String)> = (0..width)
+                .filter(|i| *i != 1)
+                .map(|i| (format!("b{i}"), sha.clone()))
+                .collect();
+            assert_eq!(heads, want, "width {width}");
+            let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+            assert_eq!(
+                runs, 3,
+                "width {width}: one listing, one terminal listing, one object check"
+            );
+        }
+    }
+
+    /// A git that hangs is an error at the deadline, which the caller retries,
+    /// and not a push that never gets its answer.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_gives_up_on_a_hung_git() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "tip");
+        let shim = tempfile::TempDir::new().unwrap();
+        let git_bin = write_fake_git(shim.path(), "#!/bin/sh\nexec sleep 60\n");
+        let start = std::time::Instant::now();
+        let got = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            start + std::time::Duration::from_millis(300),
+        );
+        assert!(got.is_err(), "got {got:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// A directory that is not a repo cannot be read at all, and that is an
+    /// error, not an empty result: the outbox retries it, so a repaired repo
+    /// still gets its head write. `for-each-ref` exits 0 for names that match
+    /// nothing, so an absent branch is still `Ok(empty)` (see
+    /// `heads_still_at_tip_skips_deletions_and_absent_refs`).
+    #[test]
+    fn heads_still_at_tip_fails_when_git_cannot_read_the_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A TempDir can live under a parent git repository (a test runner whose TMPDIR is inside
+        // one). Point .git at a missing directory so git fails to read this repo there too.
+        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let updates = [ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)];
+        let err = tips_of(dir.path(), &updates)
+            .expect_err("an unreadable repo must not read as no heads");
+        assert!(
+            err.to_string().contains("for-each-ref failed"),
+            "expected the enumeration failure to surface, got {err}"
         );
     }
 
@@ -11593,7 +11867,7 @@ mod tests {
         .expect("run_effect_bundle not found (renamed or removed?)");
 
         assert!(
-            body.contains("heads_still_at_tip("),
+            body.contains("heads_still_at_tip_bounded("),
             "the stored-head update must go through the tip check: the effect \
              executor runs after the repo write lock is released, so only a \
              landing that still sits at the branch's current target may move a \
