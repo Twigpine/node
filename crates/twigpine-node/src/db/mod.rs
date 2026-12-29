@@ -4195,16 +4195,34 @@ mod normalize_owner_key_tests {
 #[error("fork source is not readable by the forker")]
 pub(crate) struct ForkSourceDenied;
 
+/// The source's visibility changed after the fork's content was cloned.
+#[derive(Debug, thiserror::Error)]
+#[error("fork source changed visibility while it was being forked")]
+pub(crate) struct ForkSourcePolicyChanged;
+
 impl Db {
-    /// Insert a repo row. A fork also takes a copy of its source's visibility
-    /// rules in the same transaction, so it never serves anyone a path the source
-    /// would refuse them.
+    /// Insert a repo row. Forks go through [`Self::create_fork`].
+    pub async fn create_repo(&self, repo: &RepoRecord) -> Result<()> {
+        self.insert_repo(repo, None).await
+    }
+
+    /// Insert a fork's row, with a copy of its source's visibility rules in the
+    /// same transaction, so it never serves anyone a path the source would refuse
+    /// them.
+    ///
+    /// `source_policy` is the source's `policy_epoch` from before it was cloned. If
+    /// it has moved, the clone may hold content from a stricter policy than the one
+    /// it would be served under, so the fork is refused: [`ForkSourcePolicyChanged`].
     ///
     /// The policy is read here rather than taken from the caller because the clone
     /// that precedes this can run for minutes. The share lock on the source row
     /// waits out a concurrent rule or quarantine write. A forker who may no longer
     /// read the whole source, or a source that is gone, is [`ForkSourceDenied`].
-    pub async fn create_repo(&self, repo: &RepoRecord) -> Result<()> {
+    pub(crate) async fn create_fork(&self, repo: &RepoRecord, source_policy: i64) -> Result<()> {
+        self.insert_repo(repo, Some(source_policy)).await
+    }
+
+    async fn insert_repo(&self, repo: &RepoRecord, source_policy: Option<i64>) -> Result<()> {
         let slug = format!("{}/{}", normalize_owner_key(&repo.owner_did), repo.name);
         let mut tx = self.pool.begin().await?;
         lock_repo_slug(&mut tx, &slug).await?;
@@ -4228,7 +4246,8 @@ impl Db {
         .await?;
         if let Some(source_id) = &repo.forked_from {
             let source = sqlx::query(
-                "SELECT owner_did, is_public, read_quarantined FROM repos WHERE id = $1 FOR SHARE",
+                "SELECT owner_did, is_public, read_quarantined, policy_epoch
+                 FROM repos WHERE id = $1 FOR SHARE",
             )
             .bind(source_id)
             .fetch_optional(&mut *tx)
@@ -4254,6 +4273,9 @@ impl Db {
                     .is_empty()
             {
                 return Err(ForkSourceDenied.into());
+            }
+            if source_policy != Some(source.try_get("policy_epoch")?) {
+                return Err(ForkSourcePolicyChanged.into());
             }
 
             for rule in &rules {
@@ -19219,10 +19241,11 @@ mod dedup_db_tests {
         }
     }
 
-    /// The fork is judged by, and copies, the rules as they stand at insert time,
-    /// including one whose transaction is still open when the insert starts.
+    /// A fork is judged by the rules as they stand at insert time, including one
+    /// whose transaction is still open when the insert starts. A clone from before
+    /// that rule is refused; one taken after it gets a copy of the rules.
     #[sqlx::test]
-    async fn create_repo_waits_for_and_copies_concurrent_rules(pool: PgPool) {
+    async fn create_fork_waits_for_concurrent_rules_and_copies_current_ones(pool: PgPool) {
         let db = std::sync::Arc::new(db(pool.clone()).await);
         let at = "2026-01-01T00:00:00Z";
         let source = rec("src", "did:key:z6MkForkRuleOwner", "src", "d", at, at);
@@ -19238,6 +19261,8 @@ mod dedup_db_tests {
         )
         .await
         .unwrap();
+
+        let before = db.repo_policy_epoch("src").await.unwrap();
 
         // The two statements `set_visibility_rule` runs, held open.
         let mut writer = pool.begin().await.unwrap();
@@ -19257,8 +19282,8 @@ mod dedup_db_tests {
             .unwrap();
 
         let insert = tokio::spawn({
-            let db = db.clone();
-            async move { db.create_repo(&fork).await }
+            let (db, fork) = (db.clone(), fork.clone());
+            async move { db.create_fork(&fork, before).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
@@ -19266,8 +19291,15 @@ mod dedup_db_tests {
             "the fork must wait for the rule write"
         );
         writer.commit().await.unwrap();
-        insert.await.unwrap().unwrap();
+        let err = insert.await.unwrap().expect_err("cloned before the rule");
+        assert!(err.is::<super::ForkSourcePolicyChanged>(), "{err:#}");
+        assert!(db.get_repo_by_id("copy").await.unwrap().is_none());
 
+        // A fork inserted without its source's epoch is refused too.
+        let err = db.create_repo(&fork).await.expect_err("no epoch");
+        assert!(err.is::<super::ForkSourcePolicyChanged>(), "{err:#}");
+
+        db.create_fork(&fork, before + 1).await.unwrap();
         let rules = db.list_visibility_rules("copy").await.unwrap();
         let got: Vec<_> = rules
             .iter()
@@ -19284,7 +19316,7 @@ mod dedup_db_tests {
 
     /// Every way a forker can lose the source before the row lands.
     #[sqlx::test]
-    async fn create_repo_refuses_a_fork_of_an_unreadable_source(pool: PgPool) {
+    async fn create_fork_refuses_an_unreadable_source(pool: PgPool) {
         let db = db(pool).await;
         let at = "2026-01-01T00:00:00Z";
         for case in ["root", "subtree", "quarantined", "deleted"] {
@@ -19307,7 +19339,8 @@ mod dedup_db_tests {
                 }
             }
             let fork = fork_of(&source, &format!("{case}-copy"));
-            let err = db.create_repo(&fork).await.expect_err(case);
+            let epoch = db.repo_policy_epoch(case).await.unwrap();
+            let err = db.create_fork(&fork, epoch).await.expect_err(case);
             assert!(err.is::<super::ForkSourceDenied>(), "{case}: {err:#}");
             assert!(
                 db.get_repo_by_id(&fork.id).await.unwrap().is_none(),
