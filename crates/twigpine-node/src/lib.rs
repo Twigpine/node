@@ -40,6 +40,7 @@ mod pinata;
 mod pinning;
 mod rate_limit;
 mod reconciliation;
+mod ref_update_event;
 mod resolver_policy;
 pub mod server;
 pub mod state;
