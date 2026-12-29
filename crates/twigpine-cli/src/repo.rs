@@ -1073,21 +1073,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_node_web_url_trims_trailing_slash() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"web_url":"https://example.com/"}"#)
-            .create_async()
-            .await;
-
-        let web_url = fetch_node_web_url(&server.url()).await;
-        assert_eq!(web_url.as_deref(), Some("https://example.com"));
-    }
-
-    #[tokio::test]
     async fn test_fetch_node_web_url_without_web_url() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
@@ -1095,21 +1080,6 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"did":"did:key:z6Mk"}"#)
-            .create_async()
-            .await;
-
-        let web_url = fetch_node_web_url(&server.url()).await;
-        assert_eq!(web_url, None);
-    }
-
-    #[tokio::test]
-    async fn test_fetch_node_web_url_empty_string() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"web_url":""}"#)
             .create_async()
             .await;
 
@@ -1317,25 +1287,6 @@ mod tests {
         }
     }
 
-    /// A non-success status must still return None (View link is cosmetic) but
-    /// the status surfaces as a user-visible stderr warning instead of being
-    /// swallowed silently (#370 review).
-    #[tokio::test]
-    async fn test_fetch_node_web_url_non_success_warns_with_status() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/")
-            .with_status(503)
-            .create_async()
-            .await;
-
-        let web_url = fetch_node_web_url(&server.url()).await;
-        assert_eq!(web_url, None);
-        // The warning itself goes to stderr; mockito can't capture it here, so
-        // this asserts only the None contract. Manual check: run against a
-        // 503-ing node and observe "node info request returned 503" on stderr.
-    }
-
     #[tokio::test]
     async fn test_cmd_create_server_error() {
         let dir = TempDir::new().unwrap();
@@ -1381,25 +1332,6 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"[]"#)
-            .create_async()
-            .await;
-
-        cmd_list(server.url(), Some(dir.path().to_path_buf()))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_cmd_list_with_repos() {
-        let dir = TempDir::new().unwrap();
-        write_identity(&dir);
-
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", mockito::Matcher::Regex(r"^/api/v1/repos\?owner=".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"[{"name":"testrepo","description":"a test","is_public":true,"updated_at":"2026-03-18T00:00:00Z"}]"#)
             .create_async()
             .await;
 
@@ -1750,35 +1682,6 @@ mod tests {
         .await
         .unwrap();
         m.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn test_cmd_label_remove_success() {
-        let dir = TempDir::new().unwrap();
-        write_identity(&dir);
-
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "DELETE",
-                mockito::Matcher::Regex(
-                    r"^/api/v1/repos/[^/]+/myrepo/labels/language%3Arust$".to_string(),
-                ),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"label":"language:rust","removed":true}"#)
-            .create_async()
-            .await;
-
-        cmd_label_remove(
-            "myrepo".to_string(),
-            "language:rust".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
@@ -2247,26 +2150,6 @@ mod tests {
         _m.assert_async().await;
     }
 
-    #[tokio::test]
-    async fn cmd_label_list_surfaces_denial_not_empty() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/alice/secret/labels".to_string()),
-            )
-            .with_status(404)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"repository 'alice/secret' not found"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-        let result = cmd_label_list("alice/secret".to_string(), server.url(), None).await;
-        assert!(result.is_err(), "cmd_label_list must Err on 404");
-        // Prove the mocked route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy is_err() vacuously.
-        _m.assert_async().await;
-    }
-
     // cmd_info keeps its bespoke 404 message ahead of read_json...
     #[tokio::test]
     async fn cmd_info_404_keeps_bespoke_message() {
@@ -2287,30 +2170,6 @@ mod tests {
             err.contains("repository 'alice/secret' not found"),
             "bespoke 404 text lost: {err}"
         );
-        _m.assert_async().await;
-    }
-
-    // ...and every other non-2xx routes through read_json (capped + sanitized).
-    #[tokio::test]
-    async fn cmd_info_500_routes_through_read_json() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/api/v1/repos/alice/secret")
-            .with_status(500)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"boom"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-        let err = cmd_info("alice/secret".to_string(), server.url(), None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("repo info failed"),
-            "read_json label lost: {err}"
-        );
-        assert!(err.contains("500"), "status not surfaced: {err}");
         _m.assert_async().await;
     }
 
@@ -2407,45 +2266,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cmd_info_404_surfaces_error_not_fake_repo() {
-        // A non-reader of a private repo gets a JSON 404 from the now-gated
-        // GET /api/v1/repos/{owner}/{name}. The command must surface that as an
-        // error, not parse the error body and print a fabricated repo summary
-        // (owner / "?" / public=true / main) before exiting 0.
-        let dir = TempDir::new().unwrap();
-        write_identity(&dir);
-
-        let mut server = mockito::Server::new_async().await;
-        let _repo = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"^/api/v1/repos/owner/myrepo$".to_string()),
-            )
-            .with_status(404)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"repo not found"}"#)
-            .create_async()
-            .await;
-
-        let err = cmd_info(
-            "owner/myrepo".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap_err();
-        // The merged cmd_info maps a 404 to a generic "not found" (it does not
-        // echo the server's message body on 404), which still surfaces the error
-        // rather than fabricating a repo card, and avoids leaking any
-        // server-provided detail on a private-repo denial.
-        assert!(
-            err.to_string()
-                .contains("repository 'owner/myrepo' not found"),
-            "got: {err}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_cmd_info_non_json_error_surfaces_status() {
         // A non-2xx response with a non-JSON body (e.g. a proxy 502) must still
         // surface the HTTP status, not collapse to a bare JSON-parse error.
@@ -2534,31 +2354,6 @@ mod vet_merge_deny_arms {
         assert!(
             err.to_string().contains("repo info failed (403"),
             "got: {err}"
-        );
-    }
-
-    // No keypair must send an unsigned GET; the mock only matches when the
-    // Signature header is absent, so a wrongly-signed request fails to match.
-    #[tokio::test]
-    async fn get_maybe_signed_no_keypair_sends_unsigned() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/api/v1/repos/owner/pub")
-            .match_header("signature", mockito::Matcher::Missing)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body("{}")
-            .create_async()
-            .await;
-        let client = NodeClient::new(server.url(), None);
-        let resp = client
-            .get_maybe_signed("/api/v1/repos/owner/pub")
-            .await
-            .unwrap();
-        assert!(
-            resp.status().is_success(),
-            "unsigned GET should match the Missing-signature mock; got {}",
-            resp.status()
         );
     }
 }

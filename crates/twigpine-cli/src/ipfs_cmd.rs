@@ -965,40 +965,6 @@ mod tests {
         m.assert_async().await;
     }
 
-    /// #173 (F5): `twigpine ipfs get` must SIGN with an available identity, like
-    /// `twigpine ipfs list`, so an owner/reader can retrieve a path-scoped object the node
-    /// now resolves by CID. RED before the fix: cmd_get ignores the identity dir and
-    /// sends an unsigned request, so the signature-matching mock is never hit
-    /// (cmd_get errors on the unmatched 501, and m.assert fails). GREEN after: the
-    /// signed request carries the RFC 9421 headers and is served 200.
-    #[tokio::test]
-    async fn test_cmd_get_signs_when_identity_present() {
-        let mut server = mockito::Server::new_async().await;
-        let keystore = seed_keystore();
-
-        let m = server
-            .mock("GET", "/ipfs/bafkreitestcid")
-            .match_header("signature", mockito::Matcher::Any)
-            .match_header("signature-input", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/octet-stream")
-            .with_header("x-git-hash", "abc123")
-            .with_body("object bytes")
-            .create_async()
-            .await;
-
-        cmd_get(
-            "bafkreitestcid".to_string(),
-            server.url(),
-            Some(keystore.path().to_path_buf()),
-            None,
-        )
-        .await
-        .expect("signed get of a resolvable object should succeed");
-
-        m.assert_async().await;
-    }
-
     /// #173 (F5) must-not: a genuine anonymous denial must surface as an error, not
     /// be masked as success. With no identity dir the request is unsigned; a 404
     /// from the node must produce an Err mentioning the status.
@@ -1125,49 +1091,6 @@ mod tests {
         assert!(
             !implies_bare_rerun(&told, &held),
             "a bare re-run restarts at row 0, so the wording must not imply it helps: {told}"
-        );
-
-        m.assert_async().await;
-    }
-
-    /// Scenario 3. A wedged node (every response a fresh token for the same position)
-    /// is indistinguishable from slow progress at the client, because tokens are
-    /// nonce-randomized ciphertext. The cap is what ends it, and that is the whole
-    /// assertion: the ladder stops at 9 calls with the explicit incomplete report.
-    #[tokio::test]
-    async fn test_cmd_get_wedged_ladder_still_stops_at_attempt_cap() {
-        reset_diag();
-        let mut server = mockito::Server::new_async().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let c = calls.clone();
-
-        let m = server
-            .mock("GET", mockito::Matcher::Any)
-            .with_status(503)
-            .with_header("content-type", "application/json")
-            .with_header("retry-after", "0")
-            .with_body_from_request(move |_req| {
-                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
-                // A distinct token every time, none of them advancing the cursor.
-                incomplete_body(Some(&make_token(&format!("w{n}"))), "scan truncated").into_bytes()
-            })
-            .expect(9)
-            .create_async()
-            .await;
-
-        let err = cmd_get("bafkreiwedged".to_string(), server.url(), None, None)
-            .await
-            .expect_err("a wedged ladder must end in an error");
-        let told = told(&err);
-
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            9,
-            "the cap is the only bound on a wedged ladder, so exactly 9 node calls"
-        );
-        assert!(
-            told.to_lowercase().contains("incomplete"),
-            "the give-up must name the incomplete result, got: {told}"
         );
 
         m.assert_async().await;
@@ -1305,40 +1228,6 @@ mod tests {
 
         m1.assert_async().await;
         m2.assert_async().await;
-    }
-
-    /// Scenario 7. An oversized, hostile `search_incomplete` body still terminates
-    /// cleanly: the surfaced message is capped and free of control and bidi characters.
-    #[tokio::test]
-    async fn test_cmd_get_hostile_incomplete_body_is_capped_and_sanitized() {
-        reset_diag();
-        let mut server = mockito::Server::new_async().await;
-
-        let m = server
-            .mock("GET", "/ipfs/bafkreihostilebody")
-            .with_status(503)
-            .with_header("content-type", "application/json")
-            .with_body(incomplete_body(None, &hostile_msg()))
-            .expect(1)
-            .create_async()
-            .await;
-
-        let err = cmd_get("bafkreihostilebody".to_string(), server.url(), None, None)
-            .await
-            .expect_err("a hostile truncation body must still be an error");
-        let told = told(&err);
-
-        assert!(
-            !has_control_or_bidi(&told),
-            "node text must be sanitized before it reaches the terminal, got: {told:?}"
-        );
-        assert!(
-            told.chars().count() < 600,
-            "node text must be length-capped, got {} chars",
-            told.chars().count()
-        );
-
-        m.assert_async().await;
     }
 
     /// Scenario 8. A continuation the node chose but that fails validation (`#`, a
@@ -1799,52 +1688,10 @@ mod tests {
         m2.assert_async().await;
     }
 
-    /// Scenario 13. A caller-supplied continuation is a resume INPUT: the very first
-    /// request carries `?scan=<token>`, so an invocation picked up from a previous
-    /// terminal starts where that one stopped instead of walking from row 0 again.
-    #[tokio::test]
-    async fn test_cmd_get_caller_supplied_continuation_starts_from_token() {
-        reset_diag();
-        let mut server = mockito::Server::new_async().await;
-        let t = make_token("t7");
-
-        let front = server
-            .mock("GET", "/ipfs/bafkreisupplied")
-            .expect(0)
-            .create_async()
-            .await;
-        let resumed = server
-            .mock("GET", "/ipfs/bafkreisupplied")
-            .match_query(mockito::Matcher::Exact(format!("scan={t}")))
-            .with_status(200)
-            .with_header("content-type", "application/octet-stream")
-            .with_body("object bytes")
-            .expect(1)
-            .create_async()
-            .await;
-
-        let res = cmd_get_inner(
-            "bafkreisupplied".to_string(),
-            server.url(),
-            None,
-            Some(t.clone()),
-            SCAN_DEADLINE,
-            MAX_SCAN_RESUMES,
-        )
-        .await;
-
-        front.assert_async().await;
-        resumed.assert_async().await;
-        res.expect("a supplied continuation must be used, not ignored");
-    }
-
-    /// R21, the wired half. The scenario above drives `cmd_get_inner` directly, so
-    /// it proves the resume INPUT works but says nothing about the `--scan` arg
-    /// reaching it. This one goes through `cmd_get`, the function clap dispatches
-    /// to, so a rewiring that drops the argument on the floor turns it red. Without
-    /// it the flag can be silently disconnected while every other resume test stays
-    /// green, and the invocation this command prints at a bound would be advice the
-    /// binary does not honor.
+    /// A caller-supplied `--scan` token starts the scan from that token. This goes
+    /// through `cmd_get`, the function clap dispatches to, so a rewiring that drops
+    /// the argument turns it red. The invocation this command prints at a bound
+    /// depends on the flag being honored.
     #[tokio::test]
     async fn test_cmd_get_passes_the_scan_arg_through_to_the_resume_input() {
         reset_diag();

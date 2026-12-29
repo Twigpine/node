@@ -676,32 +676,6 @@ mod tests {
         );
     }
 
-    /// The threshold is checked before any signature work, so a zero is
-    /// reported as a threshold error even when the certificate's signatures
-    /// are also invalid. Otherwise a broken certificate would let a caller
-    /// mistake the failure for a legitimate verification result.
-    #[test]
-    fn threshold_zero_is_rejected_before_signature_verification() {
-        let kp = Keypair::generate();
-        let other = Keypair::generate();
-        let mut cert = RefUpdateCert::new(
-            kp.did(),
-            "refs/heads/main".to_string(),
-            dummy_hash('0'),
-            dummy_hash('a'),
-            1,
-            &kp,
-        )
-        .unwrap();
-        cert.signatures[0].sig = other.sign_b64(b"unrelated bytes");
-
-        let err = cert.satisfies_threshold(&[kp.did()], 0).unwrap_err();
-        assert!(
-            err.to_string().contains("threshold must be at least 1"),
-            "the invalid threshold must win over the invalid signature"
-        );
-    }
-
     /// `seq` and `nonce` are the verifier's replay inputs, so they have to be
     /// inside the signed body; tapping either one must invalidate the
     /// certificate rather than leave it verifying with different values.

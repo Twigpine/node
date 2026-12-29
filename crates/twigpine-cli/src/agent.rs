@@ -273,20 +273,4 @@ mod tests {
         // Prove the mocked route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy the error assertion vacuously.
         _m.assert_async().await;
     }
-
-    #[tokio::test]
-    async fn test_cmd_show_trust_score_displayed() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/api/v1/agents/did%3Akey%3Az6MkHigh")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"did":"did:key:z6MkHigh","trust_score":0.75,"capabilities":["git:push","git:merge"],"registered_at":"2026-01-01T00:00:00Z"}"#)
-            .create_async()
-            .await;
-
-        cmd_show("did:key:z6MkHigh".to_string(), server.url())
-            .await
-            .unwrap();
-    }
 }

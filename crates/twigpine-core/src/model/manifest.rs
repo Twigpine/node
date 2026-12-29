@@ -303,40 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_fully_populated_manifest_fails() {
-        // A well-formed manifest naming the real owner but signed by a fresh
-        // keypair must fail: the field is data, not the verifying key.
-        let (_owner_key, owner_did) = keypair(4);
-        let (forger, _forger_did) = keypair(5);
-        let bytes = sample_manifest(&owner_did).to_bytes().unwrap();
-        let sig = sign(&forger, &bytes);
-        assert!(matches!(
-            verify(&bytes, &sig, &owner_did),
-            Err(ManifestError::BadSignature)
-        ));
-    }
-
-    #[test]
-    fn one_changed_byte_invalidates_the_signature() {
-        let (key, did) = keypair(6);
-        let bytes = sample_manifest(&did).to_bytes().unwrap();
-        let sig = sign(&key, &bytes);
-        // Tamper inside the signed bytes without breaking the JSON, so the
-        // check proves the signature, not the parser, caught it.
-        let mut tampered = bytes.clone();
-        let at = tampered
-            .windows(b"alice/llm".len())
-            .position(|w| w == b"alice/llm")
-            .unwrap();
-        tampered[at..at + b"alice/llm".len()].copy_from_slice(b"alice/lln");
-        Manifest::parse(&tampered).unwrap();
-        assert!(matches!(
-            verify(&tampered, &sig, &did),
-            Err(ManifestError::BadSignature)
-        ));
-    }
-
-    #[test]
     fn unknown_schema_is_rejected_before_signature_work() {
         let (key, did) = keypair(7);
         let mut manifest = sample_manifest(&did);

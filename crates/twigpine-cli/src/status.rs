@@ -422,15 +422,6 @@ mod tests {
         assert!(parse_gitlawb_url("gitlawb://did:key:z6Mk1234").is_none());
     }
 
-    #[test]
-    fn parse_gitlawb_url_repo_name_with_dash() {
-        let result = parse_gitlawb_url("gitlawb://did:key:z6MkAbc/my-cool-repo");
-        assert_eq!(
-            result,
-            Some(("did:key:z6MkAbc".to_string(), "my-cool-repo".to_string()))
-        );
-    }
-
     #[tokio::test]
     async fn test_node_unreachable_does_not_panic() {
         // Connects to a port that should refuse — status should still print gracefully

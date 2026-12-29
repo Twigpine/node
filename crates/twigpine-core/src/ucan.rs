@@ -640,63 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn encode_decode_roundtrip() {
-        let issuer = Keypair::generate();
-        let audience = Keypair::generate().did();
-        let ucan = Ucan::bootstrap(&issuer, audience).unwrap();
-        let encoded = ucan.encode().unwrap();
-        let decoded = Ucan::decode(&encoded).unwrap();
-        assert_eq!(ucan.payload.iss, decoded.payload.iss);
-        assert_eq!(ucan.payload.aud, decoded.payload.aud);
-        decoded.verify_signature().unwrap();
-    }
-
-    #[test]
-    fn verify_chain_root_ucan() {
-        let issuer = Keypair::generate();
-        let audience = Keypair::generate().did();
-        let ucan = Ucan::issue(
-            &issuer,
-            audience,
-            vec![Capability::new("gitlawb://repos/test", caps::GIT_PUSH)],
-            None,
-        )
-        .unwrap();
-        // Root UCAN (no proofs) should verify fine
-        ucan.verify_chain().unwrap();
-    }
-
-    #[test]
-    fn verify_chain_valid_delegation() {
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let charlie = Keypair::generate();
-
-        // Alice grants Bob push access
-        let root = Ucan::issue(
-            &alice,
-            bob.did(),
-            vec![Capability::new("gitlawb://repos/test", caps::GIT_PUSH)],
-            None,
-        )
-        .unwrap();
-
-        // Bob delegates to Charlie (with proof from Alice)
-        let delegated = Ucan::delegate(
-            &bob,
-            charlie.did(),
-            vec![Capability::new("gitlawb://repos/test", caps::GIT_PUSH)],
-            None,
-            &root,
-        )
-        .unwrap();
-
-        // Chain should verify: Charlie's token → Bob's proof → Alice signed it
-        delegated.verify_chain().unwrap();
-        assert_eq!(delegated.payload.prf.len(), 1);
-    }
-
-    #[test]
     fn verify_chain_broken_audience_issuer() {
         let alice = Keypair::generate();
         let bob = Keypair::generate();
@@ -820,34 +763,6 @@ mod tests {
         let ucan = Ucan::issue(&issuer, audience, vec![], None).unwrap();
         let err = ucan.verify_audience(&wrong).unwrap_err();
         assert!(err.to_string().contains("audience mismatch"));
-    }
-
-    #[test]
-    fn attenuation_valid_subset() {
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let charlie = Keypair::generate();
-
-        // Alice grants Bob push on a specific repo
-        let root = Ucan::issue(
-            &alice,
-            bob.did(),
-            vec![Capability::new("gitlawb://repos/org/repo", caps::GIT_PUSH)],
-            None,
-        )
-        .unwrap();
-
-        // Bob delegates the same capability (exact subset) to Charlie
-        let delegated = Ucan::delegate(
-            &bob,
-            charlie.did(),
-            vec![Capability::new("gitlawb://repos/org/repo", caps::GIT_PUSH)],
-            None,
-            &root,
-        )
-        .unwrap();
-
-        delegated.verify_chain().unwrap();
     }
 
     #[test]

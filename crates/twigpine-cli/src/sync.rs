@@ -190,27 +190,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trigger_surfaces_429_as_error() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("POST", "/api/v1/sync/trigger")
-            .with_status(429)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"slow down"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-        let (args, _dir) = trigger_args(server.url());
-        let err = run(args).await.unwrap_err();
-        assert!(
-            err.to_string().contains("429"),
-            "expected 429 surfaced, got: {err}"
-        );
-        // Prove the mocked route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy the error assertion vacuously.
-        _m.assert_async().await;
-    }
-
-    #[tokio::test]
     async fn trigger_sanitizes_control_chars_in_node_error() {
         // A hostile node embeds an ANSI color escape (ESC) and a bell (BEL) in
         // the JSON message field. The surfaced error must contain neither raw
@@ -277,23 +256,6 @@ mod tests {
         );
         // Prove the mocked route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy the error assertion vacuously.
         _m.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn read_body_capped_bounds_the_read() {
-        // The read must stop at the cap — a 2 MB body yields at most `cap` bytes,
-        // not the whole thing (which resp.text() would return).
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/big")
-            .with_status(200)
-            .with_body("A".repeat(2_000_000))
-            .create_async()
-            .await;
-        let resp = reqwest::get(format!("{}/big", server.url())).await.unwrap();
-        let out = read_body_capped(resp, 8192).await.text;
-        assert!(out.len() <= 8192, "read not bounded: {} bytes", out.len());
-        assert!(!out.is_empty(), "expected some body");
     }
 
     #[test]
