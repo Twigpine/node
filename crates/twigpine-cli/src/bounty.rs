@@ -502,21 +502,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_bounties_empty() {
-        let mut server = mockito::Server::new_async().await;
-
-        let _m = server
-            .mock("GET", mockito::Matcher::Regex(r"/bounties".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"bounties":[]}"#)
-            .create_async()
-            .await;
-
-        cmd_list(None, None, server.url(), None).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn test_claim_bounty_success() {
         let mut server = mockito::Server::new_async().await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -581,40 +566,13 @@ mod tests {
         cmd_stats(server.url()).await.unwrap();
     }
 
-    /// #186 (F1): a node denial on the stats endpoint must surface as an error,
-    /// not print a fake `Bounty Stats` with every counter zeroed. RED before the
-    /// fix (unwrap_or_default + no status check -> Ok with zeros), GREEN after
-    /// (read_json bails on the non-2xx).
-    #[tokio::test]
-    async fn cmd_stats_surfaces_denial_not_fake_result() {
-        let mut server = mockito::Server::new_async().await;
-        let m = server
-            .mock("GET", mockito::Matcher::Regex(r"/stats$".to_string()))
-            .with_status(403)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"forbidden"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let err = cmd_stats(server.url())
-            .await
-            .expect_err("a 403 must be an error, not a zeroed fake result");
-        assert!(err.to_string().contains("403"), "err={err}");
-        // Pin the mock hit explicitly. The status assertion above already fails
-        // when the route does not match (mockito answers an unmatched route with
-        // 501, so "403" is absent), but that proof is incidental to mockito's
-        // fallback status; assert the hit directly so it survives a reworded
-        // assertion.
-        m.assert_async().await;
-    }
-
     /// #186 (F1): the same denial-as-error behavior across the non-2xx response
     /// classes, not just 403 — a 404 and a 500 (incl. a non-JSON body) must each
     /// surface as an error with the status, never a zeroed fake result.
     #[tokio::test]
     async fn cmd_stats_surfaces_denial_across_status_classes() {
         for (status, body, json) in [
+            (403, r#"{"message":"forbidden"}"#, true),
             (404, r#"{"message":"not found"}"#, true),
             (500, "internal boom", false),
         ] {

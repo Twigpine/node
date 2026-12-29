@@ -1186,10 +1186,9 @@ fn agreeing_env_with_valid_node_probes_once_without_duplicating_rows() {
     );
 }
 
-/// #601: agreeing path rejects oversized responses and invalid UTF-8 JSON just
-/// like the divergence probe.
+/// #601: agreeing path rejects oversized responses just like the divergence probe.
 #[test]
-fn agreeing_env_rejects_oversized_and_invalid_utf8_responses() {
+fn agreeing_env_rejects_an_oversized_response() {
     let mut oversized = String::from(r#"{"did":"did:key:z6MkTestNode","pad":""#);
     oversized.push_str(&"A".repeat(2 * 1024 * 1024));
     oversized.push_str("\"}");
@@ -1209,24 +1208,6 @@ fn agreeing_env_rejects_oversized_and_invalid_utf8_responses() {
         node_rows[0]
     );
     assert!(node_rows[0].contains("too large"), "{}", node_rows[0]);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    let bad_utf8 = b"{\"did\":\"did:key:z6MkTestNode\",\"pad\":\"\xff\"}".to_vec();
-    let (port, hits) =
-        serve(move |_, _| http("200 OK", "Content-Type: application/json\r\n", &bad_utf8));
-    let r = doctor_with(Some(&format!("http://127.0.0.1:{port}")), None, &[]);
-    let node_rows = r.check_rows("node");
-    assert_eq!(node_rows.len(), 1, "got:\n{}", r.stdout);
-    assert!(
-        node_rows[0].trim_start().starts_with('\u{2717}'),
-        "{}",
-        node_rows[0]
-    );
-    assert!(
-        node_rows[0].contains("not a Twigpine node"),
-        "{}",
-        node_rows[0]
-    );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 

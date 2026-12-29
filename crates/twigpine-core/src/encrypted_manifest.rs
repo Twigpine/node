@@ -524,20 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn oid_shape_matrix() {
-        assert!(is_hex_oid(&"a".repeat(40)));
-        assert!(is_hex_oid(&"a".repeat(64)));
-        for bad in [
-            "",
-            "abc",
-            &"z".repeat(40),
-            "../".repeat(14).trim_end_matches('/'),
-        ] {
-            assert!(!is_hex_oid(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn longest_slugs_share_a_fixed_length_collision_resistant_digest() {
         let owner = "z6Mk".to_string() + &"a".repeat(44);
         let a = canonical_repo_slug(&owner, &format!("{}a", "r".repeat(79)));

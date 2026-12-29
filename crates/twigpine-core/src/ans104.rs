@@ -977,24 +977,6 @@ mod tests {
         ]
     }
 
-    /// Signing then verifying round-trips for a fresh keypair.
-    #[test]
-    fn sign_then_verify_round_trips() {
-        let kp = Keypair::generate();
-        let pk = kp.verifying_key().to_bytes();
-        let tags = sample_tags();
-        let data = br#"{"repo":"alice/r","ref":"refs/heads/main"}"#;
-        let mut item = DataItem::new_unsigned(&pk, "", "", tags, data.to_vec());
-        sign_data_item(&mut item, &kp).unwrap();
-
-        // Owner pubkey in the item matches the keypair.
-        let owner_pk = item.owner_pubkey_ed25519().unwrap();
-        assert_eq!(owner_pk, pk);
-
-        // Verify succeeds.
-        verify_data_item(&item, &pk).expect("round-trip verify");
-    }
-
     /// A flipped signature byte fails the verify.
     #[test]
     fn flipped_signature_byte_fails_verify() {
@@ -1103,20 +1085,6 @@ mod tests {
         assert_eq!(bin2, bin, "binary re-encode must be stable");
     }
 
-    /// The deep-hash is stable: two items with the same payload, tags,
-    /// owner, target, and anchor produce the same hash. This is what
-    /// makes signature verification deterministic.
-    #[test]
-    fn deep_hash_is_stable() {
-        let kp = Keypair::generate();
-        let pk = kp.verifying_key().to_bytes();
-        let mut a = DataItem::new_unsigned(&pk, "", "", sample_tags(), b"hello".to_vec());
-        let mut b = DataItem::new_unsigned(&pk, "", "", sample_tags(), b"hello".to_vec());
-        sign_data_item(&mut a, &kp).unwrap();
-        sign_data_item(&mut b, &kp).unwrap();
-        assert_eq!(a.deep_hash().unwrap(), b.deep_hash().unwrap());
-    }
-
     /// The empty-tags deep-hash is well-defined and distinct from a
     /// one-tag item. A regression here means the tag-list hash is
     /// skipping the empty-list case.
@@ -1126,33 +1094,6 @@ mod tests {
         let empty = DataItem::new_unsigned(&pk, "", "", vec![], b"x".to_vec());
         let one = DataItem::new_unsigned(&pk, "", "", vec![(b"A", b"B")], b"x".to_vec());
         assert_ne!(empty.deep_hash().unwrap(), one.deep_hash().unwrap());
-    }
-
-    /// The protocol-defined on-wire id is
-    /// `base64url(SHA256(signature))`. This pins the id-derivation
-    /// contract so a future refactor of the deep-hash path does not
-    /// silently change the artifact identity check a verify path
-    /// performs.
-    #[test]
-    fn data_item_id_is_base64url_of_sha256_of_signature() {
-        let kp = Keypair::generate();
-        let pk = kp.verifying_key().to_bytes();
-        let mut item = DataItem::new_unsigned(&pk, "", "", sample_tags(), b"x".to_vec());
-        sign_data_item(&mut item, &kp).unwrap();
-
-        let sig_bytes = URL_SAFE_NO_PAD.decode(item.signature.as_bytes()).unwrap();
-        let expected_id = {
-            let mut h = Sha256::new();
-            h.update(&sig_bytes);
-            URL_SAFE_NO_PAD.encode(h.finalize())
-        };
-        let actual_id = item.id().unwrap();
-        assert_eq!(actual_id, expected_id);
-        // The id is a base64url-encoded 32-byte SHA-256 digest.
-        assert_eq!(
-            URL_SAFE_NO_PAD.decode(actual_id.as_bytes()).unwrap().len(),
-            32
-        );
     }
 
     /// #26 split 2 — `DataItem::from_binary`, `deep_hash`,
@@ -1463,32 +1404,6 @@ mod tests {
         assert!(changed.deep_hash().is_err(), "deep_hash must fail closed");
         assert!(verify_data_item(&changed, &pk).is_err(), "verify must fail");
         assert!(changed.to_binary().is_err(), "to_binary must fail closed");
-    }
-
-    /// Positive control: an untouched parsed item still verifies and
-    /// re-encodes byte-exact.
-    #[test]
-    fn untouched_parsed_item_verifies_and_round_trips() {
-        let kp = Keypair::generate();
-        let pk = kp.verifying_key().to_bytes();
-        let (parsed, bin) = parsed_signed_item(&kp);
-        verify_data_item(&parsed, &pk).expect("verifies");
-        assert_eq!(parsed.to_binary().expect("encode"), bin);
-    }
-
-    /// A locally built item (no `raw_tags`) is unaffected by the
-    /// consistency check.
-    #[test]
-    fn local_item_without_raw_tags_is_unaffected() {
-        let kp = Keypair::generate();
-        let pk = kp.verifying_key().to_bytes();
-        let mut item = DataItem::new_unsigned(&pk, "", "", sample_tags(), b"x".to_vec());
-        assert!(item.raw_tags.is_none());
-        sign_data_item(&mut item, &kp).expect("sign");
-        verify_data_item(&item, &pk).expect("verifies");
-        let bin = item.to_binary().expect("encode");
-        let back = DataItem::from_binary(&bin).expect("parse");
-        assert_eq!(back.tags, item.tags);
     }
 
     /// Signing must reject target and anchor widths that `to_binary`

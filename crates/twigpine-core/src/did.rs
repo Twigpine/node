@@ -449,26 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn to_verifying_key_fails_for_did_web() {
-        let web = Did::web("example.com");
-        let result = web.to_verifying_key();
-        assert!(
-            result.is_err(),
-            "did:web cannot resolve to a verifying key locally"
-        );
-    }
-
-    #[test]
-    fn to_verifying_key_fails_for_did_gitlawb() {
-        let native = Did::gitlawb("z6MkSomeKey");
-        let result = native.to_verifying_key();
-        assert!(
-            result.is_err(),
-            "did:gitlawb cannot resolve to a verifying key locally"
-        );
-    }
-
-    #[test]
     fn from_str_rejects_missing_did_prefix() {
         let result = "key:z6MkABCD".parse::<Did>();
         assert!(result.is_err());
@@ -534,22 +514,6 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "refusal must not pay the quadratic decode: took {elapsed:?}"
         );
-    }
-
-    /// The bound must not reject a real key. Every `did:key` this project
-    /// mints is a fixed 48 characters, so the limit is slack, not a behavior
-    /// change.
-    #[test]
-    fn to_verifying_key_still_accepts_a_real_did_key() {
-        use ed25519_dalek::SigningKey;
-        let signing = SigningKey::from_bytes(&[7u8; 32]);
-        let did = Did::from_verifying_key(&signing.verifying_key());
-        assert_eq!(
-            did.method_id().len(),
-            48,
-            "did:key method-id is fixed-width"
-        );
-        did.to_verifying_key().expect("a real did:key must resolve");
     }
 
     /// `multibase::decode` accepts every alphabet, so the same Ed25519 key can

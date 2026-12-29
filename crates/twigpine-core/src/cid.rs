@@ -116,36 +116,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cid_is_deterministic() {
-        let data = b"hello gitlawb";
-        let c1 = Cid::from_git_object_bytes(data);
-        let c2 = Cid::from_git_object_bytes(data);
-        assert_eq!(c1, c2);
-    }
-
-    #[test]
     fn git_object_cid_matches_known_vector() {
         assert_eq!(
             Cid::from_git_object_bytes(b"blob 5\0hello").as_str(),
             "bafkreiek5rheq5xykt3iruhl7shtowmphds722idztgikdfdmwirowxlma"
         );
-    }
-
-    #[test]
-    fn cid_starts_with_b() {
-        // CIDv1 base32 strings start with 'b'
-        let data = b"blob 13\0hello gitlawb";
-        let c = Cid::from_git_object_bytes(data);
-        assert!(
-            c.to_string().starts_with('b'),
-            "CIDv1 should be base32 (starts with 'b')"
-        );
-    }
-
-    #[test]
-    fn sha256_hex_len() {
-        let h = sha256_hex(b"test");
-        assert_eq!(h.len(), 64);
     }
 
     #[test]

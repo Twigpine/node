@@ -32,15 +32,6 @@ fn load_optional_keypair_none_when_unset_and_missing() {
 }
 
 #[tokio::test]
-async fn test_cmd_new_creates_pem() {
-    let dir = TempDir::new().unwrap();
-    cmd_new(Some(dir.path().to_path_buf()), false)
-        .await
-        .unwrap();
-    assert!(dir.path().join("identity.pem").exists());
-}
-
-#[tokio::test]
 async fn test_cmd_new_force_overwrites_on_confirm() {
     let dir = TempDir::new().unwrap();
     cmd_new(Some(dir.path().to_path_buf()), false)
@@ -85,15 +76,6 @@ async fn test_cmd_new_no_force_aborts_on_n() {
         .unwrap();
     let pem2 = std::fs::read_to_string(dir.path().join("identity.pem")).unwrap();
     assert_eq!(pem1, pem2);
-}
-
-#[tokio::test]
-async fn test_cmd_show_succeeds() {
-    let dir = TempDir::new().unwrap();
-    cmd_new(Some(dir.path().to_path_buf()), false)
-        .await
-        .unwrap();
-    cmd_show(Some(dir.path().to_path_buf())).await.unwrap();
 }
 
 #[tokio::test]

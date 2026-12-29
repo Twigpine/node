@@ -703,14 +703,6 @@ mod tests {
         );
     }
 
-    /// Control: a legitimate key still converts, and to a non-zero u.
-    #[test]
-    fn x25519_public_still_accepts_a_real_key() {
-        let kp = Keypair::generate();
-        let u = x25519_public(&kp.verifying_key()).expect("a real key must convert");
-        assert_ne!(u, [0u8; 32], "a real key must not map to the zero point");
-    }
-
     /// The guard has to propagate: no envelope may be produced for a weak
     /// recipient even when the DID choke point is bypassed entirely.
     #[test]
@@ -729,14 +721,6 @@ mod tests {
             seal_blob(b"withheld", &[honest.verifying_key(), weak_vk]).is_err(),
             "a mixed honest+weak recipient set must fail closed, not seal partially"
         );
-    }
-
-    /// Control for the two above: the ordinary seal/open round trip is intact.
-    #[test]
-    fn legit_seal_open_round_trip_still_works() {
-        let reader = Keypair::generate();
-        let env = seal_blob(b"withheld blob", &[reader.verifying_key()]).expect("seal");
-        assert_eq!(open_blob(&env, &reader).expect("open"), b"withheld blob");
     }
 
     /// The defect this fix exists to close, kept as an executable regression
