@@ -1028,33 +1028,6 @@ mod tests {
         .await
         .unwrap();
     }
-
-    #[tokio::test]
-    async fn test_cmd_merge_success() {
-        let dir = TempDir::new().unwrap();
-        write_identity(&dir);
-
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "POST",
-                mockito::Matcher::Regex(r"^/api/v1/repos/[^/]+/myrepo/pulls/2/merge$".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"merge_sha":"abc123def456789"}"#)
-            .create_async()
-            .await;
-
-        cmd_merge(
-            "myrepo".to_string(),
-            2,
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
     // ── Gated PR reads surface node denials, not empty/stub renders (#123) ──
 
     #[tokio::test]

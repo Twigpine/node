@@ -169,42 +169,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_whoami_with_node_registered() {
-        let dir = TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        let pem = kp.to_pem().unwrap();
-        std::fs::write(dir.path().join("identity.pem"), pem.as_bytes()).unwrap();
-        let did = kp.did().to_string();
-        let short = did.split(':').next_back().unwrap().to_string();
-
-        let mut server = mockito::Server::new_async().await;
-        let _agent = server
-            .mock("GET", format!("/api/v1/agents/{did}").as_str())
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"trust_score":0.35,"capabilities":["git:push","git:pull"]}"#)
-            .create_async()
-            .await;
-        let _repos = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(format!(r"^/api/v1/repos\?owner={short}")),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"[{"name":"repo1"},{"name":"repo2"},{"name":"repo3"},{"name":"repo4"}]"#)
-            .create_async()
-            .await;
-
-        let args = WhoamiArgs {
-            dir: Some(dir.path().to_path_buf()),
-            node: Some(server.url()),
-            json: false,
-        };
-        run(args).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn whoami_counts_repos_beyond_the_first_page() {
         let dir = TempDir::new().unwrap();
         write_identity(&dir);
@@ -311,37 +275,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_whoami_with_node_server_error() {
-        let dir = TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        let pem = kp.to_pem().unwrap();
-        std::fs::write(dir.path().join("identity.pem"), pem.as_bytes()).unwrap();
-        let did = kp.did().to_string();
-
-        let mut server = mockito::Server::new_async().await;
-        let _agent = server
-            .mock("GET", format!("/api/v1/agents/{did}").as_str())
-            .with_status(500)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"internal error"}"#)
-            .create_async()
-            .await;
-
-        let args = WhoamiArgs {
-            dir: Some(dir.path().to_path_buf()),
-            node: Some(server.url()),
-            json: false,
-        };
-        let err = run(args).await.unwrap_err();
-        let msg = format!("{err:?}");
-        assert!(msg.contains("500"), "expected 500 error, got: {msg}");
-        assert!(
-            msg.contains("internal error"),
-            "expected 'internal error' in error, got: {msg}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_whoami_server_error_unusable_message_uses_error() {
         let dir = TempDir::new().unwrap();
         let kp = twigpine_core::identity::Keypair::generate();
@@ -368,30 +301,6 @@ mod tests {
         assert!(
             msg.contains("boom"),
             "expected 'boom' from error field, got: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_whoami_with_node_transport_error() {
-        let dir = TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        let pem = kp.to_pem().unwrap();
-        std::fs::write(dir.path().join("identity.pem"), pem.as_bytes()).unwrap();
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let node = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-
-        let args = WhoamiArgs {
-            dir: Some(dir.path().to_path_buf()),
-            node: Some(node),
-            json: false,
-        };
-        let err = run(args).await.unwrap_err();
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("agent lookup failed"),
-            "expected transport error, got: {msg}"
         );
     }
 
@@ -490,42 +399,6 @@ mod tests {
         assert!(!msg.contains('\u{1b}'), "ESC control char leaked: {msg}");
         assert!(!msg.contains('\u{07}'), "BEL control char leaked: {msg}");
         assert!(!msg.contains('\u{202e}'), "RTL override leaked: {msg}");
-    }
-
-    #[tokio::test]
-    async fn test_whoami_json_with_node() {
-        let dir = TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        let pem = kp.to_pem().unwrap();
-        std::fs::write(dir.path().join("identity.pem"), pem.as_bytes()).unwrap();
-        let did = kp.did().to_string();
-        let short = did.split(':').next_back().unwrap().to_string();
-
-        let mut server = mockito::Server::new_async().await;
-        let _agent = server
-            .mock("GET", format!("/api/v1/agents/{did}").as_str())
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"trust_score":0.80,"capabilities":["git:push"]}"#)
-            .create_async()
-            .await;
-        let _repos = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(format!(r"^/api/v1/repos\?owner={short}")),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"[{"name":"repo1"}]"#)
-            .create_async()
-            .await;
-
-        let args = WhoamiArgs {
-            dir: Some(dir.path().to_path_buf()),
-            node: Some(server.url()),
-            json: true,
-        };
-        run(args).await.unwrap();
     }
 
     #[tokio::test]

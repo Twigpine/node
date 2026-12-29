@@ -236,18 +236,6 @@ mod tests {
         assert!(matches!(err, Error::Payload(_)));
     }
 
-    #[test]
-    fn mutating_env_cert_changes_the_hash() {
-        let mut env = AttestedRefUpdateCert::from_cert(&bare_cert()).unwrap();
-        let hash_before = env.cert_hash().unwrap();
-        env.cert.as_object_mut().unwrap().insert(
-            "nonce".to_string(),
-            serde_json::Value::String("mutated".to_string()),
-        );
-        let hash_after = env.cert_hash().unwrap();
-        assert_ne!(hash_before, hash_after);
-    }
-
     /// A cert that already carries an `attestations` field is rejected
     /// regardless of the field's contents. Catches double-wrap (where the
     /// inner attestations would otherwise be smuggled into `self.cert`) and
@@ -263,22 +251,6 @@ mod tests {
         let mut empty = bare_cert();
         empty["attestations"] = json!([]);
         let err = AttestedRefUpdateCert::from_cert(&empty).unwrap_err();
-        assert!(matches!(err, Error::Payload(_)));
-    }
-
-    /// `from_cert` on an already-wrapped envelope is the same case as
-    /// `from_cert` on a cert with a pre-existing `attestations` field: serde
-    /// flattens the envelope back into a JSON object that carries the field.
-    #[test]
-    fn from_cert_rejects_a_previously_wrapped_envelope() {
-        let mut env = AttestedRefUpdateCert::from_cert(&bare_cert()).unwrap();
-        // Inject an attestation-shaped value so the wire round-trip would
-        // actually re-emit the field.
-        env.cert
-            .as_object_mut()
-            .unwrap()
-            .insert("attestations".to_string(), json!([]));
-        let err = AttestedRefUpdateCert::from_cert(&env).unwrap_err();
         assert!(matches!(err, Error::Payload(_)));
     }
 

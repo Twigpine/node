@@ -7414,7 +7414,7 @@ fn dedupe_canonical_repos(rows: Vec<(RepoRecord, i64)>) -> Vec<(RepoRecord, i64)
         // guard mirrors did_matches' `key_id` check: a stripped value that still
         // holds a `:` is a non-key full DID (e.g. malformed `did:key:did:gitlawb:X`)
         // and must keep its full form, not collapse onto the bare method DID. Stays
-        // byte-equivalent to the SQL CASE in Db::DEDUP_CTE / count_repos_deduped.
+        // byte-equivalent to the SQL CASE in Db::DEDUP_CTE.
         let owner_key = rec
             .owner_did
             .strip_prefix("did:key:")

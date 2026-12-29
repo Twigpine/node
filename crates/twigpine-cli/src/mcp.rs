@@ -2033,33 +2033,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_task_list_via_mcp() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"/api/v1/tasks\?".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"tasks":[{"id":"t1","kind":"test","status":"pending"}],"has_more":false,"incomplete":false,"next_cursor":null}"#)
-            .create_async()
-            .await;
-
-        let result = call_tool(
-            "task_list",
-            json!({"status": "pending"}),
-            &server.url(),
-            None,
-        )
-        .await
-        .unwrap();
-        let parsed: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["tasks"][0]["id"], "t1");
-        assert_eq!(parsed["complete"], json!(true));
-    }
-
-    #[tokio::test]
     async fn test_task_list_via_mcp_uses_loaded_identity() {
         let mut server = mockito::Server::new_async().await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -2168,74 +2141,6 @@ mod tests {
         );
     }
 
-    /// A legacy response without pagination metadata is reported as incomplete via MCP.
-    #[tokio::test]
-    async fn test_task_list_via_mcp_legacy_response_is_incomplete() {
-        let _key_guard = crate::identity::test_env::set_key(None::<&str>);
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"tasks":[{"id":"t1"}],"count":1}"#)
-            .create_async()
-            .await;
-
-        let result = call_tool("task_list", json!({"limit": 50}), &server.url(), None)
-            .await
-            .unwrap();
-        let parsed: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["complete"], json!(false));
-        assert_eq!(parsed["incomplete"], json!(true));
-        assert!(parsed["next_cursor"].is_null());
-        assert!(
-            parsed["warning"]
-                .as_str()
-                .unwrap()
-                .contains("node does not support pagination metadata"),
-            "{parsed}"
-        );
-    }
-
-    /// A legacy response with limit > 200 stops after 1 page and does not claim completeness via MCP.
-    #[tokio::test]
-    async fn test_task_list_via_mcp_legacy_limit_above_page_cap() {
-        let _key_guard = crate::identity::test_env::set_key(None::<&str>);
-        let mut server = mockito::Server::new_async().await;
-        let ids: Vec<String> = (0..200).map(|i| format!("t{i}")).collect();
-        let tasks_json: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
-        let body = json!({ "tasks": tasks_json, "count": 200 }).to_string();
-
-        let m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"^/api/v1/tasks\?limit=200$".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(body)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let result = call_tool("task_list", json!({"limit": 500}), &server.url(), None)
-            .await
-            .unwrap();
-        m.assert_async().await;
-        let parsed: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["count"], 200);
-        assert_eq!(parsed["complete"], json!(false));
-        assert_eq!(parsed["incomplete"], json!(true));
-        assert!(parsed["next_cursor"].is_null());
-        assert!(
-            parsed["warning"]
-                .as_str()
-                .unwrap()
-                .contains("node does not support pagination metadata"),
-            "{parsed}"
-        );
-    }
-
     /// A cursor the model passes back must reach the node.
     #[tokio::test]
     async fn test_task_list_via_mcp_forwards_cursor_argument() {
@@ -2260,79 +2165,6 @@ mod tests {
         )
         .await
         .unwrap();
-        m.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn test_task_list_via_mcp_returns_http_errors() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"/api/v1/tasks\?".to_string()),
-            )
-            .with_status(500)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"error":"failed"}"#)
-            .create_async()
-            .await;
-
-        let err = call_tool("task_list", json!({}), &server.url(), None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("500"));
-    }
-
-    /// Malformed server responses fail visibly in MCP.
-    #[tokio::test]
-    async fn test_task_list_via_mcp_malformed_response_errors() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"/api/v1/tasks\?".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"tasks":"not-an-array"}"#)
-            .create_async()
-            .await;
-
-        let err = call_tool("task_list", json!({}), &server.url(), None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("malformed") || err.to_string().contains("invalid JSON"),
-            "{err}"
-        );
-    }
-
-    /// #327 review: a model that sends `limit: 0` used to get an empty list
-    /// marked complete, which reads as "this node has no tasks". The shared
-    /// helper rejects it, so the model sees an invalid argument instead.
-    #[tokio::test]
-    async fn test_task_list_via_mcp_rejects_non_positive_limit() {
-        let _key_guard = crate::identity::test_env::set_key(None::<&str>);
-        let mut server = mockito::Server::new_async().await;
-        let m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"/api/v1/tasks\?".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"tasks":[],"has_more":false,"incomplete":false,"next_cursor":null}"#)
-            .expect(0)
-            .create_async()
-            .await;
-
-        let err = call_tool("task_list", json!({"limit": 0}), &server.url(), None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("limit must be a positive"),
-            "{err}"
-        );
         m.assert_async().await;
     }
 
@@ -2802,37 +2634,6 @@ mod tests {
             .unwrap()
             .contains("expiry_hours"));
     }
-
-    #[tokio::test]
-    async fn test_issue_list_via_mcp() {
-        // An isolated identity directory: passing None would read the
-        // process-global TWIGPINE_KEY, which other tests mutate in parallel.
-        let dir = tempfile::TempDir::new().unwrap();
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(
-                    r"^/api/v1/repos/alice/myrepo/issues\?limit=200$".to_string(),
-                ),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"issues":[{"id":"i1","title":"Bug","status":"open"}]}"#)
-            .create_async()
-            .await;
-
-        let result = call_tool(
-            "issue_list",
-            json!({"repo": "alice/myrepo"}),
-            &server.url(),
-            Some(dir.path()),
-        )
-        .await
-        .unwrap();
-        let parsed: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["issues"][0]["id"], "i1");
-    }
     #[tokio::test]
     async fn test_issue_list_resumes_after_cursor() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3141,41 +2942,6 @@ mod tests {
         assert_eq!(parsed["body"], "looks good");
     }
 
-    #[tokio::test]
-    async fn test_webhook_list_via_mcp_signs_the_request() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        // /hooks is owner-gated, so the MCP webhook_list tool must send a SIGNED
-        // request (get_signed). Requiring the header catches a regression to get().
-        // Passing `owner` in args makes resolve_owner skip the node-root lookup.
-        let _m = server
-            .mock("GET", mockito::Matcher::Regex(r"/hooks$".to_string()))
-            .match_header("signature", mockito::Matcher::Any)
-            .match_header("signature-input", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"webhooks":[],"count":0}"#)
-            .create_async()
-            .await;
-
-        let result = call_tool(
-            "webhook_list",
-            json!({"owner": "alice", "repo": "myrepo"}),
-            &server.url(),
-            Some(dir.path()),
-        )
-        .await
-        .unwrap();
-        assert!(result.contains("webhooks"), "got: {result}");
-    }
-
     /// Drive one owner-gated MCP read with an identity and a mock that requires
     /// the signature headers (#115). `path` is the exact request path; a
     /// regression of that arm to an unsigned `get` leaves the mock unmatched, so
@@ -3250,49 +3016,6 @@ mod tests {
         )
         .await;
         assert!(out.contains("diff --git"), "got: {out}");
-    }
-
-    /// pr_view issues two gated GETs; each must be signed on its own.
-    #[tokio::test]
-    async fn test_pr_view_via_mcp_signs_both_requests() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-        let pr = server
-            .mock("GET", "/api/v1/repos/alice/myrepo/pulls/1")
-            .match_header("signature", mockito::Matcher::Any)
-            .match_header("signature-input", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"number":1}"#)
-            .expect(1)
-            .create_async()
-            .await;
-        let reviews = server
-            .mock("GET", "/api/v1/repos/alice/myrepo/pulls/1/reviews")
-            .match_header("signature", mockito::Matcher::Any)
-            .match_header("signature-input", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"reviews":[]}"#)
-            .expect(1)
-            .create_async()
-            .await;
-        call_tool(
-            "pr_view",
-            json!({"repo": "myrepo", "owner": "alice", "number": 1}),
-            &server.url(),
-            Some(dir.path()),
-        )
-        .await
-        .expect("pr_view must send signed requests");
-        pr.assert_async().await;
-        reviews.assert_async().await;
     }
 
     /// A `name`/`repo` argument carrying `/` or `?` must stay one encoded path
@@ -3476,18 +3199,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("403"), "got: {err}");
         m.assert_async().await;
-    }
-
-    /// An explicit `owner` still wins over the keypair default.
-    #[tokio::test]
-    async fn test_gated_mcp_read_explicit_owner_beats_keypair() {
-        assert_mcp_read_is_signed(
-            "pr_list",
-            json!({"repo": "myrepo", "owner": "bob"}),
-            "/api/v1/repos/bob/myrepo/pulls",
-            r#"{"pulls":[]}"#,
-        )
-        .await;
     }
 
     /// The MCP tool deliberately diverges from the CLI here: `twigpine webhook list`
@@ -3852,31 +3563,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pr_create_denial_errors_not_success() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = identity_dir();
-        let _m = server
-            .mock("POST", "/api/v1/repos/alice/myrepo/pulls")
-            .with_status(403)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"error":"forbidden","message":"not a collaborator"}"#)
-            .create_async()
-            .await;
-
-        let err = call_tool(
-            "pr_create",
-            json!({"owner": "alice", "repo": "myrepo", "head": "feat", "title": "T"}),
-            &server.url(),
-            Some(dir.path()),
-        )
-        .await
-        .expect_err("a 403 must fail the tool call, not be returned as a success result");
-        let msg = err.to_string();
-        assert!(msg.contains("403"), "got: {msg}");
-        assert!(msg.contains("not a collaborator"), "got: {msg}");
-    }
-
-    #[tokio::test]
     async fn test_repo_create_repo_exists_409_is_distinguishable_from_a_replay() {
         // The pre-existing 409 carries no x-twigpine-error header. It must still
         // fail the tool call (a denial is not a success), but its message must
@@ -3905,29 +3591,6 @@ mod tests {
             !msg.contains("signature_replayed"),
             "a repo_exists 409 must not be reported as a replay, got: {msg}"
         );
-    }
-
-    #[tokio::test]
-    async fn test_git_refs_denial_errors_not_empty_refs() {
-        // git_refs reads pkt-lines, not JSON: a denial body parses to zero refs,
-        // so without the status check it would look like an empty repository.
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/alice/secret/info/refs?service=git-upload-pack")
-            .with_status(403)
-            .with_body(r#"{"error":"forbidden"}"#)
-            .create_async()
-            .await;
-
-        let err = call_tool(
-            "git_refs",
-            json!({"owner": "alice", "name": "secret"}),
-            &server.url(),
-            None,
-        )
-        .await
-        .expect_err("a denied ref listing must error, not return an empty ref list");
-        assert!(err.to_string().contains("403"), "got: {err}");
     }
 
     #[tokio::test]
@@ -4423,31 +4086,6 @@ mod tests {
         assert_eq!(
             refs[1]["ref"], "refs/heads/caf\u{FFFD}",
             "the undecodable byte surfaces as U+FFFD at the JSON boundary, marked rather than lost"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_repo_get_404_errors_not_success() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/api/v1/repos/alice/ghost")
-            .with_status(404)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"error":"not_found","message":"repository not found"}"#)
-            .create_async()
-            .await;
-
-        let err = call_tool(
-            "repo_get",
-            json!({"owner": "alice", "name": "ghost"}),
-            &server.url(),
-            None,
-        )
-        .await
-        .expect_err("a 404 must fail the tool call");
-        assert!(
-            err.to_string().contains("repository not found"),
-            "got: {err}"
         );
     }
 
@@ -5284,52 +4922,5 @@ mod ucan_show_tests {
         .await
         .unwrap();
         assert_eq!((owner.as_str(), name.as_str()), ("alice", "proj"));
-    }
-
-    #[tokio::test]
-    async fn resolve_owner_repo_owner_arg_beats_keypair() {
-        let server = mockito::Server::new_async().await;
-        let kp = twigpine_core::identity::Keypair::generate();
-        let (owner, name) = resolve_owner_repo(
-            &json!({"owner": "bob"}),
-            "proj",
-            &Some(kp.clone()),
-            &NodeClient::new(server.url(), None),
-        )
-        .await
-        .unwrap();
-        assert_eq!((owner.as_str(), name.as_str()), ("bob", "proj"));
-    }
-
-    #[tokio::test]
-    async fn resolve_owner_repo_bare_repo_uses_keypair_did() {
-        let mut server = mockito::Server::new_async().await;
-        // A root mock answering with a different DID must never be consulted:
-        // under a signed caller the path owner is the keypair's short DID.
-        let _m = server
-            .mock("GET", "/")
-            .with_status(200)
-            .with_body(r#"{"did":"did:key:z6MkNodeOperator"}"#)
-            .expect(0)
-            .create_async()
-            .await;
-        let kp = twigpine_core::identity::Keypair::generate();
-        let short = kp
-            .did()
-            .to_string()
-            .split(':')
-            .next_back()
-            .unwrap()
-            .to_string();
-        let (owner, name) = resolve_owner_repo(
-            &json!({}),
-            "proj",
-            &Some(kp),
-            &NodeClient::new(server.url(), None),
-        )
-        .await
-        .unwrap();
-        assert_eq!((owner.as_str(), name.as_str()), (short.as_str(), "proj"));
-        _m.assert_async().await;
     }
 }

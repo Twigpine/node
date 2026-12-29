@@ -2075,7 +2075,7 @@ mod drain_tests {
     /// of a blob whose bytes are the first 20 bytes of the request's
     /// `request_bytes_hash` (32-byte SHA-256). `git update-ref`
     /// rejects arbitrary 64-char hex and only accepts 40-char SHA-1
-    /// that resolves to an existing object; `marker_value_for` does
+    /// that resolves to an existing object; `marker_value_for_bounded` does
     /// the `hash-object -w` half so the value is content-addressed.
     /// The reconcile's `read_ref` reads it back and compares hex
     /// strings via the same helper.
@@ -2086,8 +2086,14 @@ mod drain_tests {
     /// this helper.
     async fn stage_marker(repo_path: &Path, request_id: &str, request_bytes_hash: &[u8]) {
         let marker_ref = format!("refs/gitlawb/requests/{request_id}");
-        let marker_value = crate::git::store::marker_value_for(repo_path, request_bytes_hash)
-            .expect("marker_value_for");
+        let marker_value = crate::git::store::marker_value_for_bounded(
+            "git",
+            repo_path,
+            request_bytes_hash,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("marker_value_for_bounded");
         let out = tokio::process::Command::new("git")
             .args(["update-ref", &marker_ref, &marker_value])
             .arg("--no-deref")
