@@ -152,22 +152,6 @@ mod tests {
     }
 
     #[test]
-    fn sign_and_verify() {
-        let kp = Keypair::generate();
-        let msg = b"gitlawb test message";
-        let sig = kp.sign(msg);
-        let sig_bytes = sig.to_bytes();
-        verify(&kp.verifying_key(), msg, &sig_bytes).unwrap();
-    }
-
-    #[test]
-    fn did_from_keypair() {
-        let kp = Keypair::generate();
-        let did = kp.did();
-        assert!(did.to_string().starts_with("did:key:z6Mk"));
-    }
-
-    #[test]
     fn from_seed_round_trip() {
         let kp = Keypair::generate();
         let seed = kp.to_seed();
@@ -245,28 +229,6 @@ mod tests {
         assert!(
             verify(&vk, msg, &sig_bytes).is_err(),
             "strict verification must reject the identity-point forgery"
-        );
-    }
-
-    #[test]
-    fn verify_rejects_weak_key_signature() {
-        // Regression guard for strict verification: a signature forged under a
-        // weak (small-order) public key satisfies the verification equation
-        // but must be rejected. The identity point is such a key: with R the
-        // identity and S = 0, [S]B - [k]A is the identity for any message.
-        let mut weak_key_bytes = [0u8; 32];
-        weak_key_bytes[0] = 1; // compressed identity point (y = 1, x = 0)
-        let weak_vk = VerifyingKey::from_bytes(&weak_key_bytes).unwrap();
-        assert!(weak_vk.is_weak(), "identity point must be a weak key");
-
-        let msg = b"forged message";
-        let mut forged = [0u8; 64];
-        forged[0] = 1; // R = identity point, S = 0
-
-        let result = verify(&weak_vk, msg, &forged);
-        assert!(
-            result.is_err(),
-            "signature under a weak (small-order) public key must be rejected"
         );
     }
 

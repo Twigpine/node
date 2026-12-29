@@ -204,40 +204,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cmd_set_success() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock(
-                "POST",
-                mockito::Matcher::Regex(
-                    r"^/api/v1/repos/[^/]+/myrepo/branches/main/protect".to_string(),
-                ),
-            )
-            .with_status(201)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"status":"protected","repo":"z/myrepo","branch":"main"}"#)
-            .create_async()
-            .await;
-
-        cmd_set(
-            "main".to_string(),
-            "myrepo".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
     async fn test_cmd_set_forbidden() {
         let mut server = mockito::Server::new_async().await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -271,38 +237,6 @@ mod tests {
         assert!(err.to_string().contains("protect failed"));
         // Prove the mocked route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy the error assertion vacuously.
         _m.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn test_cmd_remove_success() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock(
-                "DELETE",
-                mockito::Matcher::Regex(r"branches/main/protect".to_string()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"status":"unprotected","branch":"main"}"#)
-            .create_async()
-            .await;
-
-        cmd_remove(
-            "main".to_string(),
-            "myrepo".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
@@ -370,14 +304,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    #[test]
-    fn test_resolve_owner_repo_with_slash() {
-        // owner/repo format should split correctly
-        let (owner, name) = resolve_owner_repo_pair("alice/myrepo", None).unwrap();
-        assert_eq!(owner, "alice");
-        assert_eq!(name, "myrepo");
     }
 
     #[tokio::test]

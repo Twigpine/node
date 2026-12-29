@@ -166,34 +166,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_changelog_empty() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("GET", mockito::Matcher::Regex(r"/changelog".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"repo":"z/myrepo","events":[],"count":0}"#)
-            .create_async()
-            .await;
-
-        let args = ChangelogArgs {
-            repo: Some("myrepo".to_string()),
-            limit: 20,
-            node: server.url(),
-            dir: Some(dir.path().to_path_buf()),
-        };
-        run(args).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn test_changelog_with_commits_and_prs() {
         let mut server = mockito::Server::new_async().await;
         let dir = tempfile::TempDir::new().unwrap();

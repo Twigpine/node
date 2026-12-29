@@ -653,9 +653,11 @@ pub async fn read_ref_bounded(
     Ok(Some(sha))
 }
 
-/// Bounded [`marker_value_for`]: same blob-minting computation through the
-/// configured binary with a timeout. Used on the live path (bounded like
-/// the adjacent prereq check and marker write) and by startup reconcile.
+/// Compute the marker ref value for a `request_bytes_hash`. `git update-ref`
+/// only accepts an object id that exists, so the first 20 bytes of the hash go
+/// through `git hash-object -w` and the resulting blob id is the value. The
+/// live handler writes it, startup reconcile reads it back, and the marker gate
+/// compares the two. The blob lives in the repo's own object database.
 pub async fn marker_value_for_bounded(
     git_bin: &str,
     repo_path: &Path,
@@ -1003,58 +1005,6 @@ pub(crate) fn present_objects_bounded(
             (kind != "missing").then(|| oid.to_string())
         })
         .collect())
-}
-
-/// #26 Split PR 1 step 5 — compute the marker ref value for a
-/// `request_bytes_hash`. Git's `update-ref` rejects arbitrary
-/// 64-char hex; it only accepts 40-char SHA-1 hex that resolves
-/// to an existing object. We sidestep both halves by feeding the
-/// first 20 bytes of the 32-byte SHA-256 through `git
-/// hash-object -w` (a blob object is content-addressed, so the
-/// resulting 40-char SHA-1 is the marker value). The live
-/// handler writes this; the reconcile's `read_ref` reads it
-/// back; the gate compares hex strings.
-///
-/// `repo_path` is the bare repo the marker ref lives in. The
-/// blob is stored in the repo's object database so a later
-/// `git show-ref --verify --hash` resolves cleanly.
-///
-/// Production callers use [`marker_value_for_bounded`]; this unbounded
-/// form is kept for test harnesses that stage markers without a timeout
-/// budget.
-#[allow(dead_code)]
-pub fn marker_value_for(repo_path: &Path, request_bytes_hash: &[u8]) -> Result<String> {
-    let mut content = Vec::with_capacity(20);
-    let n = 20.min(request_bytes_hash.len());
-    content.extend_from_slice(&request_bytes_hash[..n]);
-    // allow-unbounded-git: #[allow(dead_code)] harness form; production
-    // callers use marker_value_for_bounded.
-    let mut child = Command::new("git")
-        .args(["hash-object", "-w", "--stdin"])
-        .current_dir(repo_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to spawn git hash-object")?;
-    use std::io::Write;
-    child
-        .stdin
-        .as_mut()
-        .context("stdin pipe")?
-        .write_all(&content)
-        .context("write to git hash-object stdin")?;
-    let out = child.wait_with_output().context("git hash-object wait")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "git hash-object failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(String::from_utf8(out.stdout)
-        .context("git hash-object output not utf-8")?
-        .trim()
-        .to_string())
 }
 
 /// Changelog history uses named refs so its fallback order and git error
@@ -2638,15 +2588,6 @@ fn reject_revision_shorthand(name: &str) -> Option<&'static str> {
 /// grammar-valid revision shorthands cannot retarget another ref namespace. The
 /// merge worktree checks out the local branch name instead, so merge commits
 /// advance refs/heads/{target}.
-///
-/// Storage boundaries call this via [`validate_git_ref_with_git`] with the configured
-/// git binary. Sink functions call [`validate_git_ref`] (system `git`) then prefix
-/// before building argv, so the property holds for every caller and every row,
-/// including legacy rows and any writer that skipped the boundary check.
-pub fn validate_git_ref(name: &str) -> std::result::Result<(), GitRefValidationError> {
-    validate_git_ref_with_git("git", name)
-}
-
 pub(crate) fn validate_git_ref_with_git(
     git_bin: &str,
     name: &str,
@@ -3248,7 +3189,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{validate_git_ref, validate_git_ref_with_git, GitRefValidationError};
+    use super::{validate_git_ref_with_git, GitRefValidationError};
 
     #[cfg(unix)]
     fn write_fake_git(path: &Path, body: &str) {
@@ -3298,7 +3239,7 @@ mod tests {
             "user@host",
         ] {
             assert!(
-                validate_git_ref(good).is_ok(),
+                validate_git_ref_with_git("git", good).is_ok(),
                 "{good:?} should be accepted"
             );
         }
@@ -3332,7 +3273,8 @@ mod tests {
             "trailing/",
             "a//b",
         ] {
-            let err = validate_git_ref(bad).expect_err("{bad:?} should be rejected");
+            let err =
+                validate_git_ref_with_git("git", bad).expect_err("{bad:?} should be rejected");
             assert!(
                 matches!(err, GitRefValidationError::Invalid(_)),
                 "{bad:?} should be an invalid-name rejection, got {err:?}"

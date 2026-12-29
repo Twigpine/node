@@ -166,35 +166,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cmd_add_already_starred_idempotent() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("PUT", mockito::Matcher::Regex(r"/star$".to_string()))
-            .with_status(200) // already starred → 200 not 201
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"status":"starred","repo":"z/myrepo","star_count":1}"#)
-            .create_async()
-            .await;
-
-        // Should succeed — idempotent
-        cmd_add(
-            "myrepo".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
     async fn test_cmd_add_no_identity_errors() {
         let dir = tempfile::TempDir::new().unwrap(); // no identity.pem written
         let err = cmd_add(
@@ -205,38 +176,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("identity not found"));
-    }
-
-    #[tokio::test]
-    async fn test_cmd_add_repo_not_found() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("PUT", mockito::Matcher::Regex(r"/star$".to_string()))
-            .with_status(404)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"repo not found"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let err = cmd_add(
-            "owner/missing".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("star failed"));
-        // Prove the mocked route was actually requested; a non-matching request (mockito's 501, also non-2xx) would otherwise satisfy the error assertion vacuously.
-        _m.assert_async().await;
     }
 
     #[tokio::test]

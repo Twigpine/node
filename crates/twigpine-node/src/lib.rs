@@ -883,7 +883,6 @@ pub async fn run() -> Result<()> {
         // operator client, not the peer-traffic policy client.
         let http_client = Arc::new(operator_http_client().clone());
         let node_keypair = Arc::clone(&state.node_keypair);
-        let node_did = state.node_did.clone();
         let pin_sem = Arc::clone(&state.pin_semaphore);
         let shutdown_rx = state.subscribe_shutdown();
         if reconciliation::spawn(
@@ -891,7 +890,6 @@ pub async fn run() -> Result<()> {
             config,
             http_client,
             node_keypair,
-            node_did,
             pin_sem,
             shutdown_rx,
             Some(state.repo_store.clone()),

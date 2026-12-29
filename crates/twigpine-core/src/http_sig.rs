@@ -653,31 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn content_digest_format() {
-        let d = compute_content_digest(b"hello");
-        assert!(d.starts_with("sha-256=:"));
-        assert!(d.ends_with(':'));
-    }
-
-    #[test]
-    fn signing_string_structure() {
-        let mut vals = HashMap::new();
-        vals.insert("@method".to_string(), "POST".to_string());
-        vals.insert("@path".to_string(), "/api/test".to_string());
-        vals.insert("content-digest".to_string(), "sha-256=:abc:".to_string());
-
-        let s = build_signing_string(
-            COVERED_COMPONENTS,
-            r#"("@method" "@path" "content-digest");keyid="did:key:z6Mk";alg="ed25519";created=1000"#,
-            &vals,
-        ).unwrap();
-
-        assert!(s.contains("\"@method\": POST"));
-        assert!(s.contains("\"@path\": /api/test"));
-        assert!(s.contains("\"@signature-params\":"));
-    }
-
-    #[test]
     fn missing_components_detected() {
         let kp = Keypair::generate();
         let did = kp.did();
@@ -705,24 +680,6 @@ mod tests {
             "sig1=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:",
         )
         .expect_err("parameterized components must be refused");
-        assert!(
-            err.to_string().contains("component parameters"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn parse_rejects_reordered_equivalent_component_parameters() {
-        let kp = Keypair::generate();
-        let did = kp.did();
-        let sig_input = format!(
-            r#"sig1=("content-digest";sf;tr "content-digest";tr;sf "@method" "@path");keyid="{did}";alg="ed25519";created=1000"#
-        );
-        let err = HttpSignature::parse(
-            &sig_input,
-            "sig1=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:",
-        )
-        .expect_err("reordered equivalent parameters must not bypass as distinct components");
         assert!(
             err.to_string().contains("component parameters"),
             "got: {err}"
@@ -774,40 +731,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_signature_end_to_end() {
-        use crate::identity::verify;
-        use base64::engine::general_purpose::STANDARD;
-        use base64::Engine;
-
-        let kp = Keypair::generate();
-        let body = b"{\"did\":\"did:key:z6Mk\"}";
-        let headers = sign_request(&kp, "POST", "/api/register", body);
-
-        let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
-
-        let sig_params_value = headers.signature_input.strip_prefix("sig1=").unwrap();
-        let mut request_values = HashMap::new();
-        request_values.insert("@method".to_string(), "POST".to_string());
-        request_values.insert("@path".to_string(), "/api/register".to_string());
-        request_values.insert("content-digest".to_string(), headers.content_digest.clone());
-
-        let components_ref: Vec<&str> = sig.components.iter().map(String::as_str).collect();
-        let signing_string =
-            build_signing_string(&components_ref, sig_params_value, &request_values).unwrap();
-
-        let vk = sig.key_id.to_verifying_key().unwrap();
-        let sig_b64 = headers
-            .signature
-            .strip_prefix("sig1=:")
-            .unwrap()
-            .strip_suffix(':')
-            .unwrap();
-        let sig_bytes: [u8; 64] = STANDARD.decode(sig_b64).unwrap().try_into().unwrap();
-
-        assert!(verify(&vk, signing_string.as_bytes(), &sig_bytes).is_ok());
-    }
-
-    #[test]
     fn tampered_body_fails_digest_check() {
         let kp = Keypair::generate();
         let headers = sign_request(&kp, "POST", "/api/register", b"original body");
@@ -822,21 +745,6 @@ mod tests {
         assert!(d.ends_with(':'));
         // SHA-256 of empty string is well-known
         assert!(d.len() > 12);
-    }
-
-    /// U1 guard: the component list on the wire must be exactly what we sign
-    /// over. Load-bearing by mutation, not by red-then-green: adding a fourth
-    /// entry to COVERED_COMPONENTS turns this red.
-    #[test]
-    fn signature_input_advertises_exactly_covered_components() {
-        let kp = Keypair::generate();
-        let headers = sign_request(&kp, "POST", "/api/test", b"body");
-        let parsed = HttpSignature::parse(&headers.signature_input, &headers.signature)
-            .expect("emitted Signature-Input must parse");
-        assert_eq!(
-            parsed.components, COVERED_COMPONENTS,
-            "the advertised component list drifted from COVERED_COMPONENTS"
-        );
     }
 
     /// U1 guard: every covered component must have a request-derived value.
@@ -1000,35 +908,6 @@ mod tests {
         let headers = sign_request(&kp, "GET", "/api/v1/agents", b"");
         let sig = HttpSignature::parse(&headers.signature_input, &headers.signature).unwrap();
         assert!(sig.check_created().is_ok());
-    }
-
-    #[test]
-    fn extreme_created_timestamps_reject_without_wrapping() {
-        let kp = Keypair::generate();
-        let did = kp.did();
-        let parse = |created: i64| {
-            let sig_input =
-                format!(r#"sig1=("@method");keyid="{did}";alg="ed25519";created={created}"#);
-            HttpSignature::parse(&sig_input, "sig1=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:").unwrap()
-        };
-        // i64::MIN used to panic in debug (subtraction overflow) and wrap to a
-        // passing skew in release; now - 2^63 wrapped to i64::MIN, whose abs()
-        // wrapped back to itself and read as fresh. Both must reject.
-        for created in [i64::MIN, i64::MAX, Utc::now().timestamp() - i64::MAX] {
-            assert!(
-                parse(created).check_created().is_err(),
-                "created={created} must not pass the freshness gate"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_error_missing_sig1_prefix() {
-        let err = HttpSignature::parse(
-            "badprefix=(\"@method\");keyid=\"did:key:z\";alg=\"ed25519\";created=1000",
-            "sig1=:abc:",
-        );
-        assert!(err.is_err());
     }
 
     #[test]

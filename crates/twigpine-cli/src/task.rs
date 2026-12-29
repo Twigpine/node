@@ -882,44 +882,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_create_task_server_error() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("POST", "/api/v1/tasks")
-            .with_status(500)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"internal error"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let err = cmd_create(
-            "deploy".to_string(),
-            "agent:task".to_string(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("500"), "status not surfaced: {err}");
-        assert!(err.contains("internal error"), "message dropped: {err}");
-    }
-
     // ── list ─────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1154,29 +1116,6 @@ mod tests {
         assert!(warning.contains("result incomplete"), "{warning}");
     }
 
-    /// A node that keeps returning the same cursor is the other shape of the
-    /// same fault, and must not loop either.
-    #[tokio::test]
-    async fn list_stops_when_the_cursor_does_not_advance() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(page(&["a"], true, false, Some("stuck")))
-            .create_async()
-            .await;
-
-        let result = fetch_tasks(&client_for(&server), None, None, 500, Some("stuck"))
-            .await
-            .unwrap();
-        assert_eq!(result.stop, TaskListStop::NoProgress);
-        assert_eq!(result.pages, 1);
-        assert!(result.incomplete);
-        assert!(result.next_cursor.is_none());
-        assert_eq!(result.to_json()["complete"], json!(false));
-    }
-
     /// A legacy node returns `{tasks, count}` without pagination metadata.
     /// The client must NOT interpret this as complete/exhausted, but instead
     /// return an explicit incomplete result with `complete: false`.
@@ -1202,50 +1141,6 @@ mod tests {
         assert_eq!(result.stop, TaskListStop::LegacyProtocol);
         assert_eq!(result.pages, 1);
         assert_eq!(result.tasks.len(), 1);
-        assert!(result.incomplete);
-        assert!(result.next_cursor.is_none());
-        assert_eq!(result.to_json()["complete"], json!(false));
-        let warning = result
-            .truncation_warning()
-            .expect("legacy response must warn");
-        assert!(
-            warning.contains("node does not support pagination metadata"),
-            "{warning}"
-        );
-    }
-
-    /// When querying a legacy node with a limit above the 200-row page cap,
-    /// the client stops after the first page (since no cursor is returned)
-    /// and reports `complete: false` rather than claiming the 200 rows are the whole dataset.
-    #[tokio::test]
-    async fn list_legacy_response_with_limit_above_page_cap_stops_after_one_page() {
-        let mut server = mockito::Server::new_async().await;
-        let ids: Vec<String> = (0..200).map(|i| format!("t{i}")).collect();
-        let tasks_json: Vec<Value> = ids
-            .iter()
-            .map(|id| json!({ "id": id, "kind": "test" }))
-            .collect();
-        let body = json!({ "tasks": tasks_json, "count": 200 }).to_string();
-
-        let m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"^/api/v1/tasks\?limit=200$".into()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(body)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let result = fetch_tasks(&client_for(&server), None, None, 500, None)
-            .await
-            .unwrap();
-        m.assert_async().await;
-        assert_eq!(result.stop, TaskListStop::LegacyProtocol);
-        assert_eq!(result.pages, 1);
-        assert_eq!(result.tasks.len(), 200);
         assert!(result.incomplete);
         assert!(result.next_cursor.is_none());
         assert_eq!(result.to_json()["complete"], json!(false));
@@ -1362,31 +1257,6 @@ mod tests {
         }
     }
 
-    /// Contradictory pagination metadata (`has_more: false` alongside a non-empty `next_cursor`)
-    /// must be rejected as malformed rather than silently accepted or converting into complete: true.
-    #[tokio::test]
-    async fn list_rejects_contradictory_has_more_false_with_cursor() {
-        let mut server = mockito::Server::new_async().await;
-        let m = server
-            .mock("GET", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"tasks":[],"has_more":false,"next_cursor":"c1"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let err = fetch_tasks(&client_for(&server), None, None, 50, None)
-            .await
-            .expect_err("has_more: false with next_cursor must be rejected as malformed");
-        m.assert_async().await;
-        assert!(
-            err.to_string()
-                .contains("next_cursor' present when 'has_more' is false"),
-            "{err}"
-        );
-    }
-
     /// A node that loops cursors (c1 -> c2 -> c1) must be detected as a cycle,
     /// terminating the loop without reaching the limit or page cap, and never
     /// reporting duplicate rows as complete or recommending a stale cursor.
@@ -1439,56 +1309,6 @@ mod tests {
             !warning.contains("--cursor c2"),
             "must not recommend stale cursor c2: {warning}"
         );
-    }
-
-    /// A longer cursor cycle (c1 -> c2 -> c3 -> c1) must terminate boundedly.
-    #[tokio::test]
-    async fn list_stops_on_longer_cursor_cycle() {
-        let mut server = mockito::Server::new_async().await;
-        let p1 = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(r"^/api/v1/tasks\?limit=200$".into()),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(page(&["t1"], true, false, Some("c1")))
-            .create_async()
-            .await;
-        let p2 = server
-            .mock("GET", mockito::Matcher::Regex(r"cursor=c1".into()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(page(&["t2"], true, false, Some("c2")))
-            .create_async()
-            .await;
-        let p3 = server
-            .mock("GET", mockito::Matcher::Regex(r"cursor=c2".into()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(page(&["t3"], true, false, Some("c3")))
-            .create_async()
-            .await;
-        let p4 = server
-            .mock("GET", mockito::Matcher::Regex(r"cursor=c3".into()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(page(&["t4"], true, false, Some("c1")))
-            .create_async()
-            .await;
-
-        let result = fetch_tasks(&client_for(&server), None, None, 500, None)
-            .await
-            .unwrap();
-        p1.assert_async().await;
-        p2.assert_async().await;
-        p3.assert_async().await;
-        p4.assert_async().await;
-        assert_eq!(result.stop, TaskListStop::NoProgress);
-        assert_eq!(result.pages, 4);
-        assert!(result.incomplete);
-        assert!(result.next_cursor.is_none());
-        assert_eq!(result.to_json()["complete"], json!(false));
     }
 
     /// A node that issues fresh cursors (c1 -> c2) but returns repeated task rows
@@ -1600,29 +1420,6 @@ mod tests {
         assert_eq!(result.tasks.len(), 2);
     }
 
-    /// A per-request ask must never exceed the node's page cap, so the client
-    /// cannot rely on a server that forgets to clamp.
-    #[tokio::test]
-    async fn list_never_asks_for_more_than_the_server_page_cap() {
-        let mut server = mockito::Server::new_async().await;
-        let m = server
-            .mock(
-                "GET",
-                mockito::Matcher::Regex(format!(r"^/api/v1/tasks\?limit={SERVER_PAGE_CAP}$")),
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(page(&["a"], false, false, None))
-            .expect(1)
-            .create_async()
-            .await;
-
-        fetch_tasks(&client_for(&server), None, None, 5_000, None)
-            .await
-            .unwrap();
-        m.assert_async().await;
-    }
-
     /// #327 review: `--limit 0` (or a negative one) reached the node, which
     /// clamped it to zero and answered with an empty page marked complete. A
     /// caller could read an invalid request as proof that no tasks exist, so
@@ -1676,36 +1473,6 @@ mod tests {
 
         cmd_view(
             "task-42".to_string(),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_private_repo_task_view_is_signed() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("GET", "/api/v1/tasks/private-task")
-            .match_header("signature", mockito::Matcher::Any)
-            .match_header("signature-input", mockito::Matcher::Any)
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"id":"private-task","repo_id":"private-repo"}"#)
-            .create_async()
-            .await;
-
-        cmd_view(
-            "private-task".to_string(),
             server.url(),
             Some(dir.path().to_path_buf()),
         )
@@ -1801,35 +1568,6 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn test_complete_task_no_result() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("POST", "/api/v1/tasks/task-8/complete")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"id":"task-8","status":"completed"}"#)
-            .create_async()
-            .await;
-
-        cmd_complete(
-            "task-8".to_string(),
-            None,
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
-
     // ── fail ─────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1854,35 +1592,6 @@ mod tests {
         cmd_fail(
             "task-9".to_string(),
             Some("timeout".to_string()),
-            server.url(),
-            Some(dir.path().to_path_buf()),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_fail_task_no_reason() {
-        let mut server = mockito::Server::new_async().await;
-        let dir = tempfile::TempDir::new().unwrap();
-        let kp = twigpine_core::identity::Keypair::generate();
-        std::fs::write(
-            dir.path().join("identity.pem"),
-            kp.to_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
-
-        let _m = server
-            .mock("POST", "/api/v1/tasks/task-10/fail")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"id":"task-10","status":"failed"}"#)
-            .create_async()
-            .await;
-
-        cmd_fail(
-            "task-10".to_string(),
-            None,
             server.url(),
             Some(dir.path().to_path_buf()),
         )

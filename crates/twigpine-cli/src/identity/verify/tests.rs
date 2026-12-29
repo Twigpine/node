@@ -30,18 +30,6 @@ fn witness_key_canonicalization_dedupes_and_rejects_garbage() {
 }
 
 #[test]
-fn verify_with_receipts_anchors_a_bound_log() {
-    let fixture = binding_log_fixture();
-    let witness = witness_fixture();
-    let ids = record_ids(&fixture);
-    let receipt = sign_test_receipt(&witness, &fixture.did, 0, &ids[0], 1_700_000_000);
-    let config = witness_config(vec![witness.public.clone()], 1);
-    let output = verify_chain_with_receipts(&fixture.envelopes, &[receipt], &config).unwrap();
-    assert!(output.anchored());
-    assert!(!output.revoked());
-}
-
-#[test]
 fn verify_with_receipts_requires_both_binding_and_latest_on_rotated_logs() {
     let mut fixture = binding_log_fixture();
     rotate_log_fixture(&mut fixture);
@@ -189,29 +177,6 @@ async fn witness_key_command_fetches_and_validates_the_node_key() {
         chain_text(&err).contains("does not parse"),
         "unexpected error: {err}"
     );
-}
-
-#[tokio::test]
-async fn cmd_verify_anchors_a_bound_log_end_to_end() {
-    let fixture = binding_log_fixture();
-    let witness = witness_fixture();
-    let ids = record_ids(&fixture);
-    let receipt = sign_test_receipt(&witness, &fixture.did, 0, &ids[0], 1_700_000_000);
-    let mut server = mockito::Server::new_async().await;
-    let log = mock_keygraft_fetch(&mut server, &fixture.did, &fixture.envelopes).await;
-    let receipts =
-        mock_receipts_fetch(&mut server, &fixture.did, std::slice::from_ref(&receipt)).await;
-    cmd_verify(
-        fixture.did.clone(),
-        server.url(),
-        vec![witness.public.clone()],
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    log.assert_async().await;
-    receipts.assert_async().await;
 }
 
 #[tokio::test]

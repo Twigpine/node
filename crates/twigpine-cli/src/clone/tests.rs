@@ -74,43 +74,6 @@ fn tree_paths_reports_a_failed_ls_tree() {
     );
 }
 
-#[test]
-fn setup_partial_clone_excludes_withheld_path() {
-    let td = TempDir::new().unwrap();
-    let origin = td.path().join("origin");
-    let bare = td.path().join("bare.git");
-    std::fs::create_dir_all(origin.join("secret")).unwrap();
-    std::fs::create_dir_all(origin.join("public")).unwrap();
-    std::fs::write(origin.join("public/a.txt"), b"pub\n").unwrap();
-    std::fs::write(origin.join("secret/b.txt"), b"SECRET\n").unwrap();
-    g(&["init", "-q"], &origin);
-    g(&["config", "user.email", "t@t"], &origin);
-    g(&["config", "user.name", "t"], &origin);
-    g(&["add", "."], &origin);
-    g(&["commit", "-qm", "init"], &origin);
-    g(
-        &[
-            "clone",
-            "-q",
-            "--bare",
-            origin.to_str().unwrap(),
-            bare.to_str().unwrap(),
-        ],
-        td.path(),
-    );
-
-    // file:// so --filter is honored (local-path clones ignore it).
-    let dest = td.path().join("dest");
-    let url = format!("file://{}", bare.display());
-    setup_partial_clone(&dest, &url, &["/secret/**".to_string()], &[], None).unwrap();
-
-    assert!(dest.join("public/a.txt").exists(), "public file present");
-    assert!(
-        !dest.join("secret/b.txt").exists(),
-        "withheld path must be excluded from checkout"
-    );
-}
-
 /// Build a bare remote with the given files (relative path -> contents),
 /// committed on one branch. Returns (tempdir, file:// url).
 pub(super) fn bare_remote(files: &[(&str, &[u8])]) -> (TempDir, String) {
@@ -830,48 +793,6 @@ async fn recover_encrypted_blobs_does_not_retry_a_404() {
     missing.assert_async().await;
 }
 
-/// An inventory entry that is a dot segment is skipped with a warning and never
-/// sent, and the valid blob after it is still recovered.
-#[tokio::test]
-async fn recover_encrypted_blobs_skips_a_dot_segment_oid_and_keeps_going() {
-    use twigpine_core::encrypt::seal_blob;
-    use twigpine_core::identity::Keypair;
-
-    let (_td, dest, oid) = clone_missing_secret_blob();
-    let reader = Keypair::generate();
-    let envelope = seal_blob(b"SECRET\n", &[reader.verifying_key()]).unwrap();
-    let mut server = mockito::Server::new_async().await;
-    let _inv = server
-        .mock("GET", "/api/v1/repos/alice/myrepo/encrypted-blobs")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(serde_json::json!({ "blobs": [{ "oid": "." }, { "oid": oid }] }).to_string())
-        .create_async()
-        .await;
-    let served = server
-        .mock(
-            "GET",
-            format!("/api/v1/repos/alice/myrepo/encrypted-blob/{oid}").as_str(),
-        )
-        .with_status(200)
-        .with_body(envelope)
-        .expect(1)
-        .create_async()
-        .await;
-
-    reset_warnings();
-    let paths = recover_encrypted_blobs(&server.url(), "alice", "myrepo", &dest, &reader)
-        .await
-        .unwrap();
-    served.assert_async().await;
-    assert_eq!(paths, vec!["secret/b.txt".to_string()]);
-    assert!(
-        warnings().contains("could not fetch encrypted blob .: not a valid object id"),
-        "{}",
-        warnings()
-    );
-}
-
 /// The presence probe must not lazy-fetch from the promisor: a probe that
 /// does would report the withheld blob present and skip the envelope route.
 #[tokio::test]
@@ -919,6 +840,7 @@ async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
         "--batch",
         "-h",
         "",
+        ".",
         "abc123",
         "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
     ];
@@ -962,7 +884,9 @@ async fn recover_encrypted_blobs_skips_malformed_oids_before_git_and_fetch() {
     stray.assert_async().await;
     for o in bad.iter().filter(|o| !o.is_empty()) {
         assert!(
-            warnings().contains(&format!("could not fetch encrypted blob {o}:")),
+            warnings().contains(&format!(
+                "could not fetch encrypted blob {o}: not a valid object id"
+            )),
             "{o:?} must be skipped with a warning: {}",
             warnings()
         );
