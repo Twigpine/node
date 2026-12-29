@@ -6337,7 +6337,7 @@ impl ForkCloneGuard {
         // Stamp the directory before anything can fail, so every later cleanup
         // (this guard's Drop, the handler's compensation, the background
         // recovery) has an ownership answer to consult.
-        crate::git::repo_store::claim_fork_disk_path(&path, &attempt);
+        let _ = crate::git::repo_store::claim_fork_disk_path(&path, &attempt);
         Self {
             path: Some(path),
             keep: false,
@@ -6793,7 +6793,18 @@ pub async fn fork_repo(
                 clone_guard.disarm();
                 // The recovery below may delete this attempt's clone and archive,
                 // so no retry may resume it: replace any unresolved mark.
-                crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt);
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not reset the fork stamp before recovery — refusing without \
+                         scheduling recovery"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
                 let db = std::sync::Arc::clone(&state.db);
                 let repo_store = state.repo_store.clone();
                 let owner_short = forker_short.to_string();
@@ -7907,7 +7918,7 @@ mod tests {
         let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
         // The successor claims the path while the loser is still unwinding.
         let successor = PublishAttemptId::new();
-        crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor);
+        crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor).unwrap();
 
         drop(loser);
         assert!(
