@@ -3401,6 +3401,18 @@ const MIGRATIONS: &[Migration] = &[
         // git refs, so SQL cannot tell which repo they were written against.
         stmts: &["ALTER TABLE issue_comments ADD COLUMN IF NOT EXISTS repo_id TEXT"],
     },
+    Migration {
+        version: 65,
+        name: "model_release_ref_cleanup",
+        // A rejected release settles independently of repository access: the row
+        // records that its hidden pin still needs removing, so the sweep can retry
+        // the cleanup after a repo-store outage without holding the verifying slot.
+        stmts: &[
+            "ALTER TABLE model_releases ADD COLUMN IF NOT EXISTS ref_cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE",
+            "CREATE INDEX IF NOT EXISTS idx_model_releases_ref_cleanup_pending ON model_releases (id) WHERE ref_cleanup_pending",
+            "CREATE INDEX IF NOT EXISTS idx_model_durability_jobs_pending_schedule ON model_durability_jobs (state, updated_at, id)",
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -14773,6 +14785,10 @@ mod migration_tests {
         (
             64,
             "8fd19b5521bb70ea345bce6eb9679420f35e586b6905c6a2d65413ae4a50978e",
+        ),
+        (
+            65,
+            "69d1f5e0f5125151fb7586b0ed0906eec8738d356c58a0af79dc380b71b085c2",
         ),
     ];
 

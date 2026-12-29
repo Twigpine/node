@@ -8,10 +8,12 @@
 //! Jobs are keyed `(release, kind, object)` so re-enqueueing is a no-op,
 //! and the startup backfill inserts missing sets atomically.
 //!
-//! The worker drains pending jobs oldest-first under a batch budget. Each
-//! pin re-checks the repository is still fully public and holds a
-//! `PolicyFence` across the irreversible provider call, so a repo turned
-//! private mid-drain stops every sibling job and the anchor never posts.
+//! The worker drains pending jobs in last-attempt order under a batch budget,
+//! rotating deferred jobs to the back so one unavailable repository cannot
+//! starve the rest. Each pin re-checks the repository is still fully public
+//! and holds a `PolicyFence` across the irreversible provider call, so a repo
+//! turned private mid-drain stops every sibling job and the anchor never
+//! posts.
 //! Provider CIDs are recorded in `provider_cid` beside `object_key`: the
 //! sha256 stays the resolver key no matter what a provider answered.
 //!
@@ -161,6 +163,7 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
                 .model_durability_kind_counts(job.release_id, KIND_BLOCK)
                 .await?;
             if pending > 0 {
+                state.db.model_durability_defer(job.id).await?;
                 return Ok(());
             }
             if failed > 0 {
@@ -180,6 +183,7 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
                 .model_durability_other_counts(job.release_id, KIND_ANCHOR)
                 .await?;
             if pending > 0 {
+                state.db.model_durability_defer(job.id).await?;
                 return Ok(());
             }
             if failed > 0 {
@@ -218,7 +222,10 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
 
     let result = execute_job(state, &release, job, fence.as_ref(), &record).await;
     match result {
-        Ok(JobOutcome::Deferred) => Ok(()),
+        Ok(JobOutcome::Deferred) => {
+            state.db.model_durability_defer(job.id).await?;
+            Ok(())
+        }
         Ok(JobOutcome::Done(cid)) => {
             state.db.model_durability_done(job.id, &cid).await?;
             Ok(())
@@ -226,13 +233,14 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
         Err(e) if is_transient_acquire_error(&e) => {
             // Repo-store contention says nothing about the job's object:
             // like a deferred job, it stays pending with its attempt budget
-            // intact and is retried on the next pass.
+            // intact and rotates behind other repositories' work.
             tracing::warn!(
                 job_id = job.id,
                 release_id = job.release_id,
                 err = %e,
                 "model durability job deferred: repo store is busy"
             );
+            state.db.model_durability_defer(job.id).await?;
             Ok(())
         }
         Err(e) => {
@@ -566,6 +574,20 @@ mod tests {
              VALUES ($1,'m','did:owner',$2,'main','t','t','/nonexistent/m')",
         )
         .bind(id)
+        .bind(public)
+        .execute(db.pool())
+        .await
+        .expect("seed repo");
+    }
+
+    async fn seed_repo_named(db: &crate::db::Db, id: &str, name: &str, public: bool) {
+        sqlx::query(
+            "INSERT INTO repos (id, name, owner_did, is_public, default_branch,
+                                created_at, updated_at, disk_path)
+             VALUES ($1,$2,'did:owner',$3,'main','t','t','/nonexistent/' || $2)",
+        )
+        .bind(id)
+        .bind(name)
         .bind(public)
         .execute(db.pool())
         .await
@@ -1116,6 +1138,88 @@ mod tests {
             assert_eq!(st, "done", "{kind} not done: {states:?}");
         }
         irys_done.assert_async().await;
+    }
+
+    /// A repository whose jobs keep deferring must not hold the front of the
+    /// drain forever: deferred jobs rotate behind another repository's work.
+    #[sqlx::test]
+    async fn deferred_jobs_rotate_to_the_back_of_the_drain(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = br#"{"schema":"gitlawb/model-release/v1","repo":"did:owner/m","publisher_did":"did:owner","license":"MIT","files":[]}"#.to_vec();
+        let commit = make_release_git(dir.path(), &manifest, "sig");
+
+        let mut state = test_state_with(pool.clone(), |cfg| {
+            cfg.ipfs_api = String::new();
+            cfg.pinata_upload_url = String::new();
+            cfg.irys_url = String::new();
+        })
+        .await;
+        seed_repo_named(&state.db, "r1", "busy", true).await;
+        seed_repo_named(&state.db, "r2", "healthy", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "healthy", dir.path());
+
+        let busy_release = seed_release(
+            &state.db,
+            "r1",
+            &"a".repeat(40),
+            "published",
+            &"b".repeat(64),
+            None,
+            &[],
+        )
+        .await;
+        let healthy_release = seed_release(
+            &state.db,
+            "r2",
+            &commit,
+            "published",
+            &sha256_hex(&manifest),
+            None,
+            &[],
+        )
+        .await;
+
+        // A full drain batch of older jobs for the unavailable repo, plus one
+        // newer healthy job just outside that batch.
+        sqlx::query(
+            "INSERT INTO model_durability_jobs
+                 (release_id, kind, object_key, state, attempts, created_at, updated_at)
+             SELECT $1, 'pin_manifest', 'busy-' || g, 'pending', 0,
+                    '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'
+             FROM generate_series(1, $2) g",
+        )
+        .bind(busy_release)
+        .bind(DRAIN_BATCH)
+        .execute(state.db.pool())
+        .await
+        .expect("busy jobs");
+        sqlx::query(
+            "INSERT INTO model_durability_jobs
+                 (release_id, kind, object_key, state, attempts, created_at, updated_at)
+             VALUES ($1, 'pin_manifest', 'healthy', 'pending', 0,
+                     '2021-01-01T00:00:00Z', '2021-01-01T00:00:00Z')",
+        )
+        .bind(healthy_release)
+        .execute(state.db.pool())
+        .await
+        .expect("healthy job");
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        durability_pass(&state).await.unwrap();
+        let next = state.db.model_durability_pending(1).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            next[0].release_id, healthy_release,
+            "a deferring repository's batch must rotate behind other repositories"
+        );
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        durability_pass(&state).await.unwrap();
+        let states = job_states(&state.db, healthy_release).await;
+        assert_eq!(
+            states,
+            vec![("pin_manifest".to_string(), "done".to_string())]
+        );
     }
 
     /// Repo-store contention says nothing about the pin job's object: the job

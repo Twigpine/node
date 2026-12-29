@@ -372,10 +372,11 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
 
 /// Drop the hidden release ref written for `commit`. Best-effort like the
 /// write it undoes: a failure leaves an advertised ref, which is a
-/// leak of a commit, not a correctness wedge.
-async fn remove_release_ref(git_bin: &str, disk_path: &std::path::Path, commit: &str) {
+/// leak of a commit, not a correctness wedge. Returns whether the ref is
+/// known to be gone so a caller can retry a failed cleanup.
+async fn remove_release_ref(git_bin: &str, disk_path: &std::path::Path, commit: &str) -> bool {
     let ref_name = format!("refs/gitlawb/releases/{commit}");
-    let _ = crate::git::store::run_git_bounded(
+    match crate::git::store::run_git_bounded(
         git_bin,
         disk_path,
         &["update-ref", "-d", &ref_name],
@@ -383,7 +384,26 @@ async fn remove_release_ref(git_bin: &str, disk_path: &std::path::Path, commit: 
         std::time::Duration::from_secs(30),
         "git update-ref",
     )
-    .await;
+    .await
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            tracing::warn!(
+                ref_name = %ref_name,
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "rejected release's hidden pin could not be removed"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                ref_name = %ref_name,
+                err = %e,
+                "rejected release's hidden pin removal failed"
+            );
+            false
+        }
+    }
 }
 
 /// `refs/gitlawb/releases/<commit>` -> the release commit itself: reachable,
@@ -477,11 +497,12 @@ pub async fn write_release_ref(
 /// Reject a release: drop its block refs, release the quota it reserved for
 /// blocks no other live release still references, and record the reason.
 ///
-/// The repo tree is resolved before the row settles: a busy or unavailable
-/// repo store returns the retryable error and leaves the release `verifying`
-/// so the worker (or the stale sweep) retries the reject, and the hidden pin
-/// is still dropped. Only a non-transient acquire failure falls through to a
-/// plain reject, since an unreachable tree has no pin to remove.
+/// The database row settles first and independently of repository access.
+/// A successful reject marks the hidden-pin cleanup pending in the same
+/// update, so a busy, unavailable or corrupt repo tree cannot keep the
+/// verifying slot or the quota reserved. The cleanup is attempted right
+/// away and retried by the sweep while the flag remains set; only a
+/// database error fails this function.
 pub async fn reject_release(
     state: &AppState,
     release_id: i64,
@@ -492,45 +513,64 @@ pub async fn reject_release(
     };
     // Only a release that is (or becomes) rejected carries the pin-removal
     // duty; a published one keeps its ref.
-    let disk_path = if matches!(release.state.as_str(), "verifying" | "rejected") {
-        match state.db.get_repo_by_id(&release.repo_id).await? {
-            Some(record) => match state
-                .repo_store
-                .acquire(&record.owner_did, &record.name)
-                .await
-            {
-                Ok(path) => Some(path),
-                Err(e) => {
-                    let err = crate::api::repos::acquire_app_error(e);
-                    if matches!(err, AppError::RepoBusy | AppError::RepoUnavailable) {
-                        return Err(err);
-                    }
-                    tracing::warn!(
-                        release_id,
-                        err = %err,
-                        "could not reach the repo to drop a rejected release's ref"
-                    );
-                    None
-                }
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
+    let cleanup_ref = matches!(release.state.as_str(), "verifying" | "rejected");
     state.db.model_reject_release(release_id, reason).await?;
     tracing::info!(release_id, %reason, "model release rejected");
-    // A rejected release must not keep its hidden pin: the ref may exist if
-    // a pass wrote it and then errored before the state flip. Remove it only
-    // when the row really settled as rejected, never for a published one.
-    if let Some(disk_path) = disk_path {
-        if let Some(settled) = state.db.model_release_by_id(release_id).await? {
-            if settled.state == "rejected" {
-                remove_release_ref(&state.git_bin, &disk_path, &release.commit_sha).await;
-            }
-        }
+    if !cleanup_ref {
+        return Ok(());
+    }
+    // A concurrent publish can win the `verifying` row; never touch a
+    // published release's pin.
+    let Some(settled) = state.db.model_release_by_id(release_id).await? else {
+        return Ok(());
+    };
+    if settled.state != "rejected" {
+        return Ok(());
+    }
+    if let Some(record) = state.db.get_repo_by_id(&settled.repo_id).await? {
+        cleanup_rejected_release_ref(
+            state,
+            release_id,
+            &record.owner_did,
+            &record.name,
+            &settled.commit_sha,
+        )
+        .await;
     }
     Ok(())
+}
+
+/// Try to drop a rejected release's hidden pin and clear its pending flag.
+/// Any failure leaves the flag set so the sweep retries after recovery.
+pub(crate) async fn cleanup_rejected_release_ref(
+    state: &AppState,
+    release_id: i64,
+    owner_did: &str,
+    repo_name: &str,
+    commit: &str,
+) {
+    let disk_path = match state.repo_store.acquire(owner_did, repo_name).await {
+        Ok(path) => path,
+        Err(e) => {
+            let err = crate::api::repos::acquire_app_error(e);
+            tracing::warn!(
+                release_id,
+                err = %err,
+                "could not reach the repo to drop a rejected release's ref; cleanup stays pending"
+            );
+            return;
+        }
+    };
+    if !remove_release_ref(&state.git_bin, &disk_path, commit).await {
+        return;
+    }
+    if let Err(e) = state.db.model_release_ref_cleanup_done(release_id).await {
+        tracing::warn!(
+            release_id,
+            err = %e,
+            "could not clear a rejected release's ref-cleanup flag"
+        );
+    }
 }
 
 /// Releases taken up per pass, on top of those waiting to be retried.
@@ -547,6 +587,14 @@ struct Failing {
     errors: u32,
     outages: u32,
     retry_at: std::time::Instant,
+    /// Reason for a reject that reached the limit but has not settled yet.
+    /// Kept so the next pass retries the rejection instead of re-verifying.
+    rejection: Option<String>,
+}
+
+fn backoff_delay(f: &mut Failing) -> std::time::Duration {
+    f.outages += 1;
+    std::time::Duration::from_secs(2 << f.outages.min(7))
 }
 
 fn store_error(e: crate::blockstore::BlockStoreError) -> AppError {
@@ -599,6 +647,20 @@ async fn verify_pass(state: &AppState, failing: &mut std::collections::HashMap<i
         if failing.get(&id).is_some_and(|f| now < f.retry_at) {
             continue;
         }
+        // A rejection that hit the error limit but failed to settle (for
+        // example a transient database error) must be retried before any
+        // further verification: the release already earned a rejection.
+        if let Some(reason) = failing.get(&id).and_then(|f| f.rejection.clone()) {
+            if let Err(re) = reject_release(state, id, &reason).await {
+                tracing::warn!("model release {id} pending reject failed: {re}");
+                if let Some(f) = failing.get_mut(&id) {
+                    f.retry_at = std::time::Instant::now() + backoff_delay(f);
+                }
+            } else {
+                failing.remove(&id);
+            }
+            continue;
+        }
         let Err(e) = verify_release(state, id).await else {
             failing.remove(&id);
             continue;
@@ -608,12 +670,11 @@ async fn verify_pass(state: &AppState, failing: &mut std::collections::HashMap<i
             errors: 0,
             outages: 0,
             retry_at: now,
+            rejection: None,
         });
         if is_storage_outage(&e) {
             // Back off to about four minutes: a retry re-reads the release.
-            f.outages += 1;
-            let delay = std::time::Duration::from_secs(2 << f.outages.min(7));
-            f.retry_at = std::time::Instant::now() + delay;
+            f.retry_at = std::time::Instant::now() + backoff_delay(f);
             continue;
         }
         f.errors += 1;
@@ -621,8 +682,13 @@ async fn verify_pass(state: &AppState, failing: &mut std::collections::HashMap<i
             let reason = format!("verification failed repeatedly: {e}");
             if let Err(re) = reject_release(state, id, &reason).await {
                 tracing::warn!("model release {id} reject after repeated failures failed: {re}");
+                if let Some(f) = failing.get_mut(&id) {
+                    f.rejection = Some(reason);
+                    f.retry_at = std::time::Instant::now() + backoff_delay(f);
+                }
+            } else {
+                failing.remove(&id);
             }
-            failing.remove(&id);
         }
     }
 }
@@ -1167,6 +1233,7 @@ mod tests {
                     errors: 0,
                     outages: 1,
                     retry_at,
+                    rejection: None,
                 },
             );
         }
@@ -1350,11 +1417,11 @@ mod tests {
             .success()
     }
 
-    /// A repo store that is busy does not settle the reject: the release stays
-    /// `verifying` so the worker retries, and once the contention clears the
-    /// reject lands and the hidden pin is dropped.
+    /// Repository contention does not hold the reject: the row settles and the
+    /// hidden pin stays flagged for retry, and the sweep removes it once the
+    /// repo store answers again.
     #[sqlx::test]
-    async fn a_busy_repo_defers_the_reject_until_the_pin_can_be_dropped(pool: sqlx::PgPool) {
+    async fn a_busy_repo_settles_the_reject_and_defers_the_pin_cleanup(pool: sqlx::PgPool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut state, release_id, commit) =
             verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
@@ -1364,23 +1431,173 @@ mod tests {
         assert!(ref_exists(dir.path(), &commit).await);
 
         state.repo_store = state.repo_store.clone().with_acquire_busy(true);
-        let err = reject_release(&state, release_id, "test")
+        reject_release(&state, release_id, "test")
             .await
-            .expect_err("a busy repo defers the reject");
-        assert!(matches!(err, AppError::RepoBusy), "{err:?}");
+            .expect("a busy repo must not undo the reject");
+        assert_eq!(release_state(&pool, release_id).await.0, "rejected");
+        assert!(
+            ref_exists(dir.path(), &commit).await,
+            "the pin waits for the repo store"
+        );
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(pending, "cleanup must stay pending while the repo is busy");
+
+        crate::models::sweep::sweep_once(&state)
+            .await
+            .expect("sweep while still busy");
+        assert!(
+            ref_exists(dir.path(), &commit).await,
+            "still busy, cleanup still pending"
+        );
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        crate::models::sweep::sweep_once(&state)
+            .await
+            .expect("sweep retries the pending cleanup");
+        assert!(!ref_exists(dir.path(), &commit).await, "pin must be gone");
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(!pending, "cleanup flag clears after removal");
+    }
+
+    /// The six-hour sweep must bound a stale release even when its repo stays
+    /// contended: the row settles now and the hidden-pin cleanup waits for the
+    /// repo store without holding the verifying slot or quota.
+    #[sqlx::test]
+    async fn the_stale_sweep_settles_a_release_while_its_repo_is_busy(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("write ref");
+        sqlx::query("UPDATE model_releases SET created_at = $2 WHERE id = $1")
+            .bind(release_id)
+            .bind((chrono::Utc::now() - chrono::Duration::hours(7)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .expect("age release");
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        crate::models::sweep::sweep_once(&state)
+            .await
+            .expect("sweep");
+        let (state_str, reason) = release_state(&pool, release_id).await;
+        assert_eq!(
+            state_str, "rejected",
+            "the sweep must settle without the repo store"
+        );
+        assert_eq!(reason.as_deref(), Some("verification timed out"));
+        assert!(
+            ref_exists(dir.path(), &commit).await,
+            "cleanup is pending until the repo store answers"
+        );
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(pending);
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        crate::models::sweep::sweep_once(&state)
+            .await
+            .expect("sweep retries cleanup");
+        assert!(!ref_exists(dir.path(), &commit).await);
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(!pending);
+    }
+
+    /// If a rejection that reached the error limit cannot settle (e.g. a
+    /// transient database failure), its reason stays pending and the next pass
+    /// retries the reject instead of restarting verification.
+    #[sqlx::test]
+    async fn a_failed_reject_is_retried_before_verification(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("write ref");
+        state.git_bin = "/nonexistent/git".to_string();
+
+        sqlx::query(
+            "CREATE FUNCTION refuse_reject() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'reject blocked'; END; $$ LANGUAGE plpgsql",
+        )
+        .execute(&pool)
+        .await
+        .expect("refuse_reject function");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER refuse_reject BEFORE UPDATE OF state ON model_releases
+             FOR EACH ROW WHEN (OLD.id = {release_id}) EXECUTE FUNCTION refuse_reject()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("refuse_reject trigger");
+
+        let mut failing = std::collections::HashMap::new();
+        failing.insert(
+            release_id,
+            Failing {
+                errors: MAX_ERRORS - 1,
+                outages: 0,
+                retry_at: std::time::Instant::now(),
+                rejection: None,
+            },
+        );
+        verify_pass(&state, &mut failing).await;
         assert_eq!(
             release_state(&pool, release_id).await.0,
             "verifying",
-            "the reject must wait for the repo store"
+            "the failed settle leaves the row verifying"
         );
-        assert!(ref_exists(dir.path(), &commit).await, "the pin waits too");
+        let f = failing
+            .get(&release_id)
+            .expect("the pending rejection must be kept");
+        assert!(
+            f.rejection.is_some(),
+            "the rejection reason must survive a failed settle"
+        );
 
-        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
-        reject_release(&state, release_id, "test")
+        sqlx::query("DROP TRIGGER refuse_reject ON model_releases")
+            .execute(&pool)
             .await
-            .expect("the retried reject succeeds");
-        assert_eq!(release_state(&pool, release_id).await.0, "rejected");
-        assert!(!ref_exists(dir.path(), &commit).await, "pin must be gone");
+            .expect("drop trigger");
+        state.git_bin = "git".to_string();
+        failing
+            .get_mut(&release_id)
+            .expect("pending rejection entry")
+            .retry_at = std::time::Instant::now();
+        verify_pass(&state, &mut failing).await;
+        assert_eq!(
+            release_state(&pool, release_id).await.0,
+            "rejected",
+            "the retried reject must settle before any further verification"
+        );
+        assert!(
+            !failing.contains_key(&release_id),
+            "a settled rejection leaves the retry map"
+        );
+        assert!(
+            !ref_exists(dir.path(), &commit).await,
+            "the hidden pin is removed once the reject settles"
+        );
     }
 
     /// Rejecting a release removes the hidden pin a failed pass left behind,
