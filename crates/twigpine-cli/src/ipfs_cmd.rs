@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::http::{
     decode_success_json, read_body_capped, sanitize_node_msg, NodeClient, API_JSON_BODY_CAP,
+    DENIAL_BODY_CAP,
 };
 
 #[derive(Args)]
@@ -112,10 +113,10 @@ async fn cmd_list(node: String, dir: Option<PathBuf>) -> Result<()> {
     let resp = client.get_signed("/api/v1/ipfs/pins").await?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_body_capped(resp, DENIAL_BODY_CAP).await;
         anyhow::bail!(
             "node returned {status} for pins listing: {}",
-            sanitize_node_msg(&body)
+            sanitize_node_msg(&body.text)
         );
     }
     let resp: Value = decode_success_json(resp, "pins", API_JSON_BODY_CAP).await?;
@@ -905,6 +906,36 @@ mod tests {
         );
 
         m.assert_async().await;
+    }
+
+    /// A denial whose body never ends must still fail: only a bounded prefix
+    /// of it is read.
+    #[tokio::test]
+    async fn test_cmd_list_denial_body_read_is_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let node = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 8192]).await;
+            sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            while sock.write_all(&[b'x'; 16384]).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let keystore = seed_keystore();
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            cmd_list(url, Some(keystore.path().to_path_buf())),
+        )
+        .await
+        .expect("an endless denial body must not be read to its end")
+        .expect_err("a 503 is an error");
+        assert!(err.to_string().contains("503"), "got: {err}");
+        node.abort();
     }
 
     #[tokio::test]

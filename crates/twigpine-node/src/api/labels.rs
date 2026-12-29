@@ -21,7 +21,7 @@ pub struct LabelRequest {
 /// length (#344).
 fn canonicalize_label(raw: &str) -> std::result::Result<String, AppError> {
     let label = raw.trim().to_lowercase();
-    if label.is_empty() || label.len() > 50 {
+    if label.is_empty() || label.chars().count() > 50 {
         return Err(AppError::BadRequest("label must be 1–50 characters".into()));
     }
     if !label
@@ -95,4 +95,18 @@ pub async fn list_labels(
 
     let labels = state.db.list_labels(&record.id).await?;
     Ok(Json(serde_json::json!({ "labels": labels })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonicalize_label;
+
+    #[test]
+    fn the_label_limit_counts_characters() {
+        let fifty = "\u{e9}".repeat(50);
+        assert_eq!(canonicalize_label(&fifty).unwrap(), fifty);
+        assert!(canonicalize_label(&"\u{e9}".repeat(51)).is_err());
+        assert!(canonicalize_label(&"a".repeat(51)).is_err());
+        assert!(canonicalize_label(" ").is_err());
+    }
 }
