@@ -5171,9 +5171,22 @@ pub(crate) fn heads_still_at_tip(
         .map(|(_, update)| update.new_sha.as_str())
         .collect();
     let present = crate::git::store::present_objects_bounded(git_bin, disk_path, &oids, deadline)?;
-    Ok(matched
+    let still_present: Vec<(&str, &RefUpdate)> = matched
         .into_iter()
         .filter(|(_, update)| present.contains(&update.new_sha))
+        .collect();
+    // The object check is a separate git process, so the branch can move or be
+    // deleted while it runs. Re-read the matched refs once more at the end: the
+    // returned pairs must satisfy "ref on disk still names this OID" at the
+    // moment the caller writes them, not only at the first snapshot.
+    let names: Vec<&str> = still_present
+        .iter()
+        .map(|(_, update)| update.ref_name.as_str())
+        .collect();
+    let final_tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
+    Ok(still_present
+        .into_iter()
+        .filter(|(_, update)| final_tips.get(&update.ref_name) == Some(&update.new_sha))
         .map(|(branch, update)| (branch.to_string(), update.new_sha.clone()))
         .collect())
 }
@@ -11622,11 +11635,78 @@ mod tests {
         );
     }
 
+    /// The object check is a separate git process, so the branch can move
+    /// after the first tip snapshot and before the object check finishes. The
+    /// terminal re-read must drop the pair rather than pin the superseded tip.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_skips_a_branch_that_moves_during_the_object_check() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "landed");
+        let tree = u5_git(dir.path(), &["rev-parse", &format!("{sha}^{{tree}}")]);
+        let moved = {
+            let out = std::process::Command::new("git")
+                .args(["commit-tree", &tree, "-m", "moved past"])
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git commit-tree failed");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_ne!(moved, sha);
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        let marker = shim.path().join("moved");
+        // Run the real first listing, then move the branch before returning,
+        // so the inter-phase race is deterministic.
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"for-each-ref\" ]; then\n\
+                   echo x >> \"{log}\"\n\
+                   if [ ! -e \"{marker}\" ]; then\n\
+                     touch \"{marker}\"\n\
+                     git \"$@\"\n\
+                     rc=$?\n\
+                     git -C \"{repo}\" update-ref refs/heads/feature {moved}\n\
+                     exit $rc\n\
+                   fi\n\
+                 fi\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                marker = marker.display(),
+                repo = dir.path().display(),
+            ),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let heads = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            deadline,
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "a branch that moved during the object check must not yield a head write, got {heads:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "the terminal re-read must have run"
+        );
+    }
+
     /// However many branches a push moves, checking them takes a constant
-    /// number of git processes (one listing, plus one object check for the
-    /// matched tips), and a wide push gets the same answers as a narrow one: a
-    /// branch that moved on, one that is gone, and one that is only the prefix
-    /// of another branch's name all yield no head.
+    /// number of git processes (one listing, one object check for the matched
+    /// tips, and one terminal listing of the matched refs), and a wide push
+    /// gets the same answers as a narrow one: a branch that moved on, one that
+    /// is gone, and one that is only the prefix of another branch's name all
+    /// yield no head.
     #[cfg(unix)]
     #[test]
     fn heads_still_at_tip_runs_a_constant_number_of_git_processes() {
@@ -11665,7 +11745,10 @@ mod tests {
                 .collect();
             assert_eq!(heads, want, "width {width}");
             let runs = std::fs::read_to_string(&log).unwrap().lines().count();
-            assert_eq!(runs, 2, "width {width}: one listing and one object check");
+            assert_eq!(
+                runs, 3,
+                "width {width}: one listing, one object check, one terminal listing"
+            );
         }
     }
 
