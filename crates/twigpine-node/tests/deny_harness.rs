@@ -1415,6 +1415,14 @@ mod completeness {
         // Smart-HTTP push: read-gates the repo before accepting pack objects; its
         // denies are driven by the dedicated signed_* tests.
         ("git_receive_pack", NotDrivenReason::ReadGatingMutation),
+        // Post-lock push authorization helper called by git_receive_pack: it
+        // read-gates the repo via visibility_check before the write lands, but
+        // it is a write-path helper, not a 404-deny GET. Its denies are driven
+        // by the signed_* push tests.
+        (
+            "recheck_receive_pack_after_lock",
+            NotDrivenReason::ReadGatingMutation,
+        ),
         // list_visibility is a GET, but its deny is the owner gate's 403, already
         // driven by the OwnerGate row — not a 404-deny read.
         ("list_visibility", NotDrivenReason::DrivenByOtherGate),
