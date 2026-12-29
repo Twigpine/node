@@ -431,7 +431,7 @@ pub async fn close_issue(
         // bucket above is not a concurrent-work brake; without this, parallel close
         // attempts from read-capable callers could each drive a full archive
         // download and blocking extraction before the author denial below.
-        let _read_permit = state
+        let read_permit = state
             .git_read_semaphore
             .clone()
             .try_acquire_owned()
@@ -484,10 +484,36 @@ pub async fn close_issue(
             );
             AppError::RepoUnavailable
         })??;
-        let snapshot_path = snapshot.path().to_path_buf();
+        // The permit and the snapshot move into the worker, so both last as long
+        // as its git children even if the caller disconnects.
+        let git_bin = state.git_bin.clone();
+        let lookup_id = issue_id.clone();
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+        let task = tokio::task::spawn_blocking(move || {
+            let _read_permit = read_permit;
+            if std::time::Instant::now() >= deadline {
+                return Err(crate::git::smart_http::GitServiceTimeout.into());
+            }
+            git_issues::get_issue_with_id_bounded(&git_bin, snapshot.path(), &lookup_id, deadline)
+        });
+        // One deadline bounds both the git children and the wait for a blocking
+        // slot, as in `run_repo_git_read`: a saturated pool must not hold the read
+        // permit and the request past the git budget. A timeout decides nothing
+        // about the caller, so it is retryable.
+        let found = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
+            .await
+            .map_err(|_elapsed| {
+                tracing::warn!(
+                    repo = %repo,
+                    "close_issue author check exceeded the git deadline waiting for a blocking slot"
+                );
+                AppError::RepoUnavailable
+            })?
+            .map_err(|e| AppError::Internal(e.into()))?;
 
-        let author_did: Option<String> = match git_issues::get_issue(&snapshot_path, &issue_id) {
-            Ok(Some(raw)) => serde_json::from_str::<IssueRecord>(&raw)
+        let author_did: Option<String> = match found {
+            Ok(Some((_, raw))) => serde_json::from_str::<IssueRecord>(&raw)
                 .ok()
                 .and_then(|i| i.author),
             // Cannot establish authorship, so fail closed. Deliberately 403 rather
@@ -504,6 +530,10 @@ pub async fn close_issue(
                     err = %e,
                     "get_issue failed during close_issue authorship pre-check"
                 );
+                // A timeout decides nothing about the caller, so it is retryable.
+                if e.is::<crate::git::smart_http::GitServiceTimeout>() {
+                    return Err(AppError::RepoUnavailable);
+                }
                 None
             }
         };
@@ -1274,6 +1304,141 @@ mod lock_pool_shed_tests {
             matches!(refused, Err(AppError::RepoUnavailable)),
             "close_issue must not read authorship out of a quarantined tree the store cannot confirm"
         );
+    }
+
+    /// The author pre-check runs git for any caller with read access, so it has
+    /// to stop at the git deadline and answer as retryable.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn close_issue_author_check_stops_at_the_git_deadline(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let owner = "did:key:zISSUECLOSEDEADLINEBBBBBBBBBBBBBBBBBBBBB";
+        let mut state = crate::test_support::test_state_with(pool.clone(), |cfg| {
+            cfg.git_service_timeout_secs = 1;
+        })
+        .await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(tmp.path().to_path_buf(), pool.clone());
+        state
+            .db
+            .create_repo(&seed_repo(owner, "slow-close"))
+            .await
+            .expect("seed repo");
+        let live = state
+            .repo_store
+            .acquire(owner, "slow-close")
+            .await
+            .expect("resolve the live path");
+        crate::git::store::init_bare(&live).expect("init bare repo");
+        let slow_git = tmp.path().join("slow-git");
+        std::fs::write(&slow_git, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        state.git_bin = slow_git.to_str().unwrap().to_string();
+
+        let started = std::time::Instant::now();
+        let refused = close_issue(
+            State(state.clone()),
+            Extension(AuthenticatedDid(
+                "did:key:zISSUECLOSEDEADLINESTRANGER".to_string(),
+            )),
+            Path((
+                owner.to_string(),
+                "slow-close".to_string(),
+                "deadbeef".to_string(),
+            )),
+            axum::http::HeaderMap::new(),
+            crate::rate_limit::PeerAddr(None),
+            crate::auth::LedgerTicket::already_spent(),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(AppError::RepoUnavailable)),
+            "a git timeout is retryable, not a refusal; got {refused:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the check must stop near the one-second git deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The author pre-check's blocking join is bounded by the same git
+    /// deadline as its git children: a saturated blocking pool must not hold
+    /// the request (and the read permit) past it.
+    #[sqlx::test]
+    async fn close_issue_author_check_times_out_waiting_for_a_blocking_slot(pool: PgPool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let owner = "did:key:zISSUECLOSEBLOCKEDBBBBBBBBBBBBBBBBBBBBBB";
+        let mut state = crate::test_support::test_state_with(pool.clone(), |cfg| {
+            cfg.git_service_timeout_secs = 1;
+        })
+        .await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(tmp.path().to_path_buf(), pool.clone());
+        state
+            .db
+            .create_repo(&seed_repo(owner, "blocked-close"))
+            .await
+            .expect("seed repo");
+        let live = state
+            .repo_store
+            .acquire(owner, "blocked-close")
+            .await
+            .expect("resolve the live path");
+        crate::git::store::init_bare(&live).expect("init bare repo");
+
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        started_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    });
+                    started_rx.await.unwrap();
+                    let started = std::time::Instant::now();
+                    let refused = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        close_issue(
+                            State(state.clone()),
+                            Extension(AuthenticatedDid(
+                                "did:key:zISSUECLOSEBLOCKEDSTRANGER".to_string(),
+                            )),
+                            Path((
+                                owner.to_string(),
+                                "blocked-close".to_string(),
+                                "deadbeef".to_string(),
+                            )),
+                            axum::http::HeaderMap::new(),
+                            crate::rate_limit::PeerAddr(None),
+                            crate::auth::LedgerTicket::already_spent(),
+                        ),
+                    )
+                    .await
+                    .expect(
+                        "the author check must stop at the git deadline while the blocking pool is busy",
+                    );
+                    assert!(
+                        matches!(refused, Err(AppError::RepoUnavailable)),
+                        "a busy blocking pool is retryable, not a refusal; got {refused:?}"
+                    );
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(10),
+                        "the check must stop near the one-second git deadline, took {:?}",
+                        started.elapsed()
+                    );
+                    release_tx.send(()).unwrap();
+                    blocker.await.unwrap();
+                });
+        })
+        .await
+        .unwrap();
     }
 
     #[sqlx::test]
