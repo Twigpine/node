@@ -522,20 +522,8 @@ pub async fn run() -> Result<()> {
 
     // close_issue drives a full archive download for non-owner author pre-checks.
     // Keep it on its own bucket so it cannot drain the receive-pack limit.
-    let close_issue_limit = std::env::var("TWIGPINE_CLOSE_ISSUE_RATE_LIMIT")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(120);
-    let close_issue_rate_limiter = rate_limit::RateLimiter::new_bounded(
-        close_issue_limit,
-        std::time::Duration::from_secs(3600),
-        200_000,
-    );
-    if close_issue_limit == 0 {
-        tracing::warn!(
-            "TWIGPINE_CLOSE_ISSUE_RATE_LIMIT=0 — per-IP close_issue rate limiting disabled"
-        );
-    }
+    let close_issue_rate_limiter =
+        build_ip_limiter("TWIGPINE_CLOSE_ISSUE_RATE_LIMIT", 120, "close_issue");
 
     // Which forwarded header a verified edge peer may assert. Default None
     // (trust nothing, key on the socket peer). The peer allowlist is separate:
@@ -1121,7 +1109,7 @@ fn rate_limit_from_env(var: &str, default: usize) -> usize {
 /// Build a bounded per-client-IP rate limiter from an env var: resolve the limit
 /// (honoring the present-but-unparseable warning in `rate_limit_from_env`), build
 /// the limiter with the shared 1-hour window and 200k-key cap, and warn when the
-/// limit is 0 (disabled). Collapses the identical create/write/push setup.
+/// limit is 0 (disabled). Collapses the identical per-limiter setup.
 fn build_ip_limiter(var: &str, default: usize, label: &str) -> rate_limit::RateLimiter {
     let limit = rate_limit_from_env(var, default);
     let limiter =

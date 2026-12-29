@@ -27467,6 +27467,25 @@ mod tests {
         .expect("seed resolve peer");
     }
 
+    #[sqlx::test]
+    async fn resolve_reports_a_failed_peer_lookup_as_an_error(pool: PgPool) {
+        let mut state = test_state(pool.clone()).await;
+        enable_xff_test_proxy(&mut state);
+        sqlx::query("DROP TABLE peers CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let resp = crate::server::build_router(state)
+            .oneshot(resolve_get_xff("did:key:zLookupFails", "1.2.3.4"))
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_server_error(),
+            "a database error must not read as an unknown DID, got {}",
+            resp.status()
+        );
+    }
+
     #[cfg(feature = "p2p")]
     #[sqlx::test]
     async fn resolve_returns_503_with_retry_after_when_lookup_capacity_is_exhausted(pool: PgPool) {

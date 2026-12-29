@@ -246,6 +246,26 @@ fn release_commits(root: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// How many commits on HEAD changed the release marker.
+fn release_count(root: &Path) -> Result<usize> {
+    if git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
+        return Ok(0);
+    }
+    git_lines(
+        root,
+        &[
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--",
+            ".twigpine/model-release.json",
+        ],
+    )?
+    .first()
+    .and_then(|n| n.parse().ok())
+    .context("git rev-list --count printed no number")
+}
+
 fn repo_root() -> Result<PathBuf> {
     // allow-unbounded-git: short-lived CLI process; there is no request
     // permit to hold or client disconnect to outlive.
@@ -1350,7 +1370,7 @@ async fn cmd_publish(args: PublishArgs) -> Result<()> {
     // 10. Commit when the release index differs, push, and claim HEAD.
     let has_changes = git_index(&root, &index_path, &["diff", "--cached", "--quiet"]).is_err();
     if has_changes {
-        let n = prior_commits.len() + 1;
+        let n = release_count(&root)? + 1;
         git_index(
             &root,
             &index_path,
@@ -2589,6 +2609,25 @@ async fn cmd_fetch(args: FetchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_numbers_keep_counting_past_the_dedup_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]).unwrap();
+        assert_eq!(release_count(root).unwrap(), 0);
+        git(root, &["config", "user.name", "t"]).unwrap();
+        git(root, &["config", "user.email", "t@t"]).unwrap();
+        std::fs::create_dir(root.join(".twigpine")).unwrap();
+        for i in 1..=10 {
+            std::fs::write(root.join(".twigpine/model-release.json"), i.to_string()).unwrap();
+            git(root, &["add", "."]).unwrap();
+            git(root, &["commit", "-qm", "release"]).unwrap();
+        }
+        git(root, &["commit", "-qm", "other", "--allow-empty"]).unwrap();
+        assert_eq!(release_commits(root).len(), 8);
+        assert_eq!(release_count(root).unwrap(), 10);
+    }
 
     #[test]
     fn bare_repo_layout_is_refused_at_any_depth() {

@@ -291,7 +291,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "Repository name" },
                     "path": { "type": "string", "description": "Directory path (default: root)", "default": "" },
-                    "owner": { "type": "string", "description": "Owner (optional)" }
+                    "owner": { "type": "string", "description": "Owner (optional, defaults to the signing identity when one is configured, otherwise the node owner)" }
                 }
             }
         },
@@ -352,7 +352,7 @@ fn tool_definitions() -> Value {
                 "required": ["name"],
                 "properties": {
                     "name": { "type": "string", "description": "Repository name" },
-                    "owner": { "type": "string", "description": "Owner (optional)" }
+                    "owner": { "type": "string", "description": "Owner (optional, defaults to the signing identity when one is configured, otherwise the node owner)" }
                 }
             }
         },
@@ -790,7 +790,7 @@ async fn call_tool(
         "repo_tree" => {
             let name = args["name"].as_str().context("missing 'name'")?;
             let path = args["path"].as_str().unwrap_or("");
-            let owner = resolve_owner(&args, &client).await?;
+            let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             let path = path
                 .split('/')
                 .map(path_segment)
@@ -799,7 +799,7 @@ async fn call_tool(
             let tree = json_ok(
                 "repo_tree",
                 client
-                    .get(&format!("{}/tree/{path}", repo_api_path(&owner, name)?))
+                    .get_maybe_signed(&format!("{}/tree/{path}", repo_api_path(&owner, name)?))
                     .await?,
             )
             .await?;
@@ -906,9 +906,9 @@ async fn call_tool(
 
         "git_refs" => {
             let name = args["name"].as_str().context("missing 'name'")?;
-            let owner = resolve_owner(&args, &client).await?;
+            let owner = resolve_signed_read_owner(&args, &keypair, &client).await?;
             let resp = client
-                .get(&format!(
+                .get_maybe_signed(&format!(
                     "/{}/{}/info/refs?service=git-upload-pack",
                     path_segment(&owner)?,
                     path_segment(name)?
@@ -1647,7 +1647,7 @@ fn validate_git_advertisement(bytes: &[u8]) -> Result<()> {
 }
 
 /// Owner for `repo_clone_url` and the owner-gated signed reads (`repo_get`,
-/// `repo_commits`, `pr_list`, `pr_view`, `pr_diff`): an explicit `owner` arg wins, then the
+/// `repo_commits`, `repo_tree`, `git_refs`, `pr_list`, `pr_view`, `pr_diff`): an explicit `owner` arg wins, then the
 /// signing keypair's short DID, and only a caller with no identity falls back to
 /// the node root DID. The request is signed by the keypair, so a path owner that
 /// names the node instead would be aimed at a namespace the signer does not own
@@ -3369,8 +3369,9 @@ mod tests {
     /// so a fallback to it leaves the keypair-owner mock unmatched.
     #[tokio::test]
     async fn test_gated_mcp_reads_default_owner_is_keypair_not_node_did() {
-        let cases: [(&str, Value, &str); 5] = [
+        let cases: [(&str, Value, &str); 6] = [
             ("repo_get", json!({"name": "myrepo"}), ""),
+            ("repo_tree", json!({"name": "myrepo"}), "/tree/"),
             ("repo_commits", json!({"name": "myrepo"}), "/commits"),
             ("pr_list", json!({"repo": "myrepo"}), "/pulls"),
             (
@@ -3432,6 +3433,49 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{tool} must default owner to the keypair: {e:#}"));
             m.assert_async().await;
         }
+    }
+
+    /// `git_refs` reads the smart-HTTP route rather than the repo API, with the
+    /// same owner default and signature.
+    #[tokio::test]
+    async fn git_refs_default_owner_is_keypair_and_the_read_is_signed() {
+        let mut server = mockito::Server::new_async().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let kp = twigpine_core::identity::Keypair::generate();
+        std::fs::write(
+            dir.path().join("identity.pem"),
+            kp.to_pem().unwrap().as_bytes(),
+        )
+        .unwrap();
+        let did = kp.did().to_string();
+        let short = did.split(':').next_back().unwrap();
+        let _root = server
+            .mock("GET", "/")
+            .with_status(200)
+            .with_body(r#"{"did":"did:key:z6MkNodeRootDid"}"#)
+            .create_async()
+            .await;
+        let m = server
+            .mock("GET", format!("/{short}/myrepo/info/refs").as_str())
+            .match_query(mockito::Matcher::UrlEncoded(
+                "service".into(),
+                "git-upload-pack".into(),
+            ))
+            .match_header("signature", mockito::Matcher::Any)
+            .with_status(403)
+            .expect(1)
+            .create_async()
+            .await;
+        let err = call_tool(
+            "git_refs",
+            json!({"name": "myrepo"}),
+            &server.url(),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("403"), "got: {err}");
+        m.assert_async().await;
     }
 
     /// An explicit `owner` still wins over the keypair default.
