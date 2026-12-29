@@ -3497,6 +3497,213 @@ async fn late_push_outcome(response: Response) -> Bytes {
     )))
 }
 
+async fn check_branch_protection(
+    state: &AppState,
+    record: &crate::db::RepoRecord,
+    caller_did: &str,
+    ref_updates: &[RefUpdate],
+) -> Result<()> {
+    for update in ref_updates {
+        // Strip refs/heads/ prefix to get plain branch name
+        let branch = update
+            .ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&update.ref_name);
+        if !crate::api::did_matches(caller_did, &record.owner_did) {
+            // A non-owner (delegated pusher included) must fail closed when the
+            // protection lookup errors: treating Err as unprotected lets a
+            // protected branch be pushed through a database hiccup.
+            match state.db.is_branch_protected(&record.id, branch).await {
+                Ok(true) => {
+                    tracing::warn!(
+                        branch = %branch,
+                        pusher = %caller_did,
+                        owner_did = %record.owner_did,
+                        "branch protection: rejecting push from non-owner"
+                    );
+                    return Err(AppError::Forbidden(format!(
+                        "branch '{branch}' is protected — only the repo owner can push to it"
+                    )));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        branch = %branch,
+                        pusher = %caller_did,
+                        err = %e,
+                        "branch protection lookup failed; refusing non-owner push"
+                    );
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "failed to check branch protection: {e}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum PostLockPushDenial {
+    App {
+        reason: &'static str,
+        err: AppError,
+    },
+    Keygraft {
+        reason: &'static str,
+        failure: crate::auth::KeygraftAuthFailure,
+    },
+}
+
+/// Re-verify push authorization after the per-repo write lease and write lock
+/// are held. A push can park on `repo_write_leases.acquire_for_push` or
+/// `acquire_write` while branch protection, repo visibility, repo identity,
+/// UCAN validity, or keygraft identity state changes; rechecking under the
+/// lock ensures writes are authorized against the state that holds when the
+/// push lands.
+async fn recheck_receive_pack_after_lock(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    initial_record: &crate::db::RepoRecord,
+    caller_did: &str,
+    verified: Option<&crate::auth::VerifiedUcan>,
+    ref_updates: &[RefUpdate],
+) -> std::result::Result<(), PostLockPushDenial> {
+    let current = state
+        .db
+        .get_repo(owner, name)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "repository recheck failed before write",
+            err: AppError::from(err),
+        })?
+        .filter(|repo| {
+            repo.id == initial_record.id
+                && repo.owner_did == initial_record.owner_did
+                && repo.name == initial_record.name
+        })
+        .ok_or_else(|| PostLockPushDenial::App {
+            reason: "repository changed or removed before write",
+            err: AppError::RepoNotFound(format!("{owner}/{name}")),
+        })?;
+
+    if state
+        .db
+        .is_repo_quarantined(&current.id)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "quarantine recheck failed before write",
+            err: AppError::from(err),
+        })?
+    {
+        return Err(PostLockPushDenial::App {
+            reason: "repository quarantined before write",
+            err: AppError::RepoNotFound(format!("{owner}/{name}")),
+        });
+    }
+
+    let rules = state
+        .db
+        .list_visibility_rules(&current.id)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "visibility recheck failed before write",
+            err: AppError::from(err),
+        })?;
+    if visibility_check(
+        &rules,
+        current.is_public,
+        &current.owner_did,
+        Some(caller_did),
+        "/",
+    ) == Decision::Deny
+    {
+        tracing::debug!(
+            repo = %name,
+            caller = %caller_did,
+            "receive-pack denied by visibility on post-lock recheck"
+        );
+        return Err(PostLockPushDenial::App {
+            reason: "visibility denied push before write",
+            err: AppError::RepoNotFound(format!("{owner}/{name}")),
+        });
+    }
+
+    let parsed_caller: twigpine_core::did::Did =
+        caller_did.parse().map_err(|_| PostLockPushDenial::App {
+            reason: "invalid authenticated DID before write",
+            err: AppError::Unauthorized("invalid authenticated DID".into()),
+        })?;
+    if let Err(failure) = crate::auth::resolve_keygraft_identity(state, &parsed_caller).await {
+        tracing::warn!(
+            repo = %name,
+            pusher = %caller_did,
+            ?failure,
+            "keygraft identity rejected on post-lock recheck"
+        );
+        return Err(PostLockPushDenial::Keygraft {
+            reason: "keygraft identity rejected before write",
+            failure,
+        });
+    }
+    if let Some(v) = verified {
+        if v.root != parsed_caller {
+            if let Err(failure) = crate::auth::resolve_keygraft_identity(state, &v.root).await {
+                tracing::warn!(
+                    repo = %name,
+                    pusher = %caller_did,
+                    root = %v.root,
+                    ?failure,
+                    "keygraft delegator identity rejected on post-lock recheck"
+                );
+                return Err(PostLockPushDenial::Keygraft {
+                    reason: "keygraft delegator identity rejected before write",
+                    failure,
+                });
+            }
+        }
+        if let Err(err) = v.ucan.verify_chain() {
+            tracing::warn!(
+                repo = %name,
+                pusher = %caller_did,
+                err = %err,
+                "UCAN chain no longer valid on post-lock recheck"
+            );
+            return Err(PostLockPushDenial::App {
+                reason: "UCAN chain no longer valid before write",
+                err: AppError::Unauthorized(err.to_string()),
+            });
+        }
+    }
+
+    if let Some(err) = owner_push_rejection(
+        state.config.enforce_owner_push,
+        &current,
+        Some(caller_did),
+        verified,
+    ) {
+        tracing::warn!(
+            repo = %name,
+            pusher = %caller_did,
+            owner_did = %current.owner_did,
+            "owner-push enforcement: rejecting push on post-lock recheck"
+        );
+        return Err(PostLockPushDenial::App {
+            reason: "owner push authorization changed before write",
+            err,
+        });
+    }
+
+    check_branch_protection(state, &current, caller_did, ref_updates)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "branch protection denied push before write",
+            err,
+        })?;
+
+    Ok(())
+}
+
 /// POST /:owner/:repo.git/git-receive-pack  (AUTH REQUIRED — enforced by middleware)
 pub async fn git_receive_pack(
     State(state): State<AppState>,
@@ -3611,43 +3818,7 @@ pub async fn git_receive_pack(
     // issues any capability.
     //
     // `delegated_push_is_still_refused_on_a_protected_branch` pins this.
-    for update in &ref_updates {
-        // Strip refs/heads/ prefix to get plain branch name
-        let branch = update
-            .ref_name
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&update.ref_name);
-        if !crate::api::did_matches(&auth.0, &record.owner_did) {
-            // A non-owner (delegated pusher included) must fail closed when the
-            // protection lookup errors: treating Err as unprotected lets a
-            // protected branch be pushed through a database hiccup.
-            match state.db.is_branch_protected(&record.id, branch).await {
-                Ok(true) => {
-                    tracing::warn!(
-                        branch = %branch,
-                        pusher = %auth.0,
-                        owner_did = %record.owner_did,
-                        "branch protection: rejecting push from non-owner"
-                    );
-                    return Err(AppError::Forbidden(format!(
-                        "branch '{branch}' is protected — only the repo owner can push to it"
-                    )));
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        branch = %branch,
-                        pusher = %auth.0,
-                        err = %e,
-                        "branch protection lookup failed; refusing non-owner push"
-                    );
-                    return Err(AppError::Internal(anyhow::anyhow!(
-                        "failed to check branch protection: {e}"
-                    )));
-                }
-            }
-        }
-    }
+    check_branch_protection(&state, &record, &auth.0, &ref_updates).await?;
 
     // ── Internal-namespace push gate ────────────────────────────────
     // `refs/gitlawb/*` carries node-managed metadata (request markers as
@@ -4011,6 +4182,82 @@ pub async fn git_receive_pack(
     let lock_hold_deadline = guard
         .lock_hold_deadline()
         .expect("acquire_write stamps a lock-hold deadline");
+    // Recheck push authorization after both the per-repo write lease and the
+    // cluster-wide write lock are held, before `guard.path()` marks the tree
+    // handed out. A push that waited on either serializer must be authorized
+    // against the state that holds when the write lands.
+    let Some(recheck_timeout) =
+        crate::git::repo_store::hold_bounded(lock_hold_deadline, db_timeout)
+    else {
+        let _ = guard.release(false).await;
+        if let Err(e) = state
+            .db
+            .refuse_receive_pack_before_git(
+                &request_id,
+                "write-lock hold deadline expired before authorization recheck",
+            )
+            .await
+        {
+            tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+        }
+        return Err(AppError::Timeout(
+            "write-lock hold deadline expired before git could start".into(),
+        ));
+    };
+    match tokio::time::timeout(
+        recheck_timeout,
+        recheck_receive_pack_after_lock(
+            &state,
+            &owner,
+            name,
+            &record,
+            &auth.0,
+            verified.as_ref().map(|Extension(v)| v),
+            &ref_updates,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(PostLockPushDenial::App { reason, err })) => {
+            let _ = guard.release(false).await;
+            if let Err(e) = state
+                .db
+                .refuse_receive_pack_before_git(&request_id, reason)
+                .await
+            {
+                tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+            }
+            return Err(err);
+        }
+        Ok(Err(PostLockPushDenial::Keygraft { reason, failure })) => {
+            let _ = guard.release(false).await;
+            if let Err(e) = state
+                .db
+                .refuse_receive_pack_before_git(&request_id, reason)
+                .await
+            {
+                tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+            }
+            return Ok(crate::auth::keygraft_auth_rejection(failure));
+        }
+        Err(_) => {
+            let _ = guard.release(false).await;
+            if let Err(e) = state
+                .db
+                .refuse_receive_pack_before_git(
+                    &request_id,
+                    "authorization recheck timed out before git",
+                )
+                .await
+            {
+                tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+            }
+            return Err(AppError::Timeout(
+                "authorization recheck timed out before git could start".into(),
+            ));
+        }
+    }
     let git_service_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
     // `timeout(0, drive_git_child)` would still spawn git on its first poll,
     // so an expired deadline sheds here rather than racing inside the bound.
@@ -11990,8 +12237,8 @@ mod tests {
             .find("parse_ref_updates(&body)")
             .expect("the receive-pack handler must parse (and cap) the declared refs");
         let protection = body
-            .find("is_branch_protected(")
-            .expect("branch protection loop not found (renamed or removed?)");
+            .find("check_branch_protection(")
+            .expect("branch protection check not found (renamed or removed?)");
         let accept = body
             .find("smart_http::receive_pack_raw_with_reflog(")
             .expect("receive_pack call not found (renamed or removed?)");

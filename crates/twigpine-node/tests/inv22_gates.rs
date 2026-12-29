@@ -958,12 +958,12 @@ fn issue_26_namespace_gate_and_refusal_wiring() {
     // terminalize.
     assert_eq!(
         repos.matches("refuse_receive_pack_before_git(").count(),
-        8,
-        "P1 wiring: exactly 8 refuse_receive_pack_before_git calls expected (7 \
+        12,
+        "P1 wiring: exactly 12 refuse_receive_pack_before_git calls expected (11 \
          inline refusal sites + guard pre-git spawn); deleting any inline site \
          must turn this red"
     );
-    // Pin the seven inline sites by their reason literals, so a site that stops
+    // Pin the inline sites by their reason literals, so a site that stops
     // terminalizing (or is renumbered away) fails by name, not just by count.
     for reason in [
         "repo write-lease waiter cap reached",
@@ -971,6 +971,10 @@ fn issue_26_namespace_gate_and_refusal_wiring() {
         "git write pool saturated",
         "acquire_write timed out",
         "acquire_write failed",
+        "write-lock hold deadline expired before authorization recheck",
+        "authorization recheck timed out before git",
+        "branch protection denied push before write",
+        "keygraft identity rejected before write",
         "write-lock hold deadline expired before git",
         "handler dropped before git started",
     ] {
