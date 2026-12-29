@@ -5162,31 +5162,34 @@ pub(crate) fn heads_still_at_tip(
         .into_iter()
         .filter(|(_, update)| tips.get(&update.ref_name) == Some(&update.new_sha))
         .collect();
-    // A ref file can name the landed SHA while its object is gone (a corrupt or
-    // half-restored repo). `show-ref --verify` rejected that ref, and a stored
-    // head must keep resolving to a commit, so check the matched targets in one
-    // batched process and drop any that are missing.
-    let oids: Vec<&str> = matched
-        .iter()
-        .map(|(_, update)| update.new_sha.as_str())
-        .collect();
-    let present = crate::git::store::present_objects_bounded(git_bin, disk_path, &oids, deadline)?;
-    let still_present: Vec<(&str, &RefUpdate)> = matched
-        .into_iter()
-        .filter(|(_, update)| present.contains(&update.new_sha))
-        .collect();
-    // The object check is a separate git process, so the branch can move or be
-    // deleted while it runs. Re-read the matched refs once more at the end: the
-    // returned pairs must satisfy "ref on disk still names this OID" at the
-    // moment the caller writes them, not only at the first snapshot.
-    let names: Vec<&str> = still_present
+    // The listing is a separate git process, so the branch can move or be
+    // deleted while it runs. Re-read the matched refs once more before the
+    // object check: the returned pairs must satisfy "ref on disk still names
+    // this OID" at the moment the caller writes them, not only at the first
+    // snapshot.
+    let names: Vec<&str> = matched
         .iter()
         .map(|(_, update)| update.ref_name.as_str())
         .collect();
     let final_tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
-    Ok(still_present
+    let still_at_tip: Vec<(&str, &RefUpdate)> = matched
         .into_iter()
         .filter(|(_, update)| final_tips.get(&update.ref_name) == Some(&update.new_sha))
+        .collect();
+    // A ref file can name the landed SHA while its object is gone (a corrupt or
+    // half-restored repo). `show-ref --verify` rejected that ref, and a stored
+    // head must keep resolving to a commit, so check the final matched targets
+    // in one batched process and drop any that are missing. Running this after
+    // the terminal listing makes object reachability the last git gate on the
+    // exact set returned.
+    let oids: Vec<&str> = still_at_tip
+        .iter()
+        .map(|(_, update)| update.new_sha.as_str())
+        .collect();
+    let present = crate::git::store::present_objects_bounded(git_bin, disk_path, &oids, deadline)?;
+    Ok(still_at_tip
+        .into_iter()
+        .filter(|(_, update)| present.contains(&update.new_sha))
         .map(|(branch, update)| (branch.to_string(), update.new_sha.clone()))
         .collect())
 }
@@ -11635,9 +11638,10 @@ mod tests {
         );
     }
 
-    /// The object check is a separate git process, so the branch can move
-    /// after the first tip snapshot and before the object check finishes. The
-    /// terminal re-read must drop the pair rather than pin the superseded tip.
+    /// The terminal re-read is a separate git process, so the branch can move
+    /// after the first tip snapshot and before the terminal listing finishes.
+    /// The terminal re-read must drop the pair rather than pin the superseded
+    /// tip.
     #[cfg(unix)]
     #[test]
     fn heads_still_at_tip_skips_a_branch_that_moves_during_the_object_check() {
@@ -11692,7 +11696,7 @@ mod tests {
         .unwrap();
         assert!(
             heads.is_empty(),
-            "a branch that moved during the object check must not yield a head write, got {heads:?}"
+            "a branch that moved before the terminal re-read must not yield a head write, got {heads:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&log).unwrap().lines().count(),
@@ -11701,12 +11705,62 @@ mod tests {
         );
     }
 
+    /// The object check is the last git gate, after the terminal ref listing.
+    /// If an object disappears between that listing and the object check (a
+    /// corrupt or half-restored repo), the pair must be dropped rather than
+    /// stored.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_skips_an_object_that_disappears_after_the_terminal_listing() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "landed");
+        let object = dir.path().join("objects").join(&sha[..2]).join(&sha[2..]);
+        assert!(object.exists(), "the test commit is a loose object");
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        // After the second (terminal) listing, delete the commit object while
+        // still returning the matching ref, so only the final object check can
+        // catch it.
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"for-each-ref\" ]; then\n\
+                   echo x >> \"{log}\"\n\
+                   n=$(wc -l < \"{log}\")\n\
+                   git \"$@\" || exit $?\n\
+                   if [ \"$n\" = \"2\" ]; then rm -f \"{object}\"; fi\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                object = object.display(),
+            ),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let heads = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            deadline,
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "an object missing after the terminal listing must not yield a head write, got {heads:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "the terminal re-read must have run before the object check"
+        );
+    }
+
     /// However many branches a push moves, checking them takes a constant
-    /// number of git processes (one listing, one object check for the matched
-    /// tips, and one terminal listing of the matched refs), and a wide push
-    /// gets the same answers as a narrow one: a branch that moved on, one that
-    /// is gone, and one that is only the prefix of another branch's name all
-    /// yield no head.
+    /// number of git processes (one listing, one terminal listing of the
+    /// matched refs, and one batched object check on the final tips), and a
+    /// wide push gets the same answers as a narrow one: a branch that moved
+    /// on, one that is gone, and one that is only the prefix of another
+    /// branch's name all yield no head.
     #[cfg(unix)]
     #[test]
     fn heads_still_at_tip_runs_a_constant_number_of_git_processes() {
@@ -11747,7 +11801,7 @@ mod tests {
             let runs = std::fs::read_to_string(&log).unwrap().lines().count();
             assert_eq!(
                 runs, 3,
-                "width {width}: one listing, one object check, one terminal listing"
+                "width {width}: one listing, one terminal listing, one object check"
             );
         }
     }
