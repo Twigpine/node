@@ -394,8 +394,10 @@ impl Db {
     }
 
     /// Rejected releases whose hidden release ref has not been removed yet.
-    /// Returns `(release_id, commit_sha, owner_did, repo_name)`, oldest first,
-    /// so the sweep can retry cleanup independently of the settle.
+    /// Returns `(release_id, commit_sha, owner_did, repo_name)`, oldest attempt
+    /// first, so the sweep can retry cleanup independently of the settle.
+    /// Attempts stamp `ref_cleanup_attempted_at`, so entries that keep failing
+    /// rotate behind others instead of starving later releases forever.
     pub async fn model_releases_pending_ref_cleanup(
         &self,
         limit: i64,
@@ -405,11 +407,25 @@ impl Db {
              FROM model_releases r
              JOIN repos ON repos.id = r.repo_id
              WHERE r.ref_cleanup_pending
-             ORDER BY r.id LIMIT $1",
+             ORDER BY r.ref_cleanup_attempted_at ASC NULLS FIRST, r.id ASC LIMIT $1",
         )
         .bind(limit)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Record that a rejected release's ref cleanup was attempted so it
+    /// rotates behind unattempted and older entries while staying pending.
+    pub async fn model_release_ref_cleanup_attempted(&self, release_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE model_releases SET ref_cleanup_attempted_at = $2
+             WHERE id = $1 AND ref_cleanup_pending",
+        )
+        .bind(release_id)
+        .bind(ts_now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Clear a rejected release's pending ref-cleanup flag after its hidden pin
@@ -447,6 +463,21 @@ impl Db {
 
     pub async fn model_begin(&self) -> Result<Transaction<'_, Postgres>> {
         Ok(self.pool.begin().await?)
+    }
+
+    /// Begin a transaction holding the repository-slug advisory lock that
+    /// `delete_repo_by_id` and repository creation take, so a caller can
+    /// re-validate a repo row and act on it without a purge or replacement
+    /// interleaving.
+    pub async fn lock_repo_slug_tx(
+        &self,
+        owner_did: &str,
+        name: &str,
+    ) -> Result<Transaction<'_, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        let slug = format!("{}/{}", super::normalize_owner_key(owner_did), name);
+        super::lock_repo_slug(&mut tx, &slug).await?;
+        Ok(tx)
     }
 
     // ── claim transaction steps ───────────────────────────────────────────

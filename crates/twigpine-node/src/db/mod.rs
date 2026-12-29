@@ -3409,7 +3409,9 @@ const MIGRATIONS: &[Migration] = &[
         // the cleanup after a repo-store outage without holding the verifying slot.
         stmts: &[
             "ALTER TABLE model_releases ADD COLUMN IF NOT EXISTS ref_cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE model_releases ADD COLUMN IF NOT EXISTS ref_cleanup_attempted_at TEXT",
             "CREATE INDEX IF NOT EXISTS idx_model_releases_ref_cleanup_pending ON model_releases (id) WHERE ref_cleanup_pending",
+            "CREATE INDEX IF NOT EXISTS idx_model_releases_ref_cleanup_order ON model_releases (ref_cleanup_attempted_at, id) WHERE ref_cleanup_pending",
             "CREATE INDEX IF NOT EXISTS idx_model_durability_jobs_pending_schedule ON model_durability_jobs (state, updated_at, id)",
         ],
     },
@@ -14788,7 +14790,7 @@ mod migration_tests {
         ),
         (
             65,
-            "69d1f5e0f5125151fb7586b0ed0906eec8738d356c58a0af79dc380b71b085c2",
+            "2039e91fb94b7f9e6f4b2ded78c6876dc1d21d3da62a5821b63df8d9953b0733",
         ),
     ];
 

@@ -112,6 +112,11 @@ pub struct RepoStore {
     /// lock were held. Never set outside tests.
     #[cfg(test)]
     acquire_busy: bool,
+    /// Test-only seam: when set, [`RepoStore::acquire`] sleeps this long before
+    /// continuing, so a caller's acquire timeout can be driven in a test. Never
+    /// set outside tests.
+    #[cfg(test)]
+    acquire_delay: Option<Duration>,
     /// Test-only seam: armed here, copied into every `RepoWriteGuard` this store
     /// hands out, so a test that only holds the `AppState` (not the guard) can
     /// still park `release` at its pre-unlock point. See
@@ -243,6 +248,14 @@ impl RepoStore {
         self
     }
 
+    /// Test-only: make [`RepoStore::acquire`] wait `delay` before resolving, so
+    /// a caller's bounded acquire can be driven without a real slow backend.
+    #[cfg(test)]
+    pub fn with_acquire_delay(mut self, delay: Duration) -> Self {
+        self.acquire_delay = Some(delay);
+        self
+    }
+
     /// Test-only: every guard from this store parks in `release` right before the
     /// `pg_advisory_unlock` await, until `gate` is notified. Dropping the future
     /// while it is parked reproduces a client disconnect inside `release`.
@@ -297,6 +310,8 @@ impl RepoStore {
             #[cfg(test)]
             acquire_busy: false,
             #[cfg(test)]
+            acquire_delay: None,
+            #[cfg(test)]
             pre_unlock_gate: None,
             #[cfg(test)]
             pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -319,6 +334,10 @@ impl RepoStore {
         #[cfg(test)]
         if self.acquire_busy {
             return Err(anyhow::Error::new(RepoBusy).context("test: repo is busy"));
+        }
+        #[cfg(test)]
+        if let Some(delay) = self.acquire_delay {
+            tokio::time::sleep(delay).await;
         }
         // Validate at the sink CodeQL watches (`rust/path-injection`), not only inside
         // `local_path()`, so `exists` and every later filesystem touch share one barrier.

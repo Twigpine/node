@@ -17,7 +17,7 @@ const STALE_VERIFY_SECS: i64 = 6 * 3600;
 const BLOCK_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Rejected releases whose hidden pin cleanup is retried per sweep.
-const REF_CLEANUP_BATCH: i64 = 32;
+pub(crate) const REF_CLEANUP_BATCH: i64 = 32;
 
 #[derive(Debug, Default)]
 pub struct SweepStats {
