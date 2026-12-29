@@ -2055,6 +2055,22 @@ mod auth_integration_tests {
             landed, None,
             "refs/heads/main must not be updated by a revoked identity's parked push"
         );
+        // The refusal must terminalize the durable intent synchronously with
+        // the keygraft rejection reason, not fall back to the drop guard's
+        // generic "handler dropped before git started" cleanup.
+        let (intent_state, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, last_error FROM receive_pack_requests WHERE repo_id = $1",
+        )
+        .bind(&rec.id)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("intent row");
+        assert_eq!(intent_state, crate::db::request_state::REJECTED_AT_GIT);
+        assert_eq!(
+            last_error.as_deref(),
+            Some("keygraft identity rejected before write"),
+            "the refusal must terminalize the intent with the keygraft rejection reason"
+        );
     }
 
     #[sqlx::test]

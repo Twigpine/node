@@ -7334,6 +7334,22 @@ mod tests {
             landed, None,
             "refs/heads/main must not be updated by a refused parked push"
         );
+        // The refusal must terminalize the durable intent synchronously with
+        // the branch-protection reason, not fall back to the drop guard's
+        // generic "handler dropped before git started" cleanup.
+        let (intent_state, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, last_error FROM receive_pack_requests WHERE repo_id = $1",
+        )
+        .bind(&rec.id)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("intent row");
+        assert_eq!(intent_state, crate::db::request_state::REJECTED_AT_GIT);
+        assert_eq!(
+            last_error.as_deref(),
+            Some("branch protection denied push before write"),
+            "the refusal must terminalize the intent with the branch-protection reason"
+        );
     }
 
     /// A delegated push whose branch-protection lookup FAILS must be refused,
