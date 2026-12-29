@@ -7389,14 +7389,27 @@ mod drain_tests {
 
     /// Work that only reaches a worker after the deadline never spawns git:
     /// the closure's own check, not just the outer timeout, holds the bound.
+    /// The blocking pool is saturated so the check is queued, then released
+    /// after expiry; a sentinel on the same one-thread pool waits for the
+    /// check to finish before the marker is asserted, so the test cannot pass
+    /// before the worker has run.
     #[cfg(unix)]
     #[test]
     fn heads_still_at_tip_does_not_spawn_git_after_the_deadline() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .max_blocking_threads(1)
             .build()
             .unwrap();
         rt.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            });
+            started_rx.await.unwrap();
+
             let shim = tempfile::TempDir::new().unwrap();
             let git_ran = shim.path().join("git-ran");
             let git_bin = shim.path().join("git");
@@ -7408,7 +7421,7 @@ mod drain_tests {
                 git_bin.to_string_lossy().into_owned(),
                 shim.path().to_path_buf(),
                 vec![tip_update()],
-                std::time::Instant::now(),
+                std::time::Instant::now() + std::time::Duration::from_millis(50),
             )
             .await;
             assert!(
@@ -7418,7 +7431,15 @@ mod drain_tests {
                     .is_some(),
                 "expired work must surface as a timeout, got {got:?}"
             );
+
+            // Let the queued check run, then wait for it via a sentinel
+            // queued behind it on the same single-thread pool.
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+
             assert!(!git_ran.exists(), "expired work must not spawn git");
+            drop(shim);
         });
     }
 }
