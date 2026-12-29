@@ -3502,6 +3502,213 @@ async fn late_push_outcome(response: Response) -> Bytes {
     )))
 }
 
+async fn check_branch_protection(
+    state: &AppState,
+    record: &crate::db::RepoRecord,
+    caller_did: &str,
+    ref_updates: &[RefUpdate],
+) -> Result<()> {
+    for update in ref_updates {
+        // Strip refs/heads/ prefix to get plain branch name
+        let branch = update
+            .ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&update.ref_name);
+        if !crate::api::did_matches(caller_did, &record.owner_did) {
+            // A non-owner (delegated pusher included) must fail closed when the
+            // protection lookup errors: treating Err as unprotected lets a
+            // protected branch be pushed through a database hiccup.
+            match state.db.is_branch_protected(&record.id, branch).await {
+                Ok(true) => {
+                    tracing::warn!(
+                        branch = %branch,
+                        pusher = %caller_did,
+                        owner_did = %record.owner_did,
+                        "branch protection: rejecting push from non-owner"
+                    );
+                    return Err(AppError::Forbidden(format!(
+                        "branch '{branch}' is protected — only the repo owner can push to it"
+                    )));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        branch = %branch,
+                        pusher = %caller_did,
+                        err = %e,
+                        "branch protection lookup failed; refusing non-owner push"
+                    );
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "failed to check branch protection: {e}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum PostLockPushDenial {
+    App {
+        reason: &'static str,
+        err: AppError,
+    },
+    Keygraft {
+        reason: &'static str,
+        failure: crate::auth::KeygraftAuthFailure,
+    },
+}
+
+/// Re-verify push authorization after the per-repo write lease and write lock
+/// are held. A push can park on `repo_write_leases.acquire_for_push` or
+/// `acquire_write` while branch protection, repo visibility, repo identity,
+/// UCAN validity, or keygraft identity state changes; rechecking under the
+/// lock ensures writes are authorized against the state that holds when the
+/// push lands.
+async fn recheck_receive_pack_after_lock(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    initial_record: &crate::db::RepoRecord,
+    caller_did: &str,
+    verified: Option<&crate::auth::VerifiedUcan>,
+    ref_updates: &[RefUpdate],
+) -> std::result::Result<(), PostLockPushDenial> {
+    let current = state
+        .db
+        .get_repo(owner, name)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "repository recheck failed before write",
+            err: AppError::from(err),
+        })?
+        .filter(|repo| {
+            repo.id == initial_record.id
+                && repo.owner_did == initial_record.owner_did
+                && repo.name == initial_record.name
+        })
+        .ok_or_else(|| PostLockPushDenial::App {
+            reason: "repository changed or removed before write",
+            err: AppError::RepoNotFound(format!("{owner}/{name}")),
+        })?;
+
+    if state
+        .db
+        .is_repo_quarantined(&current.id)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "quarantine recheck failed before write",
+            err: AppError::from(err),
+        })?
+    {
+        return Err(PostLockPushDenial::App {
+            reason: "repository quarantined before write",
+            err: AppError::RepoNotFound(format!("{owner}/{name}")),
+        });
+    }
+
+    let rules = state
+        .db
+        .list_visibility_rules(&current.id)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "visibility recheck failed before write",
+            err: AppError::from(err),
+        })?;
+    if visibility_check(
+        &rules,
+        current.is_public,
+        &current.owner_did,
+        Some(caller_did),
+        "/",
+    ) == Decision::Deny
+    {
+        tracing::debug!(
+            repo = %name,
+            caller = %caller_did,
+            "receive-pack denied by visibility on post-lock recheck"
+        );
+        return Err(PostLockPushDenial::App {
+            reason: "visibility denied push before write",
+            err: AppError::RepoNotFound(format!("{owner}/{name}")),
+        });
+    }
+
+    let parsed_caller: twigpine_core::did::Did =
+        caller_did.parse().map_err(|_| PostLockPushDenial::App {
+            reason: "invalid authenticated DID before write",
+            err: AppError::Unauthorized("invalid authenticated DID".into()),
+        })?;
+    if let Err(failure) = crate::auth::resolve_keygraft_identity(state, &parsed_caller).await {
+        tracing::warn!(
+            repo = %name,
+            pusher = %caller_did,
+            ?failure,
+            "keygraft identity rejected on post-lock recheck"
+        );
+        return Err(PostLockPushDenial::Keygraft {
+            reason: "keygraft identity rejected before write",
+            failure,
+        });
+    }
+    if let Some(v) = verified {
+        if v.root != parsed_caller {
+            if let Err(failure) = crate::auth::resolve_keygraft_identity(state, &v.root).await {
+                tracing::warn!(
+                    repo = %name,
+                    pusher = %caller_did,
+                    root = %v.root,
+                    ?failure,
+                    "keygraft delegator identity rejected on post-lock recheck"
+                );
+                return Err(PostLockPushDenial::Keygraft {
+                    reason: "keygraft delegator identity rejected before write",
+                    failure,
+                });
+            }
+        }
+        if let Err(err) = v.ucan.verify_chain() {
+            tracing::warn!(
+                repo = %name,
+                pusher = %caller_did,
+                err = %err,
+                "UCAN chain no longer valid on post-lock recheck"
+            );
+            return Err(PostLockPushDenial::App {
+                reason: "UCAN chain no longer valid before write",
+                err: AppError::Unauthorized(err.to_string()),
+            });
+        }
+    }
+
+    if let Some(err) = owner_push_rejection(
+        state.config.enforce_owner_push,
+        &current,
+        Some(caller_did),
+        verified,
+    ) {
+        tracing::warn!(
+            repo = %name,
+            pusher = %caller_did,
+            owner_did = %current.owner_did,
+            "owner-push enforcement: rejecting push on post-lock recheck"
+        );
+        return Err(PostLockPushDenial::App {
+            reason: "owner push authorization changed before write",
+            err,
+        });
+    }
+
+    check_branch_protection(state, &current, caller_did, ref_updates)
+        .await
+        .map_err(|err| PostLockPushDenial::App {
+            reason: "branch protection denied push before write",
+            err,
+        })?;
+
+    Ok(())
+}
+
 /// POST /:owner/:repo.git/git-receive-pack  (AUTH REQUIRED — enforced by middleware)
 pub async fn git_receive_pack(
     State(state): State<AppState>,
@@ -3616,43 +3823,7 @@ pub async fn git_receive_pack(
     // issues any capability.
     //
     // `delegated_push_is_still_refused_on_a_protected_branch` pins this.
-    for update in &ref_updates {
-        // Strip refs/heads/ prefix to get plain branch name
-        let branch = update
-            .ref_name
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&update.ref_name);
-        if !crate::api::did_matches(&auth.0, &record.owner_did) {
-            // A non-owner (delegated pusher included) must fail closed when the
-            // protection lookup errors: treating Err as unprotected lets a
-            // protected branch be pushed through a database hiccup.
-            match state.db.is_branch_protected(&record.id, branch).await {
-                Ok(true) => {
-                    tracing::warn!(
-                        branch = %branch,
-                        pusher = %auth.0,
-                        owner_did = %record.owner_did,
-                        "branch protection: rejecting push from non-owner"
-                    );
-                    return Err(AppError::Forbidden(format!(
-                        "branch '{branch}' is protected — only the repo owner can push to it"
-                    )));
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        branch = %branch,
-                        pusher = %auth.0,
-                        err = %e,
-                        "branch protection lookup failed; refusing non-owner push"
-                    );
-                    return Err(AppError::Internal(anyhow::anyhow!(
-                        "failed to check branch protection: {e}"
-                    )));
-                }
-            }
-        }
-    }
+    check_branch_protection(&state, &record, &auth.0, &ref_updates).await?;
 
     // ── Internal-namespace push gate ────────────────────────────────
     // `refs/gitlawb/*` carries node-managed metadata (request markers as
@@ -4016,6 +4187,82 @@ pub async fn git_receive_pack(
     let lock_hold_deadline = guard
         .lock_hold_deadline()
         .expect("acquire_write stamps a lock-hold deadline");
+    // Recheck push authorization after both the per-repo write lease and the
+    // cluster-wide write lock are held, before `guard.path()` marks the tree
+    // handed out. A push that waited on either serializer must be authorized
+    // against the state that holds when the write lands.
+    let Some(recheck_timeout) =
+        crate::git::repo_store::hold_bounded(lock_hold_deadline, db_timeout)
+    else {
+        let _ = guard.release(false).await;
+        if let Err(e) = state
+            .db
+            .refuse_receive_pack_before_git(
+                &request_id,
+                "write-lock hold deadline expired before authorization recheck",
+            )
+            .await
+        {
+            tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+        }
+        return Err(AppError::Timeout(
+            "write-lock hold deadline expired before git could start".into(),
+        ));
+    };
+    match tokio::time::timeout(
+        recheck_timeout,
+        recheck_receive_pack_after_lock(
+            &state,
+            &owner,
+            name,
+            &record,
+            &auth.0,
+            verified.as_ref().map(|Extension(v)| v),
+            &ref_updates,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(PostLockPushDenial::App { reason, err })) => {
+            let _ = guard.release(false).await;
+            if let Err(e) = state
+                .db
+                .refuse_receive_pack_before_git(&request_id, reason)
+                .await
+            {
+                tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+            }
+            return Err(err);
+        }
+        Ok(Err(PostLockPushDenial::Keygraft { reason, failure })) => {
+            let _ = guard.release(false).await;
+            if let Err(e) = state
+                .db
+                .refuse_receive_pack_before_git(&request_id, reason)
+                .await
+            {
+                tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+            }
+            return Ok(crate::auth::keygraft_auth_rejection(failure));
+        }
+        Err(_) => {
+            let _ = guard.release(false).await;
+            if let Err(e) = state
+                .db
+                .refuse_receive_pack_before_git(
+                    &request_id,
+                    "authorization recheck timed out before git",
+                )
+                .await
+            {
+                tracing::warn!(err = %e, request_id = %request_id, "pre-git refusal cleanup failed");
+            }
+            return Err(AppError::Timeout(
+                "authorization recheck timed out before git could start".into(),
+            ));
+        }
+    }
     let git_service_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
     // `timeout(0, drive_git_child)` would still spawn git on its first poll,
     // so an expired deadline sheds here rather than racing inside the bound.
@@ -5136,34 +5383,67 @@ fn branch_from_ref(ref_name: &str) -> Option<&str> {
 /// A repo that is not on this node's disk at all yields no candidates: the
 /// drain replays effects for pushes whose objects live only in cold storage,
 /// and a missing repo dir is that case, not a failure the pass should retry.
-/// `read_ref` errors inside a repo that IS present (the `git` subprocess
-/// itself failed) propagate: the caller treats them as transient and retries
-/// the effect.
+/// Errors inside a repo that IS present (git did not start, failed to read
+/// the refs, or ran past `deadline`) propagate: the caller treats them as
+/// transient and retries the effect.
+///
+/// Blocks on git, so async callers run it on a blocking thread.
 pub(crate) fn heads_still_at_tip(
+    git_bin: &str,
     disk_path: &std::path::Path,
     updates: &[RefUpdate],
+    deadline: std::time::Instant,
 ) -> anyhow::Result<Vec<(String, String)>> {
     if !disk_path.is_dir() {
         return Ok(Vec::new());
     }
-    let mut heads = Vec::new();
-    for update in updates {
-        // A deletion carries an all-zero new SHA. Storing it would hand the
-        // rollup a target that resolves to no commit, so leave the last real
-        // head standing.
-        if is_zero_oid(&update.new_sha) {
-            continue;
-        }
-        let Some(branch) = branch_from_ref(&update.ref_name) else {
-            continue;
-        };
-        if crate::git::store::read_ref(disk_path, &update.ref_name)?.as_deref()
-            == Some(update.new_sha.as_str())
-        {
-            heads.push((branch.to_string(), update.new_sha.clone()));
-        }
-    }
-    Ok(heads)
+    // A deletion carries an all-zero new SHA. Storing it would hand the
+    // rollup a target that resolves to no commit, so leave the last real
+    // head standing.
+    let candidates: Vec<(&str, &RefUpdate)> = updates
+        .iter()
+        .filter(|update| !is_zero_oid(&update.new_sha))
+        .filter_map(|update| Some((branch_from_ref(&update.ref_name)?, update)))
+        .collect();
+    let names: Vec<&str> = candidates
+        .iter()
+        .map(|(_, update)| update.ref_name.as_str())
+        .collect();
+    let tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
+    let matched: Vec<(&str, &RefUpdate)> = candidates
+        .into_iter()
+        .filter(|(_, update)| tips.get(&update.ref_name) == Some(&update.new_sha))
+        .collect();
+    // The listing is a separate git process, so the branch can move or be
+    // deleted while it runs. Re-read the matched refs once more before the
+    // object check: the returned pairs must satisfy "ref on disk still names
+    // this OID" at the moment the caller writes them, not only at the first
+    // snapshot.
+    let names: Vec<&str> = matched
+        .iter()
+        .map(|(_, update)| update.ref_name.as_str())
+        .collect();
+    let final_tips = crate::git::store::branch_tips_bounded(git_bin, disk_path, &names, deadline)?;
+    let still_at_tip: Vec<(&str, &RefUpdate)> = matched
+        .into_iter()
+        .filter(|(_, update)| final_tips.get(&update.ref_name) == Some(&update.new_sha))
+        .collect();
+    // A ref file can name the landed SHA while its object is gone (a corrupt or
+    // half-restored repo). `show-ref --verify` rejected that ref, and a stored
+    // head must keep resolving to a commit, so check the final matched targets
+    // in one batched process and drop any that are missing. Running this after
+    // the terminal listing makes object reachability the last git gate on the
+    // exact set returned.
+    let oids: Vec<&str> = still_at_tip
+        .iter()
+        .map(|(_, update)| update.new_sha.as_str())
+        .collect();
+    let present = crate::git::store::present_objects_bounded(git_bin, disk_path, &oids, deadline)?;
+    Ok(still_at_tip
+        .into_iter()
+        .filter(|(_, update)| present.contains(&update.new_sha))
+        .map(|(branch, update)| (branch.to_string(), update.new_sha.clone()))
+        .collect())
 }
 
 /// Point every open pull request fed by this push at the branch's new tip.
@@ -11521,11 +11801,19 @@ mod tests {
         (dir, sha)
     }
 
+    fn tips_of(
+        dir: &std::path::Path,
+        updates: &[RefUpdate],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        heads_still_at_tip("git", dir, updates, deadline)
+    }
+
     /// A landing that still sits at the branch's tip yields the head pair.
     #[test]
     fn heads_still_at_tip_returns_the_current_landing() {
         let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "tip object");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
         )
@@ -11540,7 +11828,7 @@ mod tests {
     #[test]
     fn heads_still_at_tip_skips_a_landing_the_branch_moved_past() {
         let (dir, _sha) = bare_repo_with_ref("refs/heads/feature", "newer tip");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)],
         )
@@ -11557,7 +11845,7 @@ mod tests {
     #[test]
     fn heads_still_at_tip_skips_a_same_named_tag() {
         let (dir, sha) = bare_repo_with_ref("refs/tags/feature", "tag tip");
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[ref_update("refs/tags/feature", PR_SHA_OLD, &sha)],
         )
@@ -11579,7 +11867,7 @@ mod tests {
             .expect("git runs");
         assert!(out.status.success(), "git init failed");
 
-        let heads = heads_still_at_tip(
+        let heads = tips_of(
             dir.path(),
             &[
                 ref_update("refs/heads/feature", PR_SHA_OLD, ZERO_SHA),
@@ -11590,6 +11878,239 @@ mod tests {
         assert!(
             heads.is_empty(),
             "a deletion and an absent ref both yield no head write"
+        );
+    }
+
+    /// A ref file can name the pushed SHA while its object is gone (a corrupt
+    /// or half-restored repo). The old per-ref `show-ref --verify` path
+    /// rejected that ref, and a stored head that resolves to no commit would
+    /// pin the rollup to nothing, so the matched tips are verified and the
+    /// dangling one is dropped.
+    #[test]
+    fn heads_still_at_tip_skips_a_ref_whose_object_is_missing() {
+        let (dir, _sha) = bare_repo_with_ref("refs/heads/feature", "tip");
+        // A well-formed id with no object behind it, written straight into the
+        // ref file the way a lost object leaves it.
+        std::fs::write(
+            dir.path().join("refs/heads/feature"),
+            format!("{PR_SHA_NEW}\n"),
+        )
+        .unwrap();
+        let heads = tips_of(
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)],
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "a tip whose object is missing must not yield a head write"
+        );
+    }
+
+    /// The terminal re-read is a separate git process, so the branch can move
+    /// after the first tip snapshot and before the terminal listing finishes.
+    /// The terminal re-read must drop the pair rather than pin the superseded
+    /// tip.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_skips_a_branch_that_moves_during_the_object_check() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "landed");
+        let tree = u5_git(dir.path(), &["rev-parse", &format!("{sha}^{{tree}}")]);
+        let moved = {
+            let out = std::process::Command::new("git")
+                .args(["commit-tree", &tree, "-m", "moved past"])
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git commit-tree failed");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_ne!(moved, sha);
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        let marker = shim.path().join("moved");
+        // Run the real first listing, then move the branch before returning,
+        // so the inter-phase race is deterministic.
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"for-each-ref\" ]; then\n\
+                   echo x >> \"{log}\"\n\
+                   if [ ! -e \"{marker}\" ]; then\n\
+                     touch \"{marker}\"\n\
+                     git \"$@\"\n\
+                     rc=$?\n\
+                     git -C \"{repo}\" update-ref refs/heads/feature {moved}\n\
+                     exit $rc\n\
+                   fi\n\
+                 fi\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                marker = marker.display(),
+                repo = dir.path().display(),
+            ),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let heads = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            deadline,
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "a branch that moved before the terminal re-read must not yield a head write, got {heads:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "the terminal re-read must have run"
+        );
+    }
+
+    /// The object check is the last git gate, after the terminal ref listing.
+    /// If an object disappears between that listing and the object check (a
+    /// corrupt or half-restored repo), the pair must be dropped rather than
+    /// stored.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_skips_an_object_that_disappears_after_the_terminal_listing() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "landed");
+        let object = dir.path().join("objects").join(&sha[..2]).join(&sha[2..]);
+        assert!(object.exists(), "the test commit is a loose object");
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        // After the second (terminal) listing, delete the commit object while
+        // still returning the matching ref, so only the final object check can
+        // catch it.
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"for-each-ref\" ]; then\n\
+                   echo x >> \"{log}\"\n\
+                   n=$(wc -l < \"{log}\")\n\
+                   git \"$@\" || exit $?\n\
+                   if [ \"$n\" = \"2\" ]; then rm -f \"{object}\"; fi\n\
+                   exit 0\n\
+                 fi\n\
+                 exec git \"$@\"\n",
+                log = log.display(),
+                object = object.display(),
+            ),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let heads = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            deadline,
+        )
+        .unwrap();
+        assert!(
+            heads.is_empty(),
+            "an object missing after the terminal listing must not yield a head write, got {heads:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "the terminal re-read must have run before the object check"
+        );
+    }
+
+    /// However many branches a push moves, checking them takes a constant
+    /// number of git processes (one listing, one terminal listing of the
+    /// matched refs, and one batched object check on the final tips), and a
+    /// wide push gets the same answers as a narrow one: a branch that moved
+    /// on, one that is gone, and one that is only the prefix of another
+    /// branch's name all yield no head.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_runs_a_constant_number_of_git_processes() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/b0", "tip");
+        for i in 1..60 {
+            u5_git(
+                dir.path(),
+                &["update-ref", &format!("refs/heads/b{i}"), &sha],
+            );
+        }
+        u5_git(dir.path(), &["update-ref", "refs/heads/dir/leaf", &sha]);
+        let shim = tempfile::TempDir::new().unwrap();
+        let log = shim.path().join("git.log");
+        let git_bin = write_fake_git(
+            shim.path(),
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+
+        for width in [3usize, 60] {
+            let _ = std::fs::remove_file(&log);
+            let mut updates: Vec<RefUpdate> = (0..width)
+                .map(|i| ref_update(&format!("refs/heads/b{i}"), PR_SHA_OLD, &sha))
+                .collect();
+            updates[1].new_sha = PR_SHA_NEW.to_string();
+            updates.push(ref_update("refs/heads/gone", PR_SHA_OLD, &sha));
+            updates.push(ref_update("refs/heads/dir", PR_SHA_OLD, &sha));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let heads = heads_still_at_tip(&git_bin, dir.path(), &updates, deadline).unwrap();
+
+            let want: Vec<(String, String)> = (0..width)
+                .filter(|i| *i != 1)
+                .map(|i| (format!("b{i}"), sha.clone()))
+                .collect();
+            assert_eq!(heads, want, "width {width}");
+            let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+            assert_eq!(
+                runs, 3,
+                "width {width}: one listing, one terminal listing, one object check"
+            );
+        }
+    }
+
+    /// A git that hangs is an error at the deadline, which the caller retries,
+    /// and not a push that never gets its answer.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_gives_up_on_a_hung_git() {
+        let (dir, sha) = bare_repo_with_ref("refs/heads/feature", "tip");
+        let shim = tempfile::TempDir::new().unwrap();
+        let git_bin = write_fake_git(shim.path(), "#!/bin/sh\nexec sleep 60\n");
+        let start = std::time::Instant::now();
+        let got = heads_still_at_tip(
+            &git_bin,
+            dir.path(),
+            &[ref_update("refs/heads/feature", PR_SHA_OLD, &sha)],
+            start + std::time::Duration::from_millis(300),
+        );
+        assert!(got.is_err(), "got {got:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// A directory that is not a repo cannot be read at all, and that is an
+    /// error, not an empty result: the outbox retries it, so a repaired repo
+    /// still gets its head write. `for-each-ref` exits 0 for names that match
+    /// nothing, so an absent branch is still `Ok(empty)` (see
+    /// `heads_still_at_tip_skips_deletions_and_absent_refs`).
+    #[test]
+    fn heads_still_at_tip_fails_when_git_cannot_read_the_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A TempDir can live under a parent git repository (a test runner whose TMPDIR is inside
+        // one). Point .git at a missing directory so git fails to read this repo there too.
+        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let updates = [ref_update("refs/heads/feature", PR_SHA_OLD, PR_SHA_NEW)];
+        let err = tips_of(dir.path(), &updates)
+            .expect_err("an unreadable repo must not read as no heads");
+        assert!(
+            err.to_string().contains("for-each-ref failed"),
+            "expected the enumeration failure to surface, got {err}"
         );
     }
 
@@ -11615,7 +12136,7 @@ mod tests {
         .expect("run_effect_bundle not found (renamed or removed?)");
 
         assert!(
-            body.contains("heads_still_at_tip("),
+            body.contains("heads_still_at_tip_bounded("),
             "the stored-head update must go through the tip check: the effect \
              executor runs after the repo write lock is released, so only a \
              landing that still sits at the branch's current target may move a \
@@ -12011,9 +12532,18 @@ mod tests {
         let bound = body
             .find("parse_ref_updates(&body)")
             .expect("the receive-pack handler must parse (and cap) the declared refs");
+        let lock = body
+            .find("acquire_write(")
+            .expect("the receive-pack handler must take the write lock");
+        let recheck = body
+            .find("recheck_receive_pack_after_lock(")
+            .expect("the post-lock authorization recheck must run in receive-pack");
         let protection = body
-            .find("is_branch_protected(")
-            .expect("branch protection loop not found (renamed or removed?)");
+            .find("check_branch_protection(")
+            .expect("branch protection check not found (renamed or removed?)");
+        let handoff = body
+            .find("guard.path()")
+            .expect("the tree handoff call not found (renamed or removed?)");
         let accept = body
             .find("smart_http::receive_pack_raw_with_reflog(")
             .expect("receive_pack call not found (renamed or removed?)");
@@ -12023,6 +12553,12 @@ mod tests {
             "the ref bound must precede the per-ref protection queries and the \
              receive-pack call; a bound applied after git has accepted the refs \
              is a report, not a refusal"
+        );
+        assert!(
+            lock < recheck && recheck < handoff && recheck < accept,
+            "the post-lock authorization recheck must run after the write lock is \
+             held and before the repo tree is handed to git (`guard.path()`) or \
+             receive-pack starts; a reorder silently reopens the parked-push race"
         );
     }
 

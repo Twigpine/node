@@ -889,6 +889,124 @@ pub fn read_ref(repo_path: &Path, ref_name: &str) -> Result<Option<String>> {
     Ok(Some(sha))
 }
 
+/// Above this many names, [`branch_tips_bounded`] lists every branch instead.
+/// `for-each-ref` compares each ref with each name it is given, so thousands of
+/// names against a repo with many branches take far longer than a full listing.
+const MAX_NAMED_BRANCHES: usize = 16;
+
+/// Check the shared deadline before starting a git phase. The bounded runner
+/// checks it only after spawning the child, so a phase that starts after the
+/// deadline would still start a process; a multi-phase git read must not.
+fn check_deadline(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(anyhow::Error::from(
+            crate::git::smart_http::GitServiceTimeout,
+        ));
+    }
+    Ok(())
+}
+
+/// The current target of each of `ref_names` (all under `refs/heads/`) that
+/// exists, from one git process however many are asked for. The map may also
+/// hold branches that were not asked for. Targets are not checked for a
+/// readable object.
+///
+/// A git failure is an error, as in [`present_objects_bounded`]: `for-each-ref`
+/// exits 0 when the names match nothing, so a non-zero exit is an unreadable
+/// repo, and the caller retries rather than freezing a stored head. A failed
+/// spawn or an expired deadline is an error too.
+pub(crate) fn branch_tips_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    ref_names: &[&str],
+    deadline: Instant,
+) -> Result<std::collections::HashMap<String, String>> {
+    if ref_names.is_empty() {
+        return Ok(Default::default());
+    }
+    check_deadline(deadline)?;
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    if ref_names.len() <= MAX_NAMED_BRANCHES {
+        args.extend(ref_names);
+    } else {
+        args.push("refs/heads/");
+    }
+    let (status, stdout, stderr) =
+        crate::git::visibility_pack::run_bounded_git_raw(git_bin, &args, repo_path, b"", deadline)?;
+    if !status.success() {
+        // `for-each-ref` exits 0 when the names match nothing, so a non-zero
+        // exit means the repo could not be read at all. Surface it like
+        // `present_objects_bounded` does: the outbox retries the effect, and a
+        // stored head is not self-healing, so silently writing nothing would
+        // freeze it forever even after the repo is repaired.
+        anyhow::bail!(
+            "git for-each-ref failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    // Parse the output as bytes and decode each ref name strictly. The wide
+    // listing can include non-UTF-8 branch names (mirror imports preserve
+    // them), and `from_utf8_lossy` would fold one onto a different valid name,
+    // letting it overwrite that branch's tip. No requested name can be
+    // non-UTF-8 (they are Rust strings), so skipping those rows loses nothing.
+    let mut tips = std::collections::HashMap::new();
+    for line in stdout.split(|byte| *byte == b'\n') {
+        let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+            continue;
+        };
+        let Ok(sha) = std::str::from_utf8(&line[..space]) else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&line[space + 1..]) else {
+            continue;
+        };
+        tips.insert(name.to_string(), sha.to_string());
+    }
+    Ok(tips)
+}
+
+/// The members of `oids` that name an object present in `repo_path`, from one
+/// `git cat-file --batch-check` process however many are asked for. A missing
+/// object is left out, which is how [`read_ref`] treats a ref whose object is
+/// gone: a caller that stores a head must not store one that resolves to no
+/// commit. A failed spawn or an expired deadline is an error.
+pub(crate) fn present_objects_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    oids: &[&str],
+    deadline: Instant,
+) -> Result<std::collections::HashSet<String>> {
+    if oids.is_empty() {
+        return Ok(Default::default());
+    }
+    check_deadline(deadline)?;
+    let mut stdin_bytes = Vec::new();
+    for oid in oids {
+        stdin_bytes.extend_from_slice(oid.as_bytes());
+        stdin_bytes.push(b'\n');
+    }
+    let (status, stdout, stderr) = crate::git::visibility_pack::run_bounded_git_raw(
+        git_bin,
+        &["cat-file", "--batch-check"],
+        repo_path,
+        &stdin_bytes,
+        deadline,
+    )?;
+    if !status.success() {
+        anyhow::bail!(
+            "git cat-file --batch-check failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .filter_map(|line| {
+            let (oid, kind) = line.split_once(' ')?;
+            (kind != "missing").then(|| oid.to_string())
+        })
+        .collect())
+}
+
 /// Changelog history uses named refs so its fallback order and git error
 /// messages stay the same. Every child shares one deadline.
 pub fn changelog_log_bounded(
@@ -6279,6 +6397,67 @@ mod tests {
         assert!(
             format!("{err:#}").contains("incomplete tag scan"),
             "got: {err:#}"
+        );
+    }
+
+    /// A multi-phase read that starts after its deadline must not spawn git at
+    /// all; the bounded runner only sees the expired deadline after spawning.
+    #[cfg(unix)]
+    #[test]
+    fn branch_tips_does_not_spawn_git_after_the_deadline() {
+        let td = tempfile::TempDir::new().unwrap();
+        let git_ran = td.path().join("git-ran");
+        let git_bin = td.path().join("git");
+        crate::test_support::write_fake_git(
+            &git_bin,
+            &format!("#!/bin/sh\ntouch \"{}\"\n", git_ran.display()),
+        );
+        let err = super::branch_tips_bounded(
+            git_bin.to_str().unwrap(),
+            td.path(),
+            &["refs/heads/main"],
+            std::time::Instant::now(),
+        )
+        .expect_err("an expired deadline must not start git");
+        assert!(
+            err.downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
+                .is_some(),
+            "got {err:?}"
+        );
+        assert!(!git_ran.exists(), "expired work must not spawn git");
+    }
+
+    /// The wide listing (`> MAX_NAMED_BRANCHES` requested names) reads every
+    /// branch, including non-UTF-8 names that mirror imports preserve. Lossy
+    /// decoding would fold such a name onto a valid branch's UTF-8 key and
+    /// overwrite its tip; the valid branch must keep its own target.
+    #[cfg(unix)]
+    #[test]
+    fn branch_tips_wide_listing_skips_non_utf8_names_without_folding_them() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let td = tempfile::TempDir::new().unwrap();
+        let work = td.path().to_path_buf();
+        git_at(&work, &["init", "-q", "-b", "main"], T0);
+        let valid = commit_at(&work, "valid", T0 + 100);
+        git_at(&work, &["checkout", "-q", "--orphan", "other"], T0);
+        let other = commit_at(&work, "other", T0 + 200);
+        let git_dir = work.join(".git");
+
+        let valid_name = "refs/heads/enc-\u{FFFD}";
+        std::fs::write(git_dir.join(valid_name), format!("{valid}\n")).unwrap();
+        let raw_name = std::ffi::OsStr::from_bytes(b"refs/heads/enc-\xff");
+        std::fs::write(git_dir.join(raw_name), format!("{other}\n")).unwrap();
+
+        let mut names: Vec<String> = (0..16).map(|i| format!("refs/heads/dummy{i}")).collect();
+        names.push(valid_name.to_string());
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+        let tips = super::branch_tips_bounded("git", &git_dir, &name_refs, far_deadline()).unwrap();
+        assert_eq!(
+            tips.get(valid_name).map(String::as_str),
+            Some(valid.as_str()),
+            "a non-UTF-8 ref name must not overwrite a valid branch's tip: {tips:?}"
         );
     }
 }

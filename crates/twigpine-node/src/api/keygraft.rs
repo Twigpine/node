@@ -1877,6 +1877,202 @@ mod auth_integration_tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A push that passes signature middleware and parks on the per-repo write
+    /// lease must be refused if the pusher's keygraft identity is revoked
+    /// before the write lock is acquired.
+    #[sqlx::test]
+    async fn parked_push_is_refused_when_keygraft_identity_revoked_before_lease(
+        pool: sqlx::PgPool,
+    ) {
+        use std::io::Write as _;
+        use std::process::Command;
+
+        const ZERO: &str = "0000000000000000000000000000000000000000";
+
+        let fixture = fixture();
+        let owner = fixture_ed25519_keypair(&fixture);
+        let owner_did = owner.did().to_string();
+        assert_eq!(owner_did, fixture.did);
+        let short = owner_did.split(':').next_back().unwrap().to_string();
+
+        let repos_tmp = tempfile::tempdir().unwrap();
+        let mut state = default_auth_test_state(pool.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(repos_tmp.path().to_path_buf(), pool);
+
+        // Publish the initial active keygraft binding before the push starts.
+        let kg_app = auth_test_app(state.clone());
+        let response = kg_app
+            .clone()
+            .oneshot(post_log(vec![&fixture.binding]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bare_path = repos_tmp
+            .path()
+            .join(owner_did.replace([':', '/'], "_"))
+            .join("revokerepo.git");
+        std::fs::create_dir_all(bare_path.parent().unwrap()).unwrap();
+        crate::git::store::init_bare(&bare_path).expect("init bare");
+        let now = chrono::Utc::now();
+        let rec = crate::db::RepoRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "revokerepo".to_string(),
+            owner_did: owner_did.clone(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: bare_path.to_string_lossy().to_string(),
+            forked_from: None,
+            machine_id: None,
+        };
+        state.db.create_repo(&rec).await.expect("seed repo");
+
+        // Build a valid git receive-pack payload on refs/heads/main.
+        let work = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new(&state.git_bin)
+                .current_dir(work.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(work.path().join("README.md"), "hello before revoke\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "owner commit"]);
+        let new_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_string();
+        let revs = format!("{new_sha}\n").into_bytes();
+        let mut pack_child = Command::new(&state.git_bin)
+            .current_dir(work.path())
+            .args(["pack-objects", "--revs", "--stdout", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        pack_child.stdin.take().unwrap().write_all(&revs).unwrap();
+        let pack_out = pack_child.wait_with_output().unwrap();
+        assert!(pack_out.status.success());
+
+        let cmd_line = format!("{ZERO} {new_sha} refs/heads/main\0report-status\n");
+        let mut body = format!("{:04x}{}0000", cmd_line.len() + 4, cmd_line).into_bytes();
+        body.extend_from_slice(&pack_out.stdout);
+
+        let router = Router::new()
+            .route(
+                "/{owner}/{repo}/git-receive-pack",
+                post(crate::api::repos::git_receive_pack),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_ucan_chain,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                SignatureBodyLimit::standard(),
+                auth::require_signature,
+            ))
+            .layer(axum::Extension(state.clone()))
+            .with_state(state.clone());
+
+        let path = format!("/{short}/revokerepo.git/git-receive-pack");
+        let signed = twigpine_core::http_sig::sign_request(&owner, "POST", &path, &body);
+        let req = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("content-type", "application/x-git-receive-pack-request")
+            .header("content-digest", signed.content_digest)
+            .header("signature-input", signed.signature_input)
+            .header("signature", signed.signature)
+            .body(Body::from(body))
+            .unwrap();
+
+        // Hold the repo write lease so the push parks after passing auth middleware.
+        let repo_key = crate::state::repo_identity_key(&rec.owner_did, &rec.name);
+        let held_lease = state
+            .repo_write_leases
+            .try_acquire(&repo_key)
+            .await
+            .expect("acquire initial lease");
+
+        let push_task = tokio::spawn(async move { router.oneshot(req).await.unwrap() });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM receive_pack_requests")
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+            if count >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "push never reached durable intent"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Revoke the pusher's keygraft identity while the push is parked on the lease.
+        let revoke_resp = kg_app
+            .oneshot(post_log(vec![&fixture.binding, &fixture.revocation]))
+            .await
+            .unwrap();
+        assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+        // Release the lease and verify the parked push is refused without landing refs.
+        drop(held_lease);
+        let resp = push_task.await.unwrap();
+        let status = resp.status();
+        let resp_body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let text = String::from_utf8_lossy(&resp_body);
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "parked push must be refused after keygraft revocation; got {status} {text}"
+        );
+        assert!(
+            text.contains("keygraft_identity_rejected"),
+            "the refusal must come from keygraft identity rejection; got {text}"
+        );
+        let landed = crate::git::store::read_ref(&bare_path, "refs/heads/main").expect("read_ref");
+        assert_eq!(
+            landed, None,
+            "refs/heads/main must not be updated by a revoked identity's parked push"
+        );
+        // The refusal must terminalize the durable intent synchronously with
+        // the keygraft rejection reason, not fall back to the drop guard's
+        // generic "handler dropped before git started" cleanup.
+        let (intent_state, last_error): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, last_error FROM receive_pack_requests WHERE repo_id = $1",
+        )
+        .bind(&rec.id)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("intent row");
+        assert_eq!(intent_state, crate::db::request_state::REJECTED_AT_GIT);
+        assert_eq!(
+            last_error.as_deref(),
+            Some("keygraft identity rejected before write"),
+            "the refusal must terminalize the intent with the keygraft rejection reason"
+        );
+    }
+
     #[sqlx::test]
     async fn forked_identity_rejects_pq_and_ed25519_auth(pool: sqlx::PgPool) {
         let fixture = fixture();

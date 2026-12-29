@@ -1241,6 +1241,32 @@ async fn archive_proves_publication(
     Ok(true)
 }
 
+/// Run the branch-tip proof on a blocking thread under one deadline that also
+/// bounds the wait for a pool slot. `heads_still_at_tip` blocks on git, so it
+/// cannot run on the async executor, and a saturated blocking pool must not
+/// hold the drain past `git_service_timeout_secs`: the outer `timeout_at`
+/// bounds the queue wait while the in-closure check keeps work that only got a
+/// worker after the deadline from spawning git at all. A timeout is an error,
+/// so the drain retries the effect like any other transient git failure.
+async fn heads_still_at_tip_bounded(
+    git_bin: String,
+    disk_path: std::path::PathBuf,
+    landed: Vec<crate::api::repos::RefUpdate>,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let task = tokio::task::spawn_blocking(move || {
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow::Error::from(
+                crate::git::smart_http::GitServiceTimeout,
+            ));
+        }
+        crate::api::repos::heads_still_at_tip(&git_bin, &disk_path, &landed, deadline)
+    });
+    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
+        .await
+        .map_err(|_| anyhow::Error::from(crate::git::smart_http::GitServiceTimeout))??
+}
+
 /// #26 Split PR 1 step 3 — the shared effect executor. The live
 /// handler and the recovery drain both call this function, so the
 /// per-ref effects fan-out is in exactly one place. The function is
@@ -1355,8 +1381,13 @@ async fn run_effect_bundle(
             ref_name: c.ref_name.clone(),
         })
         .collect();
-    let heads =
-        crate::api::repos::heads_still_at_tip(std::path::Path::new(&repo.disk_path), &landed)?;
+    let heads = heads_still_at_tip_bounded(
+        state.git_bin.clone(),
+        std::path::PathBuf::from(&repo.disk_path),
+        landed.clone(),
+        std::time::Instant::now() + reconcile_git_timeout(state),
+    )
+    .await?;
     if let Err(e) = crate::api::repos::update_open_pr_heads(&state.db, &req.repo_id, &heads).await {
         return Ok(EffectsOutcome::Retry {
             last_error: format!("stored pr heads: {e}"),
@@ -7306,5 +7337,115 @@ mod drain_tests {
             names.contains("refs/heads/a") && names.contains("refs/heads/b"),
             "report is the superset of both pages, got {names:?}"
         );
+    }
+
+    fn tip_update() -> crate::api::repos::RefUpdate {
+        crate::api::repos::RefUpdate {
+            old_sha: ZERO_SHA.to_string(),
+            new_sha: "2222222222222222222222222222222222222222".to_string(),
+            ref_name: "refs/heads/feature".to_string(),
+        }
+    }
+
+    /// A saturated blocking pool must not hold the tip proof past its budget:
+    /// the wait for a worker is bounded by the same deadline as the git work,
+    /// so the pass retries instead of hanging the drain.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_wait_for_a_blocking_slot_is_bounded() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            });
+            started_rx.await.unwrap();
+
+            let shim = tempfile::TempDir::new().unwrap();
+            let git_bin = shim.path().join("git");
+            crate::test_support::write_fake_git(&git_bin, "#!/bin/sh\nexit 0\n");
+            let start = std::time::Instant::now();
+            let got = heads_still_at_tip_bounded(
+                git_bin.to_string_lossy().into_owned(),
+                shim.path().to_path_buf(),
+                vec![tip_update()],
+                start + std::time::Duration::from_millis(300),
+            )
+            .await;
+            let elapsed = start.elapsed();
+            assert!(
+                got.as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>())
+                    .is_some(),
+                "a queued tip check past its deadline must time out, got {got:?}"
+            );
+            assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+    }
+
+    /// Work that only reaches a worker after the deadline never spawns git:
+    /// the closure's own check, not just the outer timeout, holds the bound.
+    /// The blocking pool is saturated so the check is queued, then released
+    /// after expiry; a sentinel on the same one-thread pool waits for the
+    /// check to finish before the marker is asserted, so the test cannot pass
+    /// before the worker has run.
+    #[cfg(unix)]
+    #[test]
+    fn heads_still_at_tip_does_not_spawn_git_after_the_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            });
+            started_rx.await.unwrap();
+
+            let shim = tempfile::TempDir::new().unwrap();
+            let git_ran = shim.path().join("git-ran");
+            let git_bin = shim.path().join("git");
+            crate::test_support::write_fake_git(
+                &git_bin,
+                &format!("#!/bin/sh\ntouch \"{}\"\n", git_ran.display()),
+            );
+            let got = heads_still_at_tip_bounded(
+                git_bin.to_string_lossy().into_owned(),
+                shim.path().to_path_buf(),
+                vec![tip_update()],
+                std::time::Instant::now() + std::time::Duration::from_millis(50),
+            )
+            .await;
+            assert!(
+                got.as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<crate::git::smart_http::GitServiceTimeout>())
+                    .is_some(),
+                "expired work must surface as a timeout, got {got:?}"
+            );
+
+            // Let the queued check run, then wait for it via a sentinel
+            // queued behind it on the same single-thread pool.
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+
+            assert!(!git_ran.exists(), "expired work must not spawn git");
+            drop(shim);
+        });
     }
 }
