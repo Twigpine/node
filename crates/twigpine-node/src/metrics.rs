@@ -534,8 +534,8 @@ pub(crate) fn record_webhook_event_dropped() {
 }
 
 /// Record what the gossip ingest path decided about one inbound ref-update.
-/// `outcome` ∈ {accepted, unsigned_admitted, write_failed, rejected,
-/// source_rate_limited, author_rate_limited, unsigned_source_rate_limited,
+/// `outcome` ∈ {accepted, unsigned_admitted, write_failed, lookup_failed,
+/// rejected, source_rate_limited, author_rate_limited, unsigned_source_rate_limited,
 /// replayed, stale_timestamp}.
 ///
 /// `accepted` is reserved for signature-verified events. An unsigned event that
