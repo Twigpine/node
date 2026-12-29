@@ -220,7 +220,7 @@ fn should_spawn(config: &Config) -> bool {
 /// No-op when neither IPFS nor Pinata is configured, or when
 /// `reconciliation_sweep` is disabled. Returns `true` when the worker was
 /// actually spawned so the caller can gate its own "worker started" logging.
-/// Eight args: the sweep's database, config, HTTP, identity, pin
+/// Seven args: the sweep's database, config, HTTP, identity, pin
 /// semaphore, shutdown watch, plus the storage boundary it resolves
 /// repos through. Grouping would churn the two spawn tests for no
 /// behavioral gain.
@@ -230,7 +230,6 @@ pub fn spawn(
     config: Arc<Config>,
     http_client: Arc<reqwest::Client>,
     node_keypair: Arc<twigpine_core::identity::Keypair>,
-    node_did: twigpine_core::did::Did,
     pin_sem: Arc<tokio::sync::Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
     repo_store: Option<RepoStore>,
@@ -286,7 +285,6 @@ pub fn spawn(
                 &config,
                 &http_client,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 REPO_SCAN_DEADLINE,
                 &mut cursor,
@@ -767,7 +765,6 @@ async fn run_pass(
     config: &Config,
     http_client: &reqwest::Client,
     node_seed: &[u8; 32],
-    _node_did: &twigpine_core::did::Did,
     pin_sem: &Arc<tokio::sync::Semaphore>,
     rederive_budget: Duration,
     cursor: &mut Option<String>,
@@ -2234,14 +2231,13 @@ mod tests {
         let db = std::sync::Arc::new(crate::db::Db::for_testing(pool));
         let http = std::sync::Arc::new(reqwest::Client::new());
         let kp = std::sync::Arc::new(twigpine_core::identity::Keypair::generate());
-        let node_did = kp.did();
         let (_tx, rx) = watch::channel(false);
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
 
         // spawn() should return false synchronously (no tokio::spawn) and never
         // await the DB.  The test completes without timeout == gate is live.
         assert!(
-            !super::spawn(db, config, http, kp, node_did, pin_sem, rx, None),
+            !super::spawn(db, config, http, kp, pin_sem, rx, None),
             "gated spawn must report it did not start a worker"
         );
     }
@@ -2258,12 +2254,11 @@ mod tests {
         let db = std::sync::Arc::new(crate::db::Db::for_testing(pool));
         let http = std::sync::Arc::new(reqwest::Client::new());
         let kp = std::sync::Arc::new(twigpine_core::identity::Keypair::generate());
-        let node_did = kp.did();
         let (_tx, rx) = watch::channel(false);
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
 
         assert!(
-            super::spawn(db, config, http, kp, node_did, pin_sem, rx, None),
+            super::spawn(db, config, http, kp, pin_sem, rx, None),
             "configured spawn must report it started a worker"
         );
     }
@@ -2460,7 +2455,6 @@ mod tests {
         ]);
 
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -2472,7 +2466,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -2517,7 +2510,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -2558,7 +2550,6 @@ mod tests {
             "http://127.0.0.1:1", // unreachable; must never be hit
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -2570,7 +2561,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -2648,7 +2638,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -2660,7 +2649,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -2731,7 +2719,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -2743,7 +2730,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -2827,7 +2813,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -2839,7 +2824,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -3009,7 +2993,6 @@ mod tests {
             "--irys-url",
             &irys_server.url(),
         ]);
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -3021,7 +3004,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -3214,7 +3196,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -3226,7 +3207,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -3301,7 +3281,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -3416,7 +3395,6 @@ mod tests {
             &endpoint,
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -3428,7 +3406,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -3512,7 +3489,6 @@ mod tests {
             &endpoint,
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -3524,7 +3500,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -3673,7 +3648,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
@@ -3697,7 +3671,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor,
@@ -3756,7 +3729,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursorq,
@@ -3799,7 +3771,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor2,
@@ -3928,7 +3899,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
@@ -3945,7 +3915,6 @@ mod tests {
                     &config,
                     &http,
                     &node_seed,
-                    &node_did,
                     &pin_sem,
                     super::REPO_SCAN_DEADLINE,
                     &mut cursor,
@@ -3988,7 +3957,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor2,
@@ -4029,7 +3997,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor3,
@@ -4084,7 +4051,6 @@ mod tests {
             "http://127.0.0.1:1", // unreachable; must never be hit
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -4096,7 +4062,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -4438,7 +4403,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
@@ -4452,7 +4416,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor,
@@ -4570,7 +4533,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
@@ -4583,7 +4545,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -4668,7 +4629,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -4683,7 +4643,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor,
@@ -4811,7 +4770,6 @@ mod tests {
             &endpoint,
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, rx) = watch::channel(false);
@@ -4822,12 +4780,11 @@ mod tests {
         // accept, strictly inside the first upload. Owned clones cross the
         // spawn boundary; the repo-page cursor restarts fresh per pass
         // (single-repo fixture, so nothing is lost).
-        let (pass_db, pass_config, pass_http, pass_seed, pass_did, pass_sem) = (
+        let (pass_db, pass_config, pass_http, pass_seed, pass_sem) = (
             db.clone(),
             config.clone(),
             http.clone(),
             node_seed,
-            node_did.clone(),
             pin_sem.clone(),
         );
         let pass = tokio::spawn(async move {
@@ -4838,7 +4795,6 @@ mod tests {
                 &pass_config,
                 &pass_http,
                 &pass_seed,
-                &pass_did,
                 &pass_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor1,
@@ -4885,7 +4841,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor,
@@ -5007,7 +4962,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -5022,7 +4976,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             std::time::Duration::ZERO,
             &mut cursor,
@@ -5045,7 +4998,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5252,7 +5204,6 @@ mod tests {
             &pinata_server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
@@ -5280,7 +5231,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor,
@@ -5333,7 +5283,6 @@ mod tests {
                 &config,
                 &http,
                 &node_seed,
-                &node_did,
                 &pin_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor2,
@@ -5454,7 +5403,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -5466,7 +5414,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5546,7 +5493,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -5563,7 +5509,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5597,7 +5542,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5666,7 +5610,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -5688,7 +5631,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5731,7 +5673,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor2,
@@ -5797,7 +5738,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -5810,7 +5750,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5833,7 +5772,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -5863,7 +5801,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -6261,7 +6198,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -6280,7 +6216,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -6404,7 +6339,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -6416,7 +6350,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -6539,7 +6472,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -6551,7 +6483,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -6690,7 +6621,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -6702,7 +6632,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -6787,7 +6716,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -6799,7 +6727,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -7053,7 +6980,6 @@ mod tests {
             &server.url(),
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -7065,7 +6991,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -7164,7 +7089,6 @@ mod tests {
             "http://127.0.0.1:1",
         ]);
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
@@ -7172,12 +7096,11 @@ mod tests {
         let (tx, rx) = watch::channel(false);
         // Owned clones cross the spawn boundary (mirrors the abort
         // test); the repo-page cursor restarts fresh inside the task.
-        let (pass_db, pass_config, pass_http, pass_seed, pass_did, pass_sem, pass_store) = (
+        let (pass_db, pass_config, pass_http, pass_seed, pass_sem, pass_store) = (
             db.clone(),
             config.clone(),
             http.clone(),
             node_seed,
-            node_did.clone(),
             pin_sem.clone(),
             store,
         );
@@ -7189,7 +7112,6 @@ mod tests {
                 &pass_config,
                 &pass_http,
                 &pass_seed,
-                &pass_did,
                 &pass_sem,
                 super::REPO_SCAN_DEADLINE,
                 &mut cursor1,
@@ -7258,7 +7180,6 @@ mod tests {
         ]);
 
         let kp = twigpine_core::identity::Keypair::generate();
-        let node_did = kp.did();
         let node_seed = *kp.to_seed();
         let http = reqwest::Client::new();
         let (_tx, mut rx) = watch::channel(false);
@@ -7273,7 +7194,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,
@@ -7307,7 +7227,6 @@ mod tests {
             &config,
             &http,
             &node_seed,
-            &node_did,
             &pin_sem,
             super::REPO_SCAN_DEADLINE,
             &mut cursor,

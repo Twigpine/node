@@ -7,8 +7,6 @@
 //!   * is fetch traffic flowing? — `gitlawb_fetches_total{repo}`
 //!   * how long do successful push and fetch operations take? —
 //!     `gitlawb_push_duration_seconds` / `gitlawb_fetch_duration_seconds`
-//!   * are signature checks passing or failing? —
-//!     `gitlawb_auth_successes_total` / `gitlawb_auth_failures_total`
 //!   * is the spent-signature replay ledger admitting or refusing writes? —
 //!     `gitlawb_signature_ledger_total{outcome}`
 //!   * is the sync worker making progress? —
@@ -35,7 +33,7 @@
 //! restart and aggregate all later repos under `repo="other"`.
 //!
 //! All metrics live in a single process-wide registry initialized by
-//! [`init`]. Increment helpers (`record_push`, `record_auth_failure`, ...)
+//! [`init`]. Increment helpers (`record_push`, `record_fetch`, ...)
 //! are no-ops until [`init`] has been called, so unit tests and benchmarks
 //! that don't go through `main()` don't need to do anything special.
 //!
@@ -105,8 +103,6 @@ static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static INFO: OnceLock<IntGaugeVec> = OnceLock::new();
 static PUSHES: OnceLock<RepoCounter> = OnceLock::new();
 static FETCHES: OnceLock<RepoCounter> = OnceLock::new();
-static AUTH_SUCCESSES: OnceLock<IntCounterVec> = OnceLock::new();
-static AUTH_FAILURES: OnceLock<IntCounterVec> = OnceLock::new();
 static SIGNATURE_LEDGER: OnceLock<IntCounterVec> = OnceLock::new();
 static SYNC_PROCESSED: OnceLock<IntCounterVec> = OnceLock::new();
 static WEBHOOK_DELIVERIES: OnceLock<IntCounterVec> = OnceLock::new();
@@ -225,36 +221,6 @@ fn init_inner(version: &str, node_did: &str) {
         .register(Box::new(sync_lag.clone()))
         .expect("register gitlawb_sync_lag_seconds");
     SYNC_LAG.set(sync_lag).expect("set SYNC_LAG once");
-
-    let auth_successes = IntCounterVec::new(
-        Opts::new(
-            "gitlawb_auth_successes_total",
-            "Total HTTP signature checks that passed",
-        ),
-        &["route"],
-    )
-    .expect("gitlawb_auth_successes_total definition");
-    registry
-        .register(Box::new(auth_successes.clone()))
-        .expect("register gitlawb_auth_successes_total");
-    AUTH_SUCCESSES
-        .set(auth_successes)
-        .expect("set AUTH_SUCCESSES once");
-
-    let auth_failures = IntCounterVec::new(
-        Opts::new(
-            "gitlawb_auth_failures_total",
-            "Total HTTP signature checks that failed",
-        ),
-        &["route", "reason"],
-    )
-    .expect("gitlawb_auth_failures_total definition");
-    registry
-        .register(Box::new(auth_failures.clone()))
-        .expect("register gitlawb_auth_failures_total");
-    AUTH_FAILURES
-        .set(auth_failures)
-        .expect("set AUTH_FAILURES once");
 
     let signature_ledger = IntCounterVec::new(
         Opts::new(
@@ -464,23 +430,6 @@ pub fn fetch_count_for_test(repo: &str) -> u64 {
                 .map(IntCounter::get)
         })
         .unwrap_or(0)
-}
-
-/// Record one HTTP signature check that passed.
-#[allow(dead_code)] // wired in a follow-up; helpers are part of the public metrics surface
-pub fn record_auth_success(route: &str) {
-    if let Some(c) = AUTH_SUCCESSES.get() {
-        c.with_label_values(&[route]).inc();
-    }
-}
-
-/// Record one HTTP signature check that failed. `reason` is a short,
-/// machine-friendly token (e.g. `expired`, `bad_signature`, `missing_header`).
-#[allow(dead_code)] // wired in a follow-up; helpers are part of the public metrics surface
-pub fn record_auth_failure(route: &str, reason: &str) {
-    if let Some(c) = AUTH_FAILURES.get() {
-        c.with_label_values(&[route, reason]).inc();
-    }
 }
 
 /// Record one terminal outcome of the spent-signature replay ledger layer.
@@ -778,8 +727,6 @@ mod tests {
         // because the registry doesn't exist yet.
         record_push("test/repo");
         record_fetch("test/repo");
-        record_auth_success("test/route");
-        record_auth_failure("test/route", "test_reason");
         record_signature_ledger("test_outcome");
         record_sync_processed("done");
         record_webhook_delivery("ok");

@@ -936,7 +936,6 @@ fn fill(path: &str, fixture: &Fixture, repo: &str, id_source: IdSource) -> Strin
         .replace("{label}", "bug")
         .replace("{branch}", "main")
         .replace("{*path}", &fixture.content_path)
-        .replace("{path}", &fixture.content_path)
 }
 
 /// Expand one deny-bearing row into its hostile probe plus positive twin.

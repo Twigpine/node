@@ -850,8 +850,8 @@ fn inv26_step5_marker_quarantine_and_bound_are_wired() {
         "git::store::read_ref must exist; the marker gate reads through it"
     );
     assert!(
-        store.contains("pub fn marker_value_for("),
-        "git::store::marker_value_for must exist; the marker gate computes the expected \
+        store.contains("pub async fn marker_value_for_bounded("),
+        "git::store::marker_value_for_bounded must exist; the marker gate computes the expected \
          value with it (and the live handler writes the value via the same helper)"
     );
 

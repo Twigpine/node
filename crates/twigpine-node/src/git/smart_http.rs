@@ -222,40 +222,11 @@ pub fn response_served_pack(output: &[u8]) -> bool {
     false
 }
 
-/// Handle `POST /:owner/:repo/git-receive-pack`
-///
-/// Accepts a push. The caller MUST verify HTTP Signature auth before
-/// calling this function.
-#[allow(dead_code)] // used by tests; production uses receive_pack_raw
-pub async fn receive_pack(
-    git_bin: &str,
-    repo_path: &Path,
-    request_body: Bytes,
-    timeout: Duration,
-    admission: Option<AdmissionGuard>,
-) -> Result<Response> {
-    let output = run_git_service(
-        git_bin,
-        "git-receive-pack",
-        repo_path,
-        request_body,
-        timeout,
-        admission,
-    )
-    .await?;
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/x-git-receive-pack-result")
-        .header("Cache-Control", "no-cache")
-        .body(Body::from(output))?)
-}
-
 /// Run `git-receive-pack` and return the raw stdout bytes together with
-/// the process exit status. Unlike [`receive_pack`], this does NOT bail
-/// on a non-zero exit: the caller needs the stdout (which contains the
-/// report-status with per-ref ok/ng results) even when the process
-/// exits non-zero. A timeout still returns `Err`.
+/// the process exit status. This does NOT bail on a non-zero exit: the
+/// caller needs the stdout (which contains the report-status with per-ref
+/// ok/ng results) even when the process exits non-zero. A timeout still
+/// returns `Err`.
 ///
 /// `reflog_action` (typically `gitlawb-request:<request_id>`) is
 /// exported as `GIT_REFLOG_ACTION` so the ref transaction writes
@@ -263,18 +234,6 @@ pub async fn receive_pack(
 /// that evidence before auto-promoting a stranded row; without it a
 /// later request recreating the same old/new tuple is
 /// indistinguishable from the stranded one.
-#[allow(dead_code)]
-pub async fn receive_pack_raw(
-    git_bin: &str,
-    repo_path: &Path,
-    request_body: Bytes,
-    timeout: Duration,
-    admission: Option<AdmissionGuard>,
-) -> Result<(Vec<u8>, bool)> {
-    receive_pack_raw_with_reflog(git_bin, repo_path, request_body, timeout, admission, None).await
-}
-
-/// [`receive_pack_raw`] with explicit reflog binding.
 #[tracing::instrument(skip_all, fields(service = "receive-pack", request_bytes = request_body.len()))]
 pub async fn receive_pack_raw_with_reflog(
     git_bin: &str,
@@ -800,7 +759,7 @@ async fn drive_git_child(
 }
 
 /// Like [`drive_git_child`], but returns stdout and stderr even on a
-/// non-zero exit status. Used by [`receive_pack_raw`] so the caller
+/// non-zero exit status. Used by [`receive_pack_raw_with_reflog`] so the caller
 /// can parse the report-status output from a failed `git-receive-pack`.
 async fn drive_git_child_raw(
     mut command: Command,
@@ -3221,7 +3180,7 @@ mod tests {
     // The raw driver's counterpart: a rejection-shaped early exit where git
     // prints a COMPLETE report-status and exits without draining stdin, so a
     // body larger than the pipe buffer (~64 KiB) EPIPEs the write while the
-    // answer is already on stdout. `receive_pack_raw` must surface that report
+    // answer is already on stdout. `receive_pack_raw_with_reflog` must surface that report
     // (Ok + stdout + exit status), not discard it as a stdin-write error — an
     // Err here loses parseable output: `receive_pack_raw_with_reflog`
     // propagates it and the handler marks every prepared row `uncertain`
@@ -3243,11 +3202,12 @@ mod tests {
                 &format!("#!/bin/sh\ncat \"$(dirname \"$0\")/report.bin\"\nexit {exit_code}\n"),
             );
             let body = Bytes::from(vec![0u8; 256 * 1024]);
-            let (out, ok) = receive_pack_raw(
+            let (out, ok) = receive_pack_raw_with_reflog(
                 git_bin.to_str().unwrap(),
                 tmp.path(),
                 body,
                 Duration::from_secs(60),
+                None,
                 None,
             )
             .await
