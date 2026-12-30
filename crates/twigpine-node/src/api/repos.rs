@@ -21,6 +21,7 @@ use twigpine_core::receive_pack::MAX_REF_UPDATES;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
+use crate::git::fetch_view::{plan_fetch, FetchPlan};
 use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack};
 use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
@@ -2792,21 +2793,22 @@ pub async fn git_upload_pack(
     // `body` is moved into upload_pack. Gates the completed-fetch metric below.
     let finalizes_fetch = request_finalizes_fetch(&body);
 
-    // No path-scoped rule can withhold an individual blob, and the whole-repo
-    // "/" gate above already enforced repo-level access. Skip the per-blob
-    // withheld walk and serve the pack directly.
+    // Without a path-scoped rule no individual blob can be withheld, and nothing is
+    // ever withheld from the owner. The whole-repo "/" gate above already enforced
+    // repo-level access, so skip the per-blob walk and serve the pack directly.
     let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
     let mut used_filtered_serve = false;
-    let (resp, served_pack) = if !visibility_pack::has_path_scoped_rule(&rules) {
-        // Plain (non-path-scoped) serve: move both admission permits into the guard so
+    let is_owner = caller.is_some_and(|c| crate::api::did_matches(&record.owner_did, c));
+    let (resp, served_pack) = if is_owner || !visibility_pack::has_path_scoped_rule(&rules) {
+        // Plain serve: move both admission permits into the guard so
         // they release only after the spawned git group is reaped, on
         // complete/timeout/disconnect — not the instant a disconnect drops this future
         // (#174 P1-a). The handler keeps no copy.
         let admission = smart_http::AdmissionGuard::new(_permit, _caller_permit);
         smart_http::upload_pack(&state.git_bin, &disk_path, body, git_timeout, Some(admission)).await
     } else {
-        // withheld_blob_oids walks every ref with blocking `git ls-tree`; keep that
-        // off the async worker thread. Move BOTH admission permits INTO the blocking
+        // plan_fetch can walk all history with blocking git; keep that off the async
+        // worker thread. Move BOTH admission permits INTO the blocking
         // task so they are held for the walk's real duration: spawn_blocking cannot be
         // cancelled, so on a client disconnect the handler future drops but the walk
         // keeps running — and now so do its permits, released only when the walk
@@ -2824,33 +2826,32 @@ pub async fn git_upload_pack(
         // repo 504s this clone instead of silently holding the pool for ~2x, so size
         // `TWIGPINE_GIT_SERVICE_TIMEOUT_SECS` so both phases normally fit.
         let deadline = std::time::Instant::now() + git_timeout;
-        let (withheld, _permit, _caller_permit) = {
+        let (plan, _permit, _caller_permit) = {
             let path = disk_path.clone();
             let rules = rules.clone();
             let owner_did = record.owner_did.clone();
             let caller_owned = caller.map(str::to_string);
             let is_public = record.is_public;
             let git_bin = state.git_bin.clone();
+            let cache = state.blob_path_cache.clone();
+            let repo_id = record.id.clone();
+            let request = body.clone();
             tokio::task::spawn_blocking(move || {
-                // Derive the walk's budget from the shared deadline HERE, inside the
-                // closure, not on the async side before the task is queued. The walk
-                // starts its own clock when it runs, so a budget computed at queue time
-                // would hand it a full budget measured from whenever the blocking pool
-                // got to it, leaving the permit held for queue-delay PLUS the budget.
-                // Computing it at task start charges that queue delay against the
-                // shared deadline, which is what makes the ~1x bound true rather than
-                // approximate.
-                let walk_budget = deadline.saturating_duration_since(std::time::Instant::now());
-                let withheld = visibility_pack::withheld_blob_oids_bounded(
+                // The absolute deadline also charges time spent queued for the
+                // blocking pool, which is what makes the ~1x bound true.
+                let plan = plan_fetch(
+                    &cache,
+                    &repo_id,
                     &path,
                     &git_bin,
-                    walk_budget,
+                    deadline,
                     &rules,
                     is_public,
                     &owner_did,
                     caller_owned.as_deref(),
+                    &request,
                 );
-                (withheld, _permit, _caller_permit)
+                (plan, _permit, _caller_permit)
             })
             .await
             .map_err(|e| {
@@ -2861,7 +2862,7 @@ pub async fn git_upload_pack(
         };
         // A walk that hit its deadline carries GitServiceTimeout; map it to 504 like
         // the smart_http paths, not a generic 500 (#174 U3).
-        let withheld = withheld.map_err(|e| git_service_app_error(e, name, "git-upload-pack walk"))?;
+        let plan = plan.map_err(|e| git_service_app_error(e, name, "git-upload-pack walk"))?;
 
         // Move the permits returned by the walk into the guard, ONE construction
         // site for both serve arms below, so admission tracks the served git group's
@@ -2874,32 +2875,42 @@ pub async fn git_upload_pack(
         // zero, which the serve surfaces as GitServiceTimeout -> 504 rather than
         // running unbounded.
         let serve_budget = deadline.saturating_duration_since(std::time::Instant::now());
-        if withheld.is_empty() {
+        match plan {
+            FetchPlan::UnknownWant => {
+                return Err(AppError::BadRequest(
+                    "the repository changed or does not have a requested object, fetch again"
+                        .into(),
+                ));
+            }
             // No blobs to withhold: serve the plain pack (the walk already held the
             // permits per be0cdd6; the guard hands them to the serve).
-            smart_http::upload_pack(
-                &state.git_bin,
-                &disk_path,
-                body,
-                serve_budget,
-                Some(admission),
-            )
-            .await
-        } else {
-            used_filtered_serve = true;
-            tracing::info!(repo = %name, caller = ?caller, withheld = withheld.len(), "serving filtered upload-pack");
-            // The guard threads through both filtered-pack stages (rev-list, then
-            // pack-objects), so a disconnect mid-stage keeps the permits held until
-            // that stage's process group is reaped (F1).
-            smart_http::upload_pack_excluding(
-                &state.git_bin,
-                &disk_path,
-                body,
-                &withheld,
-                serve_budget,
-                Some(admission),
-            )
-            .await
+            FetchPlan::Plain => {
+                smart_http::upload_pack(
+                    &state.git_bin,
+                    &disk_path,
+                    body,
+                    serve_budget,
+                    Some(admission),
+                )
+                .await
+            }
+            FetchPlan::Filtered { withheld, tips } => {
+                used_filtered_serve = true;
+                tracing::info!(repo = %name, caller = ?caller, withheld = withheld.len(), "serving filtered upload-pack");
+                // The guard threads through both filtered-pack stages (rev-list, then
+                // pack-objects), so a disconnect mid-stage keeps the permits held until
+                // that stage's process group is reaped (F1).
+                smart_http::upload_pack_excluding(
+                    &state.git_bin,
+                    &disk_path,
+                    body,
+                    &withheld,
+                    &tips,
+                    serve_budget,
+                    Some(admission),
+                )
+                .await
+            }
         }
     }
     .map_err(|e| {
@@ -9918,7 +9929,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  log) sleep 30 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  log) sleep 30 ;;\n  rev-parse) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
         let fake = write_fake_git(tmp.path(), body);
 
         let mut state = crate::test_support::test_state(pool).await;
@@ -9976,9 +9987,8 @@ mod tests {
     /// the fake `upload-pack` (1.2s) fits inside a fresh 2s budget, completes, and the
     /// status is no longer 504 (RED). This is the ~2x-budget hold the unit removes.
     ///
-    /// Plain-serve arm: the fake git lists no refs and fails `rev-parse`, so the walk
-    /// yields an empty withheld set and the branch takes `upload_pack`. `rev-list`
-    /// carries the walk's cost.
+    /// Plain-serve arm: the fake git lists no commits, so the walk yields an empty
+    /// withheld set and the branch takes `upload_pack`. `log` carries the walk's cost.
     #[cfg(unix)]
     #[sqlx::test]
     async fn upload_pack_shares_one_deadline_across_walk_and_plain_serve(pool: sqlx::PgPool) {
@@ -9989,11 +9999,11 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        // Walk: no refs (for-each-ref empty), HEAD does not resolve (rev-parse exit 1),
-        // rev-list burns 1.2s of the 2s budget and lists no commits -> empty withheld.
+        // Walk: no refs (for-each-ref empty), HEAD resolves, and log burns 1.2s of the
+        // 2s budget and lists no commits -> empty withheld.
         // Serve: upload-pack needs 1.2s, which does NOT fit the ~0.8s remainder but
         // WOULD fit a fresh 2s budget.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) exit 1 ;;\n  rev-list) sleep 1.2 ;;\n  log) sleep 1.2 ;;\n  upload-pack) sleep 1.2 ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  log) sleep 1.2 ;;\n  upload-pack) sleep 1.2 ;;\n  *) : ;;\nesac\nexit 0\n";
         let fake = write_fake_git(tmp.path(), body);
 
         let mut state = crate::test_support::test_state(pool).await;
@@ -10088,7 +10098,7 @@ mod tests {
              for-each-ref) echo {commit} commit ;;\n  \
              cat-file) echo commit ;;\n  \
              rev-parse) echo {commit} ;;\n  \
-             rev-list) echo {commit} ;;\n  \
+             rev-list) cat >/dev/null; echo {commit} ;;\n  \
              ls-tree) printf '100644 blob {blob}\\tsecret/f.txt' ; sleep 1.2 ;;\n  \
              log) printf 'R{commit}  ffffffffffffffffffffffffffffffffffffffff\\0\\n:000000 100644 0000000000000000000000000000000000000000 {blob} A\\0secret/f.txt\\0' ; sleep 1.2 ;;\n  \
              pack-objects) sleep 1.2 ;;\n  \
@@ -10144,6 +10154,263 @@ mod tests {
              non-504 here means upload_pack_excluding got a fresh full budget and the \
              ~2x hold is still reachable whenever a repo withholds a blob"
         );
+    }
+
+    /// A path-ruled repo on disk behind a git wrapper that logs each subcommand
+    /// and can move `main` right before one of them runs, which is what a push
+    /// landing in the middle of a fetch looks like to the handler.
+    #[cfg(unix)]
+    struct FetchFixture {
+        state: AppState,
+        rec: crate::db::RepoRecord,
+        repo: std::path::PathBuf,
+        root: std::path::PathBuf,
+        bin: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FetchFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    impl FetchFixture {
+        async fn new(pool: sqlx::PgPool, owner: &str) -> Self {
+            let mut state = crate::test_support::test_state(pool).await;
+            let root = std::path::PathBuf::from("/tmp").join(format!("did_key_{owner}"));
+            let _ = std::fs::remove_dir_all(&root);
+            let repo = root.join("r.git");
+            std::fs::create_dir_all(&repo).unwrap();
+            u5_init_repo(&repo);
+            let rec = seed_canonical_repo(&state.db, owner, "r", repo.to_str().unwrap()).await;
+            let bin = tempfile::TempDir::new().unwrap();
+            let on = |file: &str| bin.path().join(file).display().to_string();
+            state.git_bin = write_fake_git(
+                bin.path(),
+                &format!(
+                    "#!/bin/sh\n\
+                     echo \"$1\" >> '{calls}'\n\
+                     if [ -e '{at}' ] && [ \"$1 $2\" = \"$(cat '{at}')\" ]; then\n\
+                       rm '{at}'\n\
+                       git -C '{repo}' update-ref refs/heads/main \"$(cat '{to}')\" || exit 9\n\
+                     fi\n\
+                     exec git \"$@\"\n",
+                    calls = on("calls"),
+                    at = on("at"),
+                    to = on("to"),
+                    repo = repo.display(),
+                ),
+            );
+            let fixture = Self {
+                state,
+                rec,
+                repo,
+                root,
+                bin,
+            };
+            fixture.hide("/secret/**").await;
+            fixture
+        }
+
+        async fn hide(&self, glob: &str) {
+            self.state
+                .db
+                .set_visibility_rule(
+                    &self.rec.id,
+                    glob,
+                    crate::db::VisibilityMode::B,
+                    &[],
+                    &self.rec.owner_did,
+                )
+                .await
+                .unwrap();
+        }
+
+        fn main_to(&self, commit: &str) {
+            u5_git(&self.repo, &["update-ref", "refs/heads/main", commit]);
+        }
+
+        /// Move `main` to `commit` when git is next run as `command`.
+        fn push_during(&self, command: &str, commit: &str) {
+            std::fs::write(self.bin.path().join("to"), commit).unwrap();
+            std::fs::write(self.bin.path().join("at"), command).unwrap();
+        }
+
+        fn pushed(&self) -> bool {
+            !self.bin.path().join("at").exists()
+        }
+
+        fn walks(&self) -> usize {
+            std::fs::read_to_string(self.bin.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|call| *call == "log")
+                .count()
+        }
+
+        fn blob(&self, commit: &str, path: &str) -> String {
+            u5_git(&self.repo, &["rev-parse", &format!("{commit}:{path}")])
+        }
+
+        /// One completing fetch POST; the ids of the objects the client got.
+        async fn fetch(
+            &self,
+            caller: Option<&str>,
+            want: &str,
+        ) -> Result<std::collections::HashSet<String>> {
+            use http_body_util::BodyExt;
+            let body = format!("{}0000{}", pkt(&format!("want {want}\n")), pkt("done\n"));
+            let resp = git_upload_pack(
+                State(self.state.clone()),
+                Path((self.rec.owner_did.clone(), "r.git".to_string())),
+                caller.map(|did| Extension(AuthenticatedDid(did.to_string()))),
+                crate::rate_limit::PeerAddr(Some("203.0.113.94:7000".parse().unwrap())),
+                axum::http::HeaderMap::new(),
+                Bytes::from(body),
+            )
+            .await?;
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let pack = body.strip_prefix(b"0008NAK\n").expect("NAK, then the pack");
+            let client = tempfile::TempDir::new().unwrap();
+            u5_git(client.path(), &["init", "-q", "--bare"]);
+            let packed = client.path().join("got.pack");
+            std::fs::write(&packed, pack).unwrap();
+            u5_git(client.path(), &["index-pack", packed.to_str().unwrap()]);
+            Ok(u5_git(
+                client.path(),
+                &["verify-pack", "-v", packed.to_str().unwrap()],
+            )
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_string)
+            .collect())
+        }
+    }
+
+    /// A push landing after the hidden files are listed and before the objects to
+    /// send are listed must not put its new hidden file in the pack.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_omits_a_hidden_file_pushed_while_the_pack_is_built(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchracefiltered").await;
+        u5_commit_file(&f.repo, "public.txt", "public");
+        let before = u5_commit_file(&f.repo, "secret/k", "old key");
+        let after = u5_commit_file(&f.repo, "secret/k", "new key");
+        f.main_to(&before);
+        f.push_during("rev-list --objects", &after);
+
+        let got = f.fetch(None, &before).await.unwrap();
+
+        assert!(f.pushed(), "the push must land between the two listings");
+        assert!(got.contains(&f.blob(&before, "public.txt")));
+        assert!(!got.contains(&f.blob(&before, "secret/k")));
+        assert!(
+            !got.contains(&f.blob(&after, "secret/k")),
+            "the file pushed mid-fetch is hidden from this caller"
+        );
+    }
+
+    /// The same race when nothing was hidden yet, so git serves the fetch itself.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_refuses_a_commit_pushed_after_the_hidden_files_were_listed(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchraceplain").await;
+        let before = u5_commit_file(&f.repo, "public.txt", "public");
+        let after = u5_commit_file(&f.repo, "secret/k", "new key");
+        f.main_to(&before);
+        f.push_during("upload-pack --stateless-rpc", &after);
+
+        match f.fetch(None, &after).await {
+            Err(AppError::BadRequest(_)) => {}
+            Err(other) => panic!("expected a 400, got {other:?}"),
+            Ok(got) => panic!(
+                "served an unclassified commit; hidden file sent: {}",
+                got.contains(&f.blob(&after, "secret/k"))
+            ),
+        }
+    }
+
+    /// Git serves objects as stored, ignoring `refs/replace/*`, so a replacement that
+    /// makes a commit look free of hidden files must not decide what is hidden.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_ignores_a_replace_ref_that_masks_a_hidden_file(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchreplace").await;
+        let clean = u5_commit_file(&f.repo, "public.txt", "public");
+        let tip = u5_commit_file(&f.repo, "secret/k", "key");
+        let blob = f.blob(&tip, "secret/k");
+        u5_git(&f.repo, &["replace", &tip, &clean]);
+
+        let got = f.fetch(None, &tip).await.unwrap();
+
+        assert!(got.contains(&tip));
+        assert!(!got.contains(&blob));
+    }
+
+    /// `main` moving between the advertisement and the POST is ordinary traffic: the
+    /// advertised commit is still reachable and must still be served.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_serves_an_advertised_commit_after_main_moves_on(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchmoved").await;
+        let advertised = u5_commit_file(&f.repo, "a.txt", "a");
+        u5_commit_file(&f.repo, "b.txt", "b");
+
+        let got = f.fetch(None, &advertised).await.unwrap();
+
+        assert!(got.contains(&advertised));
+        assert!(got.contains(&f.blob(&advertised, "a.txt")));
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_by_the_owner_skips_the_history_walk(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchowner").await;
+        let tip = u5_commit_file(&f.repo, "secret/k", "key");
+
+        // Mirror rows and signatures spell the same owner two ways.
+        for owner in ["did:key:z6fetchowner", "z6fetchowner"] {
+            let got = f.fetch(Some(owner), &tip).await.unwrap();
+            assert!(got.contains(&f.blob(&tip, "secret/k")));
+        }
+        assert_eq!(f.walks(), 0);
+
+        for caller in [None, Some(STRANGER_DID), Some("did:web:z6fetchowner")] {
+            let got = f.fetch(caller, &tip).await.unwrap();
+            assert!(!got.contains(&f.blob(&tip, "secret/k")), "{caller:?}");
+        }
+        assert_eq!(f.walks(), 1);
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_walks_history_once_per_ref_state_and_applies_rules_every_time(
+        pool: sqlx::PgPool,
+    ) {
+        let f = FetchFixture::new(pool, "z6fetchcache").await;
+        u5_commit_file(&f.repo, "docs/d", "doc");
+        let first = u5_commit_file(&f.repo, "secret/k", "old key");
+        for _ in 0..3 {
+            let got = f.fetch(None, &first).await.unwrap();
+            assert!(got.contains(&f.blob(&first, "docs/d")));
+            assert!(!got.contains(&f.blob(&first, "secret/k")));
+        }
+        assert_eq!(f.walks(), 1, "unchanged refs must not walk again");
+
+        // A tightened rule applies to the very next fetch.
+        f.hide("/docs/**").await;
+        let got = f.fetch(None, &first).await.unwrap();
+        assert!(!got.contains(&f.blob(&first, "docs/d")));
+        assert_eq!(f.walks(), 1);
+
+        // So does a push.
+        let second = u5_commit_file(&f.repo, "secret/k", "new key");
+        let got = f.fetch(None, &second).await.unwrap();
+        assert!(got.contains(&second));
+        assert!(!got.contains(&f.blob(&second, "secret/k")));
+        assert_eq!(f.walks(), 2, "a moved ref must walk again");
     }
 
     /// #174 (F2 sizing edge, vetted by execution): the receive-pack advertisement
@@ -12759,7 +13026,7 @@ mod tests {
         // Fake git: resolve refs fast, hang on rev-list (recording its pid first). The
         // ~6s sleep bounds the walk so a broken fix cannot wedge the suite.
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo $$ > \"{}\" ; sleep 6 ;;\n  log) echo $$ > \"{}\" ; sleep 6 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo $$ > \"{}\" ; sleep 6 ;;\n  log) echo $$ > \"{}\" ; sleep 6 ;;\n  rev-parse) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  *) : ;;\nesac\nexit 0\n",
             revlist_pid.display(),
             revlist_pid.display()
         );
@@ -13114,7 +13381,7 @@ mod tests {
             "#!/bin/sh\n\
              case \"$1\" in\n\
                rev-parse) echo {commit} ;;\n\
-               rev-list) echo {commit} ;;\n\
+               rev-list) cat >/dev/null; echo {commit} ;;\n\
                ls-tree) printf '100644 blob {blob}\\tsrc/x.txt' ;;\n\
                log) printf 'R{commit}  ffffffffffffffffffffffffffffffffffffffff\\0\\n:000000 100644 0000000000000000000000000000000000000000 {blob} A\\0src/x.txt\\0' ;;\n\
                pack-objects)\n\
