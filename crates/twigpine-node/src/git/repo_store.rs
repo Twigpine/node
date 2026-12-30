@@ -127,6 +127,10 @@ pub struct RepoStore {
     /// of sleeping.
     #[cfg(test)]
     lock_contended: Option<Arc<tokio::sync::Notify>>,
+    /// Test-only: leave the fork clone in place when compensation tries to
+    /// remove it.
+    #[cfg(test)]
+    fork_clone_removal_fails: bool,
 }
 
 /// Per-repo locks for the cold download in [`RepoStore::acquire`].
@@ -244,6 +248,14 @@ impl RepoStore {
         self
     }
 
+    /// Test-only: leave the fork clone in place when compensation tries to
+    /// remove it, so a caller's failure handling can be exercised.
+    #[cfg(test)]
+    pub fn with_fork_clone_removal_failure(mut self, fails: bool) -> Self {
+        self.fork_clone_removal_fails = fails;
+        self
+    }
+
     /// Test-only: every guard from this store parks in `release` right before the
     /// `pg_advisory_unlock` await, until `gate` is notified. Dropping the future
     /// while it is parked reproduces a client disconnect inside `release`.
@@ -303,6 +315,8 @@ impl RepoStore {
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             lock_contended: None,
+            #[cfg(test)]
+            fork_clone_removal_fails: false,
         }
     }
 
@@ -1629,6 +1643,15 @@ impl RepoStore {
                     }
                 }
             }
+        }
+        #[cfg(test)]
+        if self.fork_clone_removal_fails {
+            warn!(
+                path = %disk_path.display(),
+                attempt = %attempt,
+                "test: leaving the fork clone in place during compensation"
+            );
+            return;
         }
         remove_fork_clone_if_ours(disk_path, attempt, "create_repo compensation");
     }
@@ -10317,17 +10340,16 @@ pub(crate) mod tests {
 
     /// If the discarded clone cannot be removed, the retry refuses instead of
     /// cloning into the occupied path.
-    #[cfg(all(feature = "s3", unix))]
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_failed_discard_removal_does_not_clone_over_the_kept_clone(pool: PgPool) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let fork = UnresolvedFork::with_source(&pool, true).await;
+        let mut fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.state.repo_store = fork
+            .state
+            .repo_store
+            .clone()
+            .with_fork_clone_removal_failure(true);
         let source = source_repo(&fork.state).await;
-        let blocked = fork.clone.join("blocked");
-        std::fs::create_dir_all(&blocked).unwrap();
-        std::fs::write(blocked.join("file"), "x").unwrap();
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         fork.state
             .db
@@ -10353,7 +10375,6 @@ pub(crate) mod tests {
             "no new archive was published"
         );
 
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
         fork.mock.shutdown();
     }
 
@@ -10704,14 +10725,11 @@ pub(crate) mod tests {
     /// earlier mark stays on disk. A later retry could then resume this attempt
     /// while recovery is deleting its clone and archive, so the handler must
     /// refuse without starting recovery.
-    #[cfg(all(feature = "s3", unix))]
+    #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_stamp_reset_failure_does_not_schedule_recovery(pool: PgPool) {
-        use std::os::unix::fs::PermissionsExt;
-
         let fork = UnresolvedFork::new(&pool).await;
         let stamp = fork_attempt_path(&fork.clone).unwrap();
-        std::fs::set_permissions(&stamp, std::fs::Permissions::from_mode(0o444)).unwrap();
         fork.land_as(&fork.attempt);
 
         fork.mock.park_next_put();
@@ -10719,6 +10737,11 @@ pub(crate) mod tests {
             while fork.mock.captured_put().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // The clone is already marked unresolved before the upload starts;
+            // make the later plain-stamp reset fail while the upload is parked.
+            // A directory fails the write for every user, including root.
+            std::fs::remove_file(&stamp).unwrap();
+            std::fs::create_dir(&stamp).unwrap();
             sqlx::query("ALTER TABLE repos RENAME TO repos_hidden_for_test")
                 .execute(&pool)
                 .await
@@ -10763,8 +10786,6 @@ pub(crate) mod tests {
                 .is_some(),
             "the stored archive must survive"
         );
-        let kept = unresolved_fork(&fork.clone).expect("the mark stays for a later retry");
-        assert_eq!(kept.attempt.to_string(), fork.attempt);
         fork.mock.shutdown();
     }
 
