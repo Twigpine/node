@@ -4470,6 +4470,7 @@ impl Db {
         self.upsert_mirror_repo_with_origin_id(
             &id,
             disk_path,
+            None,
             machine_id,
             quarantined,
             origin_node_did,
@@ -4478,10 +4479,14 @@ impl Db {
         .await
     }
 
+    /// `default_branch` is the branch the mirror's HEAD names. `None` keeps the
+    /// recorded one, or records `main` for a new mirror.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn upsert_mirror_repo_with_origin_id(
         &self,
         mirror_id: &str,
         disk_path: &str,
+        default_branch: Option<&str>,
         machine_id: Option<&str>,
         quarantined: bool,
         origin_node_did: Option<&str>,
@@ -4517,8 +4522,9 @@ impl Db {
             "INSERT INTO repos (id, name, owner_did, description, is_public, default_branch,
                                 created_at, updated_at, disk_path, machine_id, quarantined, origin_node_did,
                                 mirror_visibility_blocked)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'main'), $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET updated_at = $8, disk_path = $9, machine_id = $10,
+                default_branch = COALESCE($6, repos.default_branch),
                 origin_node_did = COALESCE(repos.origin_node_did, EXCLUDED.origin_node_did)",
         )
         .bind(id)
@@ -4526,7 +4532,7 @@ impl Db {
         .bind(owner_did)
         .bind("mirrored from peer")
         .bind(true)
-        .bind("main")
+        .bind(default_branch)
         .bind(&now)
         .bind(&now)
         .bind(disk_path)
@@ -21777,6 +21783,7 @@ mod ref_update_gate_repo_tests {
         db.upsert_mirror_repo_with_origin_id(
             "z6MkBlocked/widget",
             "/srv/q3",
+            None,
             None,
             false,
             Some("did:key:z6MkOrigin"),

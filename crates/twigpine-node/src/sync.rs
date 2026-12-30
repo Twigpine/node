@@ -1427,10 +1427,12 @@ async fn process_batch(
                 return false;
             }
 
+            let default_branch = mirror_head_branch(local_path).await;
             if let Err(e) = db
                 .upsert_mirror_repo_with_origin_id(
                     &registration_id,
                     local_path.to_str().unwrap_or(""),
+                    default_branch.as_deref(),
                     machine_id,
                     quarantined,
                     Some(node_did),
@@ -2612,6 +2614,26 @@ fn remove_staging_path(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// The branch the mirror's HEAD names, which `git clone --mirror` copies from
+/// the origin. `None` when HEAD names no branch, or one this node would refuse
+/// as a default branch.
+async fn mirror_head_branch(local_path: &Path) -> Option<String> {
+    let out = local_git()
+        .arg("-C")
+        .arg(local_path)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let head = String::from_utf8(out.stdout).ok()?;
+    let branch = head.trim_end().strip_prefix("refs/heads/")?;
+    crate::api::validate_git_ref_with_git("git", branch).ok()?;
+    Some(branch.to_string())
 }
 
 /// Mirror-clone a repo from a remote URL into a local bare repo.
@@ -4525,6 +4547,89 @@ mod tests {
             [(CONTENT_TYPE, content_type.to_string())],
             out.stdout[boundary + 4..].to_vec(),
         )
+    }
+
+    async fn default_branch(pool: &PgPool, id: &str) -> String {
+        sqlx::query_scalar("SELECT default_branch FROM repos WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_mirror_records_the_origins_default_branch(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repo = "z6Mkfoo/hello";
+        let did = "did:key:z6MkOrigin";
+        let (origin, origin_url) = rooted_remote(&[repo]);
+        let bare = origin.path().join("r1/r2/root").join(repo);
+        g(&["branch", "-m", "release/trunk"], &bare);
+        seed_local_peer(&pool, did, &origin_url).await;
+
+        enqueue(&state.db, repo, did).await;
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, repo).await, "done");
+        assert_eq!(default_branch(&pool, repo).await, "release/trunk");
+
+        // A mirror registered before this was recorded is corrected on re-sync.
+        sqlx::query("UPDATE repos SET default_branch = 'main' WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .unwrap();
+        requeue(&pool, repo).await;
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, repo).await, "done");
+        assert_eq!(default_branch(&pool, repo).await, "release/trunk");
+
+        // A HEAD that names no branch leaves the recorded value alone.
+        let mirror = home.path().join("z6Mkfoo/hello.git");
+        let tip = rev_parse(&mirror, "HEAD");
+        g(&["update-ref", "--no-deref", "HEAD", &tip], &mirror);
+        requeue(&pool, repo).await;
+        run_batch(&state, home.path()).await;
+        assert_eq!(sync_status(&pool, repo).await, "done");
+        assert_eq!(default_branch(&pool, repo).await, "release/trunk");
+    }
+
+    #[sqlx::test]
+    async fn a_mirror_of_an_origin_with_no_usable_default_branch_records_main(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let did = "did:key:z6MkOrigin";
+        let (detached, refused) = ("z6Mkfoo/detached", "z6Mkfoo/refused");
+        let (origin, origin_url) = rooted_remote(&[detached, refused]);
+        let root = origin.path().join("r1/r2/root");
+        let tip = rev_parse(&root.join(detached), "HEAD");
+        let detached_branch = head_symbolic_ref(&root.join(detached));
+        // With no branch at HEAD's commit, the clone cannot guess one either.
+        g(
+            &["update-ref", "--no-deref", "HEAD", &tip],
+            &root.join(detached),
+        );
+        g(
+            &["update-ref", "-d", &detached_branch],
+            &root.join(detached),
+        );
+        // A legal git ref that this node refuses as a branch name.
+        g(
+            &["symbolic-ref", "HEAD", "refs/heads/heads/x"],
+            &root.join(refused),
+        );
+        g(
+            &["update-ref", "refs/heads/heads/x", &tip],
+            &root.join(refused),
+        );
+        seed_local_peer(&pool, did, &origin_url).await;
+
+        for repo in [detached, refused] {
+            enqueue(&state.db, repo, did).await;
+            run_batch(&state, home.path()).await;
+            assert_eq!(sync_status(&pool, repo).await, "done", "{repo}");
+            assert_eq!(default_branch(&pool, repo).await, "main", "{repo}");
+        }
     }
 
     #[sqlx::test]
