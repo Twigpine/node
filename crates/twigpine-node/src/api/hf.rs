@@ -156,11 +156,7 @@ async fn load_manifest(
     record: &RepoRecord,
     release: &ReleaseRow,
 ) -> Result<Manifest, AppError> {
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(crate::api::repos::acquire_app_error)?;
+    let disk_path = acquire_hf_repo(state, &record.owner_did, &record.name).await?;
     let bytes = git_show(
         &state.git_bin,
         &disk_path,
@@ -368,31 +364,63 @@ pub async fn hf_refs(
     .into_response())
 }
 
+/// Wait for `repo_store.acquire` up to `git_acquire_timeout_secs`, letting the
+/// acquisition keep running if the wait expires.
+///
+/// Dropping the acquire future would abort a cold archive GET and delete its
+/// spool, so a download slower than the deadline could never finish. The task
+/// keeps running (and the repo's cold-download lock makes a retry wait for that
+/// same download); only the HTTP wait is bounded. Expiry maps to the same
+/// retryable 503 as the other read gates.
+async fn acquire_hf_repo(
+    state: &AppState,
+    owner_did: &str,
+    name: &str,
+) -> Result<std::path::PathBuf, AppError> {
+    let deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
+    let repo_store = state.repo_store.clone();
+    let owner = owner_did.to_string();
+    let repo_name = name.to_string();
+    let acquire = tokio::spawn(async move {
+        let result = repo_store.acquire(&owner, &repo_name).await;
+        if let Err(e) = &result {
+            tracing::warn!(
+                repo = %repo_name,
+                err = %format!("{e:#}"),
+                "HF repo acquire failed"
+            );
+        }
+        result
+    });
+    match tokio::time::timeout(deadline, acquire).await {
+        Ok(Ok(Ok(path))) => Ok(path),
+        Ok(Ok(Err(e))) => Err(crate::api::repos::acquire_app_error(e)),
+        Ok(Err(join_err)) => Err(AppError::Internal(anyhow::anyhow!(
+            "HF repo acquire task failed: {join_err}"
+        ))),
+        Err(_elapsed) => {
+            tracing::warn!(
+                repo = %name,
+                "repo acquire timed out during HF read; shedding with 503"
+            );
+            Err(AppError::Overloaded(
+                "git service acquisition timed out, retry shortly".into(),
+            ))
+        }
+    }
+}
+
 /// Acquire the repository for a Git-stored HF resolve under the read deadline
 /// (`git_acquire_timeout_secs`), then take a download permit.
 ///
 /// The order matters: taking the permit first would let a cold or stalled
 /// archive fetch pin a download slot (and starve every other HF download) for
-/// as long as the backend takes to answer. The acquire is bounded so a stalled
-/// fetch sheds with a retryable 503 instead.
+/// as long as the backend takes to answer.
 async fn acquire_git_resolve_source(
     state: &AppState,
     record: &RepoRecord,
 ) -> Result<(std::path::PathBuf, tokio::sync::OwnedSemaphorePermit), AppError> {
-    let deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
-    let disk_path = tokio::time::timeout(
-        deadline,
-        state.repo_store.acquire(&record.owner_did, &record.name),
-    )
-    .await
-    .map_err(|_elapsed| {
-        tracing::warn!(
-            repo = %record.name,
-            "repo acquire timed out during HF resolve; shedding with 503"
-        );
-        AppError::Overloaded("git service acquisition timed out, retry shortly".into())
-    })?
-    .map_err(crate::api::repos::acquire_app_error)?;
+    let disk_path = acquire_hf_repo(state, &record.owner_did, &record.name).await?;
     let permit = state
         .model_download_semaphore
         .clone()
@@ -628,7 +656,7 @@ mod tests {
         state.repo_store = state
             .repo_store
             .clone()
-            .with_acquire_delay(Duration::from_secs(5));
+            .with_acquire_delay(Duration::from_secs(2));
         state.model_download_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         // Hold the only download permit: a handler that takes the permit before
         // acquiring would wait on it instead of reaching the acquire deadline.
@@ -675,6 +703,9 @@ mod tests {
             0,
             "the held download permit must not have been consumed"
         );
+        // Let the detached acquisition (and its pool clone) finish before the
+        // test database is torn down.
+        tokio::time::sleep(Duration::from_millis(1250)).await;
         drop(held);
     }
 }

@@ -32,6 +32,50 @@ impl Write for VerifySink {
     }
 }
 
+/// Wait for `repo_store.acquire` up to `git_acquire_timeout_secs`, letting the
+/// acquisition keep running if the wait expires.
+///
+/// Dropping the acquire future would abort a cold archive GET and delete its
+/// spool, so a download slower than the deadline could never finish. The task
+/// keeps running; only the worker wait is bounded. Expiry returns
+/// `RepoUnavailable` so `verify_pass` applies outage backoff rather than
+/// counting an error against the release.
+async fn acquire_release_repo(
+    state: &AppState,
+    owner_did: &str,
+    repo_name: &str,
+) -> Result<std::path::PathBuf, AppError> {
+    let deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
+    let repo_store = state.repo_store.clone();
+    let owner = owner_did.to_string();
+    let name = repo_name.to_string();
+    let acquire = tokio::spawn(async move {
+        let result = repo_store.acquire(&owner, &name).await;
+        if let Err(e) = &result {
+            tracing::warn!(
+                repo = %name,
+                err = %format!("{e:#}"),
+                "model verify repo acquire failed"
+            );
+        }
+        result
+    });
+    match tokio::time::timeout(deadline, acquire).await {
+        Ok(Ok(Ok(path))) => Ok(path),
+        Ok(Ok(Err(e))) => Err(crate::api::repos::acquire_app_error(e)),
+        Ok(Err(join_err)) => Err(AppError::Internal(anyhow::anyhow!(
+            "model verify repo acquire task failed: {join_err}"
+        ))),
+        Err(_elapsed) => {
+            tracing::warn!(
+                repo = %repo_name,
+                "repo acquire timed out during model verification; applying outage backoff"
+            );
+            Err(AppError::RepoUnavailable)
+        }
+    }
+}
+
 /// Verify one release end to end. Idempotent: a release no longer in
 /// `verifying` returns immediately.
 pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), AppError> {
@@ -58,11 +102,7 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
         return reject_release(state, release_id, "repository is no longer fully public").await;
     }
 
-    let disk_path = state
-        .repo_store
-        .acquire(&record.owner_did, &record.name)
-        .await
-        .map_err(crate::api::repos::acquire_app_error)?;
+    let disk_path = acquire_release_repo(state, &record.owner_did, &record.name).await?;
     let (manifest_bytes, manifest) = match super::claim::read_verified_manifest(
         &state.git_bin,
         &disk_path,
@@ -2038,6 +2078,44 @@ mod tests {
             !ref_exists(dir.path(), &commit).await,
             "cleanup completes once the repo answers"
         );
+    }
+
+    /// A stalled repository acquire during verification must shed with the
+    /// repo-unavailable outage after git_acquire_timeout_secs instead of
+    /// holding the verify pass forever or counting an error against the release.
+    #[sqlx::test]
+    async fn verify_release_bounds_repo_acquisition_without_rejecting(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, _commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+
+        let mut cfg = (*state.config).clone();
+        cfg.git_acquire_timeout_secs = 1;
+        state.config = std::sync::Arc::new(cfg);
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_acquire_delay(std::time::Duration::from_secs(2));
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            verify_release(&state, release_id),
+        )
+        .await
+        .expect("verification acquire must be bounded by git_acquire_timeout_secs")
+        .expect_err("a stalled acquire is an outage");
+        assert!(
+            matches!(err, AppError::RepoUnavailable),
+            "expected RepoUnavailable, got {err:?}"
+        );
+        assert_eq!(
+            release_state(&pool, release_id).await.0,
+            "verifying",
+            "an outage must not reject the release"
+        );
+        // Let the detached acquisition (and its pool clone) finish before the
+        // test database is torn down.
+        tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
     }
 
     /// A holder of the repo-slug advisory lock must not stall ref cleanup past
