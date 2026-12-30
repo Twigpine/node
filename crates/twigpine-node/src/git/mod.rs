@@ -1,4 +1,5 @@
 pub(crate) mod dns_pin;
+pub mod fetch_view;
 pub mod issues;
 pub mod publish;
 pub mod push_delta;
