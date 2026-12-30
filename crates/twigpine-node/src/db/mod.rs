@@ -3401,6 +3401,20 @@ const MIGRATIONS: &[Migration] = &[
         // git refs, so SQL cannot tell which repo they were written against.
         stmts: &["ALTER TABLE issue_comments ADD COLUMN IF NOT EXISTS repo_id TEXT"],
     },
+    Migration {
+        version: 65,
+        name: "model_release_ref_cleanup",
+        // A rejected release settles independently of repository access: the row
+        // records that its hidden pin still needs removing, so the sweep can retry
+        // the cleanup after a repo-store outage without holding the verifying slot.
+        stmts: &[
+            "ALTER TABLE model_releases ADD COLUMN IF NOT EXISTS ref_cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE model_releases ADD COLUMN IF NOT EXISTS ref_cleanup_attempted_at TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_model_releases_ref_cleanup_pending ON model_releases (id) WHERE ref_cleanup_pending",
+            "CREATE INDEX IF NOT EXISTS idx_model_releases_ref_cleanup_order ON model_releases (ref_cleanup_attempted_at, id) WHERE ref_cleanup_pending",
+            "CREATE INDEX IF NOT EXISTS idx_model_durability_jobs_pending_schedule ON model_durability_jobs (state, updated_at, id)",
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -4592,6 +4606,24 @@ impl Db {
         )
         .bind(id)
         .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_repo))
+    }
+
+    /// Transaction-scoped form of [`Db::get_repo_by_id`], for a caller that
+    /// must read the repo while holding a transaction (and its locks) rather
+    /// than checking out a second pool connection.
+    pub async fn get_repo_by_id_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: &str,
+    ) -> Result<Option<RepoRecord>> {
+        let row = sqlx::query(
+            "SELECT id, name, owner_did, description, is_public, default_branch,
+                    created_at, updated_at, disk_path, forked_from, machine_id
+             FROM repos WHERE id = $1 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
         .await?;
         Ok(row.map(row_to_repo))
     }
@@ -14642,6 +14674,10 @@ mod migration_tests {
         (
             64,
             "8fd19b5521bb70ea345bce6eb9679420f35e586b6905c6a2d65413ae4a50978e",
+        ),
+        (
+            65,
+            "2039e91fb94b7f9e6f4b2ded78c6876dc1d21d3da62a5821b63df8d9953b0733",
         ),
     ];
 

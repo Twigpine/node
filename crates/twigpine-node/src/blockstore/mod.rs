@@ -112,6 +112,21 @@ pub enum BlockStoreError {
     Backend(String),
 }
 
+impl BlockStoreError {
+    /// Whether the same call may succeed later: the store did not answer, as
+    /// opposed to answering about the object or the request.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Unknown | Self::Body(_) | Self::Io(_) | Self::Backend(_) => true,
+            Self::DigestMismatch
+            | Self::TooLarge(_)
+            | Self::EmptyBlock
+            | Self::OutOfRange
+            | Self::NotFound => false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait BlockStore: Send + Sync {
     /// Stream `body` into the store under `id`, hashing as it goes. The body
