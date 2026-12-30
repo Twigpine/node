@@ -25127,6 +25127,7 @@ mod peer_authority_tests {
 /// | `seed_ping_peer_row` (api/peers.rs) | test-only fixture seed, same shape and same reason: the row under test must pre-exist so the ping tests assert what the route does not probe or rewrite |
 /// | `gossip_ping_round_never_dials_a_refused_ip_literal` (lib.rs) | test-only fixture seed for a legacy row holding an IP literal `upsert_peer` would refuse; the round must count it unready without dialing it |
 /// | `gossip_ping_round_requires_two_failures_before_persisting_unreachable` (lib.rs) | test-only fixture seed for the gossip hysteresis round; the row must pre-exist so the assertion is about when `mark_peer_ping` fires |
+/// | `seed_gossip_peer` (lib.rs) | test-only fixture seed; seeds loopback peers for the gossip batch test, which `upsert_peer` refuses |
 /// | `seed_peer` (p2p/mod.rs) | test-only fixture seed. Raw SQL so the gossip ingest tests can drive the known-peer gate directly, including the did:web case `upsert_peer` would refuse |
 /// | `seed_point_read_peer` (db/mod.rs) | test-only fixture seed. Raw SQL so the point-read tests assert row mapping without exercising peer admission |
 /// | `seed_resolve_peer` (test_support.rs) | test-only fixture seed. Raw SQL so the resolve handler tests assert the local-read short circuit without exercising peer admission |
@@ -25226,6 +25227,7 @@ mod peers_table_writer_guard {
         ("mark_peer_ping", 1),
         ("prune_non_public_peers", 1),
         ("prune_self_peers", 1),
+        ("seed_gossip_peer", 1),
         ("seed_local_peer", 1),
         ("seed_notify_peer", 1),
         ("seed_peer", 1),
