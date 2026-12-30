@@ -6830,15 +6830,18 @@ pub async fn fork_repo(
                 attempt = %kept.attempt,
                 "discarding an unresolved fork: the source's visibility has changed"
             );
-            state
+            if !state
                 .repo_store
-                .compensate_fork_archive(
+                .discard_unresolved_fork(
                     &forker_did,
                     &fork_name,
                     disk_path.as_path(),
                     &kept.attempt,
                 )
-                .await;
+                .await
+            {
+                return Err(AppError::RepoUnavailable);
+            }
             if disk_path.exists() {
                 tracing::warn!(
                     fork = %fork_name,
