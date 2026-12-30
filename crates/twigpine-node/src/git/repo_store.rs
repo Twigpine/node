@@ -10338,6 +10338,40 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    /// A fork whose initial attempt stamp cannot be written must refuse before
+    /// cloning, rather than create an unstamped mirror.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_fork_that_cannot_claim_its_clone_refuses_before_clone(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let source_owner = "did:key:z6MkForkSourceFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let forker = "did:key:z6MkForkerClaimFailAAAAAAAAAAAAAAAAAAAAA";
+        let state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+
+        let clone = repos
+            .path()
+            .join(owner_slug_of(forker))
+            .join("unclaimed.git");
+        let stamp = fork_attempt_path(&clone).unwrap();
+        std::fs::create_dir_all(&stamp).unwrap();
+
+        let err = do_fork(&state, source_owner, "src", forker, "unclaimed")
+            .await
+            .expect_err("a fork that cannot stamp its clone must fail");
+        assert!(
+            matches!(err, crate::error::AppError::Internal(_)),
+            "{err:?}"
+        );
+        assert!(!clone.exists(), "the clone must not be started");
+        assert!(
+            mock.object_for(&owner_slug_of(forker), "unclaimed")
+                .is_none(),
+            "nothing may be uploaded for an unstamped clone"
+        );
+        mock.shutdown();
+    }
+
     /// If the discarded clone cannot be removed, the retry refuses instead of
     /// cloning into the occupied path.
     #[cfg(feature = "s3")]
