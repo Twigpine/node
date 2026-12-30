@@ -7094,10 +7094,42 @@ pub async fn fork_repo(
             }
             Ok(ForkRowConfirmation::Absent) => {
                 clone_guard.disarm();
-                state
-                    .repo_store
-                    .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
-                    .await;
+                // The compensation may delete this attempt's archive and clone,
+                // so a retry must not resume this attempt. If the stamp cannot
+                // be revoked, do not start the delete: the old unresolved mark
+                // would let a retry resume while it runs.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not revoke the fork stamp before compensation — refusing \
+                         without deleting"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
+                // Keep the fork-name lock held until the compensation DELETE
+                // finishes. Otherwise a caller that disconnects mid-DELETE lets a
+                // retry resume and commit while the old DELETE still removes its
+                // archive.
+                let repo_store = state.repo_store.clone();
+                let owner_did = forker_did.clone();
+                let fork_name_cl = fork_name.clone();
+                let disk_path_cl = disk_path.as_path().to_path_buf();
+                let attempt_cl = attempt.clone();
+                tokio::spawn(async move {
+                    repo_store
+                        .compensate_fork_archive(
+                            &owner_did,
+                            &fork_name_cl,
+                            disk_path_cl.as_path(),
+                            &attempt_cl,
+                        )
+                        .await;
+                    repo_lock.release().await;
+                });
                 // The forker lost access while the clone ran. Same answer as the
                 // read gate above, so the change is not disclosed.
                 if e.is::<crate::db::ForkSourceDenied>() {
