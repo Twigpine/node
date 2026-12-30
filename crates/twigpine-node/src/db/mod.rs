@@ -6477,7 +6477,15 @@ impl Db {
     /// on `attempted_at <= attempt_ts` cover exactly the rows that existed before
     /// the worker's transfer started. Single-worker deployment is assumed, as
     /// for `dequeue_pending_syncs`.
-    pub async fn dequeue_pending_sync_targets(&self, limit: i64) -> Result<DequeuedSyncTargets> {
+    ///
+    /// `waiting_before` limits the selection to targets whose scheduling key is
+    /// earlier than it. Given the first `attempt_ts` of a drain, it leaves out
+    /// every target that drain already handed out, and every one queued since.
+    pub async fn dequeue_pending_sync_targets(
+        &self,
+        limit: i64,
+        waiting_before: Option<&str>,
+    ) -> Result<DequeuedSyncTargets> {
         let attempt_ts = Utc::now().to_rfc3339();
         let target_repo = |col: &str| {
             format!(
@@ -6487,16 +6495,18 @@ impl Db {
                 owner = owner_key_case_sql(&format!("split_part({col}, '/', 1)")),
             )
         };
+        let scheduling_key = "COALESCE(
+                     MAX(CASE WHEN attempted_at <= $2 THEN attempted_at END),
+                     MIN(enqueued_at)
+                 )";
         let sql = format!(
             "WITH selected_targets AS (
                  SELECT {target} AS target_repo, node_did
                  FROM sync_queue
                  WHERE status = 'pending'
                  GROUP BY 1, node_did
-                 ORDER BY COALESCE(
-                     MAX(CASE WHEN attempted_at <= $2 THEN attempted_at END),
-                     MIN(enqueued_at)
-                 ) ASC
+                 HAVING $3::text IS NULL OR {scheduling_key} < $3
+                 ORDER BY {scheduling_key} ASC
                  LIMIT $1
              ),
              target_rows AS (
@@ -6531,6 +6541,7 @@ impl Db {
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(limit)
             .bind(&attempt_ts)
+            .bind(waiting_before)
             .fetch_all(&self.pool)
             .await?;
         Ok(DequeuedSyncTargets {
@@ -17118,27 +17129,27 @@ mod migration_tests {
         // With limit = 1, only the oldest (repo, node_did) target is dequeued,
         // returning 1 bounded target summary (representing all 15 rows) and
         // rotating it behind the untouched targets.
-        let first = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let first = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(first.targets.len(), 1);
         assert_eq!(first.targets[0].repo, "z6Mkfoo/burst");
         assert_eq!(first.targets[0].node_did, origin_a);
         assert_eq!(first.targets[0].row_count, 15);
 
         // Second poll with limit = 1 selects the distinct origin for the same repo.
-        let second = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let second = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].repo, "z6Mkfoo/burst");
         assert_eq!(second.targets[0].node_did, origin_b);
         assert_eq!(second.targets[0].row_count, 1);
 
         // Third poll with limit = 1 reaches the repo behind the burst.
-        let third = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let third = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(third.targets.len(), 1);
         assert_eq!(third.targets[0].repo, "z6Mkfoo/other");
         assert_eq!(third.targets[0].row_count, 1);
 
         // With limit = 10, all three targets dequeue in one bounded summary batch.
-        let all = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let all = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         assert_eq!(all.targets.len(), 3);
         let total_rows: i64 = all.targets.iter().map(|t| t.row_count).sum();
         assert_eq!(total_rows, 17);
@@ -17188,7 +17199,7 @@ mod migration_tests {
             .await
             .unwrap();
         }
-        let partial_batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let partial_batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         sqlx::query(
             "CREATE OR REPLACE FUNCTION fail_second_sync_chunk() RETURNS trigger AS $$
              BEGIN
@@ -17312,7 +17323,7 @@ mod migration_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        let mixed_batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let mixed_batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let mixed_target = mixed_batch
             .targets
             .iter()
@@ -17405,19 +17416,19 @@ mod migration_tests {
         .await
         .unwrap();
 
-        let first = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let first = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(first.targets.len(), 1);
         assert_eq!(first.targets[0].repo, "z6Mkfoo/backlog");
         assert_eq!(first.targets[0].row_count, 50);
         assert_eq!(count_sync_rows_stamped_at(&db, &first.attempt_ts).await, 50);
 
         // The backlog was deferred (left pending); it rotates behind `other`.
-        let second = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let second = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].repo, "z6Mkfoo/other");
 
         // Its next handout reports the whole backlog but rewrites one row.
-        let third = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let third = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(third.targets.len(), 1);
         assert_eq!(third.targets[0].repo, "z6Mkfoo/backlog");
         assert_eq!(third.targets[0].row_count, 50);
@@ -17427,7 +17438,7 @@ mod migration_tests {
             "a repeat handout must not restamp the already-stamped backlog"
         );
 
-        let fourth = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let fourth = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(fourth.targets.len(), 1);
         assert_eq!(fourth.targets[0].repo, "z6Mkfoo/other");
 
@@ -17529,7 +17540,7 @@ mod migration_tests {
             }
         };
 
-        let first = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let first = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let skewed = first
             .targets
             .iter()
@@ -17543,7 +17554,7 @@ mod migration_tests {
         );
 
         // The target was deferred; its next handout is an ordinary repeat.
-        let second = db.dequeue_pending_sync_targets(11).await.unwrap();
+        let second = db.dequeue_pending_sync_targets(11, None).await.unwrap();
         assert!(second.targets.iter().any(|t| t.repo == "z6Mkfoo/skewed"));
         assert_eq!(
             skewed_stamped_at(second.attempt_ts.clone()).await,
@@ -17640,7 +17651,7 @@ mod migration_tests {
             .await
             .unwrap();
         }
-        let batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let candidates: Vec<super::SyncLagCandidate> = db
             .stream_sync_lag_candidates(
                 &[repo],
@@ -17719,7 +17730,7 @@ mod migration_tests {
         )
         .await;
 
-        let batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let hello: Vec<_> = batch
             .targets
             .iter()

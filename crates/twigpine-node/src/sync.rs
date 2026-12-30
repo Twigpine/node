@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,15 +194,19 @@ async fn run(state: crate::state::AppState, shutdown_rx: &mut tokio::sync::watch
     let git_source = GitSource::production();
     info!("sync worker started (auto_sync=true)");
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    // A drain can outlast many ticks. The default would replay them all at once
+    // and retry the targets it just deferred with no pause in between.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                process_batch(
+                drain_queue(
                     &state,
                     machine_id.as_deref(),
                     &client,
                     &git_source,
                     &FirstSyncOrigins::Configured,
+                    shutdown_rx,
                 )
                 .await;
             }
@@ -211,6 +216,39 @@ async fn run(state: crate::state::AppState, shutdown_rx: &mut tokio::sync::watch
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Run batches back to back until every target that was waiting at the start has
+/// been handed out once, a batch settles nothing, or shutdown is signalled.
+///
+/// A target handed out earlier in the drain, or queued since it began, waits for
+/// the next tick, so neither a deferred target nor a peer that keeps notifying
+/// can keep the drain going. A batch that settles nothing usually means an
+/// origin or this node is in trouble, so the rest waits for the next tick too.
+async fn drain_queue(
+    state: &crate::state::AppState,
+    machine_id: Option<&str>,
+    client: &reqwest::Client,
+    git_source: &GitSource,
+    first_sync_origins: &FirstSyncOrigins,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+) {
+    let mut started: Option<String> = None;
+    while let Some(attempt_ts) = process_batch(
+        state,
+        machine_id,
+        client,
+        git_source,
+        first_sync_origins,
+        started.as_deref(),
+    )
+    .await
+    {
+        started.get_or_insert(attempt_ts);
+        if *shutdown_rx.borrow() {
+            return;
         }
     }
 }
@@ -722,6 +760,23 @@ struct CoalescedSyncGroup {
     row_count: usize,
 }
 
+/// One handout of queued targets.
+struct SyncAttempt {
+    /// The `attempt_ts` the handout stamped its rows with.
+    ts: String,
+    /// Whether any of its rows has left the pending set.
+    settled: AtomicBool,
+}
+
+impl SyncAttempt {
+    fn new(ts: String) -> Self {
+        Self {
+            ts,
+            settled: AtomicBool::new(false),
+        }
+    }
+}
+
 fn record_sync_processed_many(status: &str, count: usize) {
     for _ in 0..count {
         crate::metrics::record_sync_processed(status);
@@ -733,7 +788,7 @@ async fn settle_sync_rows(
     repos: &[&str],
     repo_label: &str,
     node_did: &str,
-    attempt_ts: &str,
+    attempt: &SyncAttempt,
     db_status: &str,
     metric_status: Option<&str>,
 ) {
@@ -741,11 +796,14 @@ async fn settle_sync_rows(
         .settle_attempted_sync_rows(
             repos,
             node_did,
-            attempt_ts,
+            &attempt.ts,
             db_status,
             SYNC_SETTLE_CHUNK_SIZE,
         )
         .await;
+    if outcome.settled > 0 {
+        attempt.settled.store(true, Ordering::Relaxed);
+    }
     if let Some(metric) = metric_status {
         record_sync_processed_many(
             metric,
@@ -871,6 +929,8 @@ async fn lock_sync_publication(
     Ok((lease, write_lock))
 }
 
+/// Hand out up to 10 targets and sync them. Returns the batch's `attempt_ts` if
+/// any of its rows was settled, `None` if the queue made no progress.
 #[tracing::instrument(skip_all, fields(items = tracing::field::Empty))]
 async fn process_batch(
     state: &crate::state::AppState,
@@ -878,14 +938,15 @@ async fn process_batch(
     client: &reqwest::Client,
     git_source: &GitSource,
     first_sync_origins: &FirstSyncOrigins,
-) {
+    waiting_before: Option<&str>,
+) -> Option<String> {
     let db = &state.db;
     let config = &state.config;
-    let batch = match db.dequeue_pending_sync_targets(10).await {
+    let batch = match db.dequeue_pending_sync_targets(10, waiting_before).await {
         Ok(v) => v,
         Err(e) => {
             warn!(err = %e, "sync_queue fetch failed");
-            return;
+            return None;
         }
     };
     tracing::Span::current().record("items", batch.targets.len());
@@ -893,10 +954,10 @@ async fn process_batch(
     // Nothing queued — the common case on the 30s idle poll. Bail before the
     // peer lookup so an empty batch costs zero extra DB round-trips.
     if batch.targets.is_empty() {
-        return;
+        return None;
     }
 
-    let attempt_ts = batch.attempt_ts;
+    let attempt = SyncAttempt::new(batch.attempt_ts);
     let mut origin_dids = HashMap::new();
     let total_rows: usize = batch
         .targets
@@ -912,7 +973,7 @@ async fn process_batch(
         Err(e) => {
             warn!(err = %e, targets = batch.targets.len(), rows = total_rows, "failed to list peers for sync; leaving sync rows pending");
             record_sync_processed_many("deferred", total_rows);
-            return;
+            return None;
         }
     };
 
@@ -936,7 +997,7 @@ async fn process_batch(
                     &[target.repo.as_str()],
                     &target.repo,
                     &target.node_did,
-                    &attempt_ts,
+                    &attempt,
                     "failed",
                     None,
                 )
@@ -962,7 +1023,7 @@ async fn process_batch(
                     &[target.repo.as_str()],
                     &target.repo,
                     &target.node_did,
-                    &attempt_ts,
+                    &attempt,
                     "failed",
                     Some("rejected"),
                 )
@@ -1052,7 +1113,7 @@ async fn process_batch(
                 &raw_repos,
                 canonical_repo_slug,
                 node_did,
-                &attempt_ts,
+                &attempt,
                 "failed",
                 Some("rejected"),
             )
@@ -1106,7 +1167,7 @@ async fn process_batch(
                     &raw_repos,
                     canonical_repo_slug,
                     node_did,
-                    &attempt_ts,
+                    &attempt,
                     "failed",
                     Some("rejected"),
                 )
@@ -1128,7 +1189,7 @@ async fn process_batch(
                     &raw_repos,
                     canonical_repo_slug,
                     node_did,
-                    &attempt_ts,
+                    &attempt,
                     "failed",
                     Some("rejected"),
                 )
@@ -1167,7 +1228,7 @@ async fn process_batch(
         let net = match git_source.prepare(origin_url, canonical_repo_slug).await {
             Ok(net) => net,
             Err(e) => {
-                handle_sync_target_error(db, &group, &raw_repos, &attempt_ts, e).await;
+                handle_sync_target_error(db, &group, &raw_repos, &attempt, e).await;
                 continue;
             }
         };
@@ -1191,7 +1252,7 @@ async fn process_batch(
                         &raw_repos,
                         canonical_repo_slug,
                         node_did,
-                        &attempt_ts,
+                        &attempt,
                         "failed",
                         Some("rejected"),
                     )
@@ -1246,7 +1307,7 @@ async fn process_batch(
             let mode = resolve_mirror_mode(withheld.take(), false, PromisorProbe::NotPromisor);
             if let Err(e) = clone_repo(&net, &staging_path, mode).await {
                 let _ = remove_staging_path(&staging_path);
-                handle_sync_target_error(db, &group, &raw_repos, &attempt_ts, e).await;
+                handle_sync_target_error(db, &group, &raw_repos, &attempt, e).await;
                 continue;
             }
 
@@ -1299,7 +1360,7 @@ async fn process_batch(
                         &raw_repos,
                         canonical_repo_slug,
                         node_did,
-                        &attempt_ts,
+                        &attempt,
                         "failed",
                         Some("rejected"),
                     )
@@ -1328,7 +1389,7 @@ async fn process_batch(
                     &raw_repos,
                     canonical_repo_slug,
                     node_did,
-                    &attempt_ts,
+                    &attempt,
                     "failed",
                     Some("rejected"),
                 )
@@ -1357,7 +1418,7 @@ async fn process_batch(
                     );
                 }
                 if let Err(e) = fetch_repo(local_path, &net, mode).await {
-                    handle_sync_target_error(db, &group, &raw_repos, &attempt_ts, e).await;
+                    handle_sync_target_error(db, &group, &raw_repos, &attempt, e).await;
                     return false;
                 }
             } else if let Err(e) = std::fs::rename(&staging_path, local_path) {
@@ -1408,7 +1469,7 @@ async fn process_batch(
             local_path,
             &raw_repos,
             node_did,
-            &attempt_ts,
+            &attempt.ts,
             withheld,
             crate::metrics::observe_sync_lag,
         )
@@ -1428,7 +1489,7 @@ async fn process_batch(
             &raw_repos,
             canonical_repo_slug,
             node_did,
-            &attempt_ts,
+            &attempt,
             "done",
             Some("done"),
         )
@@ -1444,6 +1505,7 @@ async fn process_batch(
         )
         .await;
     }
+    attempt.settled.into_inner().then_some(attempt.ts)
 }
 
 pub(crate) async fn read_peer_json<T: serde::de::DeserializeOwned>(
@@ -2513,7 +2575,7 @@ async fn handle_sync_target_error(
     db: &Db,
     group: &CoalescedSyncGroup,
     raw_repos: &[&str],
-    attempt_ts: &str,
+    attempt: &SyncAttempt,
     err: anyhow::Error,
 ) {
     match classify_sync_error(&err) {
@@ -2532,7 +2594,7 @@ async fn handle_sync_target_error(
                 raw_repos,
                 &group.canonical_repo_slug,
                 &group.node_did,
-                attempt_ts,
+                attempt,
                 "failed",
                 Some("failed"),
             )
@@ -3484,7 +3546,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = state
+            .db
+            .dequeue_pending_sync_targets(10, None)
+            .await
+            .unwrap();
 
         observe_sync_lag_for_target(
             &state.db,
@@ -3519,7 +3585,7 @@ mod tests {
                 db.enqueue_sync(repo_slug, did, &ref_name, &sha, None, Some(&ts))
                     .await
                     .unwrap();
-                let batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+                let batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
                 let mut count = 0usize;
                 observe_sync_lag_for_target(
                     &db,
@@ -3641,7 +3707,15 @@ mod tests {
     ) {
         let mut state = state.clone();
         Arc::make_mut(&mut state.config).repos_dir = repos_dir.to_path_buf();
-        process_batch(&state, None, client, git_source, &FirstSyncOrigins::AnyPeer).await;
+        process_batch(
+            &state,
+            None,
+            client,
+            git_source,
+            &FirstSyncOrigins::AnyPeer,
+            None,
+        )
+        .await;
     }
 
     /// Run one batch with the production first-sync rule.
@@ -3666,6 +3740,7 @@ mod tests {
             &client,
             &GitSource::Unhardened,
             &FirstSyncOrigins::Configured,
+            None,
         )
         .await;
     }
@@ -5449,6 +5524,160 @@ git "$@"
         unstick(&stuck);
     }
 
+    /// Drain once, against local remotes and with any origin accepted.
+    async fn drain(state: &crate::state::AppState, repos_dir: &Path, shutdown: bool) {
+        let mut state = state.clone();
+        Arc::make_mut(&mut state.config).repos_dir = repos_dir.to_path_buf();
+        let (_tx, rx) = tokio::sync::watch::channel(shutdown);
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            drain_queue(
+                &state,
+                None,
+                &reqwest::Client::new(),
+                &GitSource::Unhardened,
+                &FirstSyncOrigins::AnyPeer,
+                &rx,
+            ),
+        )
+        .await
+        .expect("the drain must end");
+    }
+
+    async fn pending_syncs(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue WHERE status = 'pending'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// 25 targets of an unknown peer, which settle as failed without any I/O.
+    async fn enqueue_orphans(db: &Db) {
+        for i in 0..25 {
+            enqueue(db, &format!("z6Mkfoo/r{i}"), "did:key:z6MkNoPeer").await;
+        }
+    }
+
+    #[sqlx::test]
+    async fn drain_empties_a_queue_larger_than_one_batch(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        enqueue_orphans(&state.db).await;
+        drain(&state, home.path(), false).await;
+        assert_eq!(pending_syncs(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn drain_stops_between_batches_on_shutdown(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        enqueue_orphans(&state.db).await;
+        drain(&state, home.path(), true).await;
+        assert_eq!(pending_syncs(&pool).await, 15);
+    }
+
+    /// Queue targets in `layout` order, `(stuck, count)` at a time, and drain.
+    /// A stuck target defers and any other settles. Returns how many handouts the
+    /// drain made, to how many targets, and how many targets are still queued.
+    #[cfg(unix)]
+    async fn drain_layout(pool: PgPool, layout: &[(bool, usize)]) -> (i64, i64, i64) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        let repos_dir = home.path().join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        let stuck_dir = make_stuck_owner(&repos_dir, "z6Mkstuck");
+        let origin = "did:key:z6MkOrigin";
+        seed_local_peer(&pool, origin, "/nonexistent").await;
+        sqlx::raw_sql(
+            "CREATE TABLE handouts (repo TEXT);
+             CREATE FUNCTION log_handout() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN INSERT INTO handouts VALUES (NEW.repo); RETURN NEW; END $$;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let order = layout
+            .iter()
+            .flat_map(|&(stuck, count)| std::iter::repeat_n(stuck, count));
+        for (n, stuck) in order.enumerate() {
+            let (owner, did) = if stuck {
+                ("z6Mkstuck", origin)
+            } else {
+                ("z6Mkfoo", "did:key:z6MkNoPeer")
+            };
+            let at = format!("2026-07-29T00:00:{n:02}Z");
+            enqueue_at(&state.db, &pool, &format!("{owner}/r{n}"), did, &at).await;
+        }
+        sqlx::raw_sql(
+            "CREATE TRIGGER log_handout AFTER UPDATE OF attempted_at ON sync_queue
+             FOR EACH ROW EXECUTE FUNCTION log_handout()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        drain(&state, &repos_dir, false).await;
+        unstick(&stuck_dir);
+
+        let (handouts, targets) =
+            sqlx::query_as("SELECT COUNT(*), COUNT(DISTINCT repo) FROM handouts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        (handouts, targets, pending_syncs(&pool).await)
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn drain_tries_a_deferred_target_once(pool: PgPool) {
+        // The second batch settles 5 targets and has room for the 3 deferred by
+        // the first.
+        let layout = [(true, 3), (false, 12)];
+        assert_eq!(drain_layout(pool, &layout).await, (15, 15, 3));
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn drain_stops_at_a_batch_that_settles_nothing(pool: PgPool) {
+        // The third batch is 10 stuck targets, so the last 5 are not tried.
+        let layout = [(true, 5), (false, 5), (true, 9), (false, 1), (true, 15)];
+        assert_eq!(drain_layout(pool, &layout).await, (30, 30, 29));
+    }
+
+    /// A peer that queues a new target for each one settled must not keep the
+    /// drain running.
+    #[sqlx::test]
+    async fn drain_leaves_targets_queued_after_it_began(pool: PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let home = TempDir::new().unwrap();
+        sqlx::raw_sql(
+            "CREATE FUNCTION requeue() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN
+                 INSERT INTO sync_queue (id, repo, node_did, ref_name, new_sha, status, enqueued_at)
+                 VALUES (NEW.id || 'x', NEW.repo, NEW.node_did, NEW.ref_name, NEW.new_sha, 'pending',
+                         to_char(clock_timestamp() AT TIME ZONE 'UTC',
+                                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'));
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER requeue AFTER UPDATE OF status ON sync_queue
+             FOR EACH ROW EXECUTE FUNCTION requeue()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        enqueue_orphans(&state.db).await;
+
+        drain(&state, home.path(), false).await;
+
+        let settled: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue WHERE status = 'failed'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(settled, 25);
+        assert_eq!(pending_syncs(&pool).await, 25);
+    }
+
     // ── committed attack probes from the #272 investigation ──────────────────
 
     #[sqlx::test]
@@ -6209,7 +6438,11 @@ git "$@"
             .await
             .unwrap();
         }
-        let batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = state
+            .db
+            .dequeue_pending_sync_targets(10, None)
+            .await
+            .unwrap();
         assert_eq!(batch.targets.len(), 3);
 
         let defer_group = make_group("prune-defer", 1);
@@ -6217,7 +6450,7 @@ git "$@"
             &state.db,
             &defer_group,
             &["z6Mkfoo/prune-defer"],
-            &batch.attempt_ts,
+            &SyncAttempt::new(batch.attempt_ts.clone()),
             anyhow::anyhow!(PruneFailed("boom".to_string())),
         )
         .await;
@@ -6232,7 +6465,7 @@ git "$@"
             &state.db,
             &other_group,
             &["z6Mkfoo/other-fail"],
-            &batch.attempt_ts,
+            &SyncAttempt::new(batch.attempt_ts.clone()),
             anyhow::anyhow!("boom"),
         )
         .await;
@@ -6249,7 +6482,7 @@ git "$@"
             &state.db,
             &invalid_group,
             &["z6Mkfoo/prune-invalid"],
-            &batch.attempt_ts,
+            &SyncAttempt::new(batch.attempt_ts.clone()),
             anyhow::anyhow!(PruneInvalid("not itself a repo".to_string())),
         )
         .await;
@@ -8163,7 +8396,11 @@ exec git "$@"
             .await
             .unwrap();
         }
-        let batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = state
+            .db
+            .dequeue_pending_sync_targets(10, None)
+            .await
+            .unwrap();
         assert_eq!(batch.targets.len(), 1);
 
         // Regression for `AND attempted_at <= $3` in `stream_sync_lag_candidates`:
@@ -8315,7 +8552,11 @@ exec git "$@"
             )
             .await
             .unwrap();
-        let many_batch = state.db.dequeue_pending_sync_targets(10).await.unwrap();
+        let many_batch = state
+            .db
+            .dequeue_pending_sync_targets(10, None)
+            .await
+            .unwrap();
         let mut many_observed = Vec::new();
         MIRROR_REF_CURSOR_SPAWNS.with(|c| c.set(0));
         observe_sync_lag_for_target(
