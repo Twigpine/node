@@ -6612,17 +6612,29 @@ impl ForkCloneGuard {
     fn new(
         path: crate::git::repo_store::ValidatedRepoDiskPath,
         attempt: crate::git::publish::PublishAttemptId,
-    ) -> Self {
+    ) -> std::result::Result<Self, AppError> {
         let path = path.into_path_buf();
         // Stamp the directory before anything can fail, so every later cleanup
         // (this guard's Drop, the handler's compensation, the background
-        // recovery) has an ownership answer to consult.
-        let _ = crate::git::repo_store::claim_fork_disk_path(&path, &attempt);
-        Self {
+        // recovery) has an ownership answer to consult. Refuse before cloning
+        // if the stamp cannot be written: an unstamped clone is one nothing
+        // can safely clean up.
+        if let Err(e) = crate::git::repo_store::claim_fork_disk_path(&path, &attempt) {
+            tracing::warn!(
+                path = %path.display(),
+                attempt = %attempt,
+                err = %e,
+                "could not stamp the fork clone with its attempt id; refusing before clone"
+            );
+            return Err(AppError::Internal(
+                anyhow::Error::new(e).context("could not stamp the fork clone"),
+            ));
+        }
+        Ok(Self {
             path: Some(path),
             keep: false,
             attempt,
-        }
+        })
     }
 
     /// Guard a clone an earlier attempt left unresolved, under that attempt's id.
@@ -6843,7 +6855,7 @@ pub async fn fork_repo(
         tracing::info!(fork = %fork_name, attempt = %attempt, "resuming an unresolved fork");
         ForkCloneGuard::resume(disk_path.clone(), attempt.clone())
     } else {
-        ForkCloneGuard::new(disk_path.clone(), attempt.clone())
+        ForkCloneGuard::new(disk_path.clone(), attempt.clone())?
     };
 
     if !resuming {
@@ -8200,7 +8212,8 @@ mod tests {
         .expect("test fork path must validate");
         std::fs::create_dir_all(validated.as_path()).unwrap();
         {
-            let _guard = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
+            let _guard =
+                ForkCloneGuard::new(validated.clone(), PublishAttemptId::new()).expect("stamp");
             assert!(validated.exists());
         }
         assert!(
@@ -8224,7 +8237,7 @@ mod tests {
         .expect("test fork path must validate");
         std::fs::create_dir_all(validated.as_path()).unwrap();
 
-        let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
+        let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new()).expect("stamp");
         // The successor claims the path while the loser is still unwinding.
         let successor = PublishAttemptId::new();
         crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor).unwrap();
