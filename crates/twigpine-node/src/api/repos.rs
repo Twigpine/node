@@ -7152,7 +7152,7 @@ pub async fn fork_repo(
                 let fork_name_cl = fork_name.clone();
                 let disk_path_cl = disk_path.as_path().to_path_buf();
                 let attempt_cl = attempt.clone();
-                tokio::spawn(async move {
+                let compensation = tokio::spawn(async move {
                     repo_store
                         .compensate_fork_archive(
                             &owner_did,
@@ -7163,6 +7163,13 @@ pub async fn fork_repo(
                         .await;
                     repo_lock.release().await;
                 });
+                // A visibility refusal tells the caller the old clone is gone;
+                // wait for that cleanup before answering. Other insert failures
+                // keep the task detached so the fork lock stays owned across a
+                // client disconnect.
+                if e.is::<crate::db::ForkSourceDenied>() {
+                    let _ = compensation.await;
+                }
                 // The forker lost access while the clone ran. Same answer as the
                 // read gate above, so the change is not disclosed.
                 if e.is::<crate::db::ForkSourceDenied>() {
