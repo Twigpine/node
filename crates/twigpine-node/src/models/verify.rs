@@ -860,8 +860,12 @@ async fn verify_pass(state: &AppState, failing: &mut std::collections::HashMap<i
     }
     // Rows that left `verifying` by another path (publish, stale sweep) carry
     // no counter forward. A pending rejection stays regardless of this batch's
-    // `ids` window until it settles.
-    failing.retain(|id, f| ids.contains(id) || f.rejection.is_some());
+    // `ids` window until it settles, and a release still in outage backoff
+    // keeps its deadline even if a larger backlog pushes it off the page.
+    let now = std::time::Instant::now();
+    failing.retain(|id, f| {
+        ids.contains(id) || f.rejection.is_some() || (f.outages > 0 && now < f.retry_at)
+    });
     for id in ids {
         let now = std::time::Instant::now();
         if failing
@@ -1375,6 +1379,72 @@ mod tests {
         verify_pass(&state, &mut failing).await;
         let (state_str, reason) = release_state(&pool, release_id).await;
         assert_eq!(state_str, "published", "{reason:?}");
+    }
+
+    /// A release in outage backoff that falls outside the oldest batch window
+    /// must keep its backoff and must not retry before its deadline.
+    #[sqlx::test]
+    async fn outage_backoff_survives_leaving_the_batch_window(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, _commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+
+        let mut failing = std::collections::HashMap::new();
+        verify_pass(&state, &mut failing).await;
+        let retry_at = failing
+            .get(&release_id)
+            .expect("outage backoff recorded")
+            .retry_at;
+        assert!(retry_at > std::time::Instant::now(), "retries back off");
+
+        // Fill the oldest batch window with rows older than the backoff release.
+        for i in 0..=VERIFY_BATCH {
+            sqlx::query(
+                "INSERT INTO model_releases
+                     (repo_id, commit_sha, branch, publisher_did, state, manifest_sha256,
+                      claim_signature, claim_signature_input, claim_signing_string,
+                      claim_body, claim_request_digest, created_at)
+                 VALUES ('r1', $1, 'main', $1, 'verifying', 'x', 's', 'i', 'ss',
+                         decode('00','hex'), $1, $2)",
+            )
+            .bind(format!("older-outage-{i}"))
+            .bind(format!("2019-01-01T00:00:{i:02}Z"))
+            .execute(&pool)
+            .await
+            .expect("older verifying row");
+        }
+        let ids = state
+            .db
+            .model_verifying_ids(VERIFY_BATCH + failing.len() as i64)
+            .await
+            .expect("selected verifying ids");
+        assert!(
+            !ids.contains(&release_id),
+            "the release left the batch window"
+        );
+
+        verify_pass(&state, &mut failing).await;
+        let f = failing
+            .get(&release_id)
+            .expect("outage backoff must survive leaving the batch window");
+        assert_eq!(f.outages, 1, "no new outage was recorded");
+        assert_eq!(f.retry_at, retry_at, "the backoff deadline is unchanged");
+
+        // Bring the release back into the selection before its deadline: it
+        // must still be skipped, not retried.
+        sqlx::query(
+            "UPDATE model_releases SET state = 'published' WHERE commit_sha LIKE 'older-outage-%'",
+        )
+        .execute(&pool)
+        .await
+        .expect("retire older rows");
+        verify_pass(&state, &mut failing).await;
+        let f = failing
+            .get(&release_id)
+            .expect("outage backoff is still held");
+        assert_eq!(f.outages, 1, "the release was not retried early");
+        assert_eq!(f.retry_at, retry_at, "the backoff deadline is unchanged");
     }
 
     /// An unreachable block store says nothing about the release, so it stays
