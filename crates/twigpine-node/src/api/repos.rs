@@ -7167,7 +7167,9 @@ pub async fn fork_repo(
                 // wait for that cleanup before answering. Other insert failures
                 // keep the task detached so the fork lock stays owned across a
                 // client disconnect.
-                if e.is::<crate::db::ForkSourceDenied>() {
+                if e.is::<crate::db::ForkSourceDenied>()
+                    || e.is::<crate::db::ForkSourcePolicyChanged>()
+                {
                     let _ = compensation.await;
                 }
                 // The forker lost access while the clone ran. Same answer as the
