@@ -3,6 +3,7 @@ use async_graphql::{Context, ErrorExtensions, Result, Subscription};
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 use tokio_stream::StreamExt as _;
 
+use crate::db::normalize_repo_slug;
 use crate::state::{RefUpdateBroadcast, TaskEventBroadcast};
 
 use super::types::{RefUpdateType, TaskEventType};
@@ -46,17 +47,25 @@ impl SubscriptionRoot {
         let rx = ctx
             .data_unchecked::<tokio::sync::broadcast::Sender<RefUpdateBroadcast>>()
             .subscribe();
+        // Either spelling of the owner names the repo, as in the `refUpdates` query.
+        let repo = repo.as_deref().map(normalize_repo_slug);
         BroadcastStream::new(rx).filter_map(move |r| match r {
-            Ok(ev) if repo.as_deref().is_none_or(|r| ev.repo == r) => Some(Ok(RefUpdateType {
-                repo: ev.repo,
-                ref_name: ev.ref_name,
-                old_sha: ev.old_sha,
-                new_sha: ev.new_sha,
-                pusher_did: ev.pusher_did,
-                node_did: ev.node_did,
-                timestamp: ev.timestamp,
-                owner_did: Some(ev.owner_did),
-            })),
+            Ok(ev)
+                if repo
+                    .as_ref()
+                    .is_none_or(|r| normalize_repo_slug(&ev.repo) == *r) =>
+            {
+                Some(Ok(RefUpdateType {
+                    repo: ev.repo,
+                    ref_name: ev.ref_name,
+                    old_sha: ev.old_sha,
+                    new_sha: ev.new_sha,
+                    pusher_did: ev.pusher_did,
+                    node_did: ev.node_did,
+                    timestamp: ev.timestamp,
+                    owner_did: Some(ev.owner_did),
+                }))
+            }
             Ok(_) => None,
             Err(BroadcastStreamRecvError::Lagged(skipped)) => {
                 Some(Err(subscription_lag_error("refUpdates", skipped)))
@@ -255,6 +264,39 @@ mod tests {
             field_str(&fifth, "refUpdates", "newSha"),
             format!("{:040x}", 6)
         );
+    }
+
+    #[tokio::test]
+    async fn ref_updates_filter_matches_either_owner_spelling() {
+        for (filter, sent, matches) in [
+            ("did:key:zABC/widget", "zABC/widget", true),
+            ("zABC/widget", "did:key:zABC/widget", true),
+            ("zABC/widget", "zABC/widget", true),
+            ("did:gitlawb:zABC/widget", "zABC/widget", false),
+            ("did:key:zABC/widget", "did:gitlawb:zABC/widget", false),
+            ("did:key:zABC/widget", "zABC/gadget", false),
+            ("did:key:zABC/widget", "zXYZ/widget", false),
+            ("widget", "zABC/widget", false),
+        ] {
+            let (schema, ref_tx, _) = test_ws_schema(4);
+            let mut stream = Box::pin(schema.execute_stream_with_session_data(
+                format!(r#"subscription {{ refUpdates(repo: "{filter}") {{ repo newSha }} }}"#),
+                budgeted_session(),
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), stream.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(ref_tx.receiver_count(), 1);
+
+            let _ = ref_tx.send(ref_event(sent, 1));
+            let got = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+            assert_eq!(got.is_ok(), matches, "filter {filter}, event {sent}");
+            if let Ok(resp) = got {
+                assert_eq!(field_str(&resp.unwrap(), "refUpdates", "repo"), sent);
+            }
+        }
     }
 
     #[tokio::test]
