@@ -1513,7 +1513,7 @@ impl RepoStore {
     /// Test-only convenience for callers that do not insert a row.
     #[cfg(test)]
     pub async fn init(&self, owner_did: &str, repo_name: &str) -> Result<PathBuf> {
-        let initialized = self.init_local("git", owner_did, repo_name)?;
+        let initialized = self.init_local("git", owner_did, repo_name, "main")?;
         let path = initialized.path().to_path_buf();
         drop(self.spawn_initial_archive_upload(owner_did, repo_name, initialized));
         Ok(path)
@@ -1524,11 +1524,13 @@ impl RepoStore {
         git_bin: &str,
         owner_did: &str,
         repo_name: &str,
+        default_branch: &str,
     ) -> Result<InitializedRepo> {
         let (_, local_path) = self.local_path(owner_did, repo_name)?;
         let lock = crate::storage::archive::publish_lock(local_path.as_path());
         let _publish = lock.lock().expect("publish lock poisoned");
-        store::init_bare_with_git(git_bin, &local_path).context("initializing bare repo")?;
+        store::init_bare_with_git(git_bin, &local_path, default_branch)
+            .context("initializing bare repo")?;
 
         // A fresh repo is a confirmed tree by the same rule as the swap: nothing
         // has ever been published from it, so a marker a deleted predecessor left
@@ -4685,7 +4687,7 @@ pub(crate) mod tests {
             .unwrap();
         let store = RepoStore::for_testing(dir.path().to_path_buf(), pool);
         let initialized = store
-            .init_local("git", "did:key:z6MkOwner", "repo")
+            .init_local("git", "did:key:z6MkOwner", "repo", "main")
             .unwrap();
         let path = initialized.path().to_path_buf();
         std::fs::rename(&path, dir.path().join("previous.git")).unwrap();
