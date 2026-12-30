@@ -6847,15 +6847,18 @@ pub async fn fork_repo(
                 attempt = %kept.attempt,
                 "discarding an unresolved fork: the source's visibility has changed"
             );
-            state
+            if !state
                 .repo_store
-                .compensate_fork_archive(
+                .discard_unresolved_fork(
                     &forker_did,
                     &fork_name,
                     disk_path.as_path(),
                     &kept.attempt,
                 )
-                .await;
+                .await
+            {
+                return Err(AppError::RepoUnavailable);
+            }
             if disk_path.exists() {
                 tracing::warn!(
                     fork = %fork_name,
@@ -6935,7 +6938,7 @@ pub async fn fork_repo(
     // and the fork name stays free with no archive possibly written. Once the
     // mark is durable, an ambiguous upload outcome needs no further stamp write
     // and a retry can resume this exact clone.
-    if let Err(e) = crate::git::repo_store::mark_fork_unresolved(
+    if let Err(e) = state.repo_store.mark_fork_unresolved(
         disk_path.as_path(),
         &crate::git::repo_store::UnresolvedForkClone {
             attempt: attempt.clone(),
@@ -7002,17 +7005,16 @@ pub async fn fork_repo(
                     // conflict from a transient store failure sends the client away from
                     // a name that may well be free; refuse retryably instead.
                     //
-                    // The clone guard is deliberately NOT disarmed here. Unlike the
-                    // ambiguous arm below, a lost precondition proves this attempt's PUT
-                    // was refused, so the local clone protects nothing the store does not
-                    // already hold. Keeping it would wedge the fork name: the retry this
-                    // 503 invites re-clones into the same destination and fails because
-                    // it exists, and the leftover carries a dead attempt's stamp that no
-                    // cleanup will ever claim. Let Drop remove it.
-                    //
-                    // A resumed clone is kept: the archive may be the earlier
-                    // upload, and the next retry resumes instead of re-cloning.
+                    // The clone was durably marked unresolved before the upload
+                    // started, so it is kept (disarmed) for the retry this 503
+                    // invites: a retry resumes this same attempt and asks the store
+                    // again, rather than re-cloning over the kept copy. Dropping it
+                    // here would throw away the only local copy under an attempt id
+                    // the stamp just recorded while the store cannot answer whether
+                    // the archive under the key is ours. A resumed clone is kept for
+                    // the same reason, as its `keep` flag already does.
                     Err(e) => {
+                        clone_guard.disarm();
                         tracing::warn!(
                             forker = %forker_did,
                             fork = %fork_name,
