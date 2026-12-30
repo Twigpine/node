@@ -8,6 +8,8 @@ pub mod arweave;
 pub mod bounties;
 pub mod certs;
 pub mod changelog;
+#[cfg(test)]
+mod default_branch_tests;
 pub mod encrypted;
 pub mod events;
 pub mod hf;

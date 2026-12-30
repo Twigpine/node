@@ -8,10 +8,12 @@
 //! Jobs are keyed `(release, kind, object)` so re-enqueueing is a no-op,
 //! and the startup backfill inserts missing sets atomically.
 //!
-//! The worker drains pending jobs oldest-first under a batch budget. Each
-//! pin re-checks the repository is still fully public and holds a
-//! `PolicyFence` across the irreversible provider call, so a repo turned
-//! private mid-drain stops every sibling job and the anchor never posts.
+//! The worker drains pending jobs in last-attempt order under a batch budget,
+//! rotating deferred jobs to the back so one unavailable repository cannot
+//! starve the rest. Each pin re-checks the repository is still fully public
+//! and holds a `PolicyFence` across the irreversible provider call, so a repo
+//! turned private mid-drain stops every sibling job and the anchor never
+//! posts.
 //! Provider CIDs are recorded in `provider_cid` beside `object_key`: the
 //! sha256 stays the resolver key no matter what a provider answered.
 //!
@@ -161,6 +163,7 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
                 .model_durability_kind_counts(job.release_id, KIND_BLOCK)
                 .await?;
             if pending > 0 {
+                state.db.model_durability_defer(job.id).await?;
                 return Ok(());
             }
             if failed > 0 {
@@ -180,6 +183,7 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
                 .model_durability_other_counts(job.release_id, KIND_ANCHOR)
                 .await?;
             if pending > 0 {
+                state.db.model_durability_defer(job.id).await?;
                 return Ok(());
             }
             if failed > 0 {
@@ -218,9 +222,25 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
 
     let result = execute_job(state, &release, job, fence.as_ref(), &record).await;
     match result {
-        Ok(JobOutcome::Deferred) => Ok(()),
+        Ok(JobOutcome::Deferred) => {
+            state.db.model_durability_defer(job.id).await?;
+            Ok(())
+        }
         Ok(JobOutcome::Done(cid)) => {
             state.db.model_durability_done(job.id, &cid).await?;
+            Ok(())
+        }
+        Err(e) if is_transient_acquire_error(&e) => {
+            // Repo-store contention says nothing about the job's object:
+            // like a deferred job, it stays pending with its attempt budget
+            // intact and rotates behind other repositories' work.
+            tracing::warn!(
+                job_id = job.id,
+                release_id = job.release_id,
+                err = %e,
+                "model durability job deferred: repo store is busy"
+            );
+            state.db.model_durability_defer(job.id).await?;
             Ok(())
         }
         Err(e) => {
@@ -237,6 +257,13 @@ async fn process_job(state: &AppState, job: &DurabilityJob) -> Result<(), AppErr
             Ok(())
         }
     }
+}
+
+/// Whether the job stopped on repo-store contention rather than a fault in
+/// its own object. Same transient acquire contract as the verify worker:
+/// these are deferred, never counted toward `MAX_ATTEMPTS`.
+fn is_transient_acquire_error(e: &AppError) -> bool {
+    matches!(e, AppError::RepoBusy | AppError::RepoUnavailable)
 }
 
 enum JobOutcome {
@@ -291,7 +318,7 @@ async fn execute_job(
             pin_bytes(state, &job.object_key, &bytes, fence).await
         }
         KIND_MANIFEST => {
-            let bytes = git_bytes(&state.git_bin, record, release, MANIFEST_PATH).await?;
+            let bytes = git_bytes(state, record, release, MANIFEST_PATH).await?;
             pin_bytes(state, &job.object_key, &bytes, fence).await
         }
         KIND_BLOCK_MAP => {
@@ -307,7 +334,7 @@ async fn execute_job(
             // nothing else ever pins them. Pin each here and index it by
             // its manifest sha256, or a fetch without this node can rebuild
             // every chunked file and still miss config.json.
-            let manifest_bytes = git_bytes(&state.git_bin, record, release, MANIFEST_PATH).await?;
+            let manifest_bytes = git_bytes(state, record, release, MANIFEST_PATH).await?;
             let manifest = twigpine_core::model::manifest::Manifest::parse(&manifest_bytes)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("manifest parse: {e}")))?;
             let mut files = serde_json::Map::new();
@@ -316,7 +343,7 @@ async fn execute_job(
                 .iter()
                 .filter(|f| f.storage == twigpine_core::model::manifest::StorageKind::Git)
             {
-                let data = git_bytes(&state.git_bin, record, release, &file.path).await?;
+                let data = git_bytes(state, record, release, &file.path).await?;
                 match pin_bytes(state, &file.sha256, &data, fence).await? {
                     JobOutcome::Done(cid) => {
                         files.insert(file.sha256.clone(), serde_json::Value::String(cid));
@@ -345,24 +372,24 @@ async fn execute_job(
 /// object is a job error like a missing store block: retry until the
 /// attempt budget fails it.
 async fn git_bytes(
-    git_bin: &str,
+    state: &AppState,
     record: &RepoRecord,
     release: &crate::models::ReleaseRow,
     path: &str,
 ) -> Result<Vec<u8>, AppError> {
-    git_show(
-        git_bin,
-        std::path::Path::new(&record.disk_path),
-        &release.commit_sha,
-        path,
-    )
-    .await?
-    .ok_or_else(|| {
-        AppError::Internal(anyhow::anyhow!(
-            "release {} has no {path} at its commit",
-            release.id
-        ))
-    })
+    let disk_path = state
+        .repo_store
+        .acquire(&record.owner_did, &record.name)
+        .await
+        .map_err(crate::api::repos::acquire_app_error)?;
+    git_show(&state.git_bin, &disk_path, &release.commit_sha, path)
+        .await?
+        .ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "release {} has no {path} at its commit",
+                release.id
+            ))
+        })
 }
 
 /// Pin `data` under `object_key` on every configured provider (Kubo, then
@@ -451,7 +478,7 @@ async fn post_anchor(
         }
         None => (None, None),
     };
-    let signature = String::from_utf8(git_bytes(&state.git_bin, record, release, SIG_PATH).await?)
+    let signature = String::from_utf8(git_bytes(state, record, release, SIG_PATH).await?)
         .map_err(|_| AppError::Internal(anyhow::anyhow!("model-release.sig is not utf-8")))?;
 
     if !fence_current(fence).await {
@@ -484,7 +511,7 @@ mod tests {
 
     #[cfg(feature = "ipfs")]
     use crate::blockstore::{BlockId, BlockStore};
-    use crate::test_support::test_state_with;
+    use crate::test_support::{serve_repo_from, test_state_with};
     #[cfg(feature = "ipfs")]
     use futures::StreamExt as _;
     use twigpine_core::cid::sha256_hex;
@@ -538,15 +565,30 @@ mod tests {
         git(dir, &["rev-parse", "HEAD"])
     }
 
-    async fn seed_repo(db: &crate::db::Db, id: &str, public: bool, disk: &std::path::Path) {
+    /// The row's `disk_path` names no real directory: only the repo store knows
+    /// where the tree is.
+    async fn seed_repo(db: &crate::db::Db, id: &str, public: bool) {
         sqlx::query(
             "INSERT INTO repos (id, name, owner_did, is_public, default_branch,
                                 created_at, updated_at, disk_path)
-             VALUES ($1,'m','did:owner',$2,'main','t','t',$3)",
+             VALUES ($1,'m','did:owner',$2,'main','t','t','/nonexistent/m')",
         )
         .bind(id)
         .bind(public)
-        .bind(disk.to_str().unwrap())
+        .execute(db.pool())
+        .await
+        .expect("seed repo");
+    }
+
+    async fn seed_repo_named(db: &crate::db::Db, id: &str, name: &str, public: bool) {
+        sqlx::query(
+            "INSERT INTO repos (id, name, owner_did, is_public, default_branch,
+                                created_at, updated_at, disk_path)
+             VALUES ($1,$2,'did:owner',$3,'main','t','t','/nonexistent/' || $2)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(public)
         .execute(db.pool())
         .await
         .expect("seed repo");
@@ -633,8 +675,7 @@ mod tests {
     #[sqlx::test]
     async fn enqueue_full_set_idempotent(pool: sqlx::PgPool) {
         let state = test_state_with(pool.clone(), |_| {}).await;
-        let dir = tempfile::tempdir().unwrap();
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
         let b1 = sha256_hex(b"one");
         let b2 = sha256_hex(b"two");
         let rec = sha256_hex(b"rec");
@@ -691,8 +732,7 @@ mod tests {
     #[sqlx::test]
     async fn backfill_enqueues_published_missing_only(pool: sqlx::PgPool) {
         let state = test_state_with(pool.clone(), |_| {}).await;
-        let dir = tempfile::tempdir().unwrap();
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
         let published = seed_release(
             &state.db,
             "r1",
@@ -745,7 +785,8 @@ mod tests {
 
         let block_sha = put_block(&store, &block_bytes).await;
         seed_block_row(&state.db, &block_sha, block_bytes.len() as u64).await;
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",
@@ -890,7 +931,8 @@ mod tests {
 
         let block_sha = put_block(&store, &block_bytes).await;
         seed_block_row(&state.db, &block_sha, block_bytes.len() as u64).await;
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",
@@ -1005,7 +1047,8 @@ mod tests {
         state.block_store = Some(store.clone());
 
         seed_block_row(&state.db, &block_sha, block_bytes.len() as u64).await;
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",
@@ -1097,6 +1140,172 @@ mod tests {
         irys_done.assert_async().await;
     }
 
+    /// A repository whose jobs keep deferring must not hold the front of the
+    /// drain forever: deferred jobs rotate behind another repository's work.
+    #[sqlx::test]
+    async fn deferred_jobs_rotate_to_the_back_of_the_drain(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = br#"{"schema":"gitlawb/model-release/v1","repo":"did:owner/m","publisher_did":"did:owner","license":"MIT","files":[]}"#.to_vec();
+        let commit = make_release_git(dir.path(), &manifest, "sig");
+
+        let mut state = test_state_with(pool.clone(), |cfg| {
+            cfg.ipfs_api = String::new();
+            cfg.pinata_upload_url = String::new();
+            cfg.irys_url = String::new();
+        })
+        .await;
+        seed_repo_named(&state.db, "r1", "busy", true).await;
+        seed_repo_named(&state.db, "r2", "healthy", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "healthy", dir.path());
+
+        let busy_release = seed_release(
+            &state.db,
+            "r1",
+            &"a".repeat(40),
+            "published",
+            &"b".repeat(64),
+            None,
+            &[],
+        )
+        .await;
+        let healthy_release = seed_release(
+            &state.db,
+            "r2",
+            &commit,
+            "published",
+            &sha256_hex(&manifest),
+            None,
+            &[],
+        )
+        .await;
+
+        // A full drain batch of older jobs for the unavailable repo, plus one
+        // newer healthy job just outside that batch.
+        sqlx::query(
+            "INSERT INTO model_durability_jobs
+                 (release_id, kind, object_key, state, attempts, created_at, updated_at)
+             SELECT $1, 'pin_manifest', 'busy-' || g, 'pending', 0,
+                    '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'
+             FROM generate_series(1, $2) g",
+        )
+        .bind(busy_release)
+        .bind(DRAIN_BATCH)
+        .execute(state.db.pool())
+        .await
+        .expect("busy jobs");
+        sqlx::query(
+            "INSERT INTO model_durability_jobs
+                 (release_id, kind, object_key, state, attempts, created_at, updated_at)
+             VALUES ($1, 'pin_manifest', 'healthy', 'pending', 0,
+                     '2021-01-01T00:00:00Z', '2021-01-01T00:00:00Z')",
+        )
+        .bind(healthy_release)
+        .execute(state.db.pool())
+        .await
+        .expect("healthy job");
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        durability_pass(&state).await.unwrap();
+        let next = state.db.model_durability_pending(1).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            next[0].release_id, healthy_release,
+            "a deferring repository's batch must rotate behind other repositories"
+        );
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        durability_pass(&state).await.unwrap();
+        let states = job_states(&state.db, healthy_release).await;
+        assert_eq!(
+            states,
+            vec![("pin_manifest".to_string(), "done".to_string())]
+        );
+    }
+
+    /// Repo-store contention says nothing about the pin job's object: the job
+    /// stays pending with its attempt budget intact, and completes once the
+    /// contention clears.
+    #[cfg(feature = "ipfs")]
+    #[sqlx::test]
+    async fn repo_busy_defers_a_pin_job_without_spending_attempts(pool: sqlx::PgPool) {
+        let mut kubo = mockito::Server::new_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = br#"{"schema":"gitlawb/model-release/v1","repo":"did:owner/m","publisher_did":"did:owner","license":"MIT","files":[]}"#.to_vec();
+        let commit = make_release_git(dir.path(), &manifest, "sig");
+
+        let mut state = test_state_with(pool.clone(), |cfg| {
+            cfg.ipfs_api = kubo.url();
+            cfg.irys_url = String::new();
+        })
+        .await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
+        let release_id = seed_release(
+            &state.db,
+            "r1",
+            &commit,
+            "published",
+            &sha256_hex(&manifest),
+            None,
+            &[],
+        )
+        .await;
+
+        enqueue_for_release(&state, release_id).await.unwrap();
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        for _ in 0..2 * MAX_ATTEMPTS {
+            durability_pass(&state).await.unwrap();
+        }
+        let states = job_states(&state.db, release_id).await;
+        assert!(
+            states.iter().all(|(_, s)| s == "pending"),
+            "contention must not fail a job: {states:?}"
+        );
+        let attempts: Vec<(i32, Option<String>)> = sqlx::query_as(
+            "SELECT attempts, last_error FROM model_durability_jobs WHERE release_id = $1",
+        )
+        .bind(release_id)
+        .fetch_all(state.db.pool())
+        .await
+        .unwrap();
+        assert!(
+            attempts.iter().all(|(a, e)| *a == 0 && e.is_none()),
+            "contention must not spend the attempt budget: {attempts:?}"
+        );
+
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+        kubo.mock("POST", mockito::Matcher::Regex(r"^/api/v0/add".to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|req| {
+                let body: &[u8] = req.body().map(|b| b.as_slice()).unwrap_or(&[]);
+                let start = body
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(0);
+                let end = body
+                    .windows(2)
+                    .rposition(|w| w == b"\r\n")
+                    .unwrap_or(body.len());
+                let object = &body[start..end];
+                format!(
+                    r#"{{"Hash":"{}"}}"#,
+                    twigpine_core::cid::Cid::from_git_object_bytes(object)
+                )
+                .into_bytes()
+            })
+            .create_async()
+            .await;
+        for _ in 0..4 {
+            durability_pass(&state).await.unwrap();
+        }
+        let states = job_states(&state.db, release_id).await;
+        for (kind, st) in &states {
+            assert_eq!(st, "done", "{kind} not done: {states:?}");
+        }
+    }
+
     /// A repo that stops being fully public fails every pending job for
     /// the release in one pass, and nothing reaches Irys.
     #[sqlx::test]
@@ -1114,7 +1323,8 @@ mod tests {
             crate::blockstore::fs::FsBlockStore::new(block_dir.path().to_path_buf()).unwrap(),
         ));
 
-        seed_repo(&state.db, "r1", true, dir.path()).await;
+        seed_repo(&state.db, "r1", true).await;
+        serve_repo_from(&mut state, &pool, "did:owner", "m", dir.path());
         let release_id = seed_release(
             &state.db,
             "r1",

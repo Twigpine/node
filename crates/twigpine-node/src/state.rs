@@ -352,6 +352,9 @@ pub struct AppState {
     /// Coalescing defers the duplicate walk rather than shedding it at admission.
     /// See [`EncryptInflight`] for the backstops if a drain is dropped.
     pub encrypt_inflight: EncryptInflight,
+    /// Which blob sits at which path, for recently fetched repos with path rules.
+    /// See [`crate::git::fetch_view::BlobPathCache`].
+    pub blob_path_cache: Arc<crate::git::fetch_view::BlobPathCache>,
     /// Per-repo in-process write serializer that SUPPLEMENTS the cluster-wide pg
     /// advisory lock on the receive-pack path (#174 U2/F3). On a client disconnect
     /// mid-`receive-pack`, `RepoWriteGuard::Drop` releases the pg advisory lock at the

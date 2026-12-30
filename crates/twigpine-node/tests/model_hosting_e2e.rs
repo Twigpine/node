@@ -305,8 +305,6 @@ async fn seed_release(node: &TestNode, owner: &Keypair) -> (String, String, Rele
     ];
     let oids = node.seed_bare_repo(&owner_did, REPO_NAME, &files, "sha256");
     rel.commit = oids["HEAD"].clone();
-    let git_dir = node.repo_git_dir(&owner_did, REPO_NAME);
-    node.set_repo_disk_path(&repo_id, &git_dir).await;
 
     // The claim path links the reconstruction object sha alongside the data
     // blocks (models::referenced_blocks), so seed the same set.

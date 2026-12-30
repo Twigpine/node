@@ -45,8 +45,9 @@ pub async fn read_range(
     len: u64,
 ) -> Result<Vec<u8>, crate::blockstore::BlockStoreError> {
     use futures::StreamExt;
+    // No object can exist under a malformed id, and retrying cannot fix one.
     let id = crate::blockstore::BlockId::parse(sha)
-        .map_err(|e| crate::blockstore::BlockStoreError::Backend(e.to_string()))?;
+        .map_err(|_| crate::blockstore::BlockStoreError::NotFound)?;
     let end = start
         .checked_add(len)
         .ok_or(crate::blockstore::BlockStoreError::OutOfRange)?;
