@@ -6,7 +6,8 @@
 //! is accepted only when it holds 1 to 32 distinct addresses and every one
 //! passes `mirror_upstream_ip_permitted`; otherwise the whole answer is
 //! refused, never filtered or truncated.
-//! System lookups share a process-wide limit. Timing out stops the caller
+//! System lookups share a process-wide limit, except for a policy built with
+//! `with_own_slots`. Timing out stops the caller
 //! from waiting, but the lookup still counts until the system call returns.
 
 use std::collections::HashSet;
@@ -101,8 +102,18 @@ impl ResolverPolicy {
     }
 
     pub(crate) fn production() -> Self {
+        Self::system(Arc::clone(&LOOKUP_SLOTS))
+    }
+
+    /// The production policy with `slots` lookups of its own. For a caller whose
+    /// stalled lookups must not use up the limit other outbound requests share.
+    pub(crate) fn with_own_slots(slots: usize) -> Self {
+        Self::system(Arc::new(Semaphore::new(slots)))
+    }
+
+    fn system(slots: Arc<Semaphore>) -> Self {
         Self::with_system_lookup(
-            Arc::clone(&LOOKUP_SLOTS),
+            slots,
             |host| {
                 Ok((host.as_str(), 0)
                     .to_socket_addrs()?
@@ -249,6 +260,20 @@ mod tests {
         assert_eq!(
             other.resolve_host("other.invalid").await,
             Ok(vec![ip("93.184.216.34")]),
+        );
+    }
+
+    #[tokio::test]
+    async fn own_slots_are_separate_from_the_shared_limit() {
+        // An IP literal, so the system call answers without DNS.
+        let host = "93.184.216.34";
+        assert_eq!(
+            ResolverPolicy::with_own_slots(0).resolve_host(host).await,
+            Err(Denial::Busy),
+        );
+        assert_eq!(
+            ResolverPolicy::production().resolve_host(host).await,
+            Ok(vec![ip(host)]),
         );
     }
 

@@ -61,6 +61,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use futures::{stream, StreamExt};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1777,9 +1778,9 @@ async fn gossip_task(
         }
     }
 
-    // Reuse the shared no-redirect client for every gossip outbound call (the
-    // bootstrap announce POST and the periodic peer /ready ping). Peer URLs are
-    // attacker-influenceable, so a 3xx to a private address must not be followed.
+    // Announce through the shared no-redirect client; the periodic peer /ready
+    // ping has its own, built the same way (`build_gossip_ping_client`). Peer URLs
+    // are attacker-influenceable, so a 3xx to a private address must not be followed.
     // Do NOT fall back to reqwest::Client::new(): its default follows redirects
     // and would reintroduce the SSRF closed here (#93).
     let client = state.http_client.clone();
@@ -1879,6 +1880,7 @@ async fn gossip_task(
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failed_once: HashSet<String> = HashSet::new();
+    let ping_client = build_gossip_ping_client().expect("failed to build gossip ping client");
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -1888,7 +1890,7 @@ async fn gossip_task(
                 };
                 gossip_ping_round(
                     state.db.as_ref(),
-                    client.as_ref(),
+                    &ping_client,
                     &mut failed_once,
                     peers,
                     crate::api::peers::mirror_upstream_ip_permitted,
@@ -1998,6 +2000,16 @@ fn build_http_client() -> reqwest::Result<reqwest::Client> {
     build_http_client_with(resolver_policy::ResolverPolicy::production())
 }
 
+/// `build_http_client` for the gossip round, with its own limit on name lookups.
+/// A timed-out lookup keeps its slot until the system call returns, so on the
+/// shared limit a batch of peers with stalled DNS would make webhooks, push
+/// notifications and sync fail.
+fn build_gossip_ping_client() -> reqwest::Result<reqwest::Client> {
+    build_http_client_with(resolver_policy::ResolverPolicy::with_own_slots(
+        GOSSIP_PING_LOOKUPS,
+    ))
+}
+
 /// `build_http_client` over a caller-supplied resolver, so tests can inject the
 /// lookup. Production code passes `ResolverPolicy::production()`.
 fn build_http_client_with(
@@ -2035,55 +2047,64 @@ pub(crate) fn operator_http_client() -> &'static reqwest::Client {
 
 const OUTBOUND_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Whether a request never left because every name lookup slot was taken, which
+/// says nothing about the peer.
+fn refused_for_lookup_slots(error: &reqwest::Error) -> bool {
+    std::iter::successors(std::error::Error::source(error), |e| e.source()).any(|e| {
+        matches!(
+            e.downcast_ref::<resolver_policy::Denial>(),
+            Some(resolver_policy::Denial::Busy)
+        )
+    })
+}
+
 /// Ping a peer's DB-aware `/ready` endpoint and report whether it answered 2xx.
 ///
 /// A 404 falls back to `/health` for compatibility with nodes released before
 /// `/ready` existed. Other readiness failures, including 503 during a database
 /// outage, fail closed and must not use the liveness-only endpoint. The complete
-/// `/ready`-then-`/health` probe shares one timeout budget.
+/// `/ready`-then-`/health` probe shares one timeout budget. `None` means this node
+/// could not try the peer, see [`refused_for_lookup_slots`].
 ///
-/// Takes the client by reference so callers supply the shared, no-redirect
-/// `state.http_client`. Peer URLs are attacker-influenceable, so a `3xx` to a
+/// Takes the client by reference so callers supply a no-redirect one from
+/// `build_http_client_with`. Peer URLs are attacker-influenceable, so a `3xx` to a
 /// private address must not be followed. Do NOT call this with a bare
 /// `reqwest::Client::new()`: its default follows redirects and would
 /// reintroduce the SSRF this guards against (#93).
-pub(crate) async fn ping_peer_readiness(client: &reqwest::Client, http_url: &str) -> bool {
-    ping_peer_readiness_with_timeout(client, http_url, OUTBOUND_HTTP_TIMEOUT).await
-}
-
-async fn ping_peer_readiness_with_timeout(
+async fn probe_peer_readiness(
     client: &reqwest::Client,
     http_url: &str,
     timeout: std::time::Duration,
-) -> bool {
+) -> Option<bool> {
     let base_url = http_url.trim_end_matches('/');
     let result = tokio::time::timeout(timeout, async {
         let readiness = client.get(format!("{base_url}/ready")).send().await;
 
         match readiness {
-            Ok(response) if response.status().is_success() => true,
+            Ok(response) if response.status().is_success() => Some(true),
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
                 info!(
                     peer_url = %http_url,
                     "peer has no readiness endpoint; falling back to legacy health probe"
                 );
                 match client.get(format!("{base_url}/health")).send().await {
-                    Ok(response) if response.status().is_success() => true,
+                    Ok(response) if response.status().is_success() => Some(true),
                     Ok(response) => {
                         warn!(
                             peer_url = %http_url,
                             status = %response.status(),
                             "legacy peer health probe reported unhealthy"
                         );
-                        false
+                        Some(false)
                     }
+                    Err(error) if refused_for_lookup_slots(&error) => None,
                     Err(error) => {
                         warn!(
                             peer_url = %http_url,
                             err = %error,
                             "legacy peer health probe failed"
                         );
-                        false
+                        Some(false)
                     }
                 }
             }
@@ -2093,15 +2114,16 @@ async fn ping_peer_readiness_with_timeout(
                     status = %response.status(),
                     "peer readiness probe reported unready"
                 );
-                false
+                Some(false)
             }
+            Err(error) if refused_for_lookup_slots(&error) => None,
             Err(error) => {
                 warn!(
                     peer_url = %http_url,
                     err = %error,
                     "peer readiness probe failed"
                 );
-                false
+                Some(false)
             }
         }
     })
@@ -2115,7 +2137,7 @@ async fn ping_peer_readiness_with_timeout(
                 timeout_ms = timeout.as_millis(),
                 "peer readiness probe timed out"
             );
-            false
+            Some(false)
         }
     }
 }
@@ -2135,6 +2157,16 @@ fn peer_url_literal_permitted(http_url: &str, permit: fn(std::net::IpAddr) -> bo
     }
 }
 
+/// How many peers one gossip round probes at a time.
+const GOSSIP_PING_CONCURRENCY: usize = 16;
+
+/// Name lookups the gossip round may have open. More than it probes at once,
+/// because a stalled lookup outlives its probe.
+const GOSSIP_PING_LOOKUPS: usize = 4 * GOSSIP_PING_CONCURRENCY;
+
+/// How long a probe waits before it asks again for a lookup slot.
+const GOSSIP_PING_SLOT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
 async fn gossip_ping_round(
     db: &Db,
     client: &reqwest::Client,
@@ -2146,26 +2178,41 @@ async fn gossip_ping_round(
         let current_dids: HashSet<&str> = peers.iter().map(|peer| peer.did.as_str()).collect();
         failed_once.retain(|did| current_dids.contains(did.as_str()));
     }
-    for peer in peers {
-        // A refused URL counts as a failed probe, like a connection error.
-        let ok = if peer_url_literal_permitted(&peer.http_url, permit) {
-            ping_peer_readiness(client, &peer.http_url).await
-        } else {
-            warn!(did = %peer.did, "peer url refused by address policy; not pinging");
-            false
-        };
-        match peer_ping_db_update(failed_once, &peer.did, ok) {
-            Some(reachable) => {
-                if let Err(error) = db.mark_peer_ping(&peer.did, reachable).await {
-                    warn!(did = %peer.did, err = %error, "failed to persist peer readiness");
+    // One result is recorded at a time, so a round holds at most one database
+    // connection however many probes finish together.
+    let failed_once = &tokio::sync::Mutex::new(failed_once);
+    stream::iter(peers)
+        .for_each_concurrent(GOSSIP_PING_CONCURRENCY, |peer| async move {
+            // A refused URL counts as a failed probe, like a connection error.
+            let ok = if peer_url_literal_permitted(&peer.http_url, permit) {
+                // Wait for a lookup slot rather than skip the peer: skipping is
+                // instant, so a few stalled names would cost everyone after them
+                // their probe. Slots free up as the system calls return.
+                loop {
+                    let probe = probe_peer_readiness(client, &peer.http_url, OUTBOUND_HTTP_TIMEOUT);
+                    if let Some(ok) = probe.await {
+                        break ok;
+                    }
+                    tokio::time::sleep(GOSSIP_PING_SLOT_RETRY).await;
                 }
+            } else {
+                warn!(did = %peer.did, "peer url refused by address policy; not pinging");
+                false
+            };
+            let mut failed_once = failed_once.lock().await;
+            match peer_ping_db_update(&mut failed_once, &peer.did, ok) {
+                Some(reachable) => {
+                    if let Err(error) = db.mark_peer_ping(&peer.did, reachable).await {
+                        warn!(did = %peer.did, err = %error, "failed to persist peer readiness");
+                    }
+                }
+                None => warn!(
+                    did = %peer.did,
+                    "peer readiness probe failed once; preserving previous federation status"
+                ),
             }
-            None => warn!(
-                did = %peer.did,
-                "peer readiness probe failed once; preserving previous federation status"
-            ),
-        }
-    }
+        })
+        .await;
 }
 
 #[cfg(test)]
@@ -2262,8 +2309,8 @@ mod rate_limit_env_tests {
 #[cfg(test)]
 mod gossip_ssrf_tests {
     use super::{
-        gossip_ping_round, peer_ping_db_update, peer_url_literal_permitted, ping_peer_readiness,
-        ping_peer_readiness_with_timeout,
+        gossip_ping_round, peer_ping_db_update, peer_url_literal_permitted, probe_peer_readiness,
+        GOSSIP_PING_CONCURRENCY,
     };
     use axum::{http::StatusCode, routing::get, Router};
     use sqlx::PgPool;
@@ -2278,6 +2325,12 @@ mod gossip_ssrf_tests {
     // fails ping_peer_readiness_does_not_follow_redirect.
     fn production_http_client() -> reqwest::Client {
         super::build_http_client().expect("failed to build production http client")
+    }
+
+    async fn ping_peer_readiness(client: &reqwest::Client, http_url: &str) -> bool {
+        probe_peer_readiness(client, http_url, super::OUTBOUND_HTTP_TIMEOUT)
+            .await
+            .expect("a literal address needs no lookup slot")
     }
 
     // Lets tests that use a loopback mock exercise the round itself.
@@ -2418,6 +2471,128 @@ mod gossip_ssrf_tests {
         ready.assert_async().await;
     }
 
+    async fn seed_gossip_peer(pool: &PgPool, did: &str, url: &str) {
+        sqlx::query(
+            "INSERT INTO peers (did, http_url, last_seen, last_ping_ok, announced_at)
+             VALUES ($1, $2, $3, FALSE, $3)",
+        )
+        .bind(did)
+        .bind(url)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Most peers of a live node are dead, and each can cost the whole probe
+    // timeout. The mock answers nobody until a full batch is connected, so a
+    // round that waits for one peer before the next never finishes. Odd peers
+    // answer 503, so a result credited to the wrong peer shows up too.
+    #[sqlx::test]
+    async fn gossip_ping_round_probes_a_bounded_batch_at_once(pool: PgPool) {
+        const PEERS: usize = GOSSIP_PING_CONCURRENCY + 8;
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let started = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/{peer}/ready",
+            get({
+                let (started, in_flight, peak) = (started, in_flight, peak.clone());
+                move |axum::extract::Path(peer): axum::extract::Path<usize>| async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    while started.load(Ordering::SeqCst) < GOSSIP_PING_CONCURRENCY {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    // Long enough for a round with no limit to connect the rest.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if peer % 2 == 0 {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let did = |peer: usize| format!("did:key:z6MkGossipBatch{peer:03}");
+        for peer in 0..PEERS {
+            seed_gossip_peer(&pool, &did(peer), &format!("http://{addr}/{peer}")).await;
+        }
+
+        let mut failed_once = HashSet::new();
+        tokio::time::timeout(
+            Duration::from_secs(9),
+            gossip_ping_round(
+                state.db.as_ref(),
+                &production_http_client(),
+                &mut failed_once,
+                state.db.list_peers().await.unwrap(),
+                permit_all,
+            ),
+        )
+        .await
+        .expect("the round must not wait for one peer before probing the next");
+
+        assert_eq!(peak.load(Ordering::SeqCst), GOSSIP_PING_CONCURRENCY);
+        let odd: HashSet<String> = (1..PEERS).step_by(2).map(did).collect();
+        assert_eq!(failed_once, odd, "each failure belongs to its own peer");
+        for peer in state.db.list_peers().await.unwrap() {
+            assert_eq!(
+                peer.last_ping_ok,
+                !odd.contains(&peer.did),
+                "wrong result stored for {}",
+                peer.did
+            );
+        }
+    }
+
+    // With no lookup slot free the peer has not been tried, so the round must
+    // neither count a failure nor move on without it.
+    #[sqlx::test]
+    async fn gossip_ping_round_waits_for_a_lookup_slot(pool: PgPool) {
+        use crate::resolver_policy::{Denial, ResolverPolicy};
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let did = "did:key:z6MkGossipNoSlot";
+        let url = format!("http://{WITNESS_HOST}");
+        seed_gossip_peer(&pool, did, &url).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let policy = ResolverPolicy::new(
+            move |_| {
+                let busy = counter.fetch_add(1, Ordering::SeqCst) < 2;
+                Box::pin(async move {
+                    Err(if busy {
+                        Denial::Busy
+                    } else {
+                        Denial::LookupError
+                    })
+                })
+            },
+            Duration::from_secs(5),
+            32,
+        );
+        let client = super::build_http_client_with(policy).unwrap();
+
+        let mut failed_once = HashSet::new();
+        gossip_ping_round(
+            state.db.as_ref(),
+            &client,
+            &mut failed_once,
+            state.db.list_peers().await.unwrap(),
+            permit_all,
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "two waits, then a probe");
+        assert!(failed_once.contains(did), "the real probe failed once");
+    }
+
     // A peer answering `/ready` with a 302 toward an internal address must not
     // be followed: the redirect target must never be requested (#93).
     #[tokio::test]
@@ -2545,7 +2720,7 @@ mod gossip_ssrf_tests {
                 .expect("delayed legacy peer failed");
         });
 
-        let ok = ping_peer_readiness_with_timeout(
+        let ok = probe_peer_readiness(
             &production_http_client(),
             &peer_url,
             // Each response arrives within 350 ms, but the two serial requests
@@ -2554,7 +2729,11 @@ mod gossip_ssrf_tests {
         )
         .await;
 
-        assert!(!ok, "the fallback must not start a fresh timeout budget");
+        assert_eq!(
+            ok,
+            Some(false),
+            "the fallback must not start a fresh timeout budget"
+        );
         assert_eq!(
             health_requests.load(Ordering::Relaxed),
             1,
