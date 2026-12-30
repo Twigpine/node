@@ -3057,6 +3057,9 @@ struct NotifyRetryPolicy {
     /// is sent to that peer, so one that answers each request slowly cannot
     /// hold its place in the fan-out for as long as the push is wide.
     per_peer: std::time::Duration,
+    /// How long one peer may wait for a free name lookup slot over a whole
+    /// push. Without a bound, lookups that never return would hold the fan-out.
+    slot_wait: std::time::Duration,
 }
 
 /// How many peers a push notifies at once.
@@ -3075,6 +3078,7 @@ const NOTIFY_RETRY_POLICY: NotifyRetryPolicy = NotifyRetryPolicy {
     backoff: &NOTIFY_RETRY_BACKOFF,
     budget: std::time::Duration::from_secs(60),
     per_peer: std::time::Duration::from_secs(600),
+    slot_wait: std::time::Duration::from_secs(30),
 };
 
 /// What a peer's response status says the sender should do next.
@@ -3118,6 +3122,9 @@ enum NotifyAttempt {
     Fatal(String),
     /// No answer came back at all.
     Unreachable(String),
+    /// Every name lookup slot was taken, so the request never left. Unlike a
+    /// transport error, it is safe to send again.
+    NoLookupSlot,
 }
 
 fn classify_notify_status(status: reqwest::StatusCode, code: Option<&str>) -> NotifyDisposition {
@@ -3247,7 +3254,13 @@ async fn notify_peer_of_ref(
                 }
             }
         }
-        // A transport error is never retried: the request may well have
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>()
+                .is_some_and(crate::refused_for_lookup_slots) =>
+        {
+            NotifyAttempt::NoLookupSlot
+        }
+        // Any other transport error is never retried: the request may well have
         // reached the peer and been applied, with only the response lost, and
         // re-sending a mutation on that guess is exactly what the spent
         // signature ledger exists to stop.
@@ -3327,6 +3340,7 @@ async fn notify_peer_of_refs(
     let mut failed: Vec<&str> = Vec::new();
     let mut last_reason = String::new();
     let started = std::time::Instant::now();
+    let mut slot_wait = retry.slot_wait;
 
     'refs: for (i, (ref_name, old_sha, new_sha)) in ref_updates.iter().enumerate() {
         let mut attempt = 0usize;
@@ -3364,6 +3378,19 @@ async fn notify_peer_of_refs(
             let reason = match outcome {
                 NotifyAttempt::Delivered => break,
                 NotifyAttempt::Fatal(reason) => reason,
+                // Giving up at once would cost a live peer this push whenever
+                // other peers' stalled lookups hold the slots.
+                NotifyAttempt::NoLookupSlot if !slot_wait.is_zero() => {
+                    let wait = crate::LOOKUP_SLOT_RETRY.min(slot_wait);
+                    slot_wait -= wait;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                NotifyAttempt::NoLookupSlot => {
+                    failed.extend(ref_updates[i..].iter().map(|(name, ..)| name.as_str()));
+                    last_reason = "no name lookup slot was free".to_string();
+                    break 'refs;
+                }
                 NotifyAttempt::Unreachable(reason) => {
                     failed.extend(ref_updates[i..].iter().map(|(name, ..)| name.as_str()));
                     last_reason = reason;
@@ -5804,8 +5831,8 @@ pub(crate) async fn post_receive_replication_tail(
         repo_path: disk_path,
         db: state.db.clone(),
         repo_id: record.id.clone(),
-        // Peer notify targets peer-chosen URLs and keeps the policy client.
-        http_client: Arc::clone(&state.http_client),
+        // Peer notify targets peer-chosen URLs, so it needs a policy client.
+        http_client: Arc::new(crate::peer_notify_http_client().clone()),
         node_did: state.node_did.to_string(),
         repo_slug: format!(
             "{}/{}",
@@ -11260,6 +11287,7 @@ mod tests {
         backoff: &FAST_BACKOFF,
         budget: std::time::Duration::from_millis(30),
         per_peer: std::time::Duration::from_secs(60),
+        slot_wait: std::time::Duration::from_secs(5),
     };
 
     fn refs(n: usize) -> Vec<(String, String, String)> {
@@ -11554,6 +11582,7 @@ mod tests {
             backoff: &SLOW_BACKOFF,
             budget: std::time::Duration::from_secs(60),
             per_peer: std::time::Duration::from_secs(60),
+            slot_wait: std::time::Duration::from_secs(5),
         };
 
         let keypair = Keypair::generate();
@@ -24739,6 +24768,126 @@ exit 0
             DEAD,
             "each dead peer gets a turn, and only one request"
         );
+    }
+
+    /// A client whose name lookups find no free slot the first `busy` times and
+    /// fail after that, with the number of lookups made.
+    fn busy_lookup_client(busy: usize) -> (reqwest::Client, Arc<std::sync::atomic::AtomicUsize>) {
+        use crate::resolver_policy::{Denial, ResolverPolicy};
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let policy = ResolverPolicy::new(
+            move |_| {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    Err(if n < busy {
+                        Denial::Busy
+                    } else {
+                        Denial::LookupError
+                    })
+                })
+            },
+            std::time::Duration::from_secs(5),
+            32,
+        );
+        (crate::build_http_client_with(policy).unwrap(), calls)
+    }
+
+    async fn notify_with_busy_lookups(
+        busy: usize,
+        slot_wait: std::time::Duration,
+    ) -> (FanOutSummary, usize) {
+        let (client, calls) = busy_lookup_client(busy);
+        let summary = notify_peer_with_budget(
+            &client,
+            &Keypair::generate(),
+            "did:key:zPeer",
+            &format!("http://peer.invalid{SYNC_NOTIFY_PATH}"),
+            "owner/repo",
+            &refs(2),
+            "did:key:zNode",
+            "did:key:zPusher",
+            "did:key:zOwner",
+            "2026-01-01T00:00:00Z",
+            &NotifyRetryPolicy {
+                slot_wait,
+                ..FAST_POLICY
+            },
+        )
+        .await;
+        (summary, calls.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn notify_peer_waits_for_a_lookup_slot() {
+        let (summary, lookups) =
+            notify_with_busy_lookups(2, std::time::Duration::from_secs(5)).await;
+        assert_eq!(lookups, 3, "two waits, then the real lookup");
+        assert!(
+            summary.last_reason.starts_with("transport error"),
+            "{}",
+            summary.last_reason
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_peer_gives_up_when_no_lookup_slot_frees_up() {
+        let (summary, lookups) =
+            notify_with_busy_lookups(usize::MAX, std::time::Duration::from_millis(600)).await;
+        assert_eq!(lookups, 3, "one try, then one after each of two waits");
+        assert_eq!(summary.unfederated.len(), 2, "every ref is reported");
+        assert_eq!(summary.last_reason, "no name lookup slot was free");
+    }
+
+    /// Push notifications must not use up the lookup slots of the shared client.
+    /// Here that client times out at once, so a push that went back to it would
+    /// notify nobody.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn a_push_notifies_peers_through_their_own_client(pool: sqlx::PgPool) {
+        let repo = tempfile::TempDir::new().unwrap();
+        u5_init_repo(repo.path());
+        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
+        let c2 = u5_commit_file(repo.path(), "a.txt", "two\n");
+        let (mut state, rec) = f2a_state(pool.clone(), "git", "z6notifyclient", "n1", false).await;
+        state.http_client = Arc::new(
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_nanos(1))
+                .build()
+                .unwrap(),
+        );
+        let mut peer = mockito::Server::new_async().await;
+        let notified = peer
+            .mock("POST", SYNC_NOTIFY_PATH)
+            .expect(1)
+            .create_async()
+            .await;
+        let last_seen = "2026-01-01T00:00:00Z";
+        seed_notify_peer(&pool, "did:key:zLive", &peer.url(), last_seen, true).await;
+
+        post_receive_replication_tail(
+            state.clone(),
+            rec.clone(),
+            vec![RefUpdate {
+                old_sha: c1,
+                new_sha: c2,
+                ref_name: "refs/heads/main".to_string(),
+            }],
+            repo.path().to_path_buf(),
+            F2A_PUSHER.to_string(),
+            None,
+            None,
+        )
+        .await;
+
+        let start = std::time::Instant::now();
+        while !notified.matched_async().await {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "the peer was never notified"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// The Pinata pin does not wait for the peers either.
