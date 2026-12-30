@@ -1983,7 +1983,11 @@ fn peer_ping_db_update(failed_once: &mut HashSet<String>, did: &str, ready: bool
 }
 
 /// Build the shared node HTTP client used for every outbound fan-out (sync
-/// trigger, profile/repo fetches, gossip announce + peer pings).
+/// trigger, profile/repo fetches, gossip announce).
+///
+/// The gossip round's peer `/ready` pings do not use this client: they use one
+/// built by [`build_gossip_ping_client`], with its own name lookup limit, so
+/// stalled peer lookups cannot use up the slots this client shares.
 ///
 /// No redirects: peer URLs are attacker-influenceable, so a `3xx` to a private
 /// address must not be followed (SSRF guard, #78/#93). Do NOT replace with
@@ -2168,6 +2172,13 @@ const GOSSIP_PING_LOOKUPS: usize = 4 * GOSSIP_PING_CONCURRENCY;
 /// How long a probe waits before it asks again for a lookup slot.
 const GOSSIP_PING_SLOT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long into a round a peer probe may keep retrying for a busy lookup slot.
+/// A system lookup that is stuck holds its slot past the resolver deadline, so
+/// without a bound a round could wait forever, holding up the next tick and
+/// shutdown polling in `gossip_task`. Peers left by the bound keep their row
+/// and are tried again next round.
+const GOSSIP_PING_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn gossip_ping_round(
     db: &Db,
     client: &reqwest::Client,
@@ -2175,45 +2186,85 @@ async fn gossip_ping_round(
     peers: Vec<db::PeerRecord>,
     permit: fn(std::net::IpAddr) -> bool,
 ) {
+    gossip_ping_round_with_slot_wait(
+        db,
+        client,
+        failed_once,
+        peers,
+        permit,
+        GOSSIP_PING_SLOT_WAIT,
+    )
+    .await;
+}
+
+async fn gossip_ping_round_with_slot_wait(
+    db: &Db,
+    client: &reqwest::Client,
+    failed_once: &mut HashSet<String>,
+    peers: Vec<db::PeerRecord>,
+    permit: fn(std::net::IpAddr) -> bool,
+    slot_wait: std::time::Duration,
+) {
     {
         let current_dids: HashSet<&str> = peers.iter().map(|peer| peer.did.as_str()).collect();
         failed_once.retain(|did| current_dids.contains(did.as_str()));
     }
+    let slot_deadline = tokio::time::Instant::now() + slot_wait;
+    let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // One result is recorded at a time, so a round holds at most one database
     // connection however many probes finish together.
     let failed_once = &tokio::sync::Mutex::new(failed_once);
     stream::iter(peers)
-        .for_each_concurrent(GOSSIP_PING_CONCURRENCY, |peer| async move {
-            // A refused URL counts as a failed probe, like a connection error.
-            let ok = if peer_url_literal_permitted(&peer.http_url, permit) {
-                // Wait for a lookup slot rather than skip the peer: skipping is
-                // instant, so a few stalled names would cost everyone after them
-                // their probe. Slots free up as the system calls return.
-                loop {
-                    let probe = probe_peer_readiness(client, &peer.http_url, OUTBOUND_HTTP_TIMEOUT);
-                    if let Some(ok) = probe.await {
-                        break ok;
+        .for_each_concurrent(GOSSIP_PING_CONCURRENCY, |peer| {
+            let skipped = Arc::clone(&skipped);
+            async move {
+                // A refused URL counts as a failed probe, like a connection error.
+                let ok = if peer_url_literal_permitted(&peer.http_url, permit) {
+                    // Wait for a lookup slot rather than skip the peer: skipping is
+                    // instant, so a few stalled names would cost everyone after them
+                    // their probe. Slots free up as the system calls return, up to
+                    // the round's wait bound.
+                    loop {
+                        let probe =
+                            probe_peer_readiness(client, &peer.http_url, OUTBOUND_HTTP_TIMEOUT);
+                        if let Some(ok) = probe.await {
+                            break ok;
+                        }
+                        let now = tokio::time::Instant::now();
+                        if now >= slot_deadline {
+                            // A busy slot says nothing about the peer, so leave its
+                            // row untouched for the next round.
+                            skipped.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        tokio::time::sleep(GOSSIP_PING_SLOT_RETRY.min(slot_deadline - now)).await;
                     }
-                    tokio::time::sleep(GOSSIP_PING_SLOT_RETRY).await;
-                }
-            } else {
-                warn!(did = %peer.did, "peer url refused by address policy; not pinging");
-                false
-            };
-            let mut failed_once = failed_once.lock().await;
-            match peer_ping_db_update(&mut failed_once, &peer.did, ok) {
-                Some(reachable) => {
-                    if let Err(error) = db.mark_peer_ping(&peer.did, reachable).await {
-                        warn!(did = %peer.did, err = %error, "failed to persist peer readiness");
+                } else {
+                    warn!(did = %peer.did, "peer url refused by address policy; not pinging");
+                    false
+                };
+                let mut failed_once = failed_once.lock().await;
+                match peer_ping_db_update(&mut failed_once, &peer.did, ok) {
+                    Some(reachable) => {
+                        if let Err(error) = db.mark_peer_ping(&peer.did, reachable).await {
+                            warn!(did = %peer.did, err = %error, "failed to persist peer readiness");
+                        }
                     }
+                    None => warn!(
+                        did = %peer.did,
+                        "peer readiness probe failed once; preserving previous federation status"
+                    ),
                 }
-                None => warn!(
-                    did = %peer.did,
-                    "peer readiness probe failed once; preserving previous federation status"
-                ),
             }
         })
         .await;
+    let skipped = skipped.load(Ordering::SeqCst);
+    if skipped > 0 {
+        warn!(
+            skipped,
+            "gossip lookup slots stayed busy; left peers for the next round"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2592,6 +2643,52 @@ mod gossip_ssrf_tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 3, "two waits, then a probe");
         assert!(failed_once.contains(did), "the real probe failed once");
+    }
+
+    // When every lookup slot stays busy, the round must still finish and leave
+    // the peer's row alone: a busy slot says nothing about the peer.
+    #[sqlx::test]
+    async fn gossip_ping_round_leaves_a_peer_after_the_lookup_slot_wait(pool: PgPool) {
+        use crate::resolver_policy::{Denial, ResolverPolicy};
+        let state = crate::test_support::test_state(pool.clone()).await;
+        let did = "did:key:z6MkGossipBusySlots";
+        let url = format!("http://{WITNESS_HOST}");
+        seed_gossip_peer(&pool, did, &url).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let policy = ResolverPolicy::new(
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Err(Denial::Busy) })
+            },
+            Duration::from_secs(5),
+            32,
+        );
+        let client = super::build_http_client_with(policy).unwrap();
+
+        let mut failed_once = HashSet::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            super::gossip_ping_round_with_slot_wait(
+                state.db.as_ref(),
+                &client,
+                &mut failed_once,
+                state.db.list_peers().await.unwrap(),
+                permit_all,
+                Duration::from_millis(30),
+            ),
+        )
+        .await
+        .expect("a round must not wait forever for lookup slots");
+
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "the peer was retried before the wait ran out"
+        );
+        assert!(
+            failed_once.is_empty(),
+            "a busy lookup slot must not count as a failed probe"
+        );
     }
 
     // A peer answering `/ready` with a 302 toward an internal address must not
