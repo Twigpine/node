@@ -660,9 +660,7 @@ mod tests {
         )
         .await
         .expect("the acquire deadline must fire while the download permit is held");
-        let err = outcome
-            .err()
-            .expect("a stalled acquire must not serve the file");
+        let err = outcome.expect_err("a stalled acquire must not serve the file");
         assert_eq!(
             err.into_response().status(),
             StatusCode::SERVICE_UNAVAILABLE,
