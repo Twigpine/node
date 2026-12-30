@@ -3401,6 +3401,38 @@ const MIGRATIONS: &[Migration] = &[
         // git refs, so SQL cannot tell which repo they were written against.
         stmts: &["ALTER TABLE issue_comments ADD COLUMN IF NOT EXISTS repo_id TEXT"],
     },
+    Migration {
+        version: 65,
+        name: "canonical_visibility_readers",
+        // A reader sent as a bare key was stored that way and never matched a
+        // signed caller, who carries the full DID. Rewrites those entries as
+        // `canonical_did` would, dropping duplicates. Lists the node cannot read
+        // deny everyone and stay as they are.
+        stmts: &[r#"WITH readers AS MATERIALIZED (
+                SELECT id, reader_dids::jsonb AS list FROM visibility_rules
+                WHERE CASE WHEN pg_input_is_valid(reader_dids, 'jsonb')
+                           THEN jsonb_typeof(reader_dids::jsonb) = 'array'
+                           ELSE FALSE END
+            ), named AS (
+                SELECT readers.id,
+                       CASE WHEN position(':' in e.did) = 0 THEN 'did:key:' || e.did
+                            ELSE e.did END AS did,
+                       min(e.ord) AS ord
+                FROM readers,
+                     jsonb_array_elements_text(readers.list) WITH ORDINALITY AS e(did, ord)
+                WHERE NOT jsonb_path_exists(readers.list, 'strict $[*] ? (@.type() != "string")')
+                  AND jsonb_path_exists(readers.list, 'strict $[*] ? (!(@ like_regex ":"))')
+                GROUP BY 1, 2
+            ), fixed AS (
+                UPDATE visibility_rules v SET reader_dids = n.list
+                FROM (SELECT id, jsonb_agg(did ORDER BY ord)::text AS list
+                      FROM named GROUP BY id) n
+                WHERE v.id = n.id
+                RETURNING v.repo_id
+            )
+            UPDATE repos SET policy_epoch = policy_epoch + 1
+            WHERE id IN (SELECT repo_id FROM fixed)"#],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -14642,6 +14674,10 @@ mod migration_tests {
         (
             64,
             "8fd19b5521bb70ea345bce6eb9679420f35e586b6905c6a2d65413ae4a50978e",
+        ),
+        (
+            65,
+            "4c694141e625b1366ab707388a58d848b47ee9cfe0854a12c44a9b0a025d6506",
         ),
     ];
 

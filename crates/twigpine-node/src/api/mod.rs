@@ -29,6 +29,8 @@ pub mod status;
 pub mod task_cursor;
 pub mod tasks;
 pub mod visibility;
+#[cfg(test)]
+mod visibility_reader_tests;
 pub mod webhooks;
 
 /// Resolve a repo for a read request and enforce path-scoped visibility.
