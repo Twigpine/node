@@ -708,4 +708,114 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1250)).await;
         drop(held);
     }
+
+    /// A stalled acquire while loading a manifest must shed with the retryable
+    /// 503 instead of holding the request, without cancelling the acquisition;
+    /// once the repository is available, a later call loads the manifest.
+    #[sqlx::test]
+    async fn load_manifest_bounds_acquire_without_cancelling_it(pool: sqlx::PgPool) {
+        use twigpine_core::model::manifest::MANIFEST_SCHEMA_V1;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("model");
+        std::fs::create_dir_all(&worktree).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let owner_did = "did:key:z6MkHfTestOwner";
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA_V1.to_string(),
+            repo: format!("{owner_did}/m"),
+            publisher_did: owner_did.to_string(),
+            license: "mit".to_string(),
+            parent: None,
+            files: vec![],
+            reconstruction: None,
+        };
+        let manifest_bytes = manifest.to_bytes().expect("manifest bytes");
+        std::fs::create_dir_all(worktree.join(".twigpine")).expect("mkdir");
+        std::fs::write(
+            worktree.join(".twigpine/model-release.json"),
+            &manifest_bytes,
+        )
+        .expect("manifest");
+        git(&["add", ".twigpine"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "manifest",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]);
+
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        crate::test_support::serve_repo_from(&mut state, &pool, owner_did, "m", &worktree);
+        let now = chrono::Utc::now();
+        let record = RepoRecord {
+            id: "repo-id".to_string(),
+            name: "m".to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: worktree.to_string_lossy().to_string(),
+            forked_from: None,
+            machine_id: None,
+        };
+        let release = ReleaseRow {
+            id: 1,
+            repo_id: record.id.clone(),
+            commit_sha: commit,
+            branch: "main".to_string(),
+            publisher_did: owner_did.to_string(),
+            state: "published".to_string(),
+            manifest_sha256: twigpine_core::cid::sha256_hex(&manifest_bytes),
+            failure_reason: None,
+            created_at: now.to_rfc3339(),
+            published_at: Some(now.to_rfc3339()),
+            request_digest: None,
+        };
+
+        let mut stalled = state.clone();
+        let mut cfg = (*stalled.config).clone();
+        cfg.git_acquire_timeout_secs = 1;
+        stalled.config = Arc::new(cfg);
+        stalled.repo_store = stalled
+            .repo_store
+            .clone()
+            .with_acquire_delay(Duration::from_secs(2));
+
+        let err = load_manifest(&stalled, &record, &release)
+            .await
+            .expect_err("a stalled acquire must not serve the manifest");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the first request gets the retryable 503"
+        );
+
+        // Let the detached acquisition complete, then retry: the repository is
+        // available and the manifest loads.
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        let loaded = load_manifest(&state, &record, &release)
+            .await
+            .expect("a retry after the acquire completes loads the manifest");
+        assert_eq!(loaded, manifest);
+    }
 }
