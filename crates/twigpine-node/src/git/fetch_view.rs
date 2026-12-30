@@ -7,7 +7,8 @@
 
 use super::smart_http::pkt_line_payloads;
 use super::visibility_pack::{
-    blob_paths_at, run_bounded_git_raw_with_env, withheld_from_pairs, ObjectPath, NO_REPLACE,
+    blob_paths_at, run_bounded_git_raw_with_env, run_bounded_git_streaming_with_env,
+    withheld_from_pairs, ObjectPath, NO_REPLACE,
 };
 use crate::db::VisibilityRule;
 use anyhow::{Context, Result};
@@ -74,6 +75,7 @@ impl RefSnapshot {
         deadline: Instant,
     ) -> Result<bool> {
         let mut input = String::new();
+        let mut pending = Vec::new();
         for want in wants {
             if self.tips.binary_search(want).is_ok() {
                 continue;
@@ -81,6 +83,7 @@ impl RefSnapshot {
             if !is_object_id(want) {
                 return Ok(false);
             }
+            pending.push(want.as_str());
             input.push_str(want);
             input.push('\n');
         }
@@ -102,7 +105,118 @@ impl RefSnapshot {
             deadline,
             NO_REPLACE,
         )?;
+        if !status.success() {
+            return Ok(false);
+        }
+        if out.is_empty() {
+            return Ok(true);
+        }
+        // `rev-list --objects` lists a wanted blob or tree even when `^tip`
+        // excludes it, so a non-empty output only proves an uncovered commit or
+        // a non-commit want. Ask each kind its own question: commits must be
+        // reachable from the tips, blobs and trees must be among the objects the
+        // tips reach. A tag no ref names cannot be reached from a commit.
+        let mut commits = Vec::new();
+        let mut objects = Vec::new();
+        for want in pending {
+            let (status, kind, _) = run_bounded_git_raw_with_env(
+                git_bin,
+                &["cat-file", "-t", want],
+                repo_path,
+                b"",
+                deadline,
+                NO_REPLACE,
+            )?;
+            if !status.success() {
+                return Ok(false);
+            }
+            match String::from_utf8_lossy(&kind).trim() {
+                "commit" => commits.push(want),
+                "blob" | "tree" => objects.push(want),
+                _ => return Ok(false),
+            }
+        }
+        if !commits.is_empty() && !self.commits_covered(&commits, repo_path, git_bin, deadline)? {
+            return Ok(false);
+        }
+        self.objects_covered(&objects, repo_path, git_bin, deadline)
+    }
+
+    /// Whether every commit in `wants` is an ancestor of one of the tips.
+    fn commits_covered(
+        &self,
+        wants: &[&str],
+        repo_path: &Path,
+        git_bin: &str,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let mut input = String::new();
+        for want in wants {
+            input.push_str(want);
+            input.push('\n');
+        }
+        for tip in &self.tips {
+            input.push('^');
+            input.push_str(tip);
+            input.push('\n');
+        }
+        let (status, out, _) = run_bounded_git_raw_with_env(
+            git_bin,
+            &["rev-list", "--objects", "--max-count=1", "--stdin"],
+            repo_path,
+            input.as_bytes(),
+            deadline,
+            NO_REPLACE,
+        )?;
         Ok(status.success() && out.is_empty())
+    }
+
+    /// Whether every blob or tree oid in `wants` appears among the objects the
+    /// tips reach. Streams the listing and stops as soon as all wants are found.
+    fn objects_covered(
+        &self,
+        wants: &[&str],
+        repo_path: &Path,
+        git_bin: &str,
+        deadline: Instant,
+    ) -> Result<bool> {
+        if wants.is_empty() {
+            return Ok(true);
+        }
+        if self.tips.is_empty() {
+            return Ok(false);
+        }
+        let mut pending: HashSet<String> = wants.iter().map(|want| want.to_string()).collect();
+        let mut input = String::new();
+        for tip in &self.tips {
+            input.push_str(tip);
+            input.push('\n');
+        }
+        let mut line = Vec::new();
+        let (status, _err, stopped) = run_bounded_git_streaming_with_env(
+            git_bin,
+            &["rev-list", "--objects", "--no-object-names", "--stdin"],
+            repo_path,
+            input.as_bytes(),
+            deadline,
+            NO_REPLACE,
+            &mut |chunk| {
+                line.extend_from_slice(chunk);
+                while let Some(end) = line.iter().position(|byte| *byte == b'\n') {
+                    let oid = String::from_utf8_lossy(&line[..end]);
+                    pending.remove(oid.trim());
+                    line.drain(..=end);
+                }
+                // Object ids are bounded in length, so a line that keeps growing
+                // is not one; stop reading rather than buffer without limit.
+                line.len() <= 128 && !pending.is_empty()
+            },
+        )?;
+        if stopped {
+            Ok(pending.is_empty())
+        } else {
+            Ok(status.success() && pending.is_empty())
+        }
     }
 }
 
@@ -374,6 +488,45 @@ mod tests {
         ] {
             assert!(!covers(&[uncovered]), "{uncovered:?}");
             assert!(!covers(&[&second, uncovered]), "tip and {uncovered:?}");
+        }
+    }
+
+    /// `rev-list --objects` prints a wanted blob or tree even when `^tip`
+    /// excludes it, so a snapshot must check non-commit wants against the
+    /// objects its tips reach. A reachable blob or tree was classified by the
+    /// walk; one that only exists outside the tips was not.
+    #[test]
+    fn a_snapshot_covers_reachable_blobs_and_trees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        commit(dir, "a", "a");
+        let snap = snapshot(dir);
+        let blob = git(dir, &["rev-parse", "HEAD:a"]);
+        let tree = git(dir, &["rev-parse", "HEAD^{tree}"]);
+        // An object the snapshot's tips cannot reach: only a later commit names it.
+        let later = commit(dir, "b", "b");
+        let later_blob = git(dir, &["rev-parse", "HEAD:b"]);
+        let later_tree = git(dir, &["rev-parse", "HEAD^{tree}"]);
+
+        for covered in [&blob, &tree] {
+            let wants = vec![covered.clone()];
+            assert!(
+                snap.covers(&wants, dir, "git", deadline()).unwrap(),
+                "reachable {covered} must be covered"
+            );
+        }
+        for uncovered in [&later, &later_blob, &later_tree] {
+            let wants = vec![uncovered.clone()];
+            assert!(
+                !snap.covers(&wants, dir, "git", deadline()).unwrap(),
+                "unreachable {uncovered} must not be covered"
+            );
+            let wants = vec![blob.clone(), uncovered.clone()];
+            assert!(
+                !snap.covers(&wants, dir, "git", deadline()).unwrap(),
+                "a reachable blob must not make {uncovered} covered"
+            );
         }
     }
 

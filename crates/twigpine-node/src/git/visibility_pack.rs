@@ -336,7 +336,7 @@ pub(crate) fn run_bounded_git_streaming(
 
 /// [`run_bounded_git_streaming`] with extra environment variables.
 #[cfg(unix)]
-fn run_bounded_git_streaming_with_env(
+pub(super) fn run_bounded_git_streaming_with_env(
     git_bin: &str,
     args: &[&str],
     repo_path: &Path,
@@ -380,7 +380,7 @@ pub(crate) fn run_bounded_git_streaming(
 
 /// Non-Unix fallback: buffers, then delivers the output to the sink in one piece.
 #[cfg(not(unix))]
-fn run_bounded_git_streaming_with_env(
+pub(super) fn run_bounded_git_streaming_with_env(
     git_bin: &str,
     args: &[&str],
     repo_path: &Path,

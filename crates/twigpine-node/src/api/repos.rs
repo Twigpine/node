@@ -10364,6 +10364,31 @@ mod tests {
         assert!(got.contains(&f.blob(&advertised, "a.txt")));
     }
 
+    /// A fetch may name any object its refs reach, including a blob or tree by
+    /// oid. Those objects were classified with the snapshot, so a path-ruled repo
+    /// serves them; only an object outside the snapshot's reach is refused.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_serves_a_reachable_blob_and_tree_but_not_an_unknown_object(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchobjects").await;
+        let tip = u5_commit_file(&f.repo, "docs/a.txt", "hello");
+        let blob = f.blob(&tip, "docs/a.txt");
+        let tree = u5_git(&f.repo, &["rev-parse", &format!("{tip}^{{tree}}")]);
+
+        let got = f.fetch(None, &blob).await.expect("a reachable blob");
+        assert!(got.contains(&blob));
+
+        let got = f.fetch(None, &tree).await.expect("a reachable tree");
+        assert!(got.contains(&tree));
+        assert!(got.contains(&blob));
+
+        let unknown = "1".repeat(40);
+        match f.fetch(None, &unknown).await {
+            Err(AppError::BadRequest(_)) => {}
+            other => panic!("expected a 400 for an unknown object, got {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     #[sqlx::test]
     async fn fetch_by_the_owner_skips_the_history_walk(pool: sqlx::PgPool) {
