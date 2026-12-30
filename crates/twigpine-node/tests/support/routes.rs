@@ -87,10 +87,6 @@ pub enum Reach {
     None,
     /// The authorized reader/owner issues the same request and gets 2xx.
     ReaderReads,
-    /// A sibling PUBLIC path on the same repo returns 2xx-with-content, proving
-    /// the 404 is path-scoped withholding, not a blanket/absent 404. Mirrors the
-    /// existing U7/U8/anon_ipfs cases in `tests/deny_harness.rs`.
-    SiblingPublic(&'static str),
     /// The same anonymous probe on the public repo, with a required query.
     PublicRepoWithQuery(&'static str),
 }
@@ -156,8 +152,7 @@ pub enum IdSource {
 
 /// One deny-bearing route. `path` is a template with `{owner}`/`{repo}`/`{id}`
 /// /`{number}`/`{*path}` placeholders the probe generator (U2) fills from the
-/// fixture. `needs` names the seeded sub-entities the path requires (empty for
-/// owner-gate rows: the gate fires before the entity lookup).
+/// fixture.
 #[derive(Debug, Clone, Copy)]
 pub struct Row {
     pub method: &'static str,
@@ -168,8 +163,6 @@ pub struct Row {
     /// Sample request body (JSON) or `None`. JSON bodies drive the
     /// `Content-Type: application/json` the probe attaches to clear the extractor.
     pub body: Option<&'static str>,
-    /// Seeded sub-entities the path template consumes.
-    pub needs: &'static [&'static str],
     /// Positive-twin strategy for read-gate rows.
     pub reach: Reach,
     /// For `MultiPrincipalGate` rows, the authorizing arms this gate must drive
@@ -204,7 +197,6 @@ pub enum AnonRead {
     Deny401,
 }
 
-const NO_ENTITY: &[&str] = &[];
 const NO_PRINCIPAL: &[Principal] = &[];
 
 /// The deny-bearing route set. Owner-gate and signature-required tranches are
@@ -220,7 +212,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "pulls::merge_pr",
             body: None,
-            needs: &["pr_number"],
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -237,7 +228,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "status::create_status",
             body: Some(r#"{"state":"pending","context":"ci/build"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -252,7 +242,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::MultiPrincipalGate,
             handler: "pulls::close_pr",
             body: None,
-            needs: &["pr_number"],
             reach: Reach::None,
             principals: &[Principal::Owner, Principal::Author],
             id_source: IdSource::Fixed,
@@ -264,7 +253,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::MultiPrincipalGate,
             handler: "issues::close_issue",
             body: None,
-            needs: &["issue_id"],
             reach: Reach::None,
             principals: &[Principal::Owner, Principal::Author],
             id_source: IdSource::IssueId,
@@ -279,7 +267,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::MultiPrincipalGate,
             handler: "bounties::dispute_bounty",
             body: None,
-            needs: &["bounty_id"],
             reach: Reach::None,
             principals: &[Principal::Creator, Principal::Claimant],
             id_source: IdSource::BountyId,
@@ -301,7 +288,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // pr_id is a free-text column (no FK); any string clears serde and
             // the UPDATE. The gate fires before the value is used.
             body: Some(r#"{"pr_id":"1"}"#),
-            needs: &["claimed_bounty_id"],
             reach: Reach::None,
             principals: &[Principal::Claimant],
             id_source: IdSource::ClaimedBountyId,
@@ -316,7 +302,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // JSON object clears the Json extractor; a missing body would 4xx at
             // the extractor, before the gate under test.
             body: Some(r#"{}"#),
-            needs: &["submitted_bounty_id"],
             reach: Reach::None,
             principals: &[Principal::Creator],
             id_source: IdSource::SubmittedBountyId,
@@ -328,7 +313,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::MultiPrincipalGate,
             handler: "bounties::cancel_bounty",
             body: None,
-            needs: &["open_bounty_id"],
             reach: Reach::None,
             principals: &[Principal::Creator],
             id_source: IdSource::OpenBountyId,
@@ -340,7 +324,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "webhooks::create_webhook",
             body: Some(r#"{"url":"https://e.example/h","events":["*"]}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -352,7 +335,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "webhooks::delete_webhook",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -370,7 +352,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "webhooks::list_webhooks",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -382,7 +363,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "labels::add_label",
             body: Some(r#"{"label":"bug"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -394,7 +374,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "labels::remove_label",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -408,7 +387,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // The owner twin really writes this; the stranger probes never reach
             // the write.
             body: Some(r#"{"homepage":"https://example.com/project"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -420,7 +398,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "protect::protect_branch",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -432,7 +409,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "protect::unprotect_branch",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -448,7 +424,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // before the owner check, and a "/"-withholding rule would 404 every
             // later stranger probe on this repo instead of reaching their gates.
             body: Some(r#"{"path_glob":"/swept-scope","reader_dids":[]}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -461,7 +436,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             handler: "visibility::remove_visibility",
             // Removes the rule the set_visibility twin created above.
             body: Some(r#"{"path_glob":"/swept-scope"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -475,7 +449,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "visibility::list_visibility",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -489,7 +462,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::SignatureRequired,
             handler: "repos::git_receive_pack",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -511,7 +483,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::get_repo",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -526,7 +497,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "stars::get_star_status",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -538,7 +508,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::get_icaptcha_proof",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -550,7 +519,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "encrypted::replicate_encrypted_blobs",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -562,7 +530,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::list_commits",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -574,7 +541,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::list_tags",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -586,7 +552,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::get_tree_root",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -595,7 +560,7 @@ pub fn deny_bearing_routes() -> &'static [Row] {
         // Path-scoped read: get_blob gates on "/{path}" (repos.rs:390). The
         // fully-private fixture repo denies any path to anon (404); the owner
         // reads the seeded blob at content_path and gets 2xx bytes. (Path-scoped
-        // subtree WITHHOLDING on a *public* repo — the SiblingPublic twin — is
+        // subtree WITHHOLDING on a *public* repo is
         // already covered by the U7/U8 cases in deny_harness.rs.)
         Row {
             method: "GET",
@@ -603,7 +568,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::get_blob",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -615,7 +579,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::list_refs",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -627,7 +590,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "issues::list_issues",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -639,7 +601,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "labels::list_labels",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -651,7 +612,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "certs::list_certs",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -663,7 +623,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "events::list_repo_events",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -675,7 +634,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "pulls::list_prs",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -687,7 +645,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "changelog::get_changelog",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -699,7 +656,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "bounties::list_repo_bounties",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -711,7 +667,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "visibility::withheld_paths",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -723,7 +678,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "visibility::mirror_visibility",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::PublicRepoWithQuery("nonce=4c4dcebf-61e7-453e-a431-ba340dbaf46d"),
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -735,7 +689,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "encrypted::list_encrypted_blobs",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -755,7 +708,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "issues::get_issue",
             body: None,
-            needs: &["priv_issue_id"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::PrivIssueId,
@@ -769,7 +721,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "issues::list_issue_comments",
             body: None,
-            needs: &["priv_issue_id"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::PrivIssueId,
@@ -782,7 +733,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "pulls::get_pr",
             body: None,
-            needs: &["priv_pr"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -799,7 +749,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "pulls::get_pr_diff",
             body: None,
-            needs: &["priv_pr"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -813,7 +762,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "pulls::list_reviews",
             body: None,
-            needs: &["priv_pr"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -825,7 +773,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "pulls::list_comments",
             body: None,
-            needs: &["priv_pr"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -840,7 +787,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "status::pull_request_status",
             body: None,
-            needs: &["priv_pr"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -857,7 +803,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "status::commit_status",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -869,7 +814,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "events::list_repo_push_events",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -886,7 +830,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "certs::get_cert",
             body: None,
-            needs: &["cert_id"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::CertId,
@@ -900,7 +843,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "bounties::get_bounty",
             body: None,
-            needs: &["priv_bounty_id"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::PrivBountyId,
@@ -917,7 +859,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "repos::get_tree",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -937,7 +878,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "replicas::list_replicas",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -949,7 +889,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "protect::list_protected_branches",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -971,7 +910,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "webhooks::list_webhooks",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -995,7 +933,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // delegator_did must equal the signer (tasks.rs:101). Stranger names the
             // owner -> mismatch -> 403; owner names the owner -> match -> 201.
             body: Some(r#"{"kind":"review","capability":"read","delegator_did":"{owner}"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -1010,7 +947,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // before the DB claim, so the stranger 403 leaves the pending task for
             // the owner control to claim.
             body: Some(r#"{"assignee_did":"{owner}"}"#),
-            needs: &["claimable_task_id"],
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::ClaimableTaskId,
@@ -1025,7 +961,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // (register.rs:50) so the 403 is reached, so `{owner}` is a real DID.
             // `message` is an unknown field serde ignores.
             body: Some(r#"{"did":"{owner}","capabilities":[],"message":"probe"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -1039,7 +974,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // Caller must equal the task's STORED assignee (tasks.rs:220). Driven
             // against a claimed task: stranger -> 403, the assignee arm -> 200.
             body: Some(r#"{"result":"ok"}"#),
-            needs: &["completable_task_id"],
             reach: Reach::None,
             principals: &[Principal::Assignee],
             id_source: IdSource::CompletableTaskId,
@@ -1054,7 +988,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // claimed task so the assignee twin (claimed -> failed) does not race
             // complete_task's.
             body: Some(r#"{"reason":"x"}"#),
-            needs: &["failable_task_id"],
             reach: Reach::None,
             principals: &[Principal::Assignee],
             id_source: IdSource::FailableTaskId,
@@ -1073,7 +1006,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // Option<Json<OpenSessionBody>> accepts an empty object; the owner
             // twin then creates a session (201, Not403).
             body: Some(r#"{}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -1089,7 +1021,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             // it a 500 today, a real on-disk repo would make it 400), which is
             // still a Not403 twin.
             body: Some(r#"{"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"main"}"#),
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -1104,7 +1035,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::OwnerGate,
             handler: "models::get_model_session",
             body: None,
-            needs: NO_ENTITY,
             reach: Reach::None,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -1119,7 +1049,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "models::get_model_session",
             body: None,
-            needs: &["model_session"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,
@@ -1134,7 +1063,6 @@ pub fn deny_bearing_routes() -> &'static [Row] {
             gate: GateClass::ReadGate,
             handler: "models::get_model_release",
             body: None,
-            needs: &["model_release"],
             reach: Reach::ReaderReads,
             principals: NO_PRINCIPAL,
             id_source: IdSource::Fixed,

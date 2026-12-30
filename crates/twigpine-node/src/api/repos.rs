@@ -16190,11 +16190,7 @@ mod tests {
             .await
             .unwrap();
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
-        let purged = state
-            .db
-            .purge_completed_receive_pack_requests_returning(&cutoff, 100)
-            .await
-            .unwrap();
+        let (purged, _) = state.db.purge_terminal_batch(&cutoff, 100).await.unwrap();
         assert!(
             purged.iter().any(|(id, _)| id == &req_id),
             "empty terminal aggregate is purge-eligible, got {purged:?}"
