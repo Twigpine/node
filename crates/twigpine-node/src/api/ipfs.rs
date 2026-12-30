@@ -2542,11 +2542,13 @@ mod closed_pool_tests {
         }
         let content1 = b"pins follow-through one\n";
         let content2 = b"pins follow-through two\n";
+        let content3 = b"pins follow-through three\n";
         let tmp = tempfile::TempDir::new().unwrap();
         let work = tmp.path().join("work-pins-list");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("one.txt"), content1).unwrap();
         std::fs::write(work.join("two.txt"), content2).unwrap();
+        std::fs::write(work.join("three.txt"), content3).unwrap();
         run_git(
             &["init", "-q", "--object-format=sha256", "-b", "main"],
             &work,
@@ -2566,6 +2568,7 @@ mod closed_pool_tests {
         };
         let sha_local = oid_of("HEAD:one.txt");
         let sha_dual = oid_of("HEAD:two.txt");
+        let sha_pinata_same = oid_of("HEAD:three.txt");
         let raw1 = raw_cid_for(content1);
         let raw4 = raw_cid_for(content2);
         db.upsert_mirror_repo(
@@ -2606,7 +2609,7 @@ mod closed_pool_tests {
         //   -------------------+--------------+---------------+-----------+-----------
         //   local-only         | true         | false          | raw       | null
         //   pinata-only (raw)  | false        | true           | null      | provider
-        //   pinata-only (null) | false        | true           | null      | raw(=provider)
+        //   pinata-only (same) | false        | true           | null      | raw(=provider)
         //   dual               | true         | true           | raw       | provider
         //   legacy provider key| true         | false          | null      | null
         //
@@ -2637,12 +2640,10 @@ mod closed_pool_tests {
             .await
             .unwrap();
 
-        // (3) pinata-only (raw == provider): `record_pinata_cid` stores
-        // `cid = NULL` so the resolver key isn't aliased to a dag-pb
-        // provider CID that doesn't hash to the raw bytes (#173).
-        let sha_pinata_null = "sha_p2_pinata_only_null_cid";
-        let same = "QmPinataOnlyCidRawEqualsProvider";
-        db.record_pinata_cid(sha_pinata_null, same, same, Some(&rec.id), i64::MAX)
+        // (3) pinata-only (raw == provider): the key is stored, so the object
+        // resolves, but the listing must not call it a local pin.
+        let same = raw_cid_for(content3);
+        db.record_pinata_cid(&sha_pinata_same, &same, &same, Some(&rec.id), i64::MAX)
             .await
             .unwrap();
 
@@ -2776,8 +2777,8 @@ mod closed_pool_tests {
         // carry it — remote-only state is visible through `pinata_cid`
         // alone.
         assert_pin(sha_pinata_raw, false, true, None, Some(pinata2));
-        // (3) pinata-only (raw == provider) — cid NULL, pinata_cid set
-        assert_pin(sha_pinata_null, false, true, None, Some(same));
+        // (3) pinata-only (raw == provider)
+        assert_pin(&sha_pinata_same, false, true, None, Some(same.as_str()));
         // (4) dual
         assert_pin(&sha_dual, true, true, Some(raw4.as_str()), Some(pinata4));
         // (5) legacy provider key: no local field carries the dag-pb
@@ -2802,7 +2803,7 @@ mod closed_pool_tests {
         for (sha, expected) in [
             (sha_local.as_str(), true),
             (sha_pinata_raw, false),
-            (sha_pinata_null, false),
+            (sha_pinata_same.as_str(), false),
             (sha_dual.as_str(), true),
             (sha_legacy, true),
         ] {
@@ -2816,12 +2817,16 @@ mod closed_pool_tests {
         // Follow-through: every non-null local key in the response must
         // resolve through `GET /ipfs/{cid}`. The local-only and dual rows
         // above name real blobs on disk in a public repo, so both must
-        // serve their exact bytes; the Pinata-only and legacy rows carry
-        // no local key and have nothing to follow.
+        // serve their exact bytes, and so must the object whose raw CID is
+        // also its Pinata CID. The other rows have nothing to follow.
         let follow_router = Router::new()
             .route("/ipfs/{cid}", axum::routing::get(get_by_cid))
             .with_state(state.clone());
-        for (raw, content) in [(&raw1, &content1[..]), (&raw4, &content2[..])] {
+        for (raw, content) in [
+            (&raw1, &content1[..]),
+            (&raw4, &content2[..]),
+            (&same, &content3[..]),
+        ] {
             let resp = follow_router
                 .clone()
                 .oneshot(
