@@ -1685,7 +1685,13 @@ pub(crate) fn claim_fork_disk_path(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if let Err(e) = std::fs::write(&path, attempt.as_str()) {
+    // Write aside and rename: a failed write must not truncate an existing
+    // unresolved stamp, which would lose the only record of the kept clone and
+    // leave its archive unfinishable until an operator cleans it up.
+    let staged = path.with_extension("fork-attempt.new");
+    if let Err(e) =
+        std::fs::write(&staged, attempt.as_str()).and_then(|()| std::fs::rename(&staged, &path))
+    {
         warn!(
             path = %disk_path.display(),
             err = %e,
@@ -10699,6 +10705,29 @@ pub(crate) mod tests {
             "the stored archive must survive"
         );
         fork.mock.shutdown();
+    }
+
+    /// A failed stamp claim must leave an existing unresolved mark intact, so a
+    /// retry can still resume the kept clone instead of starting a new attempt
+    /// over an archive it can no longer finish.
+    #[test]
+    fn a_failed_stamp_claim_preserves_the_unresolved_stamp() {
+        let repos = TempDir::new().unwrap();
+        let disk = repos.path().join("owner").join("kept.git");
+        std::fs::create_dir_all(&disk).unwrap();
+        let stamp = fork_attempt_path(&disk).unwrap();
+        let original = format!("first-attempt\n{UNRESOLVED_FORK_SOURCE}source-id 7\n");
+        std::fs::write(&stamp, &original).unwrap();
+        // A directory at the staged path makes the write fail for every user.
+        std::fs::create_dir(stamp.with_extension("fork-attempt.new")).unwrap();
+
+        let attempt = PublishAttemptId::new();
+        assert!(claim_fork_disk_path(&disk, &attempt).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&stamp).unwrap(),
+            original,
+            "a failed claim must not truncate the existing unresolved stamp"
+        );
     }
 
     /// Only a clone marked unresolved is resumed. A stamp alone can also mean a
