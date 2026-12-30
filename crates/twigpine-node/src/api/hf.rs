@@ -368,6 +368,40 @@ pub async fn hf_refs(
     .into_response())
 }
 
+/// Acquire the repository for a Git-stored HF resolve under the read deadline
+/// (`git_acquire_timeout_secs`), then take a download permit.
+///
+/// The order matters: taking the permit first would let a cold or stalled
+/// archive fetch pin a download slot (and starve every other HF download) for
+/// as long as the backend takes to answer. The acquire is bounded so a stalled
+/// fetch sheds with a retryable 503 instead.
+async fn acquire_git_resolve_source(
+    state: &AppState,
+    record: &RepoRecord,
+) -> Result<(std::path::PathBuf, tokio::sync::OwnedSemaphorePermit), AppError> {
+    let deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
+    let disk_path = tokio::time::timeout(
+        deadline,
+        state.repo_store.acquire(&record.owner_did, &record.name),
+    )
+    .await
+    .map_err(|_elapsed| {
+        tracing::warn!(
+            repo = %record.name,
+            "repo acquire timed out during HF resolve; shedding with 503"
+        );
+        AppError::Overloaded("git service acquisition timed out, retry shortly".into())
+    })?
+    .map_err(crate::api::repos::acquire_app_error)?;
+    let permit = state
+        .model_download_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("download semaphore closed")))?;
+    Ok((disk_path, permit))
+}
+
 /// `HEAD|GET /hf/{owner}/{repo}/resolve/{rev}/{*path}`, byte-exact,
 /// resumable file bytes (KTD9). `X-Repo-Commit` rides every answer that
 /// resolved a release (200/206/304/416/`EntryNotFound`), so a client can
@@ -488,30 +522,14 @@ pub async fn hf_resolve(
         return Ok(resp);
     }
 
-    let store: Arc<dyn BlockStore> = state
-        .block_store
-        .clone()
-        .ok_or_else(|| AppError::NotFound("model hosting not enabled".into()))?;
-    // Bound concurrent model downloads: a stalled reader upstream must not
-    // starve every other consumer of the node. Owned so the permit can ride
-    // the response stream: a chunked body pulls blocks after this handler
-    // returns, long past a borrowed permit's drop.
-    let permit = state
-        .model_download_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::Internal(anyhow::anyhow!("download semaphore closed")))?;
-
     let body = match file.storage {
         StorageKind::Git => {
             // Git-stored files are under the chunking threshold, so one
             // blob read is bounded by definition; a ranged answer slices it.
-            let disk_path = state
-                .repo_store
-                .acquire(&record.owner_did, &record.name)
-                .await
-                .map_err(crate::api::repos::acquire_app_error)?;
+            // Acquire the repo under the read deadline BEFORE taking a
+            // download permit: a cold or stalled archive fetch must not pin
+            // a permit and starve every other HF download.
+            let (disk_path, permit) = acquire_git_resolve_source(&state, &record).await?;
             let bytes = git_show(&state.git_bin, &disk_path, &release.commit_sha, &file.path)
                 .await?
                 .ok_or_else(|| {
@@ -521,6 +539,9 @@ pub async fn hf_resolve(
                         file.path
                     ))
                 })?;
+            // The bytes are in memory now; release the download slot before
+            // building the response body.
+            drop(permit);
             match spec {
                 RangeSpec::Full => Body::from(bytes),
                 RangeSpec::Single { start, .. } => {
@@ -532,6 +553,20 @@ pub async fn hf_resolve(
             }
         }
         StorageKind::Chunked => {
+            let store: Arc<dyn BlockStore> = state
+                .block_store
+                .clone()
+                .ok_or_else(|| AppError::NotFound("model hosting not enabled".into()))?;
+            // Bound concurrent model downloads: a stalled reader upstream must not
+            // starve every other consumer of the node. Owned so the permit can ride
+            // the response stream: a chunked body pulls blocks after this handler
+            // returns, long past a borrowed permit's drop.
+            let permit = state
+                .model_download_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::Internal(anyhow::anyhow!("download semaphore closed")))?;
             let rec_ref = manifest.reconstruction.as_ref().ok_or_else(|| {
                 AppError::Internal(anyhow::anyhow!(
                     "release {} chunked file has no reconstruction ref",
@@ -574,4 +609,74 @@ pub async fn hf_resolve(
     *resp.status_mut() = status;
     resp.headers_mut().extend(out_headers);
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A stalled repo acquire must shed with a retryable 503 on the read
+    /// deadline without taking a download permit, so other HF downloads are
+    /// not starved behind it.
+    #[sqlx::test]
+    async fn git_resolve_bounds_acquire_before_taking_a_download_permit(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        let mut cfg = (*state.config).clone();
+        cfg.git_acquire_timeout_secs = 1;
+        state.config = Arc::new(cfg);
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_acquire_delay(Duration::from_secs(5));
+        state.model_download_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        // Hold the only download permit: a handler that takes the permit before
+        // acquiring would wait on it instead of reaching the acquire deadline.
+        let held = state
+            .model_download_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let record = RepoRecord {
+            id: "repo-id".to_string(),
+            name: "m".to_string(),
+            owner_did: "did:key:z6MkHfTestOwner".to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: "/unused/m".to_string(),
+            forked_from: None,
+            machine_id: None,
+        };
+
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            acquire_git_resolve_source(&state, &record),
+        )
+        .await
+        .expect("the acquire deadline must fire while the download permit is held");
+        let err = outcome
+            .err()
+            .expect("a stalled acquire must not serve the file");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the client must get the retryable 503"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the handler must not wait for the download permit"
+        );
+        assert_eq!(
+            state.model_download_semaphore.available_permits(),
+            0,
+            "the held download permit must not have been consumed"
+        );
+        drop(held);
+    }
 }
