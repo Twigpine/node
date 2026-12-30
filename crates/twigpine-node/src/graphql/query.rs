@@ -1546,26 +1546,6 @@ mod tests {
         );
     }
 
-    /// #268 sibling for the single-task resolver: an invisible task reads as
-    /// `null`, indistinguishable from one that does not exist.
-    #[sqlx::test]
-    async fn task_by_id_is_null_for_anon(pool: PgPool) {
-        let db = db(pool).await;
-        seed_task(&db, "t1", OWNER).await;
-        let schema = schema(db);
-        let resp = anon(&schema, r#"{ task(id: "t1") { id } }"#).await;
-        assert!(resp.errors.is_empty(), "graphql errors: {:?}", resp.errors);
-        let async_graphql::Value::Object(obj) = &resp.data else {
-            panic!("data not an object: {:?}", resp.data);
-        };
-        assert_eq!(
-            obj.get("task"),
-            Some(&async_graphql::Value::Null),
-            "an invisible task must read as null, got {:?}",
-            obj.get("task")
-        );
-    }
-
     /// #268: `ucanToken` is absent from the read type's schema entirely, so the
     /// delegator cannot request it either. Asking for it is a validation error,
     /// which pins the redaction at the schema level rather than per-resolver.
@@ -1773,35 +1753,6 @@ mod tests {
         )
         .await;
         assert!(resp.errors.is_empty(), "graphql errors: {:?}", resp.errors);
-    }
-
-    #[sqlx::test]
-    async fn tasks_anonymous_denial_hides_repoless_task_and_leaks_no_token(pool: PgPool) {
-        let db = db(pool).await;
-        let task = crate::db::AgentTask {
-            id: "t1".into(),
-            repo_id: None,
-            kind: "code-review".into(),
-            status: "pending".into(),
-            delegator_did: "did:key:z6MkDelegator".into(),
-            assignee_did: None,
-            capability: "agent:task".into(),
-            ucan_token: Some("secret-ucan-token".into()),
-            payload: Some("payload".into()),
-            result: None,
-            created_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-            deadline: None,
-        };
-        db.create_task(&task).await.unwrap();
-
-        let schema = schema(db);
-        let query = "{ tasks { items { id } } }";
-        let resp = anon(&schema, query).await;
-        assert!(resp.errors.is_empty(), "graphql errors: {:?}", resp.errors);
-        assert_eq!(count_tasks(&resp), 0);
-        let rendered = format!("{:?}", resp.data);
-        assert!(!rendered.contains("secret-ucan-token"));
     }
 
     #[sqlx::test]

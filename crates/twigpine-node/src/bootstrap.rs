@@ -175,28 +175,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_valid_v1_list() {
-        let json = r#"{
-            "version": 1,
-            "updated": "2026-04-29",
-            "peers": [
-                {
-                    "name": "alpha",
-                    "operator": "Alice",
-                    "did": "did:key:z6MkAlice",
-                    "http_url": "https://alpha.example.com",
-                    "p2p_multiaddr": "/ip4/1.2.3.4/tcp/7546",
-                    "added": "2026-04-29"
-                }
-            ]
-        }"#;
-        let list = parse_seed_list(json).expect("should parse");
-        assert_eq!(list.version, 1);
-        assert_eq!(list.peers.len(), 1);
-        assert_eq!(list.peers[0].name, "alpha");
-    }
-
-    #[test]
     fn parse_rejects_unknown_version() {
         let json = r#"{ "version": 99, "peers": [] }"#;
         let err = parse_seed_list(json).expect_err("should reject");

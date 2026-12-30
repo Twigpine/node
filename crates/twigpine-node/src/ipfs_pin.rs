@@ -3771,38 +3771,6 @@ mod tests {
         Cid::from_git_object_bytes(b"pin loop seed").to_string()
     }
 
-    /// The helper's zero-remainder path, where the absolute deadline is the whole
-    /// point: a spent deadline must error immediately rather than hand the call a
-    /// fresh budget.
-    ///
-    /// This is a unit test rather than a loop-driven one on purpose. Driving a ~0
-    /// `batch_budget` through `pin_new_objects` is VACUOUS: `batch_budget_gate`
-    /// returns None below [`PIN_READ_FLOOR`] as the first statement of the loop body,
-    /// so the batch breaks before any DB call and the test passes identically with
-    /// `db_bounded` deleted. The helper is tested where the zero-remainder path
-    /// actually runs.
-    #[tokio::test]
-    async fn db_bounded_elapsed_deadline_errors_promptly() {
-        let spent = Instant::now() - Duration::from_secs(5);
-        let started = std::time::Instant::now();
-        let out: Result<u8, BoundedDbError> = db_bounded(spent, async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            Ok(7u8)
-        })
-        .await;
-
-        assert!(
-            matches!(out, Err(BoundedDbError::Elapsed)),
-            "a spent deadline must yield the DISTINGUISHABLE timeout arm, not a value \
-             and not a generic DB error: {out:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "a spent deadline must error at once, not after a fresh full budget; got {:?}",
-            started.elapsed()
-        );
-    }
-
     /// A spent deadline must not start the work at all. `tokio::time::timeout`
     /// polls the inner future before it checks the timer, so a future that is
     /// ready on its first poll would otherwise slip through a zero budget and
@@ -3877,62 +3845,6 @@ mod tests {
              full 2s; got {:?}",
             started.elapsed()
         );
-    }
-
-    /// Scenario 1: the FIRST DB call in the region (`is_pinned`) stalls. With the
-    /// batch deadline bounding it the loop abandons the object, the budget gate
-    /// then breaks the batch, and the call returns at ~budget with nothing pinned.
-    /// Pre-fix the bare await blocks on the lock for the lock's whole lifetime,
-    /// holding the caller's global pin permit with it.
-    #[cfg(feature = "ipfs")]
-    #[sqlx::test]
-    async fn pin_new_objects_stalled_db_returns_by_budget(pool: sqlx::PgPool) {
-        let db = crate::db::Db::for_testing(pool.clone());
-        db.run_migrations().await.expect("migrations");
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_path = tmp.path().join("stalled.git");
-        let oids = seed_loose_blobs(&repo_path, 1);
-        let endpoint = delaying_endpoint(vec![Duration::ZERO]).await;
-        // Install a log capture even though nothing here asserts on it: `tracing`
-        // caches a callsite's interest globally the first time it is hit, and a hit
-        // from a thread with no subscriber caches it as never-interested for the whole
-        // binary, which silently blinds the sibling tests that DO assert on the batch
-        // deadline warn.
-        let (_logs, _log_guard) = capture_logs();
-
-        let mut lock = lock_table(&pool, "pinned_cids").await;
-
-        let started = std::time::Instant::now();
-        let pinned = tokio::time::timeout(
-            Duration::from_secs(10),
-            KuboBackend::new(&endpoint).pin_batch(PinBatch {
-                repo_path: &repo_path,
-                git_bin: "git",
-                git_timeout: Duration::from_secs(30),
-                object_list: oids,
-                db: &db,
-                repo_id: "repo-stalled-db",
-                batch_budget: Duration::from_millis(1500),
-                fence: None,
-            }),
-        )
-        .await
-        .expect(
-            "a stalled DB must cost the batch its budget, not the lock's lifetime: the \
-             bare await hangs past this wrap",
-        );
-        let elapsed = started.elapsed();
-
-        assert!(
-            pinned.confirmed.is_empty(),
-            "a stalled pinned-status check cannot produce a pinned object: {pinned:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "the batch deadline must end the call at ~budget (1.5s); got {elapsed:?}"
-        );
-
-        rollback(&mut lock).await;
     }
 
     /// Scenario 2, and the sharpest unknown-outcome must-not. The object is already

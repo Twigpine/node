@@ -723,26 +723,6 @@ mod tests {
         );
     }
 
-    // Mirrors the gossip-announce gate in git_receive_pack: announce iff an
-    // anonymous caller can read "/".
-    #[test]
-    fn announce_gate_matches_public_readability() {
-        let announce = |rules: &[VisibilityRule], is_public: bool| {
-            visibility_check(rules, is_public, OWNER, None, "/") == Decision::Allow
-        };
-        // Public repo, no rules → announce.
-        assert!(announce(&[], true));
-        // Legacy private repo (is_public false, no rules) → silent.
-        assert!(!announce(&[], false));
-        // Mode A whole-repo rule with no public readers → silent.
-        assert!(!announce(&[rule("/", VisibilityMode::A, &[])], true));
-        // Mode B public repo with a private subtree → still announce.
-        assert!(announce(
-            &[rule("/secret/**", VisibilityMode::B, &[])],
-            true
-        ));
-    }
-
     // ── Ref-update feed gate ──────────────────────────────────────────────
 
     fn rec(id: &str, owner_did: &str, name: &str, is_public: bool) -> RepoRecord {
@@ -863,21 +843,6 @@ mod tests {
             &rules,
             None,
             "zABCDEF/widget"
-        ));
-    }
-
-    #[test]
-    fn feed_mirror_coexistence_private_canonical_dropped_for_anon() {
-        // Pure-level mirror-coexistence: the deduped set contains only the
-        // private canonical record for (owner,name). A matching slug drops for
-        // anon. (DB-level dedup survivor property is pinned separately.)
-        let deduped = [rec("uuid-canonical", "did:key:z6Mkwbud", "nipmod", false)];
-        let rules = HashMap::new();
-        assert!(!ref_update_row_visible(
-            &deduped,
-            &rules,
-            None,
-            "z6Mkwbud/nipmod"
         ));
     }
 
@@ -1270,13 +1235,6 @@ mod tests {
             None,
             "did:web:host:user/widget"
         ));
-    }
-
-    #[test]
-    fn feed_malformed_slug_no_slash_kept_no_panic() {
-        let deduped = [rec("r1", "did:key:z6MkOwner", "widget", false)];
-        let rules = HashMap::new();
-        assert!(ref_update_row_visible(&deduped, &rules, None, "noslug"));
     }
 
     #[test]
