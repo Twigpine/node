@@ -523,7 +523,7 @@ pub async fn create_repo(
 
     let initialized = state
         .repo_store
-        .init_local(&state.git_bin, &owner_did, &req.name)
+        .init_local(&state.git_bin, &owner_did, &req.name, &req.default_branch)
         .map_err(|e| {
             // `{:#}` walks the anyhow chain to the leaf cause; the other git
             // handlers log their failures, this one didn't.
@@ -4315,6 +4315,23 @@ pub async fn git_receive_pack(
     .await
     {
         tracing::warn!(err = %e, repo = %name, "recovery prereqs unavailable; proceeding with degraded automatic recovery");
+    }
+    // Before receive-pack, so a push that adds `main` cannot switch the reads of
+    // an older repo whose default branch is something else. The push itself does
+    // not depend on HEAD, so a failure is left for the next push to retry.
+    if let Some(budget) =
+        crate::git::repo_store::hold_bounded(lock_hold_deadline, std::time::Duration::from_secs(10))
+    {
+        if let Err(e) = crate::git::store::repair_head_bounded(
+            &state.git_bin,
+            &disk_path,
+            &record.default_branch,
+            budget,
+        )
+        .await
+        {
+            tracing::warn!(err = %e, repo = %name, "could not point HEAD at the default branch");
+        }
     }
     // Move both admission permits into the guard so they release only after the spawned
     // receive-pack process group is reaped, on complete/timeout/disconnect — not the
