@@ -3415,6 +3415,38 @@ const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX IF NOT EXISTS idx_model_durability_jobs_pending_schedule ON model_durability_jobs (state, updated_at, id)",
         ],
     },
+    Migration {
+        version: 66,
+        name: "canonical_visibility_readers",
+        // A reader sent as a bare key was stored that way and never matched a
+        // signed caller, who carries the full DID. Rewrites those entries as
+        // `canonical_did` would, dropping duplicates. Lists the node cannot read
+        // deny everyone and stay as they are.
+        stmts: &[r#"WITH readers AS MATERIALIZED (
+                SELECT id, reader_dids::jsonb AS list FROM visibility_rules
+                WHERE CASE WHEN pg_input_is_valid(reader_dids, 'jsonb')
+                           THEN jsonb_typeof(reader_dids::jsonb) = 'array'
+                           ELSE FALSE END
+            ), named AS (
+                SELECT readers.id,
+                       CASE WHEN position(':' in e.did) = 0 THEN 'did:key:' || e.did
+                            ELSE e.did END AS did,
+                       min(e.ord) AS ord
+                FROM readers,
+                     jsonb_array_elements_text(readers.list) WITH ORDINALITY AS e(did, ord)
+                WHERE NOT jsonb_path_exists(readers.list, 'strict $[*] ? (@.type() != "string")')
+                  AND jsonb_path_exists(readers.list, 'strict $[*] ? (!(@ like_regex ":"))')
+                GROUP BY 1, 2
+            ), fixed AS (
+                UPDATE visibility_rules v SET reader_dids = n.list
+                FROM (SELECT id, jsonb_agg(did ORDER BY ord)::text AS list
+                      FROM named GROUP BY id) n
+                WHERE v.id = n.id
+                RETURNING v.repo_id
+            )
+            UPDATE repos SET policy_epoch = policy_epoch + 1
+            WHERE id IN (SELECT repo_id FROM fixed)"#],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -14700,6 +14732,10 @@ mod migration_tests {
         (
             65,
             "2039e91fb94b7f9e6f4b2ded78c6876dc1d21d3da62a5821b63df8d9953b0733",
+        ),
+        (
+            66,
+            "0fcaa5f2be4b4ecd9266d352c221e912d494a7c2c4460e4408da1882b0548c71",
         ),
     ];
 

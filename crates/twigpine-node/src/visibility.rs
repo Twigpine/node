@@ -89,7 +89,7 @@ pub(crate) fn same_scope(a: &str, b: &str) -> bool {
 /// Decide whether `caller` (None = anonymous) may read `path` in a repo.
 /// `path` is "/" for a whole-repo clone/fetch.
 ///
-/// Reader DIDs in a rule are matched exactly, so they must be stored in full
+/// Reader DIDs in a rule are matched exactly; `set_visibility` stores them in full
 /// `did:key:...` form. The owner is the only identity matched in both full and
 /// short form.
 pub fn visibility_check(
