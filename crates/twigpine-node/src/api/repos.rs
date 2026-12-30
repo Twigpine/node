@@ -6902,7 +6902,7 @@ pub async fn fork_repo(
     // and the fork name stays free with no archive possibly written. Once the
     // mark is durable, an ambiguous upload outcome needs no further stamp write
     // and a retry can resume this exact clone.
-    if let Err(e) = crate::git::repo_store::mark_fork_unresolved(
+    if let Err(e) = state.repo_store.mark_fork_unresolved(
         disk_path.as_path(),
         &crate::git::repo_store::UnresolvedForkClone {
             attempt: attempt.clone(),

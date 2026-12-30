@@ -131,6 +131,10 @@ pub struct RepoStore {
     /// remove it.
     #[cfg(test)]
     fork_clone_removal_fails: bool,
+    /// Test-only: refuse the unresolved mark that runs after the fork clone and
+    /// before the upload, without blocking the initial attempt stamp.
+    #[cfg(test)]
+    fork_mark_unresolved_fails: bool,
 }
 
 /// Per-repo locks for the cold download in [`RepoStore::acquire`].
@@ -256,6 +260,14 @@ impl RepoStore {
         self
     }
 
+    /// Test-only: refuse the unresolved mark that runs after the fork clone and
+    /// before the upload, without blocking the initial attempt stamp.
+    #[cfg(test)]
+    pub fn with_fork_mark_unresolved_failure(mut self, fails: bool) -> Self {
+        self.fork_mark_unresolved_fails = fails;
+        self
+    }
+
     /// Test-only: every guard from this store parks in `release` right before the
     /// `pg_advisory_unlock` await, until `gate` is notified. Dropping the future
     /// while it is parked reproduces a client disconnect inside `release`.
@@ -317,6 +329,8 @@ impl RepoStore {
             lock_contended: None,
             #[cfg(test)]
             fork_clone_removal_fails: false,
+            #[cfg(test)]
+            fork_mark_unresolved_fails: false,
         }
     }
 
@@ -1654,6 +1668,28 @@ impl RepoStore {
             return;
         }
         remove_fork_clone_if_ours(disk_path, attempt, "create_repo compensation");
+    }
+
+    /// Record on a kept clone's stamp what a retry needs to finish the fork
+    /// instead of replacing it.
+    pub(crate) fn mark_fork_unresolved(
+        &self,
+        disk_path: &Path,
+        fork: &UnresolvedForkClone,
+    ) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fork_mark_unresolved_fails {
+            debug_assert!(
+                disk_path.is_dir(),
+                "test: the fork clone must exist before it is marked unresolved"
+            );
+            warn!(
+                path = %disk_path.display(),
+                "test: refusing to mark the fork clone as unresolved"
+            );
+            return Err(std::io::Error::other("test: unresolved fork mark blocked"));
+        }
+        self::mark_fork_unresolved(disk_path, fork)
     }
 }
 
@@ -9976,23 +10012,28 @@ pub(crate) mod tests {
         let repos = TempDir::new().unwrap();
         let source_owner = "did:key:z6MkForkSourceEEEEEEEEEEEEEEEEEEEEEEEEEE";
         let forker = "did:key:z6MkForkerStampFailAAAAAAAAAAAAAAAAAAAAAAA";
-        let state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+        let mut state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_fork_mark_unresolved_failure(true);
 
         let clone = repos
             .path()
             .join(owner_slug_of(forker))
             .join("unstamped.git");
-        let staged = fork_attempt_path(&clone)
-            .unwrap()
-            .with_extension("fork-attempt.new");
-        std::fs::create_dir_all(&staged).unwrap();
 
         let err = do_fork(&state, source_owner, "src", forker, "unstamped")
             .await
-            .expect_err("a fork that cannot stamp its clone must fail");
+            .expect_err("a fork that cannot mark its clone unresolved must fail");
         assert!(
             matches!(err, crate::error::AppError::Internal(_)),
             "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("could not mark the fork clone as unresolved"),
+            "the refusal must come from the unresolved mark, after the clone: {err}"
         );
         assert!(
             !clone.exists(),
@@ -10049,7 +10090,7 @@ pub(crate) mod tests {
         let repos = TempDir::new().unwrap();
         let source_owner = "did:key:z6MkForkSourceGGGGGGGGGGGGGGGGGGGGGGGGGG";
         let forker = "did:key:z6MkForkerDeletedMidwayAAAAAAAAAAAAAAAAAAA";
-        let state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+        let mut state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
 
         sqlx::query(
             "CREATE FUNCTION refuse_fork_insert() RETURNS trigger AS $$
@@ -10086,13 +10127,20 @@ pub(crate) mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let contended = Arc::new(tokio::sync::Notify::new());
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_lock_contended_gate(Arc::clone(&contended));
         let retry = {
             let state = state.clone();
             tokio::spawn(
                 async move { do_fork(&state, source_owner, "src", forker, "paused").await },
             )
         };
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(Duration::from_secs(5), contended.notified())
+            .await
+            .expect("the retry must reach the held fork name lock");
         assert!(
             !retry.is_finished(),
             "a retry must wait for the compensation to finish"
