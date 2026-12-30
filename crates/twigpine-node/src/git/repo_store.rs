@@ -7347,6 +7347,10 @@ pub(crate) mod tests {
         puts: Vec<PutAttempt>,
         /// Set by `park_next_put`, consumed by the next arriving PUT.
         park_next_put: bool,
+        /// Set by `park_next_delete`, consumed by the next arriving DELETE.
+        park_next_delete: bool,
+        /// Number of DELETEs that reached the mock while parked.
+        parked_deletes: u32,
         /// The response-loss arm, set by `commit_then_lose_next_put_response` /
         /// `fail_next_put_after_delivery`. The request is fully delivered and the
         /// client is told it failed; `Some(true)` also COMMITS it first, which is
@@ -7549,6 +7553,19 @@ pub(crate) mod tests {
                                     }
                                 }
                                 axum::http::Method::DELETE => {
+                                    let parked = {
+                                        let mut st = state.lock().unwrap();
+                                        if st.park_next_delete {
+                                            st.park_next_delete = false;
+                                            st.parked_deletes += 1;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if parked {
+                                        gate.notified().await;
+                                    }
                                     let if_match = header("if-match");
                                     let mut st = state.lock().unwrap();
                                     let Some(existing) = st.objects.get(&key).cloned() else {
@@ -7695,6 +7712,19 @@ pub(crate) mod tests {
         /// with the request in flight (the abandoned-writer arm).
         fn park_next_put(&self) {
             self.state.lock().unwrap().park_next_put = true;
+        }
+
+        /// Park the next DELETE until the gate is opened, then let it run.
+        fn park_next_delete(&self) {
+            self.state.lock().unwrap().park_next_delete = true;
+        }
+
+        fn parked_deletes(&self) -> u32 {
+            self.state.lock().unwrap().parked_deletes
+        }
+
+        fn open_delete_gate(&self) {
+            self.gate.notify_one();
         }
 
         /// Accept and COMMIT the next PUT, then answer 500. The response-loss
@@ -10369,6 +10399,78 @@ pub(crate) mod tests {
                 .is_none(),
             "nothing may be uploaded for an unstamped clone"
         );
+        mock.shutdown();
+    }
+
+    /// A retry must not commit while the absent-row compensation DELETE is
+    /// still in flight, and the committed fork must keep its archive.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_retry_waits_for_the_failed_fork_compensation_to_finish(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let source_owner = "did:key:z6MkForkSourceGGGGGGGGGGGGGGGGGGGGGGGGGG";
+        let forker = "did:key:z6MkForkerDeletedMidwayAAAAAAAAAAAAAAAAAAA";
+        let state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+
+        sqlx::query(
+            "CREATE FUNCTION refuse_fork_insert() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'fork insert blocked'; END; $$ LANGUAGE plpgsql",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_fork_insert BEFORE INSERT ON repos
+             FOR EACH ROW WHEN (NEW.name = 'paused') EXECUTE FUNCTION refuse_fork_insert()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        mock.park_next_delete();
+        let first = do_fork(&state, source_owner, "src", forker, "paused").await;
+        assert!(first.is_err(), "the first insert fails");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mock.parked_deletes() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compensation must reach the DELETE"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            mock.object_for(&owner_slug_of(forker), "paused").is_some(),
+            "the archive exists before the delete settles"
+        );
+
+        sqlx::query("DROP TRIGGER refuse_fork_insert ON repos")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let retry = {
+            let state = state.clone();
+            tokio::spawn(
+                async move { do_fork(&state, source_owner, "src", forker, "paused").await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !retry.is_finished(),
+            "a retry must wait for the compensation to finish"
+        );
+        mock.open_delete_gate();
+
+        let (status, id) = retry
+            .await
+            .unwrap()
+            .expect("the retry forks once compensation finishes");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(mock.deletes(), 1, "the old archive was deleted");
+        let stored = mock
+            .object_for(&owner_slug_of(forker), "paused")
+            .expect("the committed fork keeps its archive");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
         mock.shutdown();
     }
 
