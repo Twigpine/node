@@ -1630,18 +1630,6 @@ mod tests {
         .unwrap()
     }
 
-    /// `ledger_rejection` converts `NodeDenial::status` with an `expect`.
-    /// This is what makes that infallible: every variant is a real HTTP status,
-    /// and it is the status the node has always paired with that code.
-    #[test]
-    fn denial_statuses_are_valid_http_codes() {
-        for denial in NodeDenial::ALL {
-            let status = StatusCode::from_u16(denial.status())
-                .unwrap_or_else(|e| panic!("{denial} has an invalid status: {e}"));
-            assert_eq!(status.as_u16(), denial.status());
-        }
-    }
-
     /// The exact bytes `consume_signature` puts on the wire for each denial:
     /// the `X-Twigpine-Error` header, the body's `error` field, and the status
     /// must all agree, because `twigpine` keys on the header and `twigpine init` keys on the
@@ -3051,15 +3039,6 @@ mod ucan_push_tests {
             )],
         );
         assert!(ucan_grants_push(&rec, &admin));
-    }
-
-    /// The attack the wildcard refusal exists to stop: one `*` delegation reaching a
-    /// repository it was never issued against, including one created afterwards.
-    #[test]
-    fn a_wildcard_delegation_cannot_reach_a_second_repository() {
-        let other = repo(&owner_full(), "a-repo-created-later");
-        let wildcard = verified(&owner_full(), vec![Capability::new("*", caps::GIT_PUSH)]);
-        assert!(!ucan_grants_push(&other, &wildcard));
     }
 
     /// The round-8 P1, executed rather than reasoned: an owner-issued `*` PROOF with

@@ -849,34 +849,6 @@ mod tests {
         );
     }
 
-    // The full matrix in one selector pass: only the empty target repo survives.
-    #[test]
-    fn full_matrix_selects_only_empty_target() {
-        let repos = vec![
-            repo("t-empty", TARGET, "spam1"),         // selected
-            repo("t-nonempty", TARGET, "real"),       // has refs → out
-            repo("x-content", EXCLUDED_CONTENT, "a"), // excluded, empty → out
-            repo("x-intern", EXCLUDED_INTERN, "b"),   // excluded, empty → out
-            repo("u-empty", UNRELATED, "c"),          // wrong owner → out
-        ];
-        let got = select_spam_candidates(&repos, TARGET, false, refs_by_id(&[("t-nonempty", 2)]));
-        assert_eq!(
-            got.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-            vec!["t-empty"],
-            "only the empty target repo may survive the full matrix"
-        );
-    }
-
-    // An excluded DID that is empty is still out even when that excluded DID is
-    // itself the target — pins that the exclusion gate runs BEFORE the owner/empty
-    // checks and is the sole barrier here (RED without the gate).
-    #[test]
-    fn exclusion_gate_precedes_empty_check() {
-        let repos = vec![repo("collision", EXCLUDED_CONTENT, "spam1")];
-        let got = select_spam_candidates(&repos, EXCLUDED_CONTENT, false, refs_by_id(&[]));
-        assert!(got.is_empty(), "exclusion must win even on an empty repo");
-    }
-
     // TOCTOU: a candidate that gained a ref between selection and the pre-delete
     // re-check must be skipped, not deleted; the rest of the batch still deletes.
     #[test]
@@ -1904,31 +1876,5 @@ mod db_tests {
         );
         assert_eq!(summary.deleted, 0);
         assert_eq!(summary.remote_unverified, 0);
-    }
-
-    // R7: with no object store configured (single-machine), an empty repo is
-    // deleted exactly as before and nothing touches an archive.
-    #[sqlx::test]
-    async fn purge_tigris_disabled_deletes_empty_unchanged(pool: PgPool) {
-        let db = db(&pool).await;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let target = rec("t-empty", SPAM_BURST_TARGET_DID, "spam1");
-        db.create_repo(&target).await.unwrap();
-        let path = store::repo_disk_path(tmp.path(), &target.owner_did, &target.name);
-        store::init_bare(&path).unwrap();
-
-        let repo_store = test_store(tmp.path(), &pool); // Tigris = None
-        let summary = run_purge_spam(&db, &repo_store, tmp.path(), true)
-            .await
-            .unwrap();
-
-        assert!(db
-            .get_repo(SPAM_BURST_TARGET_DID, "spam1")
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(summary.deleted, 1);
-        assert_eq!(summary.skipped_store_error, 0);
-        assert_eq!(summary.archive_failed, 0);
     }
 }

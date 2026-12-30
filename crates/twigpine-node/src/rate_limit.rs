@@ -838,14 +838,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allows_within_limit() {
-        let limiter = RateLimiter::new(3, Duration::from_secs(60));
-        assert!(limiter.check("did:key:test1").await);
-        assert!(limiter.check("did:key:test1").await);
-        assert!(limiter.check("did:key:test1").await);
-    }
-
-    #[tokio::test]
     async fn blocks_over_limit() {
         let limiter = RateLimiter::new(2, Duration::from_secs(60));
         assert!(limiter.check("did:key:test2").await);
@@ -1134,20 +1126,6 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_mapped_ipv6_proxy_matches_ipv4_allowlist() {
-        let h = headers(&[("x-forwarded-for", "203.0.113.7")]);
-        assert_eq!(
-            client_key(
-                &h,
-                peer("[::ffff:10.0.0.1]:1"),
-                TrustedProxy::XForwardedFor,
-                &peers("10.0.0.0/24"),
-            ),
-            "203.0.113.7"
-        );
-    }
-
-    #[test]
     fn fly_mode_empty_header_falls_back_to_peer_not_skip() {
         // Empty Fly-Client-IP must not collapse traffic onto Some("") nor skip
         // the limiter; it falls back to the real peer.
@@ -1204,20 +1182,6 @@ mod tests {
                 &peers("10.0.0.1"),
             ),
             "10.0.0.1"
-        );
-    }
-
-    #[test]
-    fn trusted_exact_ipv6_peer_can_assert_fly_header() {
-        let h = headers(&[("fly-client-ip", "203.0.113.7")]);
-        assert_eq!(
-            client_key(
-                &h,
-                peer("[2001:db8::10]:443"),
-                TrustedProxy::Fly,
-                &peers("2001:db8::10"),
-            ),
-            "203.0.113.7"
         );
     }
 

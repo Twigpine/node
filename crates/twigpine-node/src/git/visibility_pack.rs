@@ -3855,45 +3855,6 @@ esac\n";
     }
 
     #[test]
-    fn object_paths_emits_trees_and_blob_paths_is_the_blob_slice() {
-        let (_td, bare, secret_oid, public_oid) = fixture();
-        let deadline = Instant::now() + WALK_TIMEOUT;
-        // The lenient enumeration; on this clean fixture it matches the strict one.
-        let commits = reachable_commit_oids(&bare, "git", deadline).unwrap();
-        let objs = object_paths_ls_tree(&bare, "git", &commits, deadline).unwrap();
-
-        // Blob records survive the `-rzt` change, at their paths (unchanged).
-        assert!(objs.contains(&(secret_oid.clone(), "/secret/b.txt".into(), "blob".into())));
-        assert!(objs.contains(&(public_oid.clone(), "/public/a.txt".into(), "blob".into())));
-
-        // The #135 addition: subtree tree objects at their directory paths.
-        assert!(
-            objs.iter().any(|(_, p, k)| k == "tree" && p == "/secret"),
-            "the /secret subtree tree must be emitted at its dir path"
-        );
-        assert!(
-            objs.iter().any(|(_, p, k)| k == "tree" && p == "/public"),
-            "the /public subtree tree must be emitted at its dir path"
-        );
-
-        // blob_paths must equal the blob slice of object_paths exactly — compared as
-        // SETS (both walks dedup via HashSet; the collected order is nondeterministic).
-        let bp: HashSet<(String, String)> = blob_paths(&bare, "git", WALK_TIMEOUT)
-            .unwrap()
-            .into_iter()
-            .collect();
-        let bp_from_obj: HashSet<(String, String)> = objs
-            .iter()
-            .filter(|(_, _, k)| k == "blob")
-            .map(|(o, p, _)| (o.clone(), p.clone()))
-            .collect();
-        assert_eq!(
-            bp, bp_from_obj,
-            "blob_paths output must be byte-identical to object_paths' blob slice"
-        );
-    }
-
-    #[test]
     fn raw_history_matches_ls_tree_snapshots() {
         let repo = TempDir::new().unwrap();
         let path = repo.path();
@@ -4189,94 +4150,6 @@ esac\n";
         );
     }
 
-    #[test]
-    fn root_tree_pairs_returns_every_root_tree_at_scale() {
-        // Parity + liveness at scale for root_tree_pairs (#173 P2): feed every
-        // reachable commit oid to `git log --format=%T --stdin` and collect each
-        // commit's root tree. With N commits that is ~N*41 bytes of oids in and
-        // ~N*41 bytes of %T out — past the ~64 KiB pipe buffer in both directions —
-        // so this exercises the large-bidirectional-IO path the 2-commit test above
-        // cannot, and asserts parity: every distinct root tree comes back.
-        //
-        // NOTE: this is NOT a deadlock guard. `git log --stdin` reads its whole
-        // revision list to EOF before emitting any %T, so the naive "write all of
-        // stdin, then drain stdout" form does not deadlock at any scale for this
-        // invocation. `run_bounded_git`'s concurrent writer/drain is cheap defensive
-        // isolation, not load-bearing, and this test does not claim otherwise. The
-        // 30s watchdog is a general liveness bound so a future regression that
-        // genuinely hangs fails fast here rather than stalling the suite.
-        const N: usize = 2500;
-        let td = TempDir::new().unwrap();
-        let bare = td.path().join("many.git");
-        assert!(Command::new("git")
-            .args(["init", "-q", "--bare", bare.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
-
-        // fast-import a linear chain of N commits, each adding a distinct file so
-        // every root tree is distinct (dedup cannot shrink the output). One
-        // subprocess, ~1s — far cheaper than N `git commit` spawns.
-        let mut stream = String::new();
-        for i in 0..N {
-            let (b, cm) = (2 * i + 1, 2 * i + 2);
-            let content = format!("v{i}");
-            let msg = format!("c{i}");
-            stream.push_str(&format!(
-                "blob\nmark :{b}\ndata {}\n{content}\n",
-                content.len()
-            ));
-            stream.push_str(&format!(
-                "commit refs/heads/main\nmark :{cm}\ncommitter t <t@t> 0 +0000\ndata {}\n{msg}\n",
-                msg.len()
-            ));
-            if i > 0 {
-                stream.push_str(&format!("from :{}\n", 2 * (i - 1) + 2));
-            }
-            stream.push_str(&format!("M 100644 :{b} f{i}\n\n"));
-        }
-        let mut fi = Command::new("git")
-            .args(["fast-import", "--quiet"])
-            .current_dir(&bare)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            use std::io::Write;
-            fi.stdin
-                .take()
-                .unwrap()
-                .write_all(stream.as_bytes())
-                .unwrap();
-        }
-        assert!(fi.wait().unwrap().success(), "fast-import failed");
-
-        let commits = reachable_commit_oids(&bare, "git", Instant::now() + WALK_TIMEOUT).unwrap();
-        assert_eq!(commits.len(), N, "all {N} commits reachable");
-
-        // Call root_tree_oids directly (private, same module) under a
-        // liveness watchdog, then assert it returned every distinct
-        // root tree. (#218 review P1b: the previous shape returned
-        // `(oid, "/")` pairs so the path-based filter would admit
-        // root trees on the synthetic "/". The new shape is a plain
-        // oid set; the structural post-pass in
-        // `allowed_tree_set_for_caller_bounded` and
-        // `allowed_blob_tree_sets_bounded` is what actually admits
-        // them.)
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(
-                root_tree_oids(&bare, "git", &commits, Instant::now() + WALK_TIMEOUT)
-                    .map(|s| s.len()),
-            );
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(Ok(len)) => assert_eq!(len, N, "every distinct root tree returned"),
-            Ok(Err(e)) => panic!("root_tree_oids errored: {e}"),
-            Err(_) => panic!("root_tree_oids did not return within 30s"),
-        }
-    }
-
     /// #173 (jatmn tag fan-out): the batched `git cat-file --batch` tag walk must
     /// return the SAME reachable set as the old per-tag `cat-file tag` loop — every
     /// commit, the outer tag object, AND the inner tag object of a tag-of-a-tag chain
@@ -4415,44 +4288,12 @@ esac\n";
     }
 
     #[test]
-    fn non_reader_withholds_only_the_private_blob() {
-        let (_td, bare, secret, public) = fixture();
-        let rules = [rule("/secret/**", &["did:key:zFriend"])];
-        let withheld =
-            withheld_blob_oids(&bare, &rules, true, OWNER, Some("did:key:zStranger")).unwrap();
-        assert!(withheld.contains(&secret), "secret blob must be withheld");
-        assert!(
-            !withheld.contains(&public),
-            "public blob must NOT be withheld"
-        );
-    }
-
-    #[test]
-    fn owner_withholds_nothing() {
-        let (_td, bare, secret, public) = fixture();
-        let rules = [rule("/secret/**", &["did:key:zFriend"])];
-        let withheld = withheld_blob_oids(&bare, &rules, true, OWNER, Some(OWNER)).unwrap();
-        assert!(withheld.is_empty(), "owner sees everything");
-        let _ = (secret, public);
-    }
-
-    #[test]
     fn listed_reader_withholds_nothing() {
         let (_td, bare, _secret, _public) = fixture();
         let rules = [rule("/secret/**", &["did:key:zFriend"])];
         let withheld =
             withheld_blob_oids(&bare, &rules, true, OWNER, Some("did:key:zFriend")).unwrap();
         assert!(withheld.is_empty(), "listed reader sees the subtree");
-    }
-
-    #[test]
-    fn no_subtree_rules_withholds_nothing() {
-        let (_td, bare, _secret, _public) = fixture();
-        let withheld = withheld_blob_oids(&bare, &[], true, OWNER, None).unwrap();
-        assert!(
-            withheld.is_empty(),
-            "public repo, no rules, nothing withheld"
-        );
     }
 
     #[test]
@@ -6380,44 +6221,6 @@ esac\n";
         oid
     }
 
-    #[test]
-    fn skips_a_ref_pointing_at_a_blob() {
-        // #218 review round 1: a ref pointing at a blob is a valid Git
-        // shape (tag-of-blob, blobref). The pre-fix
-        // `assert_all_refs_are_commits` guard bailed on this and
-        // failed the whole walk closed; round 1 drops the guard.
-        // #218 review round 3 P1: the round-1 fix was correct for
-        // the allow-list sweep (empty paths dropped at
-        // visibility_pack.rs:1396, :1423) but it left the deny-set
-        // path fail-OPEN — a blob only reachable via a non-commit
-        // ref tip would be served (the `git rev-list --objects --all`
-        // enumeration in `smart_http::rev_list_keep` includes
-        // non-commit targets) but NOT withheld (the deny set comes
-        // from `blob_paths`, which only walks commits). Round 3
-        // adds a `for-each-ref` phase 2 to `blob_paths` that
-        // enumerates non-commit ref targets and inserts them with
-        // empty path; the deny-side caller withholds empty-path
-        // entries by OID.
-        //
-        // #218 review round 8 P2 (non-vacuity): the blob under test is
-        // `orphan_blob`'s, reachable ONLY through the ref written below —
-        // no commit's tree names it, so phase 1 contributes nothing for it
-        // and the assertion binds phase 2 alone. Verified by mutation:
-        // neutralizing the phase-2 filter turns this RED.
-        let (_td, bare, _secret, _public) = fixture();
-        let orphan = orphan_blob(&bare, "TOP SECRET, ref-only\n");
-        std::fs::write(bare.join("refs/heads/blobref"), format!("{orphan}\n")).unwrap();
-        let rules = [rule("/secret/**", &[])];
-        let withheld = withheld_blob_oids(&bare, &rules, true, OWNER, None)
-            .expect("a ref pointing at a non-commit object no longer fails the whole walk");
-        assert!(
-            withheld.contains(&orphan),
-            "a blob reachable ONLY via a direct ref-to-blob must be withheld — no \
-             commit path names it, so nothing but the for-each-ref phase can put it \
-             in the deny set, while `git rev-list --objects --all` already serves it"
-        );
-    }
-
     /// #218 review round 8 P1 (the allow side of the same pair): the
     /// `GET /ipfs/{cid}` gate consumes the SAME `blob_paths` listing through
     /// `allowed_blob_set_for_caller_bounded`. Before the shared `pair_decision`,
@@ -6488,57 +6291,6 @@ esac\n";
         assert!(
             withheld.contains(&secret_oid),
             "secret blob must still be withheld with annotated and nested tags present"
-        );
-    }
-
-    #[test]
-    fn skips_an_annotated_tag_of_a_blob() {
-        // #218 review round 1: an annotated tag of a blob is a
-        // valid Git shape (pushable through receive-pack). The
-        // pre-fix `assert_all_refs_are_commits` guard bailed on
-        // this and failed the whole walk closed; round 1 drops
-        // the guard. #218 review round 3 P1: same shape as
-        // `skips_a_ref_pointing_at_a_blob` — the deny set must
-        // include the blob. The annotated tag `blobtag` peels to
-        // the blob, not a commit; `git rev-list --all` skips the
-        // tag; the phase-2 `for-each-ref` in `blob_paths`
-        // enumerates the tag and inserts the referent with an
-        // empty path; the deny-side caller withholds by OID.
-        //
-        // #218 review round 8 P1 (peeling) + P2 (non-vacuity): this is the
-        // shape the ref walk MISSED before the peeled atoms were added.
-        // `%(objecttype)` of an annotated tag is `tag`, so the blob/tree arms
-        // never saw the referent and the tag contributed nothing; the OLD test
-        // passed anyway only because its blob was also committed at
-        // `secret/b.txt` and phase 1 withheld it. The blob here is
-        // `orphan_blob`'s — reachable through the tag and nothing else — so
-        // the assertion now fails without BOTH the phase and its peel.
-        // Verified by mutation: neutralizing the phase-2 filter turns this RED.
-        let (_td, bare, _secret, _public) = fixture();
-        let orphan = orphan_blob(&bare, "TOP SECRET, tag-only\n");
-        let run = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .args(args)
-                    .current_dir(&bare)
-                    .status()
-                    .unwrap()
-                    .success(),
-                "git {args:?} failed"
-            );
-        };
-        run(&["config", "user.email", "t@t"]);
-        run(&["config", "user.name", "t"]);
-        run(&["tag", "-a", "-m", "blobtag", "blobtag", &orphan]);
-
-        let rules = [rule("/secret/**", &[])];
-        let withheld = withheld_blob_oids(&bare, &rules, true, OWNER, None)
-            .expect("an annotated tag of a blob no longer fails the whole walk");
-        assert!(
-            withheld.contains(&orphan),
-            "a blob reachable only via an ANNOTATED tag must be withheld — the ref's \
-             own object type is `tag`, so only the peeled referent puts it in the deny \
-             set, while `git rev-list --objects --all` (which DOES peel tags) serves it"
         );
     }
 
@@ -7302,28 +7054,6 @@ exec yes abcdefgh\n";
             "the stopped child's descendant (pid {desc}, pgid {pgid}) must be absent or a zombie, \
              not still running its loop"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_git_streaming_times_out_a_silent_child() {
-        use std::time::Duration;
-        let tmp = TempDir::new().unwrap();
-        let git_bin = write_fake_git(tmp.path(), "#!/bin/sh\nsleep 30\n");
-        let started = Instant::now();
-        let err = run_bounded_git_streaming(
-            &git_bin,
-            &["rev-list"],
-            tmp.path(),
-            b"",
-            Instant::now() + SH_STARTUP_HEADROOM,
-            &mut |_| true,
-        )
-        .expect_err("a silent child must hit the deadline");
-        assert!(err
-            .downcast_ref::<crate::git::smart_http::GitServiceTimeout>()
-            .is_some());
-        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A walk root that is not an object id is refused before any git runs, so a

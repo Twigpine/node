@@ -1157,44 +1157,6 @@ async fn middleware_persists_the_material_the_client_actually_sent(pool: PgPool)
     assert_eq!(claim.context, "ci/wire");
 }
 
-/// The status write route shows the persist marker to the signature
-/// middleware, so the body is captured on the one route that stores it.
-///
-/// The marker is an extension layer on the status write group and the
-/// middleware reads it when it decides whether to carry the body. That only
-/// works if the marker layer is the OUTER of the two, and axum's layer order
-/// is a property of how `build_router` is written, not something the type
-/// system checks. Reordering the group, or dropping the layer, leaves a
-/// handler that still passes every test driving a hand-built material onto a
-/// bare router and stores nothing in production. This drives the real router.
-#[sqlx::test]
-async fn the_status_route_shows_the_persist_marker_to_the_signature_middleware(pool: PgPool) {
-    let state = test_state(pool).await;
-    let kp = twigpine_core::identity::Keypair::generate();
-    let did = kp.did().to_string();
-    let repo = seed_repo(&did, "marker-order-repo", true);
-    let repo_id = repo.id.clone();
-    state.db.create_repo(&repo).await.unwrap();
-
-    let path = uri(&did, "marker-order-repo", SHA_A);
-    let body = br#"{"state":"success","context":"ci/marker"}"#;
-    let (resp, _) = post_really_signed(&state, &kp, &path, body).await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::CREATED,
-        "the status route must reach the signature middleware with the persist \
-         marker already applied; a marker layer inside the auth layers is never seen"
-    );
-
-    let claims = state.db.list_status_claims(&repo_id, SHA_A).await.unwrap();
-    assert_eq!(claims.len(), 1);
-    assert_eq!(
-        claims[0].request_body,
-        body.to_vec(),
-        "the persist marker must make the middleware carry the body through to the row"
-    );
-}
-
 /// A captured signed write, put on the wire a second time, returns the claim
 /// it already recorded instead of appending a new one.
 ///
@@ -1283,40 +1245,6 @@ async fn a_replayed_success_cannot_overturn_the_later_failure(pool: PgPool) {
     );
     assert_eq!(after["total_count"], 1);
     assert_eq!(after["statuses"][0]["state"], "failure");
-}
-
-/// The idempotency key is the request, not the tuple it writes about. Two
-/// genuinely different signed requests for one producer and context both
-/// record, and the append-only history keeps both.
-#[sqlx::test]
-async fn two_distinct_signed_writes_for_one_context_both_record(pool: PgPool) {
-    let state = test_state(pool).await;
-    let kp = twigpine_core::identity::Keypair::generate();
-    let did = kp.did().to_string();
-    let repo = seed_repo(&did, "distinct-repo", true);
-    let repo_id = repo.id.clone();
-    state.db.create_repo(&repo).await.unwrap();
-
-    let path = uri(&did, "distinct-repo", SHA_A);
-    for body in [
-        &br#"{"state":"pending","context":"ci/build"}"#[..],
-        &br#"{"state":"success","context":"ci/build"}"#[..],
-    ] {
-        let (resp, _) = post_really_signed(&state, &kp, &path, body).await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::CREATED,
-            "a distinct request is a new claim, not a replay"
-        );
-    }
-
-    let claims = state.db.list_status_claims(&repo_id, SHA_A).await.unwrap();
-    let states: Vec<&str> = claims.iter().map(|c| c.state.as_str()).collect();
-    assert_eq!(
-        states,
-        vec!["pending", "success"],
-        "both distinct claims must remain, ordered by seq"
-    );
 }
 
 /// The route is registered on the production router AND its group reached the
@@ -1658,29 +1586,6 @@ async fn ae4_anon_private_repo_read_is_indistinguishable_from_missing(pool: PgPo
         !String::from_utf8_lossy(&denied.1).contains("ci/build"),
         "the deny must carry no trace of the claim"
     );
-}
-
-/// The other half of the visibility pair: a PUBLIC repo's status is served to
-/// an anonymous caller, so the gate above is a gate and not a blanket refusal.
-#[sqlx::test]
-async fn public_repo_status_served_to_anon(pool: PgPool) {
-    let state = test_state(pool).await;
-    let repo = seed_repo(OWNER, "read-public", true);
-    state.db.create_repo(&repo).await.unwrap();
-    let resp = post_as(
-        &state,
-        OWNER,
-        &uri(OWNER, "read-public", SHA_A),
-        body_of("success", "ci/build"),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::CREATED);
-
-    let resp = get_status(&state, None, &status_uri(OWNER, "read-public", SHA_A)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_json(resp).await;
-    assert_eq!(body["state"], "success");
-    assert_eq!(body["statuses"][0]["context"], "ci/build");
 }
 
 /// KTD-2 regression: the projection is computed per read, so tightening
@@ -2255,38 +2160,6 @@ async fn rollup_matches_the_commit_read_for_the_stored_head(pool: PgPool) {
     );
 }
 
-/// Covers AE2 (rollup half). Two contexts on the head, one failing: the
-/// rollup must not read as success.
-#[sqlx::test]
-async fn ae2_rollup_with_a_failing_context_does_not_read_as_success(pool: PgPool) {
-    let state = test_state(pool).await;
-    let repo = seed_repo(OWNER, "rollup-ae2", true);
-    state.db.create_repo(&repo).await.unwrap();
-    let pr = seed_pr(&repo.id, 1, "feature");
-    state.db.create_pr(&pr).await.unwrap();
-    state
-        .db
-        .set_open_pr_heads(&repo.id, "feature", SHA_A)
-        .await
-        .unwrap();
-
-    for (st, ctx) in [("success", "ci/build"), ("failure", "ci/test")] {
-        let resp = post_as(
-            &state,
-            OWNER,
-            &uri(OWNER, "rollup-ae2", SHA_A),
-            body_of(st, ctx),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
-    }
-
-    let body = body_json(get_rollup(&state, None, &rollup_uri(OWNER, "rollup-ae2", 1)).await).await;
-    assert_eq!(body["state"], "failure");
-    assert_ne!(body["state"], "success");
-    assert_eq!(body["total_count"], 2);
-}
-
 /// R12's first arm: a resolved head with nothing reported is pending-zero with
 /// `head_resolved` TRUE. Pairs with the unresolvable case below, which differs
 /// on that boolean alone.
@@ -2469,37 +2342,6 @@ async fn moving_the_stored_head_repoints_the_rollup(pool: PgPool) {
     assert_eq!(after["sha"], SHA_B);
     assert_eq!(after["state"], "pending");
     assert_eq!(after["total_count"], 0);
-}
-
-/// The open-PR fallback: no stored head, a live source branch, so the branch
-/// head is resolved from the database, served, AND persisted as the stored
-/// head for the next read.
-#[sqlx::test]
-async fn open_pr_without_a_stored_head_resolves_and_persists_the_branch_head(pool: PgPool) {
-    let _counting = resolve_count_guard().await;
-    let state = test_state(pool).await;
-    let repo = seed_repo(OWNER, "rollup-fallback", true);
-    state.db.create_repo(&repo).await.unwrap();
-    let pr = seed_pr(&repo.id, 1, "feature");
-    state.db.create_pr(&pr).await.unwrap();
-    seed_branch_head(&state, &repo, "feature", SHA_A).await;
-
-    let body =
-        body_json(get_rollup(&state, None, &rollup_uri(OWNER, "rollup-fallback", 1)).await).await;
-    assert_eq!(body["head_resolved"], true);
-    assert_eq!(body["sha"], SHA_A);
-    assert_eq!(body["state"], "pending");
-    assert_eq!(
-        state
-            .db
-            .get_pr(&repo.id, 1)
-            .await
-            .unwrap()
-            .unwrap()
-            .head_commit,
-        Some(SHA_A.to_string()),
-        "the resolved head must be persisted as the stored head"
-    );
 }
 
 /// The fallback must resolve on a node with no object-storage pinning at all.

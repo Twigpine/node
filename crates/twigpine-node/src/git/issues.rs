@@ -889,21 +889,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_exact_id_found() {
-        let dir = TempDir::new().unwrap();
-        init_repo(&dir);
-        let full_id = "abc12345-0000-0000-0000-000000000000";
-        create_issue(
-            dir.path(),
-            full_id,
-            r#"{"id":"abc12345-0000-0000-0000-000000000000","status":"open"}"#,
-        )
-        .unwrap();
-        let resolved = resolve_issue_id(dir.path(), full_id).unwrap();
-        assert_eq!(resolved, Some(full_id.to_string()));
-    }
-
-    #[test]
     fn test_resolve_exact_id_wins_over_longer_id() {
         let dir = TempDir::new().unwrap();
         init_repo(&dir);

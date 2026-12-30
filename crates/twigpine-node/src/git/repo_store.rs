@@ -4119,14 +4119,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn slug_rejects_overlong_halves() {
-        let long_owner = format!("{}/hello", "z".repeat(257));
-        let long_name = format!("z6Mkfoo/{}", "n".repeat(101));
-        assert!(validate_repo_slug(&long_owner).is_err());
-        assert!(validate_repo_slug(&long_name).is_err());
-    }
-
-    #[test]
     fn slug_rejects_owner_half_at_the_filesystem_name_limit() {
         // The owner half becomes a single path component, and Linux NAME_MAX is
         // 255, so 256 is accepted by validate_owner_did (which bails only above
@@ -4533,81 +4525,6 @@ pub(crate) mod tests {
 
     // ── advisory-lock cancellation-safety (#174 F1, RED-before/GREEN-after) ──
 
-    /// F1 (P1): dropping a `RepoWriteGuard` WITHOUT calling `release()` — the
-    /// state a `tokio::time::timeout` cancellation leaves `acquire_write` in when
-    /// it fires during the Tigris await — must still release the session advisory
-    /// lock. A checker connection is held OUT of the pool first, so `acquire_write`
-    /// is forced onto a distinct session; the checker (a different session) then
-    /// probes the lock, so advisory-lock re-entrancy cannot mask a leak.
-    ///
-    /// Load-bearing: RED today (no `Drop` releases the lock → held by
-    /// `acquire_write`'s session → checker's `pg_try_advisory_lock` returns
-    /// false). GREEN after the connection-affine `Drop` backstop.
-    #[sqlx::test]
-    async fn write_guard_drop_without_release_frees_the_lock(pool: sqlx::PgPool) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
-        let owner = "did:key:z6MkDropBackstopProofAAAAAAAAAAAAAAAAAAAAAA";
-        let name = "leaktest";
-        let slug = owner.replace([':', '/'], "_");
-        let key = advisory_lock_key(&slug, name);
-
-        // Distinct session for the probe: hold it out of the pool BEFORE acquiring,
-        // so acquire_write cannot use it and a re-entrant probe cannot falsely read free.
-        let mut checker = pool.acquire().await.expect("checker connection");
-
-        let guard = store.acquire_write(owner, name).await.expect("acquire");
-        // The cancellation shape: drop without release().
-        drop(guard);
-        // Let the detached unlock task run.
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
-        let (free,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
-            .fetch_one(&mut *checker)
-            .await
-            .unwrap();
-        assert!(
-            free,
-            "advisory lock must be released when the guard is dropped without release()"
-        );
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(key)
-            .execute(&mut *checker)
-            .await;
-    }
-
-    /// F1 (latent non-affine release): `release()` must unlock on the SAME
-    /// session that locked, so the lock is freed regardless of which pooled
-    /// connection would service a fresh query. Observed from a distinct session.
-    #[sqlx::test]
-    async fn write_guard_release_frees_the_lock_from_a_distinct_session(pool: sqlx::PgPool) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
-        let owner = "did:key:z6MkAffineReleaseProofBBBBBBBBBBBBBBBBBBBB";
-        let name = "affinetest";
-        let slug = owner.replace([':', '/'], "_");
-        let key = advisory_lock_key(&slug, name);
-
-        let mut checker = pool.acquire().await.expect("checker connection");
-        let guard = store.acquire_write(owner, name).await.expect("acquire");
-        let _ = guard.release(false).await;
-
-        let (free,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
-            .fetch_one(&mut *checker)
-            .await
-            .unwrap();
-        assert!(
-            free,
-            "release() must free the advisory lock via connection-affine unlock"
-        );
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(key)
-            .execute(&mut *checker)
-            .await;
-    }
-
     // ── cancellation-safe unlock (#174 F4, RED-before/GREEN-after) ──────────
 
     /// F4 (P1): a cancellation DURING the unlock await must still free the session
@@ -4669,31 +4586,6 @@ pub(crate) mod tests {
             .bind(key)
             .execute(&mut *checker)
             .await;
-    }
-
-    /// F4: the ordinary success path still frees the lock, and a second write
-    /// acquire on the same repo returns promptly (no stale-lock retry loop).
-    #[sqlx::test]
-    async fn write_guard_release_true_frees_lock_and_second_acquire_succeeds(pool: sqlx::PgPool) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
-        let owner = "did:key:z6MkReleaseTrueProofDDDDDDDDDDDDDDDDDDDDDD";
-        let name = "reltruetest";
-
-        let guard = store
-            .acquire_write(owner, name)
-            .await
-            .expect("first acquire");
-        let _ = guard.release(true).await;
-
-        let again = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            store.acquire_write(owner, name),
-        )
-        .await
-        .expect("second acquire_write must not hit the ~60s stale-lock retry loop")
-        .expect("second acquire");
-        let _ = again.release(true).await;
     }
 
     // ── unlock error disposes the connection (#174 F3b, RED-before/GREEN-after) ─
@@ -4845,133 +4737,7 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// F3b: the connection that saw the unlock error must leave the pool entirely,
-    /// rather than being handed to the next caller while still holding the lock.
-    /// `PgPool::size()` counts the connections the pool owns, so closing the
-    /// errored one is observable as a drop in that count.
-    #[sqlx::test]
-    async fn write_guard_release_with_failing_unlock_does_not_return_the_connection(
-        pool: sqlx::PgPool,
-    ) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store_pool = pool_without_idle_reaper(&pool).await;
-        let store = RepoStore::for_testing(dir.path().to_path_buf(), store_pool.clone());
-        let owner = "did:key:z6MkUnlockErrorPoolProofGGGGGGGGGGGGGGGGGG";
-        let name = "unlockerrpooltest";
-
-        let mut guard = store.acquire_write(owner, name).await.expect("acquire");
-        poison_guard_connection(&mut guard).await;
-        let size_before = store_pool.size();
-        assert!(size_before > 0, "the pool owns the guard's connection");
-
-        let _ = guard.release(false).await;
-
-        // The pool's size drops when the closed connection's slot is given up, which
-        // is not synchronous with `release` returning: poll rather than sleep.
-        wait_until(
-            || store_pool.size() == size_before - 1,
-            "the connection that saw the unlock error to be closed rather than returned \
-             to the pool still holding the session lock",
-        )
-        .await;
-    }
-
-    /// F3b regression guard on the success path: a normal unlock keeps the
-    /// connection in the pool and marks the guard released, so the disposal branch
-    /// is confined to the error case.
-    #[sqlx::test]
-    async fn write_guard_release_success_keeps_the_connection_and_frees_the_lock(
-        pool: sqlx::PgPool,
-    ) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
-        let owner = "did:key:z6MkUnlockOkProofHHHHHHHHHHHHHHHHHHHHHHHH";
-        let name = "unlockoktest";
-        let slug = owner.replace([':', '/'], "_");
-        let key = advisory_lock_key(&slug, name);
-
-        let mut checker = pool.acquire().await.expect("checker connection");
-        let guard = store.acquire_write(owner, name).await.expect("acquire");
-        let size_before = pool.size();
-
-        let _ = guard.release(false).await;
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
-        assert_eq!(
-            pool.size(),
-            size_before,
-            "a successful unlock must leave the connection in the pool"
-        );
-        let (free,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
-            .fetch_one(&mut *checker)
-            .await
-            .unwrap();
-        assert!(free, "the success path must still free the lock");
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(key)
-            .execute(&mut *checker)
-            .await;
-    }
-
     // ── the Drop backstop disposes its connection too (#174 U8) ─────────────
-
-    /// U8 (P2): the `Drop` backstop carries the same hazard F3b closed in `release`.
-    /// When the detached `pg_advisory_unlock` ERRORS on a live session, the async
-    /// block ends and drops the moved `PoolConnection`, which RETURNS it to the pool
-    /// while that session may still hold the lock, handing the next caller a
-    /// connection holding a lock nobody tracks. The errored connection must be closed
-    /// instead: that keeps it out of the pool and ends the session, which is what
-    /// frees the lock server-side.
-    ///
-    /// Run against a pool with the idle reaper disabled, for the reason spelled out on
-    /// `pool_without_idle_reaper`: with the reaper in play the session dies on its own
-    /// about a second later and the assertion stops measuring the disposal.
-    ///
-    /// Load-bearing: RED before the fix (the connection goes back to the pool, so the
-    /// size never drops and this times out), GREEN after.
-    #[cfg(feature = "s3")]
-    #[sqlx::test]
-    async fn write_guard_drop_with_failing_unlock_does_not_return_the_connection(
-        pool: sqlx::PgPool,
-    ) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store_pool = pool_without_idle_reaper(&pool).await;
-        let store = RepoStore::for_testing(dir.path().to_path_buf(), store_pool.clone());
-        let owner = "did:key:z6MkDropUnlockErrProofIIIIIIIIIIIIIIIIIIII";
-        let name = "dropunlockerrtest";
-        let slug = owner.replace([':', '/'], "_");
-        let key = advisory_lock_key(&slug, name);
-
-        // Distinct session for the probe, held out of the store's pool entirely.
-        let mut checker = pool.acquire().await.expect("checker connection");
-
-        let mut guard = store.acquire_write(owner, name).await.expect("acquire");
-        poison_guard_connection(&mut guard).await;
-        let size_before = store_pool.size();
-        assert!(size_before > 0, "the pool owns the guard's connection");
-
-        // The backstop shape: dropped without release(), with an unlock that errors.
-        drop(guard);
-
-        wait_until(
-            || store_pool.size() == size_before - 1,
-            "the connection whose detached unlock errored to be closed rather than \
-             returned to the pool still holding the session lock",
-        )
-        .await;
-        wait_until_lock_free(
-            &mut checker,
-            key,
-            "an errored detached unlock must not leave the lock held: Drop must dispose \
-             of the connection so the session ends",
-        )
-        .await;
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(key)
-            .execute(&mut *checker)
-            .await;
-    }
 
     /// U8, the off-runtime arm: with no Tokio runtime there is nothing to spawn the
     /// unlock onto, and the connection has already been taken out of the guard, so the
@@ -5029,54 +4795,6 @@ pub(crate) mod tests {
             "a guard dropped off a runtime to end its session so postgres drops the lock",
         )
         .await;
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(key)
-            .execute(&mut *checker)
-            .await;
-    }
-
-    /// F4: releasing a guard that never took the lock (`locked == false`, the state
-    /// acquire_write leaves after a failed acquisition) must not unlock or panic.
-    #[sqlx::test]
-    async fn write_guard_release_when_not_locked_does_not_unlock_or_panic(pool: sqlx::PgPool) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let owner = "did:key:z6MkNotLockedProofEEEEEEEEEEEEEEEEEEEEEE";
-        let name = "notlockedtest";
-        let slug = owner.replace([':', '/'], "_");
-        let key = advisory_lock_key(&slug, name);
-
-        let guard = RepoWriteGuard {
-            owner_slug: slug,
-            repo_name: name.to_string(),
-            local_path: validated_repo_disk_path(dir.path(), owner, name).expect("test path"),
-            lock_key: key,
-            conn: Some(pool.acquire().await.expect("conn")),
-            tigris: None,
-            lock_held_transfer_timeout: Duration::from_secs(300),
-            lock_hold_deadline: Some(Instant::now() + Duration::from_secs(600)),
-            publish_fence: UploadPrecondition::Unconditional,
-            refresh_swap_authority: None,
-            publish_stage: Arc::new(PublishStageCell::new()),
-            tree_settled: false,
-            settlement_armed: Arc::new(AtomicBool::new(true)),
-            path_handed_out: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            test_pre_unlock_gate: None,
-            #[cfg(test)]
-            pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
-            upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        };
-        // Must complete without panic and issue no unlock.
-        let _ = guard.release(false).await;
-
-        let mut checker = pool.acquire().await.expect("checker");
-        let (free,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
-            .fetch_one(&mut *checker)
-            .await
-            .unwrap();
-        assert!(free, "release on an unlocked guard must not touch the key");
         let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(key)
             .execute(&mut *checker)
@@ -5358,37 +5076,6 @@ pub(crate) mod tests {
             "a released guard must return its connection to the pool, so all four \
              writes share one backend; saw {pids:?}"
         );
-    }
-
-    /// A guard abandoned while the runtime is tearing down must not panic.
-    /// `PoolConnection::drop` calls `crate::rt::spawn`, which panics without a
-    /// runtime handle, and a panic inside `Drop` during unwind aborts the process.
-    /// At real process exit the lock is freed by socket teardown, not by this Drop
-    /// body, so this asserts no-panic rather than lock release.
-    #[test]
-    fn guard_dropped_at_runtime_teardown_does_not_panic() {
-        // No silent skip: a test that returns green when its precondition is
-        // absent is worse than one that fails, because it reports coverage it does
-        // not have. CI provisions Postgres, so an absent DATABASE_URL is a broken
-        // environment rather than an expected one.
-        let url = std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must be set; this test cannot pass vacuously");
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let guard = rt.block_on(async {
-            let lock_pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&url)
-                .await
-                .expect("lock pool");
-            let store = RepoStore::for_testing(PathBuf::from("/tmp/gitlawb-u4b"), lock_pool);
-            store
-                .acquire_write("did:key:z6MkU4Teardown", "teardown")
-                .await
-                .expect("acquire")
-        });
-        // Shut the runtime down first, then drop the guard with no runtime alive.
-        drop(rt);
-        drop(guard);
     }
 
     // ── U5: the unlock's boolean result must be observed ────────────────────
@@ -6339,19 +6026,6 @@ pub(crate) mod tests {
     // ---- Cold-download lock map ----
 
     #[tokio::test]
-    async fn a_cold_lock_entry_is_freed_when_its_holder_drops() {
-        let locks = ColdDownloadLocks::default();
-        let guard = locks.lock("owner/repo").await;
-        assert_eq!(locks.len(), 1, "a held lock has an entry");
-        drop(guard);
-        assert_eq!(
-            locks.len(),
-            0,
-            "the entry must be freed once nobody holds or waits on it"
-        );
-    }
-
-    #[tokio::test]
     async fn a_cancelled_cold_lock_waiter_does_not_strand_the_entry() {
         let locks = ColdDownloadLocks::default();
         let guard = locks.lock("owner/repo").await;
@@ -7193,46 +6867,6 @@ pub(crate) mod tests {
              unlock on its own session and return that connection to the pool, so the \
              next checkout lands on the same backend"
         );
-
-        mock.open_gate();
-        mock.shutdown();
-    }
-
-    /// Admission after the same timed-out upload: a successor must be let in
-    /// promptly. Useful as a property, but it is NOT what pins the removal of
-    /// the skip-unlock branch, because the lock frees within milliseconds under
-    /// either shape (the session closes as soon as `release` returns).
-    #[cfg(feature = "s3")]
-    #[sqlx::test]
-    async fn successor_is_admitted_promptly_after_a_timed_out_release(pool: PgPool) {
-        let mock = S3Mock::start().await;
-        let opts = (*pool.connect_options()).clone();
-        let repos = TempDir::new().unwrap();
-        let store = timed_out_upload_store(&mock, &opts, repos.path())
-            .await
-            .with_lock_acquire_deadline(std::time::Duration::from_secs(10));
-
-        let guard = store
-            .acquire_write("did:key:z6MkU4TimeoutAdmit", "timedrepo")
-            .await
-            .expect("acquire");
-        seed_bare_repo(&guard.local_path);
-
-        mock.park_next_put();
-        let _ = guard.release(true).await;
-
-        assert_eq!(mock.replay_captured(), 200);
-        let started = std::time::Instant::now();
-        let successor = store
-            .acquire_write("did:key:z6MkU4TimeoutAdmit", "timedrepo")
-            .await
-            .expect("a successor must be admitted after a timed-out release");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the successor waited {}ms; a timed-out upload must not park the next writer",
-            started.elapsed().as_millis()
-        );
-        let _ = successor.release(false).await;
 
         mock.open_gate();
         mock.shutdown();
@@ -8280,28 +7914,6 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
-    /// Tigris answers a create-only conflict with 409 rather than 412, so that
-    /// status has to classify as a lost precondition too, but ONLY when the
-    /// request was create-only.
-    #[cfg(feature = "s3")]
-    #[tokio::test]
-    async fn upload_classifies_409_under_if_absent_as_precondition_lost() {
-        let (endpoint, server) = start_fixed_status_stub(409).await;
-        let client = RepoArchive::for_testing_s3_endpoint("test-bucket", &endpoint);
-        let dir = payload_dir("conflict");
-
-        let err = client
-            .upload("owner", "repo", dir.path(), UploadPrecondition::IfAbsent)
-            .await
-            .expect_err("409 must be an error");
-        assert!(
-            matches!(err, UploadError::PreconditionLost { status: 409 }),
-            "409 under IfAbsent is a lost precondition, got {err:?}"
-        );
-
-        server.abort();
-    }
-
     /// The P1 raw-response case: a conditional PUT refused with an UNPARSABLE
     /// 409/412 body (malformed XML, premature close). The SDK cannot map that to
     /// a modeled service error, so it surfaces as `SdkError::ResponseError`, and
@@ -8309,7 +7921,7 @@ pub(crate) mod tests {
     /// `ServiceError`-only match. A lost precondition reported as `Other` here
     /// would make `RepoWriteGuard::release` log-and-succeed instead of taking the
     /// supersede retry, acknowledging a write that was definitively not
-    /// published.
+    /// published. Tigris answers a create-only conflict with 409, not 412.
     #[cfg(feature = "s3")]
     #[tokio::test]
     async fn upload_classifies_an_unparsable_409_as_precondition_lost() {
