@@ -21,6 +21,7 @@ use twigpine_core::receive_pack::MAX_REF_UPDATES;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result, GIT_SERVICE_FAILED_MESSAGE};
+use crate::git::fetch_view::{plan_fetch, FetchPlan};
 use crate::git::smart_http::request_finalizes_fetch;
 use crate::git::{is_zero_oid, smart_http, store, visibility_pack};
 use crate::pinning::{PinBatch, PinBatchOutcome, PinningBackend, PushBackends};
@@ -523,7 +524,7 @@ pub async fn create_repo(
 
     let initialized = state
         .repo_store
-        .init_local(&state.git_bin, &owner_did, &req.name)
+        .init_local(&state.git_bin, &owner_did, &req.name, &req.default_branch)
         .map_err(|e| {
             // `{:#}` walks the anyhow chain to the leaf cause; the other git
             // handlers log their failures, this one didn't.
@@ -2797,21 +2798,22 @@ pub async fn git_upload_pack(
     // `body` is moved into upload_pack. Gates the completed-fetch metric below.
     let finalizes_fetch = request_finalizes_fetch(&body);
 
-    // No path-scoped rule can withhold an individual blob, and the whole-repo
-    // "/" gate above already enforced repo-level access. Skip the per-blob
-    // withheld walk and serve the pack directly.
+    // Without a path-scoped rule no individual blob can be withheld, and nothing is
+    // ever withheld from the owner. The whole-repo "/" gate above already enforced
+    // repo-level access, so skip the per-blob walk and serve the pack directly.
     let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
     let mut used_filtered_serve = false;
-    let (resp, served_pack) = if !visibility_pack::has_path_scoped_rule(&rules) {
-        // Plain (non-path-scoped) serve: move both admission permits into the guard so
+    let is_owner = caller.is_some_and(|c| crate::api::did_matches(&record.owner_did, c));
+    let (resp, served_pack) = if is_owner || !visibility_pack::has_path_scoped_rule(&rules) {
+        // Plain serve: move both admission permits into the guard so
         // they release only after the spawned git group is reaped, on
         // complete/timeout/disconnect — not the instant a disconnect drops this future
         // (#174 P1-a). The handler keeps no copy.
         let admission = smart_http::AdmissionGuard::new(_permit, _caller_permit);
         smart_http::upload_pack(&state.git_bin, &disk_path, body, git_timeout, Some(admission)).await
     } else {
-        // withheld_blob_oids walks every ref with blocking `git ls-tree`; keep that
-        // off the async worker thread. Move BOTH admission permits INTO the blocking
+        // plan_fetch can walk all history with blocking git; keep that off the async
+        // worker thread. Move BOTH admission permits INTO the blocking
         // task so they are held for the walk's real duration: spawn_blocking cannot be
         // cancelled, so on a client disconnect the handler future drops but the walk
         // keeps running — and now so do its permits, released only when the walk
@@ -2829,33 +2831,32 @@ pub async fn git_upload_pack(
         // repo 504s this clone instead of silently holding the pool for ~2x, so size
         // `TWIGPINE_GIT_SERVICE_TIMEOUT_SECS` so both phases normally fit.
         let deadline = std::time::Instant::now() + git_timeout;
-        let (withheld, _permit, _caller_permit) = {
+        let (plan, _permit, _caller_permit) = {
             let path = disk_path.clone();
             let rules = rules.clone();
             let owner_did = record.owner_did.clone();
             let caller_owned = caller.map(str::to_string);
             let is_public = record.is_public;
             let git_bin = state.git_bin.clone();
+            let cache = state.blob_path_cache.clone();
+            let repo_id = record.id.clone();
+            let request = body.clone();
             tokio::task::spawn_blocking(move || {
-                // Derive the walk's budget from the shared deadline HERE, inside the
-                // closure, not on the async side before the task is queued. The walk
-                // starts its own clock when it runs, so a budget computed at queue time
-                // would hand it a full budget measured from whenever the blocking pool
-                // got to it, leaving the permit held for queue-delay PLUS the budget.
-                // Computing it at task start charges that queue delay against the
-                // shared deadline, which is what makes the ~1x bound true rather than
-                // approximate.
-                let walk_budget = deadline.saturating_duration_since(std::time::Instant::now());
-                let withheld = visibility_pack::withheld_blob_oids_bounded(
+                // The absolute deadline also charges time spent queued for the
+                // blocking pool, which is what makes the ~1x bound true.
+                let plan = plan_fetch(
+                    &cache,
+                    &repo_id,
                     &path,
                     &git_bin,
-                    walk_budget,
+                    deadline,
                     &rules,
                     is_public,
                     &owner_did,
                     caller_owned.as_deref(),
+                    &request,
                 );
-                (withheld, _permit, _caller_permit)
+                (plan, _permit, _caller_permit)
             })
             .await
             .map_err(|e| {
@@ -2866,7 +2867,7 @@ pub async fn git_upload_pack(
         };
         // A walk that hit its deadline carries GitServiceTimeout; map it to 504 like
         // the smart_http paths, not a generic 500 (#174 U3).
-        let withheld = withheld.map_err(|e| git_service_app_error(e, name, "git-upload-pack walk"))?;
+        let plan = plan.map_err(|e| git_service_app_error(e, name, "git-upload-pack walk"))?;
 
         // Move the permits returned by the walk into the guard, ONE construction
         // site for both serve arms below, so admission tracks the served git group's
@@ -2879,32 +2880,42 @@ pub async fn git_upload_pack(
         // zero, which the serve surfaces as GitServiceTimeout -> 504 rather than
         // running unbounded.
         let serve_budget = deadline.saturating_duration_since(std::time::Instant::now());
-        if withheld.is_empty() {
+        match plan {
+            FetchPlan::UnknownWant => {
+                return Err(AppError::BadRequest(
+                    "the repository changed or does not have a requested object, fetch again"
+                        .into(),
+                ));
+            }
             // No blobs to withhold: serve the plain pack (the walk already held the
             // permits per be0cdd6; the guard hands them to the serve).
-            smart_http::upload_pack(
-                &state.git_bin,
-                &disk_path,
-                body,
-                serve_budget,
-                Some(admission),
-            )
-            .await
-        } else {
-            used_filtered_serve = true;
-            tracing::info!(repo = %name, caller = ?caller, withheld = withheld.len(), "serving filtered upload-pack");
-            // The guard threads through both filtered-pack stages (rev-list, then
-            // pack-objects), so a disconnect mid-stage keeps the permits held until
-            // that stage's process group is reaped (F1).
-            smart_http::upload_pack_excluding(
-                &state.git_bin,
-                &disk_path,
-                body,
-                &withheld,
-                serve_budget,
-                Some(admission),
-            )
-            .await
+            FetchPlan::Plain => {
+                smart_http::upload_pack(
+                    &state.git_bin,
+                    &disk_path,
+                    body,
+                    serve_budget,
+                    Some(admission),
+                )
+                .await
+            }
+            FetchPlan::Filtered { withheld, tips } => {
+                used_filtered_serve = true;
+                tracing::info!(repo = %name, caller = ?caller, withheld = withheld.len(), "serving filtered upload-pack");
+                // The guard threads through both filtered-pack stages (rev-list, then
+                // pack-objects), so a disconnect mid-stage keeps the permits held until
+                // that stage's process group is reaped (F1).
+                smart_http::upload_pack_excluding(
+                    &state.git_bin,
+                    &disk_path,
+                    body,
+                    &withheld,
+                    &tips,
+                    serve_budget,
+                    Some(admission),
+                )
+                .await
+            }
         }
     }
     .map_err(|e| {
@@ -4320,6 +4331,23 @@ pub async fn git_receive_pack(
     .await
     {
         tracing::warn!(err = %e, repo = %name, "recovery prereqs unavailable; proceeding with degraded automatic recovery");
+    }
+    // Before receive-pack, so a push that adds `main` cannot switch the reads of
+    // an older repo whose default branch is something else. The push itself does
+    // not depend on HEAD, so a failure is left for the next push to retry.
+    if let Some(budget) =
+        crate::git::repo_store::hold_bounded(lock_hold_deadline, std::time::Duration::from_secs(10))
+    {
+        if let Err(e) = crate::git::store::repair_head_bounded(
+            &state.git_bin,
+            &disk_path,
+            &record.default_branch,
+            budget,
+        )
+        .await
+        {
+            tracing::warn!(err = %e, repo = %name, "could not point HEAD at the default branch");
+        }
     }
     // Move both admission permits into the guard so they release only after the spawned
     // receive-pack process group is reaped, on complete/timeout/disconnect — not the
@@ -6461,6 +6489,9 @@ pub async fn list_federated_repos(
 /// and inserted a row for.
 struct ForkCloneGuard {
     path: Option<PathBuf>,
+    /// Set for a clone an earlier attempt kept because its upload may have
+    /// landed. Dropping the guard leaves that clone for the next retry.
+    keep: bool,
     attempt: crate::git::publish::PublishAttemptId,
 }
 
@@ -6614,14 +6645,39 @@ impl ForkCloneGuard {
     fn new(
         path: crate::git::repo_store::ValidatedRepoDiskPath,
         attempt: crate::git::publish::PublishAttemptId,
-    ) -> Self {
+    ) -> std::result::Result<Self, AppError> {
         let path = path.into_path_buf();
         // Stamp the directory before anything can fail, so every later cleanup
         // (this guard's Drop, the handler's compensation, the background
-        // recovery) has an ownership answer to consult.
-        crate::git::repo_store::claim_fork_disk_path(&path, &attempt);
-        Self {
+        // recovery) has an ownership answer to consult. Refuse before cloning
+        // if the stamp cannot be written: an unstamped clone is one nothing
+        // can safely clean up.
+        if let Err(e) = crate::git::repo_store::claim_fork_disk_path(&path, &attempt) {
+            tracing::warn!(
+                path = %path.display(),
+                attempt = %attempt,
+                err = %e,
+                "could not stamp the fork clone with its attempt id; refusing before clone"
+            );
+            return Err(AppError::Internal(
+                anyhow::Error::new(e).context("could not stamp the fork clone"),
+            ));
+        }
+        Ok(Self {
             path: Some(path),
+            keep: false,
+            attempt,
+        })
+    }
+
+    /// Guard a clone an earlier attempt left unresolved, under that attempt's id.
+    fn resume(
+        path: crate::git::repo_store::ValidatedRepoDiskPath,
+        attempt: crate::git::publish::PublishAttemptId,
+    ) -> Self {
+        Self {
+            path: Some(path.into_path_buf()),
+            keep: true,
             attempt,
         }
     }
@@ -6639,6 +6695,9 @@ impl ForkCloneGuard {
 
 impl Drop for ForkCloneGuard {
     fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
         if let Some(path) = self.path.take() {
             crate::git::repo_store::remove_fork_clone_if_ours(
                 &path,
@@ -6756,8 +6815,62 @@ pub async fn fork_repo(
         )));
     }
 
+    // An earlier attempt whose upload may have landed kept its clone. Finish that
+    // attempt rather than cloning over it, but only for the same source: the
+    // clone holds the first source's content.
+    let unresolved = crate::git::repo_store::unresolved_fork(disk_path.as_path());
+    if let Some(kept) = &unresolved {
+        if kept.source_id != source.id {
+            return Err(AppError::Conflict(format!(
+                "an unfinished fork of another repository is using the name {fork_name}; \
+                 retry that fork or choose another name"
+            )));
+        }
+    }
+
     // Request is admissible — spend the proof now, immediately before the write.
     let verified_proof = proof.consume(&state.db).await?;
+
+    // Read the source's policy epoch AFTER the proof spend, once the source is on
+    // disk and the fork name lock is held. Both the discard decision and any
+    // stamp below use this value, so a visibility change that lands while this
+    // request waits (including while the proof is being spent) is never compared
+    // against an older snapshot.
+    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
+
+    // The source's visibility changed since the kept clone was taken, and this
+    // fork would get the new one. Drop that attempt and fork again.
+    let unresolved = match unresolved {
+        Some(kept) if kept.source_policy != source_policy => {
+            tracing::info!(
+                fork = %fork_name,
+                attempt = %kept.attempt,
+                "discarding an unresolved fork: the source's visibility has changed"
+            );
+            if !state
+                .repo_store
+                .discard_unresolved_fork(
+                    &forker_did,
+                    &fork_name,
+                    disk_path.as_path(),
+                    &kept.attempt,
+                )
+                .await
+            {
+                return Err(AppError::RepoUnavailable);
+            }
+            if disk_path.exists() {
+                tracing::warn!(
+                    fork = %fork_name,
+                    path = %disk_path.display(),
+                    "discarded fork clone is still on disk; refusing to clone over it"
+                );
+                return Err(AppError::RepoUnavailable);
+            }
+            None
+        }
+        unresolved => unresolved,
+    };
 
     // ONE identity for the whole workflow: the DB row id this request will
     // insert is also the attempt id stamped into the object's metadata and onto
@@ -6766,44 +6879,82 @@ pub async fn fork_repo(
     // rather than "does this name resolve". Stamped BEFORE the clone so the
     // guard's Drop cleans a partial mirror even when the request future is
     // cancelled mid-clone, and only ever removes the dir this attempt owns.
-    let record_id = Uuid::new_v4().to_string();
-    let attempt = crate::git::publish::PublishAttemptId::from_owned(record_id.clone());
-    let mut clone_guard = ForkCloneGuard::new(disk_path.clone(), attempt.clone());
-
-    // Clone the source repo as a mirror, bounded so a wedged clone cannot pin
-    // the held target lock (and its lock-pool connection) indefinitely. Reuses
-    // the served-git ceiling; source_path is local so a normal clone never
-    // approaches it. `kill_on_drop` tears the child down when the timeout drops
-    // the future; the clone guard removes any partial dest on every failure,
-    // timeout, or cancellation path.
-    let clone_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-    let output = match tokio::time::timeout(
-        clone_timeout,
-        tokio::process::Command::new(&state.git_bin)
-            .args(fork_clone_args(
-                source_path.to_str().unwrap_or(""),
-                disk_path.to_str().unwrap_or(""),
-            ))
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return Err(AppError::Git(format!("git clone --mirror failed: {e}")));
-        }
-        Err(_elapsed) => {
-            tracing::warn!(fork = %fork_name, timeout_secs = clone_timeout.as_secs(), "git clone --mirror timed out");
-            return Err(AppError::Timeout("git service timed out".into()));
-        }
+    //
+    // A resumed fork keeps the first attempt's id, so a late landing of that
+    // attempt's upload is still recognised as this fork's own.
+    let resuming = unresolved.is_some();
+    let attempt = match unresolved {
+        Some(kept) => kept.attempt,
+        None => crate::git::publish::PublishAttemptId::new(),
+    };
+    let record_id = attempt.as_str().to_string();
+    let mut clone_guard = if resuming {
+        tracing::info!(fork = %fork_name, attempt = %attempt, "resuming an unresolved fork");
+        ForkCloneGuard::resume(disk_path.clone(), attempt.clone())
+    } else {
+        ForkCloneGuard::new(disk_path.clone(), attempt.clone())?
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Git(format!(
-            "git clone --mirror failed: {stderr}"
-        )));
+    if !resuming {
+        // Clone the source repo as a mirror, bounded so a wedged clone cannot pin
+        // the held target lock (and its lock-pool connection) indefinitely. Reuses
+        // the served-git ceiling; source_path is local so a normal clone never
+        // approaches it. `kill_on_drop` tears the child down when the timeout drops
+        // the future; the clone guard removes any partial dest on every failure,
+        // timeout, or cancellation path.
+        let clone_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+        let output = match tokio::time::timeout(
+            clone_timeout,
+            tokio::process::Command::new(&state.git_bin)
+                .args(fork_clone_args(
+                    source_path.to_str().unwrap_or(""),
+                    disk_path.to_str().unwrap_or(""),
+                ))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => {
+                return Err(AppError::Git(format!("git clone --mirror failed: {e}")));
+            }
+            Err(_elapsed) => {
+                tracing::warn!(fork = %fork_name, timeout_secs = clone_timeout.as_secs(), "git clone --mirror timed out");
+                return Err(AppError::Timeout("git service timed out".into()));
+            }
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Git(format!(
+                "git clone --mirror failed: {stderr}"
+            )));
+        }
+    }
+
+    // The clone is now complete. Mark it unresolved BEFORE the upload starts:
+    // if marking fails, the guard's Drop can still remove this untouched clone
+    // and the fork name stays free with no archive possibly written. Once the
+    // mark is durable, an ambiguous upload outcome needs no further stamp write
+    // and a retry can resume this exact clone.
+    if let Err(e) = state.repo_store.mark_fork_unresolved(
+        disk_path.as_path(),
+        &crate::git::repo_store::UnresolvedForkClone {
+            attempt: attempt.clone(),
+            source_id: source.id.clone(),
+            source_policy,
+        },
+    ) {
+        tracing::warn!(
+            forker = %forker_did,
+            fork = %fork_name,
+            err = %e,
+            "could not mark the fork clone as unresolved; refusing before upload"
+        );
+        return Err(AppError::Internal(
+            anyhow::Error::new(e).context("could not mark the fork clone as unresolved"),
+        ));
     }
 
     // Upload fork to Tigris. Create-only: a refused precondition means an orphan
@@ -6844,6 +6995,9 @@ pub async fn fork_repo(
                             status,
                             "fork refused: an archive already exists under the fork's key"
                         );
+                        // Also settles a resumed fork: its own upload can no
+                        // longer land here, so its clone goes too.
+                        clone_guard.keep = false;
                         return Err(AppError::RepoExists(fork_name.clone()));
                     }
                     // The store could not be asked whether the stored archive is ours,
@@ -6851,14 +7005,16 @@ pub async fn fork_repo(
                     // conflict from a transient store failure sends the client away from
                     // a name that may well be free; refuse retryably instead.
                     //
-                    // The clone guard is deliberately NOT disarmed here. Unlike the
-                    // ambiguous arm below, a lost precondition proves this attempt's PUT
-                    // was refused, so the local clone protects nothing the store does not
-                    // already hold. Keeping it would wedge the fork name: the retry this
-                    // 503 invites re-clones into the same destination and fails because
-                    // it exists, and the leftover carries a dead attempt's stamp that no
-                    // cleanup will ever claim. Let Drop remove it.
+                    // The clone was durably marked unresolved before the upload
+                    // started, so it is kept (disarmed) for the retry this 503
+                    // invites: a retry resumes this same attempt and asks the store
+                    // again, rather than re-cloning over the kept copy. Dropping it
+                    // here would throw away the only local copy under an attempt id
+                    // the stamp just recorded while the store cannot answer whether
+                    // the archive under the key is ours. A resumed clone is kept for
+                    // the same reason, as its `keep` flag already does.
                     Err(e) => {
+                        clone_guard.disarm();
                         tracing::warn!(
                             forker = %forker_did,
                             fork = %fork_name,
@@ -6876,7 +7032,7 @@ pub async fn fork_repo(
                 // guard's Drop) is safe, and the fork name is left free.
                 return Err(AppError::Git(format!("fork upload failed: {other:#}")));
             }
-            crate::git::publish::UploadError::Ambiguous { source, .. } => {
+            crate::git::publish::UploadError::Ambiguous { source: err, .. } => {
                 // THE DURABLE FAILURE MODE. The create-only PUT can commit and
                 // the response can still be lost or unparseable. Compensating
                 // that as a definite failure dropped the only local clone and
@@ -6895,7 +7051,7 @@ pub async fn fork_repo(
                     Ok(true) => {
                         tracing::warn!(
                             fork = %fork_name,
-                            err = %source,
+                            err = %err,
                             "fork upload lost its response but the stored archive is this \
                              attempt's own — recovering the committed publish"
                         );
@@ -6909,7 +7065,7 @@ pub async fn fork_repo(
                         tracing::warn!(
                             forker = %forker_did,
                             fork = %fork_name,
-                            err = %source,
+                            err = %err,
                             "fork upload outcome is unknowable — leaving the clone and any \
                              stored object in place for reconciliation rather than \
                              compensating a write that may have landed"
@@ -6966,18 +7122,89 @@ pub async fn fork_repo(
                      claiming its row"
                 );
                 clone_guard.disarm();
-                state
-                    .repo_store
-                    .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
-                    .await;
+                // Compensation may delete this attempt's archive and clone, so a
+                // retry must not resume it. If the stamp cannot be revoked, do not
+                // start the delete: the old unresolved mark would let a retry
+                // resume while it runs.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not revoke the fork stamp before compensation — refusing \
+                         without deleting"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
+                // Keep the fork-name lock held until the compensation DELETE
+                // finishes. The task owns that release, so a caller that
+                // disconnects mid-DELETE cannot cancel the compensation or free the
+                // lock early, and a retry waits on the lock until cleanup settles.
+                let repo_store = state.repo_store.clone();
+                let owner_did = forker_did.clone();
+                let fork_name_cl = fork_name.clone();
+                let disk_path_cl = disk_path.as_path().to_path_buf();
+                let attempt_cl = attempt.clone();
+                tokio::spawn(async move {
+                    repo_store
+                        .compensate_fork_archive(
+                            &owner_did,
+                            &fork_name_cl,
+                            disk_path_cl.as_path(),
+                            &attempt_cl,
+                        )
+                        .await;
+                    repo_lock.release().await;
+                });
                 return Err(AppError::RepoExists(fork_name.clone()));
             }
             Ok(ForkRowConfirmation::Absent) => {
                 clone_guard.disarm();
-                state
-                    .repo_store
-                    .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
-                    .await;
+                // The compensation may delete this attempt's archive and clone,
+                // so a retry must not resume this attempt. If the stamp cannot
+                // be revoked, do not start the delete: the old unresolved mark
+                // would let a retry resume while it runs.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not revoke the fork stamp before compensation — refusing \
+                         without deleting"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
+                // Keep the fork-name lock held until the compensation DELETE
+                // finishes. The task owns that release, so a caller that
+                // disconnects mid-DELETE cannot cancel the compensation or free the
+                // lock early, and a retry waits on the lock until cleanup settles.
+                let repo_store = state.repo_store.clone();
+                let owner_did = forker_did.clone();
+                let fork_name_cl = fork_name.clone();
+                let disk_path_cl = disk_path.as_path().to_path_buf();
+                let attempt_cl = attempt.clone();
+                let compensation = tokio::spawn(async move {
+                    repo_store
+                        .compensate_fork_archive(
+                            &owner_did,
+                            &fork_name_cl,
+                            disk_path_cl.as_path(),
+                            &attempt_cl,
+                        )
+                        .await;
+                    repo_lock.release().await;
+                });
+                // A visibility refusal tells the caller the old clone is gone;
+                // wait for that cleanup before answering. Other insert failures
+                // keep the task detached so the fork lock stays owned across a
+                // client disconnect.
+                if e.is::<crate::db::ForkSourceDenied>() {
+                    let _ = compensation.await;
+                }
                 // The forker lost access while the clone ran. Same answer as the
                 // read gate above, so the change is not disclosed.
                 if e.is::<crate::db::ForkSourceDenied>() {
@@ -6987,6 +7214,20 @@ pub async fn fork_repo(
             }
             Err(lookup_err) => {
                 clone_guard.disarm();
+                // The recovery below may delete this attempt's clone and archive,
+                // so no retry may resume it: replace any unresolved mark.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not reset the fork stamp before recovery — refusing without \
+                         scheduling recovery"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
                 let db = std::sync::Arc::clone(&state.db);
                 let repo_store = state.repo_store.clone();
                 let owner_short = forker_short.to_string();
@@ -8045,7 +8286,8 @@ mod tests {
         .expect("test fork path must validate");
         std::fs::create_dir_all(validated.as_path()).unwrap();
         {
-            let _guard = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
+            let _guard =
+                ForkCloneGuard::new(validated.clone(), PublishAttemptId::new()).expect("stamp");
             assert!(validated.exists());
         }
         assert!(
@@ -8069,10 +8311,10 @@ mod tests {
         .expect("test fork path must validate");
         std::fs::create_dir_all(validated.as_path()).unwrap();
 
-        let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
+        let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new()).expect("stamp");
         // The successor claims the path while the loser is still unwinding.
         let successor = PublishAttemptId::new();
-        crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor);
+        crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor).unwrap();
 
         drop(loser);
         assert!(
@@ -9940,7 +10182,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  log) sleep 30 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) sleep 30 ;;\n  log) sleep 30 ;;\n  rev-parse) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
         let fake = write_fake_git(tmp.path(), body);
 
         let mut state = crate::test_support::test_state(pool).await;
@@ -9998,9 +10240,8 @@ mod tests {
     /// the fake `upload-pack` (1.2s) fits inside a fresh 2s budget, completes, and the
     /// status is no longer 504 (RED). This is the ~2x-budget hold the unit removes.
     ///
-    /// Plain-serve arm: the fake git lists no refs and fails `rev-parse`, so the walk
-    /// yields an empty withheld set and the branch takes `upload_pack`. `rev-list`
-    /// carries the walk's cost.
+    /// Plain-serve arm: the fake git lists no commits, so the walk yields an empty
+    /// withheld set and the branch takes `upload_pack`. `log` carries the walk's cost.
     #[cfg(unix)]
     #[sqlx::test]
     async fn upload_pack_shares_one_deadline_across_walk_and_plain_serve(pool: sqlx::PgPool) {
@@ -10011,11 +10252,11 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        // Walk: no refs (for-each-ref empty), HEAD does not resolve (rev-parse exit 1),
-        // rev-list burns 1.2s of the 2s budget and lists no commits -> empty withheld.
+        // Walk: no refs (for-each-ref empty), HEAD resolves, and log burns 1.2s of the
+        // 2s budget and lists no commits -> empty withheld.
         // Serve: upload-pack needs 1.2s, which does NOT fit the ~0.8s remainder but
         // WOULD fit a fresh 2s budget.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) exit 1 ;;\n  rev-list) sleep 1.2 ;;\n  log) sleep 1.2 ;;\n  upload-pack) sleep 1.2 ;;\n  *) : ;;\nesac\nexit 0\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-parse) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  log) sleep 1.2 ;;\n  upload-pack) sleep 1.2 ;;\n  *) : ;;\nesac\nexit 0\n";
         let fake = write_fake_git(tmp.path(), body);
 
         let mut state = crate::test_support::test_state(pool).await;
@@ -10110,7 +10351,7 @@ mod tests {
              for-each-ref) echo {commit} commit ;;\n  \
              cat-file) echo commit ;;\n  \
              rev-parse) echo {commit} ;;\n  \
-             rev-list) echo {commit} ;;\n  \
+             rev-list) cat >/dev/null; echo {commit} ;;\n  \
              ls-tree) printf '100644 blob {blob}\\tsecret/f.txt' ; sleep 1.2 ;;\n  \
              log) printf 'R{commit}  ffffffffffffffffffffffffffffffffffffffff\\0\\n:000000 100644 0000000000000000000000000000000000000000 {blob} A\\0secret/f.txt\\0' ; sleep 1.2 ;;\n  \
              pack-objects) sleep 1.2 ;;\n  \
@@ -10166,6 +10407,288 @@ mod tests {
              non-504 here means upload_pack_excluding got a fresh full budget and the \
              ~2x hold is still reachable whenever a repo withholds a blob"
         );
+    }
+
+    /// A path-ruled repo on disk behind a git wrapper that logs each subcommand
+    /// and can move `main` right before one of them runs, which is what a push
+    /// landing in the middle of a fetch looks like to the handler.
+    #[cfg(unix)]
+    struct FetchFixture {
+        state: AppState,
+        rec: crate::db::RepoRecord,
+        repo: std::path::PathBuf,
+        root: std::path::PathBuf,
+        bin: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FetchFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    impl FetchFixture {
+        async fn new(pool: sqlx::PgPool, owner: &str) -> Self {
+            let mut state = crate::test_support::test_state(pool).await;
+            let root = std::path::PathBuf::from("/tmp").join(format!("did_key_{owner}"));
+            let _ = std::fs::remove_dir_all(&root);
+            let repo = root.join("r.git");
+            std::fs::create_dir_all(&repo).unwrap();
+            u5_init_repo(&repo);
+            let rec = seed_canonical_repo(&state.db, owner, "r", repo.to_str().unwrap()).await;
+            let bin = tempfile::TempDir::new().unwrap();
+            let on = |file: &str| bin.path().join(file).display().to_string();
+            state.git_bin = write_fake_git(
+                bin.path(),
+                &format!(
+                    "#!/bin/sh\n\
+                     echo \"$1\" >> '{calls}'\n\
+                     if [ -e '{at}' ] && [ \"$1 $2\" = \"$(cat '{at}')\" ]; then\n\
+                       rm '{at}'\n\
+                       git -C '{repo}' update-ref refs/heads/main \"$(cat '{to}')\" || exit 9\n\
+                     fi\n\
+                     exec git \"$@\"\n",
+                    calls = on("calls"),
+                    at = on("at"),
+                    to = on("to"),
+                    repo = repo.display(),
+                ),
+            );
+            let fixture = Self {
+                state,
+                rec,
+                repo,
+                root,
+                bin,
+            };
+            fixture.hide("/secret/**").await;
+            fixture
+        }
+
+        async fn hide(&self, glob: &str) {
+            self.state
+                .db
+                .set_visibility_rule(
+                    &self.rec.id,
+                    glob,
+                    crate::db::VisibilityMode::B,
+                    &[],
+                    &self.rec.owner_did,
+                )
+                .await
+                .unwrap();
+        }
+
+        fn main_to(&self, commit: &str) {
+            u5_git(&self.repo, &["update-ref", "refs/heads/main", commit]);
+        }
+
+        /// Move `main` to `commit` when git is next run as `command`.
+        fn push_during(&self, command: &str, commit: &str) {
+            std::fs::write(self.bin.path().join("to"), commit).unwrap();
+            std::fs::write(self.bin.path().join("at"), command).unwrap();
+        }
+
+        fn pushed(&self) -> bool {
+            !self.bin.path().join("at").exists()
+        }
+
+        fn walks(&self) -> usize {
+            std::fs::read_to_string(self.bin.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|call| *call == "log")
+                .count()
+        }
+
+        fn blob(&self, commit: &str, path: &str) -> String {
+            u5_git(&self.repo, &["rev-parse", &format!("{commit}:{path}")])
+        }
+
+        /// One completing fetch POST; the ids of the objects the client got.
+        async fn fetch(
+            &self,
+            caller: Option<&str>,
+            want: &str,
+        ) -> Result<std::collections::HashSet<String>> {
+            use http_body_util::BodyExt;
+            let body = format!("{}0000{}", pkt(&format!("want {want}\n")), pkt("done\n"));
+            let resp = git_upload_pack(
+                State(self.state.clone()),
+                Path((self.rec.owner_did.clone(), "r.git".to_string())),
+                caller.map(|did| Extension(AuthenticatedDid(did.to_string()))),
+                crate::rate_limit::PeerAddr(Some("203.0.113.94:7000".parse().unwrap())),
+                axum::http::HeaderMap::new(),
+                Bytes::from(body),
+            )
+            .await?;
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let pack = body.strip_prefix(b"0008NAK\n").expect("NAK, then the pack");
+            let client = tempfile::TempDir::new().unwrap();
+            u5_git(client.path(), &["init", "-q", "--bare"]);
+            let packed = client.path().join("got.pack");
+            std::fs::write(&packed, pack).unwrap();
+            u5_git(client.path(), &["index-pack", packed.to_str().unwrap()]);
+            Ok(u5_git(
+                client.path(),
+                &["verify-pack", "-v", packed.to_str().unwrap()],
+            )
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_string)
+            .collect())
+        }
+    }
+
+    /// A push landing after the hidden files are listed and before the objects to
+    /// send are listed must not put its new hidden file in the pack.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_omits_a_hidden_file_pushed_while_the_pack_is_built(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchracefiltered").await;
+        u5_commit_file(&f.repo, "public.txt", "public");
+        let before = u5_commit_file(&f.repo, "secret/k", "old key");
+        let after = u5_commit_file(&f.repo, "secret/k", "new key");
+        f.main_to(&before);
+        f.push_during("rev-list --objects", &after);
+
+        let got = f.fetch(None, &before).await.unwrap();
+
+        assert!(f.pushed(), "the push must land between the two listings");
+        assert!(got.contains(&f.blob(&before, "public.txt")));
+        assert!(!got.contains(&f.blob(&before, "secret/k")));
+        assert!(
+            !got.contains(&f.blob(&after, "secret/k")),
+            "the file pushed mid-fetch is hidden from this caller"
+        );
+    }
+
+    /// The same race when nothing was hidden yet, so git serves the fetch itself.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_refuses_a_commit_pushed_after_the_hidden_files_were_listed(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchraceplain").await;
+        let before = u5_commit_file(&f.repo, "public.txt", "public");
+        let after = u5_commit_file(&f.repo, "secret/k", "new key");
+        f.main_to(&before);
+        f.push_during("upload-pack --stateless-rpc", &after);
+
+        match f.fetch(None, &after).await {
+            Err(AppError::BadRequest(_)) => {}
+            Err(other) => panic!("expected a 400, got {other:?}"),
+            Ok(got) => panic!(
+                "served an unclassified commit; hidden file sent: {}",
+                got.contains(&f.blob(&after, "secret/k"))
+            ),
+        }
+    }
+
+    /// Git serves objects as stored, ignoring `refs/replace/*`, so a replacement that
+    /// makes a commit look free of hidden files must not decide what is hidden.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_ignores_a_replace_ref_that_masks_a_hidden_file(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchreplace").await;
+        let clean = u5_commit_file(&f.repo, "public.txt", "public");
+        let tip = u5_commit_file(&f.repo, "secret/k", "key");
+        let blob = f.blob(&tip, "secret/k");
+        u5_git(&f.repo, &["replace", &tip, &clean]);
+
+        let got = f.fetch(None, &tip).await.unwrap();
+
+        assert!(got.contains(&tip));
+        assert!(!got.contains(&blob));
+    }
+
+    /// `main` moving between the advertisement and the POST is ordinary traffic: the
+    /// advertised commit is still reachable and must still be served.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_serves_an_advertised_commit_after_main_moves_on(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchmoved").await;
+        let advertised = u5_commit_file(&f.repo, "a.txt", "a");
+        u5_commit_file(&f.repo, "b.txt", "b");
+
+        let got = f.fetch(None, &advertised).await.unwrap();
+
+        assert!(got.contains(&advertised));
+        assert!(got.contains(&f.blob(&advertised, "a.txt")));
+    }
+
+    /// A fetch may name any object its refs reach, including a blob or tree by
+    /// oid. Those objects were classified with the snapshot, so a path-ruled repo
+    /// serves them; only an object outside the snapshot's reach is refused.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_serves_a_reachable_blob_and_tree_but_not_an_unknown_object(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchobjects").await;
+        let tip = u5_commit_file(&f.repo, "docs/a.txt", "hello");
+        let blob = f.blob(&tip, "docs/a.txt");
+        let tree = u5_git(&f.repo, &["rev-parse", &format!("{tip}^{{tree}}")]);
+
+        let got = f.fetch(None, &blob).await.expect("a reachable blob");
+        assert!(got.contains(&blob));
+
+        let got = f.fetch(None, &tree).await.expect("a reachable tree");
+        assert!(got.contains(&tree));
+        assert!(got.contains(&blob));
+
+        let unknown = "1".repeat(40);
+        match f.fetch(None, &unknown).await {
+            Err(AppError::BadRequest(_)) => {}
+            other => panic!("expected a 400 for an unknown object, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_by_the_owner_skips_the_history_walk(pool: sqlx::PgPool) {
+        let f = FetchFixture::new(pool, "z6fetchowner").await;
+        let tip = u5_commit_file(&f.repo, "secret/k", "key");
+
+        // Mirror rows and signatures spell the same owner two ways.
+        for owner in ["did:key:z6fetchowner", "z6fetchowner"] {
+            let got = f.fetch(Some(owner), &tip).await.unwrap();
+            assert!(got.contains(&f.blob(&tip, "secret/k")));
+        }
+        assert_eq!(f.walks(), 0);
+
+        for caller in [None, Some(STRANGER_DID), Some("did:web:z6fetchowner")] {
+            let got = f.fetch(caller, &tip).await.unwrap();
+            assert!(!got.contains(&f.blob(&tip, "secret/k")), "{caller:?}");
+        }
+        assert_eq!(f.walks(), 1);
+    }
+
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn fetch_walks_history_once_per_ref_state_and_applies_rules_every_time(
+        pool: sqlx::PgPool,
+    ) {
+        let f = FetchFixture::new(pool, "z6fetchcache").await;
+        u5_commit_file(&f.repo, "docs/d", "doc");
+        let first = u5_commit_file(&f.repo, "secret/k", "old key");
+        for _ in 0..3 {
+            let got = f.fetch(None, &first).await.unwrap();
+            assert!(got.contains(&f.blob(&first, "docs/d")));
+            assert!(!got.contains(&f.blob(&first, "secret/k")));
+        }
+        assert_eq!(f.walks(), 1, "unchanged refs must not walk again");
+
+        // A tightened rule applies to the very next fetch.
+        f.hide("/docs/**").await;
+        let got = f.fetch(None, &first).await.unwrap();
+        assert!(!got.contains(&f.blob(&first, "docs/d")));
+        assert_eq!(f.walks(), 1);
+
+        // So does a push.
+        let second = u5_commit_file(&f.repo, "secret/k", "new key");
+        let got = f.fetch(None, &second).await.unwrap();
+        assert!(got.contains(&second));
+        assert!(!got.contains(&f.blob(&second, "secret/k")));
+        assert_eq!(f.walks(), 2, "a moved ref must walk again");
     }
 
     /// #174 (F2 sizing edge, vetted by execution): the receive-pack advertisement
@@ -12781,7 +13304,7 @@ mod tests {
         // Fake git: resolve refs fast, hang on rev-list (recording its pid first). The
         // ~6s sleep bounds the walk so a broken fix cannot wedge the suite.
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo $$ > \"{}\" ; sleep 6 ;;\n  log) echo $$ > \"{}\" ; sleep 6 ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo $$ > \"{}\" ; sleep 6 ;;\n  log) echo $$ > \"{}\" ; sleep 6 ;;\n  rev-parse) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  *) : ;;\nesac\nexit 0\n",
             revlist_pid.display(),
             revlist_pid.display()
         );
@@ -13136,7 +13659,7 @@ mod tests {
             "#!/bin/sh\n\
              case \"$1\" in\n\
                rev-parse) echo {commit} ;;\n\
-               rev-list) echo {commit} ;;\n\
+               rev-list) cat >/dev/null; echo {commit} ;;\n\
                ls-tree) printf '100644 blob {blob}\\tsrc/x.txt' ;;\n\
                log) printf 'R{commit}  ffffffffffffffffffffffffffffffffffffffff\\0\\n:000000 100644 0000000000000000000000000000000000000000 {blob} A\\0src/x.txt\\0' ;;\n\
                pack-objects)\n\
@@ -21908,6 +22431,21 @@ exit 0
                 .is_none(),
             "no fork row may exist after the insert failure"
         );
+        // Compensation for an insert failure runs in a detached task that owns
+        // the fork lock, so wait (bounded) for it to settle before asserting
+        // removal.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while clone_dir.exists()
+            || mock
+                .object_for(&rs_tests::owner_slug_of(forker), fork_name)
+                .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compensation must remove the clone and archive"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         assert!(
             !clone_dir.exists(),
             "the cloned mirror must be removed after the failed insert — the guard              only ever compensates work stamped with this attempt's id"

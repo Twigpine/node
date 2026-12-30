@@ -305,12 +305,32 @@ impl ProofGuard {
 /// the caller must `consume()` right before the gated write. Off/shadow/inert
 /// yield a no-op guard that consumes nothing.
 pub fn verify_request(headers: &HeaderMap, did: &str) -> Result<ProofGuard, AppError> {
+    // Test-only seam: hand the caller a guard carrying a chosen `jti` so a test
+    // can park inside `ProofGuard::consume` on the single-use ledger insert
+    // without initializing the process-global verifier.
+    #[cfg(test)]
+    if let Some(jti) = headers
+        .get(TEST_PROOF_JTI_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        return Ok(ProofGuard(Some(VerifiedProof {
+            token: String::new(),
+            sub: String::new(),
+            level: 0,
+            jti: jti.to_string(),
+            exp: i64::MAX,
+        })));
+    }
     let v = match VERIFIER.get() {
         Some(v) => v,
         None => return Ok(ProofGuard(None)), // not initialized -> inert
     };
     verify_request_with(v, headers, did, now_secs())
 }
+
+/// Test-only header that makes [`verify_request`] return a proof for that `jti`.
+#[cfg(test)]
+pub(crate) const TEST_PROOF_JTI_HEADER: &str = "x-test-icaptcha-jti";
 
 fn verify_request_with(
     v: &Verifier,
