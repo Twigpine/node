@@ -21936,6 +21936,80 @@ mod tests {
         }
     }
 
+    /// `repo_owner` is stored in whatever form the creator's URL used, so a
+    /// repo's listing must find both forms from either spelling of the path.
+    #[sqlx::test]
+    async fn list_repo_bounties_matches_full_and_bare_owner_forms(pool: PgPool) {
+        let state = test_state(pool).await;
+        let owner = twigpine_core::identity::Keypair::generate();
+        let full = owner.did().to_string();
+        let bare = full.strip_prefix("did:key:").unwrap().to_string();
+        // The same characters under another method are a different owner.
+        let other_method = format!("did:gitlawb:{bare}");
+        for (repo_owner, name) in [
+            (full.as_str(), "src"),
+            (full.as_str(), "other"),
+            (other_method.as_str(), "src"),
+        ] {
+            let mut repo = seed_private_repo(repo_owner, name);
+            repo.is_public = true;
+            repo.disk_path = format!("/tmp/{repo_owner}/{name}");
+            state.db.create_repo(&repo).await.unwrap();
+        }
+        let router = crate::server::build_router(state.clone());
+
+        for (spelling, title) in [(&full, "via-full"), (&bare, "via-bare")] {
+            let uri = format!("/api/v1/repos/{spelling}/src/bounties");
+            let body = serde_json::to_vec(&serde_json::json!({"title": title, "amount": 5}));
+            let req = signed_bounty_post(&owner, &uri, &body.unwrap());
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "create {title}");
+        }
+        for (id, repo_owner, name) in [
+            ("other-repo", &full, "other"),
+            ("other-method", &other_method, "src"),
+        ] {
+            state
+                .db
+                .create_bounty(&open_bounty_on(id, repo_owner, name, 5))
+                .await
+                .unwrap();
+        }
+
+        for (path, want) in [
+            (format!("{full}/src"), vec!["via-bare", "via-full"]),
+            (format!("{bare}/src"), vec!["via-bare", "via-full"]),
+            (format!("{full}/other"), vec!["other-repo"]),
+            (format!("{other_method}/src"), vec!["other-method"]),
+        ] {
+            for (query, want) in [
+                ("", want.clone()),
+                ("?status=open", want.clone()),
+                ("?status=claimed", vec![]),
+            ] {
+                let uri = format!("/api/v1/repos/{path}/bounties{query}");
+                let resp = router
+                    .clone()
+                    .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let mut titles: Vec<&str> = body["bounties"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| b["title"].as_str().unwrap())
+                    .collect();
+                titles.sort();
+                assert_eq!(titles, want, "{uri}");
+            }
+        }
+    }
+
     /// `claimant_did` is stored in whatever form the claimer sent, so the
     /// per-agent lookup must match both `did:key:<key>` and the bare key for
     /// either spelling of the request path.

@@ -3415,6 +3415,38 @@ const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX IF NOT EXISTS idx_model_durability_jobs_pending_schedule ON model_durability_jobs (state, updated_at, id)",
         ],
     },
+    Migration {
+        version: 66,
+        name: "canonical_visibility_readers",
+        // A reader sent as a bare key was stored that way and never matched a
+        // signed caller, who carries the full DID. Rewrites those entries as
+        // `canonical_did` would, dropping duplicates. Lists the node cannot read
+        // deny everyone and stay as they are.
+        stmts: &[r#"WITH readers AS MATERIALIZED (
+                SELECT id, reader_dids::jsonb AS list FROM visibility_rules
+                WHERE CASE WHEN pg_input_is_valid(reader_dids, 'jsonb')
+                           THEN jsonb_typeof(reader_dids::jsonb) = 'array'
+                           ELSE FALSE END
+            ), named AS (
+                SELECT readers.id,
+                       CASE WHEN position(':' in e.did) = 0 THEN 'did:key:' || e.did
+                            ELSE e.did END AS did,
+                       min(e.ord) AS ord
+                FROM readers,
+                     jsonb_array_elements_text(readers.list) WITH ORDINALITY AS e(did, ord)
+                WHERE NOT jsonb_path_exists(readers.list, 'strict $[*] ? (@.type() != "string")')
+                  AND jsonb_path_exists(readers.list, 'strict $[*] ? (!(@ like_regex ":"))')
+                GROUP BY 1, 2
+            ), fixed AS (
+                UPDATE visibility_rules v SET reader_dids = n.list
+                FROM (SELECT id, jsonb_agg(did ORDER BY ord)::text AS list
+                      FROM named GROUP BY id) n
+                WHERE v.id = n.id
+                RETURNING v.repo_id
+            )
+            UPDATE repos SET policy_epoch = policy_epoch + 1
+            WHERE id IN (SELECT repo_id FROM fixed)"#],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -4169,16 +4201,34 @@ mod normalize_owner_key_tests {
 #[error("fork source is not readable by the forker")]
 pub(crate) struct ForkSourceDenied;
 
+/// The source's visibility changed after the fork's content was cloned.
+#[derive(Debug, thiserror::Error)]
+#[error("fork source changed visibility while it was being forked")]
+pub(crate) struct ForkSourcePolicyChanged;
+
 impl Db {
-    /// Insert a repo row. A fork also takes a copy of its source's visibility
-    /// rules in the same transaction, so it never serves anyone a path the source
-    /// would refuse them.
+    /// Insert a repo row. Forks go through [`Self::create_fork`].
+    pub async fn create_repo(&self, repo: &RepoRecord) -> Result<()> {
+        self.insert_repo(repo, None).await
+    }
+
+    /// Insert a fork's row, with a copy of its source's visibility rules in the
+    /// same transaction, so it never serves anyone a path the source would refuse
+    /// them.
+    ///
+    /// `source_policy` is the source's `policy_epoch` from before it was cloned. If
+    /// it has moved, the clone may hold content from a stricter policy than the one
+    /// it would be served under, so the fork is refused: [`ForkSourcePolicyChanged`].
     ///
     /// The policy is read here rather than taken from the caller because the clone
     /// that precedes this can run for minutes. The share lock on the source row
     /// waits out a concurrent rule or quarantine write. A forker who may no longer
     /// read the whole source, or a source that is gone, is [`ForkSourceDenied`].
-    pub async fn create_repo(&self, repo: &RepoRecord) -> Result<()> {
+    pub(crate) async fn create_fork(&self, repo: &RepoRecord, source_policy: i64) -> Result<()> {
+        self.insert_repo(repo, Some(source_policy)).await
+    }
+
+    async fn insert_repo(&self, repo: &RepoRecord, source_policy: Option<i64>) -> Result<()> {
         let slug = format!("{}/{}", normalize_owner_key(&repo.owner_did), repo.name);
         let mut tx = self.pool.begin().await?;
         lock_repo_slug(&mut tx, &slug).await?;
@@ -4202,7 +4252,8 @@ impl Db {
         .await?;
         if let Some(source_id) = &repo.forked_from {
             let source = sqlx::query(
-                "SELECT owner_did, is_public, read_quarantined FROM repos WHERE id = $1 FOR SHARE",
+                "SELECT owner_did, is_public, read_quarantined, policy_epoch
+                 FROM repos WHERE id = $1 FOR SHARE",
             )
             .bind(source_id)
             .fetch_optional(&mut *tx)
@@ -4228,6 +4279,9 @@ impl Db {
                     .is_empty()
             {
                 return Err(ForkSourceDenied.into());
+            }
+            if source_policy != Some(source.try_get("policy_epoch")?) {
+                return Err(ForkSourcePolicyChanged.into());
             }
 
             for rule in &rules {
@@ -6477,7 +6531,15 @@ impl Db {
     /// on `attempted_at <= attempt_ts` cover exactly the rows that existed before
     /// the worker's transfer started. Single-worker deployment is assumed, as
     /// for `dequeue_pending_syncs`.
-    pub async fn dequeue_pending_sync_targets(&self, limit: i64) -> Result<DequeuedSyncTargets> {
+    ///
+    /// `waiting_before` limits the selection to targets whose scheduling key is
+    /// earlier than it. Given the first `attempt_ts` of a drain, it leaves out
+    /// every target that drain already handed out, and every one queued since.
+    pub async fn dequeue_pending_sync_targets(
+        &self,
+        limit: i64,
+        waiting_before: Option<&str>,
+    ) -> Result<DequeuedSyncTargets> {
         let attempt_ts = Utc::now().to_rfc3339();
         let target_repo = |col: &str| {
             format!(
@@ -6487,16 +6549,18 @@ impl Db {
                 owner = owner_key_case_sql(&format!("split_part({col}, '/', 1)")),
             )
         };
+        let scheduling_key = "COALESCE(
+                     MAX(CASE WHEN attempted_at <= $2 THEN attempted_at END),
+                     MIN(enqueued_at)
+                 )";
         let sql = format!(
             "WITH selected_targets AS (
                  SELECT {target} AS target_repo, node_did
                  FROM sync_queue
                  WHERE status = 'pending'
                  GROUP BY 1, node_did
-                 ORDER BY COALESCE(
-                     MAX(CASE WHEN attempted_at <= $2 THEN attempted_at END),
-                     MIN(enqueued_at)
-                 ) ASC
+                 HAVING $3::text IS NULL OR {scheduling_key} < $3
+                 ORDER BY {scheduling_key} ASC
                  LIMIT $1
              ),
              target_rows AS (
@@ -6531,6 +6595,7 @@ impl Db {
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(limit)
             .bind(&attempt_ts)
+            .bind(waiting_before)
             .fetch_all(&self.pool)
             .await?;
         Ok(DequeuedSyncTargets {
@@ -14010,9 +14075,12 @@ impl Db {
         let mut idx = 1;
 
         if let Some(o) = repo_owner {
-            sql.push_str(&format!(" AND repo_owner = ${idx}"));
-            binds.push(o.to_string());
-            idx += 1;
+            // `repo_owner` holds whichever spelling the creator's URL used.
+            // Naming both keeps `idx_bounties_repo` usable.
+            sql.push_str(&format!(" AND repo_owner IN (${idx}, ${})", idx + 1));
+            binds.push(normalize_owner_key(o).to_string());
+            binds.push(canonical_did(o).into_owned());
+            idx += 2;
         }
         if let Some(n) = repo_name {
             sql.push_str(&format!(" AND repo_name = ${idx}"));
@@ -14678,6 +14746,10 @@ mod migration_tests {
         (
             65,
             "2039e91fb94b7f9e6f4b2ded78c6876dc1d21d3da62a5821b63df8d9953b0733",
+        ),
+        (
+            66,
+            "0fcaa5f2be4b4ecd9266d352c221e912d494a7c2c4460e4408da1882b0548c71",
         ),
     ];
 
@@ -17118,27 +17190,27 @@ mod migration_tests {
         // With limit = 1, only the oldest (repo, node_did) target is dequeued,
         // returning 1 bounded target summary (representing all 15 rows) and
         // rotating it behind the untouched targets.
-        let first = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let first = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(first.targets.len(), 1);
         assert_eq!(first.targets[0].repo, "z6Mkfoo/burst");
         assert_eq!(first.targets[0].node_did, origin_a);
         assert_eq!(first.targets[0].row_count, 15);
 
         // Second poll with limit = 1 selects the distinct origin for the same repo.
-        let second = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let second = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].repo, "z6Mkfoo/burst");
         assert_eq!(second.targets[0].node_did, origin_b);
         assert_eq!(second.targets[0].row_count, 1);
 
         // Third poll with limit = 1 reaches the repo behind the burst.
-        let third = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let third = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(third.targets.len(), 1);
         assert_eq!(third.targets[0].repo, "z6Mkfoo/other");
         assert_eq!(third.targets[0].row_count, 1);
 
         // With limit = 10, all three targets dequeue in one bounded summary batch.
-        let all = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let all = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         assert_eq!(all.targets.len(), 3);
         let total_rows: i64 = all.targets.iter().map(|t| t.row_count).sum();
         assert_eq!(total_rows, 17);
@@ -17188,7 +17260,7 @@ mod migration_tests {
             .await
             .unwrap();
         }
-        let partial_batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let partial_batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         sqlx::query(
             "CREATE OR REPLACE FUNCTION fail_second_sync_chunk() RETURNS trigger AS $$
              BEGIN
@@ -17312,7 +17384,7 @@ mod migration_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        let mixed_batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let mixed_batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let mixed_target = mixed_batch
             .targets
             .iter()
@@ -17405,19 +17477,19 @@ mod migration_tests {
         .await
         .unwrap();
 
-        let first = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let first = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(first.targets.len(), 1);
         assert_eq!(first.targets[0].repo, "z6Mkfoo/backlog");
         assert_eq!(first.targets[0].row_count, 50);
         assert_eq!(count_sync_rows_stamped_at(&db, &first.attempt_ts).await, 50);
 
         // The backlog was deferred (left pending); it rotates behind `other`.
-        let second = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let second = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].repo, "z6Mkfoo/other");
 
         // Its next handout reports the whole backlog but rewrites one row.
-        let third = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let third = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(third.targets.len(), 1);
         assert_eq!(third.targets[0].repo, "z6Mkfoo/backlog");
         assert_eq!(third.targets[0].row_count, 50);
@@ -17427,7 +17499,7 @@ mod migration_tests {
             "a repeat handout must not restamp the already-stamped backlog"
         );
 
-        let fourth = db.dequeue_pending_sync_targets(1).await.unwrap();
+        let fourth = db.dequeue_pending_sync_targets(1, None).await.unwrap();
         assert_eq!(fourth.targets.len(), 1);
         assert_eq!(fourth.targets[0].repo, "z6Mkfoo/other");
 
@@ -17529,7 +17601,7 @@ mod migration_tests {
             }
         };
 
-        let first = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let first = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let skewed = first
             .targets
             .iter()
@@ -17543,7 +17615,7 @@ mod migration_tests {
         );
 
         // The target was deferred; its next handout is an ordinary repeat.
-        let second = db.dequeue_pending_sync_targets(11).await.unwrap();
+        let second = db.dequeue_pending_sync_targets(11, None).await.unwrap();
         assert!(second.targets.iter().any(|t| t.repo == "z6Mkfoo/skewed"));
         assert_eq!(
             skewed_stamped_at(second.attempt_ts.clone()).await,
@@ -17640,7 +17712,7 @@ mod migration_tests {
             .await
             .unwrap();
         }
-        let batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let candidates: Vec<super::SyncLagCandidate> = db
             .stream_sync_lag_candidates(
                 &[repo],
@@ -17719,7 +17791,7 @@ mod migration_tests {
         )
         .await;
 
-        let batch = db.dequeue_pending_sync_targets(10).await.unwrap();
+        let batch = db.dequeue_pending_sync_targets(10, None).await.unwrap();
         let hello: Vec<_> = batch
             .targets
             .iter()
@@ -19177,10 +19249,11 @@ mod dedup_db_tests {
         }
     }
 
-    /// The fork is judged by, and copies, the rules as they stand at insert time,
-    /// including one whose transaction is still open when the insert starts.
+    /// A fork is judged by the rules as they stand at insert time, including one
+    /// whose transaction is still open when the insert starts. A clone from before
+    /// that rule is refused; one taken after it gets a copy of the rules.
     #[sqlx::test]
-    async fn create_repo_waits_for_and_copies_concurrent_rules(pool: PgPool) {
+    async fn create_fork_waits_for_concurrent_rules_and_copies_current_ones(pool: PgPool) {
         let db = std::sync::Arc::new(db(pool.clone()).await);
         let at = "2026-01-01T00:00:00Z";
         let source = rec("src", "did:key:z6MkForkRuleOwner", "src", "d", at, at);
@@ -19196,6 +19269,8 @@ mod dedup_db_tests {
         )
         .await
         .unwrap();
+
+        let before = db.repo_policy_epoch("src").await.unwrap();
 
         // The two statements `set_visibility_rule` runs, held open.
         let mut writer = pool.begin().await.unwrap();
@@ -19215,8 +19290,8 @@ mod dedup_db_tests {
             .unwrap();
 
         let insert = tokio::spawn({
-            let db = db.clone();
-            async move { db.create_repo(&fork).await }
+            let (db, fork) = (db.clone(), fork.clone());
+            async move { db.create_fork(&fork, before).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
@@ -19224,8 +19299,15 @@ mod dedup_db_tests {
             "the fork must wait for the rule write"
         );
         writer.commit().await.unwrap();
-        insert.await.unwrap().unwrap();
+        let err = insert.await.unwrap().expect_err("cloned before the rule");
+        assert!(err.is::<super::ForkSourcePolicyChanged>(), "{err:#}");
+        assert!(db.get_repo_by_id("copy").await.unwrap().is_none());
 
+        // A fork inserted without its source's epoch is refused too.
+        let err = db.create_repo(&fork).await.expect_err("no epoch");
+        assert!(err.is::<super::ForkSourcePolicyChanged>(), "{err:#}");
+
+        db.create_fork(&fork, before + 1).await.unwrap();
         let rules = db.list_visibility_rules("copy").await.unwrap();
         let got: Vec<_> = rules
             .iter()
@@ -19242,7 +19324,7 @@ mod dedup_db_tests {
 
     /// Every way a forker can lose the source before the row lands.
     #[sqlx::test]
-    async fn create_repo_refuses_a_fork_of_an_unreadable_source(pool: PgPool) {
+    async fn create_fork_refuses_an_unreadable_source(pool: PgPool) {
         let db = db(pool).await;
         let at = "2026-01-01T00:00:00Z";
         for case in ["root", "subtree", "quarantined", "deleted"] {
@@ -19265,7 +19347,8 @@ mod dedup_db_tests {
                 }
             }
             let fork = fork_of(&source, &format!("{case}-copy"));
-            let err = db.create_repo(&fork).await.expect_err(case);
+            let epoch = db.repo_policy_epoch(case).await.unwrap();
+            let err = db.create_fork(&fork, epoch).await.expect_err(case);
             assert!(err.is::<super::ForkSourceDenied>(), "{case}: {err:#}");
             assert!(
                 db.get_repo_by_id(&fork.id).await.unwrap().is_none(),
@@ -25094,6 +25177,7 @@ mod peer_authority_tests {
 /// | `seed_ping_peer_row` (api/peers.rs) | test-only fixture seed, same shape and same reason: the row under test must pre-exist so the ping tests assert what the route does not probe or rewrite |
 /// | `gossip_ping_round_never_dials_a_refused_ip_literal` (lib.rs) | test-only fixture seed for a legacy row holding an IP literal `upsert_peer` would refuse; the round must count it unready without dialing it |
 /// | `gossip_ping_round_requires_two_failures_before_persisting_unreachable` (lib.rs) | test-only fixture seed for the gossip hysteresis round; the row must pre-exist so the assertion is about when `mark_peer_ping` fires |
+/// | `seed_gossip_peer` (lib.rs) | test-only fixture seed; seeds loopback peers for the gossip batch test, which `upsert_peer` refuses |
 /// | `seed_peer` (p2p/mod.rs) | test-only fixture seed. Raw SQL so the gossip ingest tests can drive the known-peer gate directly, including the did:web case `upsert_peer` would refuse |
 /// | `seed_point_read_peer` (db/mod.rs) | test-only fixture seed. Raw SQL so the point-read tests assert row mapping without exercising peer admission |
 /// | `seed_resolve_peer` (test_support.rs) | test-only fixture seed. Raw SQL so the resolve handler tests assert the local-read short circuit without exercising peer admission |
@@ -25193,6 +25277,7 @@ mod peers_table_writer_guard {
         ("mark_peer_ping", 1),
         ("prune_non_public_peers", 1),
         ("prune_self_peers", 1),
+        ("seed_gossip_peer", 1),
         ("seed_local_peer", 1),
         ("seed_notify_peer", 1),
         ("seed_peer", 1),

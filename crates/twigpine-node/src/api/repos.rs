@@ -7092,7 +7092,7 @@ pub async fn fork_repo(
         machine_id: state.machine_id.clone(),
     };
 
-    if let Err(e) = state.db.create_repo(&record).await {
+    if let Err(e) = state.db.create_fork(&record, source_policy).await {
         match confirm_fork_repo_row(&state.db, &record_id, forker_short, &fork_name).await {
             Ok(ForkRowConfirmation::Ours(committed)) => {
                 clone_guard.disarm();
@@ -7202,13 +7202,20 @@ pub async fn fork_repo(
                 // wait for that cleanup before answering. Other insert failures
                 // keep the task detached so the fork lock stays owned across a
                 // client disconnect.
-                if e.is::<crate::db::ForkSourceDenied>() {
+                if e.is::<crate::db::ForkSourceDenied>()
+                    || e.is::<crate::db::ForkSourcePolicyChanged>()
+                {
                     let _ = compensation.await;
                 }
                 // The forker lost access while the clone ran. Same answer as the
                 // read gate above, so the change is not disclosed.
                 if e.is::<crate::db::ForkSourceDenied>() {
                     return Err(AppError::RepoNotFound(format!("{owner}/{name}")));
+                }
+                // The clone predates the source's current visibility. It is gone
+                // now, so a retry clones the source as it stands.
+                if e.is::<crate::db::ForkSourcePolicyChanged>() {
+                    return Err(AppError::RepoUnavailable);
                 }
                 return Err(e.into());
             }

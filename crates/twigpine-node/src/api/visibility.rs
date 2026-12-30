@@ -106,12 +106,22 @@ pub async fn set_visibility(
         ));
     }
 
+    // Signed callers carry the full DID and readers are matched exactly, so a
+    // reader named by bare key is stored in full form.
+    let mut seen = std::collections::HashSet::new();
+    let reader_dids: Vec<String> = req
+        .reader_dids
+        .iter()
+        .map(|reader| crate::db::canonical_did(reader).into_owned())
+        .filter(|reader| seen.insert(reader.clone()))
+        .collect();
+
     // An empty reader_dids list is valid and intentional: the owner is always
     // allowed by visibility_check, so a "/" rule with no readers is exactly the
     // whole-repo "private to owner only" case.
     state
         .db
-        .set_visibility_rule(&record.id, &req.path_glob, mode, &req.reader_dids, &auth.0)
+        .set_visibility_rule(&record.id, &req.path_glob, mode, &reader_dids, &auth.0)
         .await?;
 
     let subtree_warning = req.path_glob != "/";
@@ -128,7 +138,7 @@ pub async fn set_visibility(
             "repo": format!("{owner}/{repo}"),
             "path_glob": req.path_glob,
             "mode": mode.as_str(),
-            "reader_dids": req.reader_dids,
+            "reader_dids": reader_dids,
             "subtree_clone_enforcement_pending": subtree_warning,
         })),
     ))
