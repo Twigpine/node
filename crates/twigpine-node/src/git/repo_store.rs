@@ -135,6 +135,19 @@ pub struct RepoStore {
     /// other's uploads. See [`RepoStore::tigris_upload_site_reached`].
     #[cfg(test)]
     upload_site_reached: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: notified whenever `lock_repo_blocking_on` finds the repo lock
+    /// held, so a test can wait for a caller to reach the lock boundary instead
+    /// of sleeping.
+    #[cfg(test)]
+    lock_contended: Option<Arc<tokio::sync::Notify>>,
+    /// Test-only: leave the fork clone in place when compensation tries to
+    /// remove it.
+    #[cfg(test)]
+    fork_clone_removal_fails: bool,
+    /// Test-only: refuse the unresolved mark that runs after the fork clone and
+    /// before the upload, without blocking the initial attempt stamp.
+    #[cfg(test)]
+    fork_mark_unresolved_fails: bool,
     /// Counts acquisitions started through [`RepoStore::acquire_inflight`], so a
     /// test can prove concurrent callers share one.
     #[cfg(test)]
@@ -302,6 +315,30 @@ impl RepoStore {
         self
     }
 
+    /// Test-only: notify this gate whenever a blocking repo-lock attempt finds
+    /// the lock held.
+    #[cfg(test)]
+    pub fn with_lock_contended_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.lock_contended = Some(gate);
+        self
+    }
+
+    /// Test-only: leave the fork clone in place when compensation tries to
+    /// remove it, so a caller's failure handling can be exercised.
+    #[cfg(test)]
+    pub fn with_fork_clone_removal_failure(mut self, fails: bool) -> Self {
+        self.fork_clone_removal_fails = fails;
+        self
+    }
+
+    /// Test-only: refuse the unresolved mark that runs after the fork clone and
+    /// before the upload, without blocking the initial attempt stamp.
+    #[cfg(test)]
+    pub fn with_fork_mark_unresolved_failure(mut self, fails: bool) -> Self {
+        self.fork_mark_unresolved_fails = fails;
+        self
+    }
+
     /// Test-only: make [`RepoStore::acquire`] fail with [`RepoBusy`], as when
     /// another writer holds the repo lock.
     #[cfg(test)]
@@ -380,6 +417,12 @@ impl RepoStore {
             pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            lock_contended: None,
+            #[cfg(test)]
+            fork_clone_removal_fails: false,
+            #[cfg(test)]
+            fork_mark_unresolved_fails: false,
             #[cfg(test)]
             acquire_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -1692,6 +1735,10 @@ impl RepoStore {
             if let Some(g) = self.try_lock_repo_on(pool, owner_did, repo_name).await? {
                 return Ok(Some(g));
             }
+            #[cfg(test)]
+            if let Some(gate) = &self.lock_contended {
+                gate.notify_one();
+            }
             if attempt < 29 {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
@@ -1757,39 +1804,144 @@ impl RepoStore {
         disk_path: &Path,
         attempt: &PublishAttemptId,
     ) {
-        if let Some(ref tigris) = self.tigris {
-            if let Ok((owner_slug, _)) = self.local_path(owner_did, repo_name) {
-                match tigris
-                    .delete_if_attempt_matches(&owner_slug, repo_name, attempt)
-                    .await
-                {
-                    Ok(AttemptDelete::Deleted) | Ok(AttemptDelete::Absent) => {}
-                    Ok(AttemptDelete::NotOurs) => {
-                        info!(
-                            repo = %repo_name,
-                            attempt = %attempt,
-                            "fork compensation left the stored archive alone: it belongs to \
-                             another attempt"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            repo = %repo_name,
-                            err = %e,
-                            "failed to delete fork archive during create_repo compensation — scheduling retry"
-                        );
-                        let tigris = tigris.clone();
-                        let slug = owner_slug.clone();
-                        let name = repo_name.to_string();
-                        let attempt = attempt.clone();
-                        tokio::spawn(async move {
-                            retry_fork_archive_delete(&tigris, &slug, &name, &attempt).await;
-                        });
-                    }
+        if !self
+            .delete_fork_archive_if_ours(owner_did, repo_name, attempt)
+            .await
+        {
+            if let Some(ref tigris) = self.tigris {
+                if let Ok((owner_slug, _)) = self.local_path(owner_did, repo_name) {
+                    warn!(
+                        repo = %repo_name,
+                        attempt = %attempt,
+                        "failed to delete fork archive during create_repo compensation — scheduling retry"
+                    );
+                    let tigris = tigris.clone();
+                    let slug = owner_slug.clone();
+                    let name = repo_name.to_string();
+                    let attempt = attempt.clone();
+                    tokio::spawn(async move {
+                        retry_fork_archive_delete(&tigris, &slug, &name, &attempt).await;
+                    });
                 }
             }
         }
-        remove_fork_clone_if_ours(disk_path, attempt, "create_repo compensation");
+        self.remove_compensated_fork_clone(disk_path, attempt, "create_repo compensation");
+    }
+
+    /// Delete an attempt's stored fork archive when the store still holds it.
+    ///
+    /// Returns `true` when the archive is settled: deleted, already absent, or
+    /// now belonging to another attempt (which must not be deleted). Returns
+    /// `false` when the store could not confirm the delete, so the archive may
+    /// still sit under the key.
+    async fn delete_fork_archive_if_ours(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+        attempt: &PublishAttemptId,
+    ) -> bool {
+        let Some(ref tigris) = self.tigris else {
+            return true;
+        };
+        let Ok((owner_slug, _)) = self.local_path(owner_did, repo_name) else {
+            return true;
+        };
+        match tigris
+            .delete_if_attempt_matches(&owner_slug, repo_name, attempt)
+            .await
+        {
+            Ok(AttemptDelete::Deleted) | Ok(AttemptDelete::Absent) => true,
+            Ok(AttemptDelete::NotOurs) => {
+                info!(
+                    repo = %repo_name,
+                    attempt = %attempt,
+                    "fork cleanup left the stored archive alone: it belongs to another attempt"
+                );
+                true
+            }
+            Err(e) => {
+                warn!(
+                    repo = %repo_name,
+                    attempt = %attempt,
+                    err = %e,
+                    "failed to delete fork archive"
+                );
+                false
+            }
+        }
+    }
+
+    /// Discard an unresolved fork whose source changed visibility before
+    /// starting a fresh fork under the same name.
+    ///
+    /// Returns `true` once the stored archive is settled and the kept clone
+    /// (with its stamp) has been removed, so the caller may clone anew. When
+    /// the archive cannot be deleted, the clone and stamp are kept and
+    /// `false` is returned: the next retry repeats the discard instead of
+    /// starting a fork that would collide with the leftover archive.
+    pub async fn discard_unresolved_fork(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+        disk_path: &Path,
+        attempt: &PublishAttemptId,
+    ) -> bool {
+        if !self
+            .delete_fork_archive_if_ours(owner_did, repo_name, attempt)
+            .await
+        {
+            warn!(
+                repo = %repo_name,
+                attempt = %attempt,
+                "could not delete the discarded fork's archive; keeping its clone and stamp"
+            );
+            return false;
+        }
+        self.remove_compensated_fork_clone(disk_path, attempt, "visibility-change discard");
+        true
+    }
+
+    /// Test seam shared by the compensation and discard cleanup paths: leave
+    /// the fork clone in place when a test asks, otherwise remove only what
+    /// still belongs to `attempt`.
+    fn remove_compensated_fork_clone(
+        &self,
+        disk_path: &Path,
+        attempt: &PublishAttemptId,
+        reason: &str,
+    ) {
+        #[cfg(test)]
+        if self.fork_clone_removal_fails {
+            warn!(
+                path = %disk_path.display(),
+                attempt = %attempt,
+                "test: leaving the fork clone in place during compensation"
+            );
+            return;
+        }
+        remove_fork_clone_if_ours(disk_path, attempt, reason);
+    }
+
+    /// Record on a kept clone's stamp what a retry needs to finish the fork
+    /// instead of replacing it.
+    pub(crate) fn mark_fork_unresolved(
+        &self,
+        disk_path: &Path,
+        fork: &UnresolvedForkClone,
+    ) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fork_mark_unresolved_fails {
+            debug_assert!(
+                disk_path.is_dir(),
+                "test: the fork clone must exist before it is marked unresolved"
+            );
+            warn!(
+                path = %disk_path.display(),
+                "test: refusing to mark the fork clone as unresolved"
+            );
+            return Err(std::io::Error::other("test: unresolved fork mark blocked"));
+        }
+        self::mark_fork_unresolved(disk_path, fork)
     }
 }
 
@@ -1805,24 +1957,102 @@ fn fork_attempt_path(disk_path: &Path) -> Option<PathBuf> {
 /// Stamp a freshly cloned fork mirror with the attempt that created it. Written
 /// before the archive upload, so every later cleanup can ask "is this still
 /// mine?" of the directory as well as of the object.
-pub(crate) fn claim_fork_disk_path(disk_path: &Path, attempt: &PublishAttemptId) {
+pub(crate) fn claim_fork_disk_path(
+    disk_path: &Path,
+    attempt: &PublishAttemptId,
+) -> std::io::Result<()> {
     let Some(path) = fork_attempt_path(disk_path) else {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "fork disk path has no stamp location",
+        ));
     };
     // The stamp may be claimed BEFORE the mirror clone starts, when the owner
     // directory does not exist yet; create it so the claim is not silently lost
     // (a missing stamp makes every later ownership check refuse to clean).
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    if let Err(e) = std::fs::write(&path, attempt.as_str()) {
+    // Write aside and rename: a failed write must not truncate an existing
+    // unresolved stamp, which would lose the only record of the kept clone and
+    // leave its archive unfinishable until an operator cleans it up.
+    let staged = path.with_extension("fork-attempt.new");
+    if let Err(e) =
+        std::fs::write(&staged, attempt.as_str()).and_then(|()| std::fs::rename(&staged, &path))
+    {
         warn!(
             path = %disk_path.display(),
             err = %e,
             "failed to stamp the fork clone with its attempt id — cleanup will refuse to \
              remove it rather than risk removing a successor's clone"
         );
+        return Err(e);
     }
+    Ok(())
+}
+
+/// Second line of the stamp on a clone kept because its upload may have landed.
+const UNRESOLVED_FORK_SOURCE: &str = "unresolved-fork-of ";
+
+/// A complete fork clone kept because its upload may have landed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct UnresolvedForkClone {
+    pub attempt: PublishAttemptId,
+    pub source_id: String,
+    /// The source's `policy_epoch` from before it was cloned. A fork takes the
+    /// source's visibility when its row is inserted, so a clone from an earlier
+    /// policy could expose content that was private at the time.
+    pub source_policy: i64,
+}
+
+/// Record on a kept clone's stamp what a retry needs to finish the fork instead
+/// of replacing it.
+///
+/// Written aside and renamed: a failed write must not cost the clone the stamp
+/// it already has.
+pub(crate) fn mark_fork_unresolved(
+    disk_path: &Path,
+    fork: &UnresolvedForkClone,
+) -> std::io::Result<()> {
+    let Some(path) = fork_attempt_path(disk_path) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "fork disk path has no stamp location",
+        ));
+    };
+    let staged = path.with_extension("fork-attempt.new");
+    let stamp = format!(
+        "{}\n{UNRESOLVED_FORK_SOURCE}{} {}\n",
+        fork.attempt, fork.source_id, fork.source_policy
+    );
+    if let Err(e) = std::fs::write(&staged, stamp).and_then(|()| std::fs::rename(&staged, &path)) {
+        warn!(
+            path = %disk_path.display(),
+            err = %e,
+            "failed to mark the kept fork clone as unresolved: a retry will not resume it"
+        );
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The clone `mark_fork_unresolved` kept, if it is still on disk. Read under the
+/// repo lock.
+pub(crate) fn unresolved_fork(disk_path: &Path) -> Option<UnresolvedForkClone> {
+    if !disk_path.is_dir() {
+        return None;
+    }
+    let stamp = std::fs::read_to_string(fork_attempt_path(disk_path)?).ok()?;
+    let (attempt, rest) = stamp.split_once('\n')?;
+    let (source_id, source_policy) = rest
+        .trim_end()
+        .strip_prefix(UNRESOLVED_FORK_SOURCE)?
+        .rsplit_once(' ')?;
+    Some(UnresolvedForkClone {
+        attempt: PublishAttemptId::from_owned(attempt),
+        source_id: source_id.to_string(),
+        source_policy: source_policy.parse().ok()?,
+    })
 }
 
 /// Drop the attempt stamp once the fork's row has committed and no cleanup may
@@ -1846,7 +2076,7 @@ pub(crate) fn release_fork_disk_claim(disk_path: &Path) {
 fn fork_clone_is_ours(disk_path: &Path, attempt: &PublishAttemptId) -> bool {
     fork_attempt_path(disk_path)
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|owner| owner.trim() == attempt.as_str())
+        .is_some_and(|stamp| stamp.lines().next() == Some(attempt.as_str()))
 }
 
 /// The name a claimed stamp is renamed to while the clone it names is being
@@ -7045,6 +7275,10 @@ pub(crate) mod tests {
         puts: Vec<PutAttempt>,
         /// Set by `park_next_put`, consumed by the next arriving PUT.
         park_next_put: bool,
+        /// Set by `park_next_delete`, consumed by the next arriving DELETE.
+        park_next_delete: bool,
+        /// Number of DELETEs that reached the mock while parked.
+        parked_deletes: u32,
         /// The response-loss arm, set by `commit_then_lose_next_put_response` /
         /// `fail_next_put_after_delivery`. The request is fully delivered and the
         /// client is told it failed; `Some(true)` also COMMITS it first, which is
@@ -7061,6 +7295,9 @@ pub(crate) mod tests {
         /// test can fail the reconciliation HEAD for ONE repo without also
         /// failing the lazy-migration HEAD another key answers.
         fail_heads_for: HashMap<String, u32>,
+        /// Set by `fail_next_delete_for`, decremented per DELETE and answering
+        /// 500 while positive, so a test can drive archive-cleanup failure.
+        fail_deletes_for: HashMap<String, u32>,
     }
 
     /// An in-process S3-compatible server with REAL conditional semantics.
@@ -7247,8 +7484,28 @@ pub(crate) mod tests {
                                     }
                                 }
                                 axum::http::Method::DELETE => {
+                                    let parked = {
+                                        let mut st = state.lock().unwrap();
+                                        if st.park_next_delete {
+                                            st.park_next_delete = false;
+                                            st.parked_deletes += 1;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if parked {
+                                        gate.notified().await;
+                                    }
                                     let if_match = header("if-match");
                                     let mut st = state.lock().unwrap();
+                                    if let Some(n) =
+                                        st.fail_deletes_for.get_mut(&key).filter(|n| **n > 0)
+                                    {
+                                        *n -= 1;
+                                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                                            .into_response();
+                                    }
                                     let Some(existing) = st.objects.get(&key).cloned() else {
                                         return axum::http::StatusCode::NO_CONTENT.into_response();
                                     };
@@ -7395,6 +7652,19 @@ pub(crate) mod tests {
             self.state.lock().unwrap().park_next_put = true;
         }
 
+        /// Park the next DELETE until the gate is opened, then let it run.
+        fn park_next_delete(&self) {
+            self.state.lock().unwrap().park_next_delete = true;
+        }
+
+        fn parked_deletes(&self) -> u32 {
+            self.state.lock().unwrap().parked_deletes
+        }
+
+        fn open_delete_gate(&self) {
+            self.gate.notify_one();
+        }
+
         /// Accept and COMMIT the next PUT, then answer 500. The response-loss
         /// arm: the write is durable and the client is told it failed.
         fn commit_then_lose_next_put_response(&self) {
@@ -7422,6 +7692,19 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .fail_heads_for
+                .entry(key)
+                .or_insert(0) += 1;
+        }
+
+        /// Fail the next DELETE for ONE repo key with a 500, so a caller's
+        /// archive cleanup cannot be confirmed.
+        pub(crate) fn fail_next_delete_for(&self, owner_slug: &str, repo_name: &str) {
+            let key = format!("test-bucket/repos/v1/{owner_slug}/{repo_name}.tar.zst");
+            *self
+                .state
+                .lock()
+                .unwrap()
+                .fail_deletes_for
                 .entry(key)
                 .or_insert(0) += 1;
         }
@@ -9256,7 +9539,7 @@ pub(crate) mod tests {
         let disk_path = repos_dir.join("owner").join("repo.git");
         std::fs::create_dir_all(&disk_path).unwrap();
         std::fs::write(disk_path.join("HEAD"), b"successor").unwrap();
-        claim_fork_disk_path(&disk_path, &successor);
+        claim_fork_disk_path(&disk_path, &successor).unwrap();
 
         // The failed attempt resumes its compensation.
         store
@@ -9313,7 +9596,7 @@ pub(crate) mod tests {
         .expect("this attempt published");
         let disk_path = repos_dir.join("owner").join("repo.git");
         std::fs::create_dir_all(&disk_path).unwrap();
-        claim_fork_disk_path(&disk_path, &attempt);
+        claim_fork_disk_path(&disk_path, &attempt).unwrap();
 
         store
             .compensate_fork_archive("owner", "repo", &disk_path, &attempt)
@@ -9841,6 +10124,26 @@ pub(crate) mod tests {
         forker: &str,
         fork_name: &str,
     ) -> std::result::Result<(axum::http::StatusCode, String), crate::error::AppError> {
+        do_fork_with_headers(
+            state,
+            source_owner,
+            source_name,
+            forker,
+            fork_name,
+            axum::http::HeaderMap::new(),
+        )
+        .await
+    }
+
+    #[cfg(feature = "s3")]
+    async fn do_fork_with_headers(
+        state: &crate::state::AppState,
+        source_owner: &str,
+        source_name: &str,
+        forker: &str,
+        fork_name: &str,
+        headers: axum::http::HeaderMap,
+    ) -> std::result::Result<(axum::http::StatusCode, String), crate::error::AppError> {
         crate::api::repos::fork_repo(
             axum::extract::State(state.clone()),
             axum::Extension(crate::auth::AuthenticatedDid(forker.to_string())),
@@ -9848,7 +10151,7 @@ pub(crate) mod tests {
                 crate::db::normalize_owner_key(source_owner).to_string(),
                 source_name.to_string(),
             )),
-            axum::http::HeaderMap::new(),
+            headers,
             axum::Json(crate::api::repos::ForkRepoRequest {
                 name: Some(fork_name.to_string()),
             }),
@@ -9972,6 +10275,833 @@ pub(crate) mod tests {
         );
 
         mock.shutdown();
+    }
+
+    /// A fork whose unresolved stamp cannot be written is refused BEFORE the
+    /// upload starts, so the untouched clone is removed and no archive can be
+    /// left behind under the fork's key.
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn a_fork_that_cannot_mark_its_clone_unresolved_refuses_before_upload(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let source_owner = "did:key:z6MkForkSourceEEEEEEEEEEEEEEEEEEEEEEEEEE";
+        let forker = "did:key:z6MkForkerStampFailAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_fork_mark_unresolved_failure(true);
+
+        let clone = repos
+            .path()
+            .join(owner_slug_of(forker))
+            .join("unstamped.git");
+
+        let err = do_fork(&state, source_owner, "src", forker, "unstamped")
+            .await
+            .expect_err("a fork that cannot mark its clone unresolved must fail");
+        assert!(
+            matches!(err, crate::error::AppError::Internal(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("could not mark the fork clone as unresolved"),
+            "the refusal must come from the unresolved mark, after the clone: {err}"
+        );
+        assert!(
+            !clone.exists(),
+            "the untouched clone is removed when the stamp cannot be written"
+        );
+        assert!(
+            mock.object_for(&owner_slug_of(forker), "unstamped")
+                .is_none(),
+            "nothing may be uploaded before the clone is marked unresolved"
+        );
+        mock.shutdown();
+    }
+
+    /// A fork whose initial attempt stamp cannot be written must refuse before
+    /// cloning, rather than create an unstamped mirror.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_fork_that_cannot_claim_its_clone_refuses_before_clone(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let source_owner = "did:key:z6MkForkSourceFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let forker = "did:key:z6MkForkerClaimFailAAAAAAAAAAAAAAAAAAAAA";
+        let state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+
+        let clone = repos
+            .path()
+            .join(owner_slug_of(forker))
+            .join("unclaimed.git");
+        let stamp = fork_attempt_path(&clone).unwrap();
+        std::fs::create_dir_all(&stamp).unwrap();
+
+        let err = do_fork(&state, source_owner, "src", forker, "unclaimed")
+            .await
+            .expect_err("a fork that cannot stamp its clone must fail");
+        assert!(
+            matches!(err, crate::error::AppError::Internal(_)),
+            "{err:?}"
+        );
+        assert!(!clone.exists(), "the clone must not be started");
+        assert!(
+            mock.object_for(&owner_slug_of(forker), "unclaimed")
+                .is_none(),
+            "nothing may be uploaded for an unstamped clone"
+        );
+        mock.shutdown();
+    }
+
+    /// A retry must not commit while the absent-row compensation DELETE is
+    /// still in flight, and the committed fork must keep its archive.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_retry_waits_for_the_failed_fork_compensation_to_finish(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let source_owner = "did:key:z6MkForkSourceGGGGGGGGGGGGGGGGGGGGGGGGGG";
+        let forker = "did:key:z6MkForkerDeletedMidwayAAAAAAAAAAAAAAAAAAA";
+        let mut state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+
+        sqlx::query(
+            "CREATE FUNCTION refuse_fork_insert() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'fork insert blocked'; END; $$ LANGUAGE plpgsql",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_fork_insert BEFORE INSERT ON repos
+             FOR EACH ROW WHEN (NEW.name = 'paused') EXECUTE FUNCTION refuse_fork_insert()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        mock.park_next_delete();
+        let first = do_fork(&state, source_owner, "src", forker, "paused").await;
+        assert!(first.is_err(), "the first insert fails");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mock.parked_deletes() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compensation must reach the DELETE"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            mock.object_for(&owner_slug_of(forker), "paused").is_some(),
+            "the archive exists before the delete settles"
+        );
+
+        sqlx::query("DROP TRIGGER refuse_fork_insert ON repos")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let contended = Arc::new(tokio::sync::Notify::new());
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_lock_contended_gate(Arc::clone(&contended));
+        let retry = {
+            let state = state.clone();
+            tokio::spawn(
+                async move { do_fork(&state, source_owner, "src", forker, "paused").await },
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(5), contended.notified())
+            .await
+            .expect("the retry must reach the held fork name lock");
+        assert!(
+            !retry.is_finished(),
+            "a retry must wait for the compensation to finish"
+        );
+        mock.open_delete_gate();
+
+        let (status, id) = retry
+            .await
+            .unwrap()
+            .expect("the retry forks once compensation finishes");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(mock.deletes(), 1, "the old archive was deleted");
+        let stored = mock
+            .object_for(&owner_slug_of(forker), "paused")
+            .expect("the committed fork keeps its archive");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        mock.shutdown();
+    }
+
+    /// If the discarded clone cannot be removed, the retry refuses instead of
+    /// cloning into the occupied path.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_failed_discard_removal_does_not_clone_over_the_kept_clone(pool: PgPool) {
+        let mut fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.state.repo_store = fork
+            .state
+            .repo_store
+            .clone()
+            .with_fork_clone_removal_failure(true);
+        let source = source_repo(&fork.state).await;
+
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        let err = fork
+            .retry()
+            .await
+            .expect_err("the discarded clone is still on disk");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+        assert!(
+            fork.clone.join("marker").exists(),
+            "the handler must not clone over the kept clone"
+        );
+        assert!(
+            fork.mock
+                .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+                .is_none(),
+            "no new archive was published"
+        );
+
+        fork.mock.shutdown();
+    }
+
+    /// A fork of `src` whose publish outcome is unknown, so its clone was kept.
+    /// `marker` is a file only that clone has: a re-clone would not carry it.
+    #[cfg(feature = "s3")]
+    struct UnresolvedFork {
+        mock: S3Mock,
+        _repos: TempDir,
+        state: crate::state::AppState,
+        clone: PathBuf,
+        attempt: String,
+    }
+
+    #[cfg(feature = "s3")]
+    const UNRESOLVED_SOURCE: &str = "did:key:z6MkForkSourceDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    #[cfg(feature = "s3")]
+    const UNRESOLVED_FORKER: &str = "did:key:z6MkForkerRetryAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[cfg(feature = "s3")]
+    async fn source_repo(state: &crate::state::AppState) -> crate::db::RepoRecord {
+        state
+            .db
+            .get_repo(crate::db::normalize_owner_key(UNRESOLVED_SOURCE), "src")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[cfg(feature = "s3")]
+    impl UnresolvedFork {
+        async fn new(pool: &PgPool) -> Self {
+            Self::with_source(pool, false).await
+        }
+
+        /// `private` makes the source readable by the forker only.
+        async fn with_source(pool: &PgPool, private: bool) -> Self {
+            let mock = S3Mock::start().await;
+            let repos = TempDir::new().unwrap();
+            let state = fork_state(&mock, pool, repos.path(), UNRESOLVED_SOURCE, "src").await;
+            if private {
+                let source = source_repo(&state).await;
+                state
+                    .db
+                    .set_visibility_rule(
+                        &source.id,
+                        "/",
+                        crate::db::VisibilityMode::A,
+                        &[UNRESOLVED_FORKER.to_string()],
+                        UNRESOLVED_SOURCE,
+                    )
+                    .await
+                    .unwrap();
+            }
+            mock.fail_next_put_after_delivery();
+            let err = do_fork(&state, UNRESOLVED_SOURCE, "src", UNRESOLVED_FORKER, "kept")
+                .await
+                .expect_err("the first attempt is unresolved");
+            assert!(matches!(err, crate::error::AppError::RepoUnavailable));
+            let clone = repos
+                .path()
+                .join(owner_slug_of(UNRESOLVED_FORKER))
+                .join("kept.git");
+            std::fs::write(clone.join("marker"), "first attempt").unwrap();
+            let stamp = std::fs::read_to_string(fork_attempt_path(&clone).unwrap()).unwrap();
+            let attempt = stamp.lines().next().unwrap().to_string();
+            Self {
+                mock,
+                _repos: repos,
+                state,
+                clone,
+                attempt,
+            }
+        }
+
+        async fn retry(
+            &self,
+        ) -> std::result::Result<(axum::http::StatusCode, String), crate::error::AppError> {
+            do_fork(
+                &self.state,
+                UNRESOLVED_SOURCE,
+                "src",
+                UNRESOLVED_FORKER,
+                "kept",
+            )
+            .await
+        }
+
+        /// Put an object under the fork's key as `attempt`, the way a write that
+        /// was still in flight lands after its client gave up.
+        fn land_as(&self, attempt: &str) {
+            let key = format!(
+                "test-bucket/repos/v1/{}/kept.tar.zst",
+                owner_slug_of(UNRESOLVED_FORKER)
+            );
+            let (status, _) = evaluate_put(
+                &mut self.mock.state.lock().unwrap(),
+                &key,
+                b"landed late".to_vec(),
+                None,
+                Some("*"),
+                Some(attempt),
+            );
+            assert_eq!(status, 200);
+        }
+
+        fn assert_kept(&self, why: &str) {
+            assert!(self.clone.join("marker").exists(), "{why}");
+        }
+
+        async fn assert_retry_completes(&self) {
+            let (status, id) = self.retry().await.expect("the retry completes the fork");
+            assert_eq!(status, axum::http::StatusCode::CREATED);
+            assert_eq!(id, self.attempt, "the row belongs to the first attempt");
+            self.assert_kept("the fork is the clone the first attempt kept");
+            let stored = self
+                .mock
+                .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+                .expect("the archive is published");
+            assert_eq!(stored.attempt.as_deref(), Some(self.attempt.as_str()));
+            assert!(
+                !fork_attempt_path(&self.clone).unwrap().exists(),
+                "a committed fork carries no attempt stamp"
+            );
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn retrying_an_unresolved_fork_finishes_it_from_the_kept_clone(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+        fork.assert_retry_completes().await;
+        fork.mock.shutdown();
+    }
+
+    /// The first attempt's write can land after its caller was refused.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn retrying_an_unresolved_fork_accepts_its_own_late_archive(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+        fork.land_as(&fork.attempt);
+        fork.assert_retry_completes().await;
+        fork.mock.shutdown();
+    }
+
+    /// Every way a retry can end without an answer leaves the clone for the next.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_retry_that_does_not_settle_the_fork_keeps_the_clone(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+
+        fork.mock.fail_next_put_after_delivery();
+        fork.retry().await.expect_err("unresolved again");
+        fork.assert_kept("a second unknown outcome");
+
+        fork.mock.park_next_put();
+        tokio::time::timeout(Duration::from_secs(3), fork.retry())
+            .await
+            .expect_err("the caller went away during the upload");
+        assert!(
+            fork.mock.captured_put().is_some(),
+            "the upload was in flight"
+        );
+        fork.assert_kept("a caller that disconnected");
+
+        fork.land_as(&fork.attempt);
+        fork.mock
+            .fail_next_head_for(&owner_slug_of(UNRESOLVED_FORKER), "kept");
+        let err = fork.retry().await.expect_err("the store cannot be asked");
+        assert!(matches!(err, crate::error::AppError::RepoUnavailable));
+        fork.assert_kept("an archive that may be this fork's own");
+
+        fork.assert_retry_completes().await;
+        fork.mock.shutdown();
+    }
+
+    /// Another writer's archive under the key means the kept clone can never be
+    /// published, so it is removed instead of holding the name.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn retrying_an_unresolved_fork_yields_to_a_foreign_archive(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+        fork.land_as("someone-else");
+        let err = fork.retry().await.expect_err("the name is taken");
+        assert!(
+            matches!(err, crate::error::AppError::RepoExists(_)),
+            "{err:?}"
+        );
+        assert!(
+            !fork.clone.exists(),
+            "a clone that lost the name is removed"
+        );
+        assert_eq!(fork.mock.deletes(), 0, "the other archive is untouched");
+        fork.mock.shutdown();
+    }
+
+    /// The kept clone holds the FIRST source's content. A fork of another repo
+    /// under the same name must neither publish it nor delete it.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_not_reused_for_another_source(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+        sqlx::query("UPDATE repos SET id = 'recreated-source' WHERE name = 'src'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = fork.retry().await.expect_err("a different source");
+        assert!(
+            matches!(err, crate::error::AppError::Conflict(_)),
+            "{err:?}"
+        );
+        fork.assert_kept("the first source's clone");
+        assert!(fork
+            .state
+            .db
+            .get_repo(crate::db::normalize_owner_key(UNRESOLVED_FORKER), "kept")
+            .await
+            .unwrap()
+            .is_none());
+        fork.mock.shutdown();
+    }
+
+    /// The kept clone was taken while the source was private. Its owner has since
+    /// made the source public, maybe after removing content, so the fork must be
+    /// taken again: the old clone and archive would expose what was private.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_taken_again_after_a_visibility_change(pool: PgPool) {
+        let fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+
+        let (status, id) = fork.retry().await.expect("a fresh fork");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the clone taken while the source was private was published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        assert_ne!(id, fork.attempt);
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        fork.mock.shutdown();
+    }
+
+    /// A failed archive delete must not discard the kept clone and stamp while
+    /// the old archive may still sit under the key: a fresh fork would collide
+    /// with it and be refused as RepoExists. Keep the clone so the next retry
+    /// repeats the discard.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_keeps_its_clone_when_the_archive_delete_fails(pool: PgPool) {
+        let fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        fork.mock
+            .fail_next_delete_for(&owner_slug_of(UNRESOLVED_FORKER), "kept");
+
+        let err = fork
+            .retry()
+            .await
+            .expect_err("the old archive cannot be deleted");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+        assert!(
+            fork.clone.join("marker").exists(),
+            "the kept clone must survive a failed discard"
+        );
+        let stamp = fork_attempt_path(&fork.clone).expect("a clone has a stamp path");
+        assert!(
+            unresolved_fork(&fork.clone).is_some(),
+            "the stamp must stay in place, got {:?}",
+            std::fs::read_to_string(&stamp)
+        );
+        let leftover = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the old archive was not deleted");
+        assert_eq!(leftover.attempt.as_deref(), Some(fork.attempt.as_str()));
+        assert!(
+            fork.state
+                .db
+                .get_repo(crate::db::normalize_owner_key(UNRESOLVED_FORKER), "kept")
+                .await
+                .unwrap()
+                .is_none(),
+            "no row is inserted while the discard is unconfirmed"
+        );
+
+        // Once the store answers, the retry discards the old archive and clone
+        // and takes a fresh clone for the new attempt.
+        let (status, id) = fork.retry().await.expect("a fresh fork");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_ne!(id, fork.attempt);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the discarded clone was not published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        assert_eq!(fork.mock.deletes(), 1, "the old archive was deleted");
+        fork.mock.shutdown();
+    }
+
+    /// A visibility change that lands while the retry is waiting on the fork
+    /// name lock must still discard the kept clone: the policy epoch is read
+    /// after the lock, not before the request's acquire work.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_taken_again_after_a_visibility_change_during_the_retry(
+        pool: PgPool,
+    ) {
+        let mut fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+
+        let contended = Arc::new(tokio::sync::Notify::new());
+        fork.state.repo_store = fork
+            .state
+            .repo_store
+            .clone()
+            .with_lock_contended_gate(Arc::clone(&contended));
+        let held = fork
+            .state
+            .repo_store
+            .try_lock_repo(UNRESOLVED_FORKER, "kept")
+            .await
+            .unwrap()
+            .expect("the fork name lock is free");
+        let state = fork.state.clone();
+        let retry = tokio::spawn(async move {
+            do_fork(&state, UNRESOLVED_SOURCE, "src", UNRESOLVED_FORKER, "kept").await
+        });
+        // Wait until the retry has passed source acquire and found the fork
+        // name lock held.
+        tokio::time::timeout(Duration::from_secs(5), contended.notified())
+            .await
+            .expect("the retry must reach the fork name lock");
+
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        held.release().await;
+
+        let (status, id) = retry
+            .await
+            .unwrap()
+            .expect("a fresh fork after the visibility change");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the clone taken while the source was private was published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        assert_ne!(id, fork.attempt);
+        assert_eq!(fork.mock.deletes(), 1, "the old archive is removed");
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        fork.mock.shutdown();
+    }
+
+    /// A visibility change that lands while the retry is spending its iCaptcha
+    /// proof must still discard the kept clone: the policy epoch is read after
+    /// `proof.consume`, not before it.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_taken_again_after_a_visibility_change_during_proof_spend(
+        pool: PgPool,
+    ) {
+        let mut fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+        // A verified proof would otherwise apply the default agent-age gate.
+        std::sync::Arc::make_mut(&mut fork.state.config).repo_creation_min_age_secs = Some(0);
+
+        let jti = format!("fork-proof-{}", uuid::Uuid::new_v4());
+        // Hold an uncommitted ledger row on a dedicated connection so the
+        // handler's single-use proof insert blocks inside `proof.consume`
+        // without consuming a connection from the test pool.
+        use sqlx::Connection as _;
+        let mut proof_conn = sqlx::PgConnection::connect_with(&pool.connect_options())
+            .await
+            .unwrap();
+        let mut proof_tx = proof_conn.begin().await.unwrap();
+        sqlx::query("INSERT INTO icaptcha_consumed_proofs (jti, expires_at) VALUES ($1, $2)")
+            .bind(&jti)
+            .bind(9_999_999_999_i64)
+            .execute(&mut *proof_tx)
+            .await
+            .unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(crate::icaptcha::TEST_PROOF_JTI_HEADER, jti.parse().unwrap());
+        let state = fork.state.clone();
+        let retry = tokio::spawn(async move {
+            do_fork_with_headers(
+                &state,
+                UNRESOLVED_SOURCE,
+                "src",
+                UNRESOLVED_FORKER,
+                "kept",
+                headers,
+            )
+            .await
+        });
+
+        // Wait until the handler's proof insert is blocked on the held row.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pid <> pg_backend_pid()
+                       AND wait_event_type = 'Lock'
+                       AND query ILIKE '%icaptcha_consumed_proofs%'
+                 )",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the retry must block inside proof.consume"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        proof_tx.rollback().await.unwrap();
+
+        let (status, id) = retry
+            .await
+            .unwrap()
+            .expect("a fresh fork after the visibility change");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the clone taken while the source was private was published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        assert_ne!(id, fork.attempt);
+        assert_eq!(fork.mock.deletes(), 1, "the old archive is removed");
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        fork.mock.shutdown();
+    }
+
+    /// With the database gone, background recovery owns the attempt and may delete
+    /// its clone and archive, so a later retry must not resume the same attempt.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_resumed_fork_handed_to_recovery_is_not_resumed_again(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+        assert!(unresolved_fork(&fork.clone).is_some());
+        fork.mock.park_next_put();
+        let lose_database = async {
+            while fork.mock.captured_put().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            pool.close().await;
+            loop {
+                fork.mock.open_gate();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = fork.retry() => result,
+            () = lose_database => unreachable!("the gate loop never ends"),
+        };
+        let err = result.expect_err("the row could not be written");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+        assert!(unresolved_fork(&fork.clone).is_none());
+        fork.mock.shutdown();
+    }
+
+    /// If the unresolved stamp cannot be reset before scheduling recovery, the
+    /// earlier mark stays on disk. A later retry could then resume this attempt
+    /// while recovery is deleting its clone and archive, so the handler must
+    /// refuse without starting recovery.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_stamp_reset_failure_does_not_schedule_recovery(pool: PgPool) {
+        let fork = UnresolvedFork::new(&pool).await;
+        let stamp = fork_attempt_path(&fork.clone).unwrap();
+        fork.land_as(&fork.attempt);
+
+        fork.mock.park_next_put();
+        let hide_database = async {
+            while fork.mock.captured_put().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The clone is already marked unresolved before the upload starts;
+            // make the later plain-stamp reset fail while the upload is parked.
+            // A directory fails the write for every user, including root.
+            std::fs::remove_file(&stamp).unwrap();
+            std::fs::create_dir(&stamp).unwrap();
+            sqlx::query("ALTER TABLE repos RENAME TO repos_hidden_for_test")
+                .execute(&pool)
+                .await
+                .unwrap();
+            loop {
+                fork.mock.open_gate();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = fork.retry() => result,
+            () = hide_database => unreachable!("the gate loop never ends"),
+        };
+        sqlx::query("ALTER TABLE repos_hidden_for_test RENAME TO repos")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let err = result.expect_err("the row could not be written");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+
+        // A scheduled recovery would now delete the archive and clone.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while fork.mock.deletes() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            fork.mock.deletes(),
+            0,
+            "recovery must not be scheduled when the stamp reset fails"
+        );
+        assert!(
+            fork.clone.join("marker").exists(),
+            "the kept clone must survive"
+        );
+        assert!(
+            fork.mock
+                .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+                .is_some(),
+            "the stored archive must survive"
+        );
+        fork.mock.shutdown();
+    }
+
+    /// A failed stamp claim must leave an existing unresolved mark intact, so a
+    /// retry can still resume the kept clone instead of starting a new attempt
+    /// over an archive it can no longer finish.
+    #[test]
+    fn a_failed_stamp_claim_preserves_the_unresolved_stamp() {
+        let repos = TempDir::new().unwrap();
+        let disk = repos.path().join("owner").join("kept.git");
+        std::fs::create_dir_all(&disk).unwrap();
+        let stamp = fork_attempt_path(&disk).unwrap();
+        let original = format!("first-attempt\n{UNRESOLVED_FORK_SOURCE}source-id 7\n");
+        std::fs::write(&stamp, &original).unwrap();
+        // A directory at the staged path makes the write fail for every user.
+        std::fs::create_dir(stamp.with_extension("fork-attempt.new")).unwrap();
+
+        let attempt = PublishAttemptId::new();
+        assert!(claim_fork_disk_path(&disk, &attempt).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&stamp).unwrap(),
+            original,
+            "a failed claim must not truncate the existing unresolved stamp"
+        );
+    }
+
+    /// Only a clone marked unresolved is resumed. A stamp alone can also mean a
+    /// clone that a crash cut short.
+    #[test]
+    fn only_a_marked_clone_that_still_exists_is_resumable() {
+        let dir = TempDir::new().unwrap();
+        let disk = dir.path().join("fork.git");
+        let attempt = PublishAttemptId::new();
+        claim_fork_disk_path(&disk, &attempt).unwrap();
+        let kept = UnresolvedForkClone {
+            attempt: attempt.clone(),
+            source_id: "source-id".to_string(),
+            source_policy: 7,
+        };
+        mark_fork_unresolved(&disk, &kept).unwrap();
+        assert!(unresolved_fork(&disk).is_none(), "no clone on disk");
+
+        std::fs::create_dir_all(&disk).unwrap();
+        assert_eq!(unresolved_fork(&disk), Some(kept));
+        assert!(fork_clone_is_ours(&disk, &attempt));
+        assert!(!fork_clone_is_ours(&disk, &PublishAttemptId::new()));
+
+        claim_fork_disk_path(&disk, &attempt).unwrap();
+        assert!(unresolved_fork(&disk).is_none(), "a plain stamp");
+        remove_fork_clone_if_ours(&disk, &attempt, "test");
+        assert!(!disk.exists());
+        assert!(unresolved_fork(&disk).is_none(), "no stamp");
     }
 
     /// THE CONTROL. An ordinary fork must still work end to end, or the two
@@ -11026,7 +12156,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&disk).unwrap();
         let failed = PublishAttemptId::new();
         let successor = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &failed);
+        claim_fork_disk_path(&disk, &failed).unwrap();
 
         let claim = begin_fork_removal(&disk, &failed, "test").expect("A owns the clone");
         assert!(claim.remove_tree(), "the tree removal must succeed");
@@ -11034,7 +12164,7 @@ pub(crate) mod tests {
         // The successor clones into the freed name and stamps it before the
         // failed attempt finishes its cleanup.
         std::fs::create_dir_all(&disk).unwrap();
-        claim_fork_disk_path(&disk, &successor);
+        claim_fork_disk_path(&disk, &successor).unwrap();
 
         claim.finish();
 
@@ -11060,7 +12190,7 @@ pub(crate) mod tests {
         let disk = repos.path().join("owner").join("claimed.git");
         std::fs::create_dir_all(&disk).unwrap();
         let attempt = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &attempt);
+        claim_fork_disk_path(&disk, &attempt).unwrap();
 
         let _claim = begin_fork_removal(&disk, &attempt, "test").expect("this attempt owns it");
 
@@ -11082,7 +12212,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
         let failed = PublishAttemptId::new();
         let successor = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &successor);
+        claim_fork_disk_path(&disk, &successor).unwrap();
 
         remove_fork_clone_if_ours(&disk, &failed, "test");
 
@@ -11107,7 +12237,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&disk).unwrap();
         let successor = PublishAttemptId::new();
         let failed = PublishAttemptId::new();
-        claim_fork_disk_path(&disk, &successor);
+        claim_fork_disk_path(&disk, &successor).unwrap();
 
         let stamp = fork_attempt_path(&disk).unwrap();
         let ctime_before = std::fs::metadata(&stamp).unwrap().ctime();
@@ -11152,6 +12282,11 @@ pub(crate) mod tests {
     /// U6 / gap G. A reconciliation HEAD that FAILS is collapsed into "the
     /// archive is not ours" and answered with a permanent name conflict, so a
     /// storage blip burns the fork name.
+    ///
+    /// The clone was durably marked unresolved before the upload, so it must
+    /// survive the unanswered reconciliation: dropping it would discard the only
+    /// local copy under an attempt id the stamp just recorded. Once the store can
+    /// answer again, a retry resumes that attempt and finishes the fork.
     #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fork_whose_reconciliation_head_fails_after_a_lost_precondition_is_refused_retryably(
@@ -11177,20 +12312,55 @@ pub(crate) mod tests {
             "a fork whose reconciliation HEAD failed must be refused retryably, not \
              reported as a permanent name conflict, got {err:?}"
         );
+        let clone = repos
+            .path()
+            .join(owner_slug_of(forker))
+            .join("headfail.git");
         assert!(
-            !repos
-                .path()
-                .join(owner_slug_of(forker))
-                .join("headfail.git")
-                .exists(),
-            "a refused precondition proves this attempt's PUT never landed, so its clone \
-             protects nothing and must not wedge the fork name against the retry the 503 \
-             invites"
+            clone.is_dir(),
+            "the durably stamped clone must survive an unanswered reconciliation"
+        );
+        let stamp = fork_attempt_path(&clone).expect("a clone has a stamp path");
+        let stamp_text = std::fs::read_to_string(&stamp).expect("the unresolved stamp survives");
+        assert!(
+            unresolved_fork(&clone).is_some(),
+            "the multi-line unresolved stamp must remain resumable, got {stamp_text:?}"
         );
         assert_eq!(
             mock.deletes(),
             0,
             "nothing may be compensated on an unanswered reconciliation"
+        );
+
+        // Once the store can answer again, the object under the key turns out to
+        // be this attempt's own archive: the retry resumes the kept clone and
+        // completes the fork under the same attempt id.
+        let attempt = stamp_text
+            .lines()
+            .next()
+            .expect("the first stamp line is the attempt id");
+        let landed = TempDir::new().unwrap();
+        marked_repo(landed.path(), "first attempt");
+        mock_tigris(&mock)
+            .upload_tracked(
+                &owner_slug_of(forker),
+                "headfail",
+                landed.path(),
+                UploadPrecondition::Unconditional,
+                PublishAttemptId::from_owned(attempt),
+                None,
+            )
+            .await
+            .expect("seed this attempt's landed archive");
+
+        let (status, id) = do_fork(&state, source_owner, "src", forker, "headfail")
+            .await
+            .expect("the retry resumes and completes the fork");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(id, attempt, "the row belongs to the resumed attempt");
+        assert!(
+            !fork_attempt_path(&clone).unwrap().exists(),
+            "a committed fork carries no attempt stamp"
         );
 
         mock.shutdown();
