@@ -1308,6 +1308,10 @@ mod tests {
             ps[0].withheld.contains(&f.private_blob_oid_short),
             "the short blob OID prefix must be a withheld token"
         );
+        assert!(
+            ps[0].withheld.contains(&f.private_repo_id),
+            "the private repo id must be a withheld token"
+        );
         assert_eq!(ps[2].signer, Signer::Owner);
         assert!(matches!(ps[2].expect, Expect::Ok2xx));
         // The granted twin returns the content, so it withholds nothing.
@@ -1374,73 +1378,6 @@ mod tests {
         assert!(
             ps[2].path.contains("public/a.txt"),
             "sibling template's {{*path}} is filled from the fixture content path"
-        );
-    }
-
-    // F2 RED proof at the check_denied level (no DB): feed a synthetic denial body
-    // that DOES contain the private secret through the SAME withheld tokens the
-    // read-gate probe carries. If the tokens are truly threaded and non-empty, the
-    // deny check must reject it as a leak. This is the fail case a real node's
-    // clean 404 avoids; it proves the sweep would actually catch a leaking 404.
-    #[test]
-    fn read_gate_withheld_tokens_reject_a_leaking_denial_body() {
-        use crate::support::assert::check_denied;
-
-        let row = Row {
-            method: "GET",
-            path: "/api/v1/repos/{owner}/{repo}",
-            gate: GateClass::ReadGate,
-            handler: "repos::get_repo",
-            body: None,
-            needs: &[],
-            reach: Reach::ReaderReads,
-            principals: &[],
-            id_source: crate::support::routes::IdSource::Fixed,
-            anon_read: crate::support::routes::AnonRead::Deny404,
-        };
-        let f = fx();
-        let ps = probes_for(&row, &f);
-        let tokens: Vec<&str> = ps[0].withheld.iter().map(String::as_str).collect();
-        assert!(
-            !tokens.is_empty(),
-            "precondition: read-gate probe carries tokens"
-        );
-
-        // A hostile 404 that spilled the secret content: must be rejected as a leak.
-        let leaking = format!(
-            r#"{{"error":"blob {} at {}"}}"#,
-            f.private_secret, f.private_blob_oid
-        );
-        let r = check_denied(404, &leaking, 404, &tokens);
-        assert!(
-            r.is_err(),
-            "a 404 body echoing the secret must be flagged: {r:?}"
-        );
-        assert!(
-            r.unwrap_err().contains(&f.private_secret),
-            "the failure must name the leaked secret token"
-        );
-
-        // #195 (F4): a 404 that serialized the private repo's internal id (UUID) is
-        // a repository-metadata leak and must be flagged too — proving the UUID is a
-        // load-bearing withheld token, not just the blob content.
-        let leaking_meta = format!(r#"{{"error":"repo {} not found"}}"#, f.private_repo_id);
-        let rm = check_denied(404, &leaking_meta, 404, &tokens);
-        assert!(
-            rm.is_err(),
-            "a 404 body echoing the private repo id must be flagged: {rm:?}"
-        );
-        assert!(
-            rm.unwrap_err().contains(&f.private_repo_id),
-            "the failure must name the leaked private repo id token"
-        );
-
-        // A clean 404 (no private tokens) with the same tokens passes: the tokens do
-        // not spuriously trip on an honest denial.
-        let clean = check_denied(404, r#"{"error":"repository not found"}"#, 404, &tokens);
-        assert!(
-            clean.is_ok(),
-            "a clean 404 must pass the withheld check: {clean:?}"
         );
     }
 

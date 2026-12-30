@@ -416,22 +416,6 @@ fn observe_duration(histogram: &OnceLock<Histogram>, duration: Duration) {
     }
 }
 
-/// Test-only: current dedicated `gitlawb_fetches_total` value for `repo`,
-/// or 0 if the repo hasn't been admitted.
-#[cfg(test)]
-pub fn fetch_count_for_test(repo: &str) -> u64 {
-    FETCHES
-        .get()
-        .and_then(|c| {
-            c.admitted
-                .lock()
-                .expect("repo counter lock")
-                .get(repo)
-                .map(IntCounter::get)
-        })
-        .unwrap_or(0)
-}
-
 /// Record one terminal outcome of the spent-signature replay ledger layer.
 ///
 /// Each request lands on at most one outcome, so any one outcome is a rate

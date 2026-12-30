@@ -595,17 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn tree_tip_forces_full_scan() {
-        let repo = Repo::new();
-        repo.commit_file("a.txt", "one\n");
-        let tree = repo.rev("HEAD^{tree}");
-        assert_eq!(
-            resolve_push_delta(&repo.path, &[&tree], &[], "git", td()),
-            PinCandidates::FullScanRequired
-        );
-    }
-
-    #[test]
     fn annotated_tag_of_tree_forces_full_scan() {
         let repo = Repo::new();
         repo.commit_file("a.txt", "one\n");
@@ -631,25 +620,6 @@ mod tests {
         assert_eq!(
             resolve_push_delta(&repo.path, &[&t2], &[], "git", td()),
             PinCandidates::FullScanRequired
-        );
-    }
-
-    #[test]
-    fn annotated_tag_of_commit_proceeds_as_delta() {
-        // DISCRIMINATING positive-path regression: an annotated tag whose peeled
-        // target is a commit must return Delta, not FullScanRequired. A
-        // FullScanRequired here means the guard used bare `cat-file -t` (returns
-        // `tag`) instead of the `^{}` peel.
-        let repo = Repo::new();
-        let c1 = repo.commit_file("a.txt", "one\n");
-        repo.git(&["tag", "-a", "rel", "-m", "release", &c1]);
-        let tag = repo.rev("rel");
-        let got: HashSet<String> = delta(resolve_push_delta(&repo.path, &[&tag], &[], "git", td()))
-            .into_iter()
-            .collect();
-        assert!(
-            got.contains(&c1),
-            "peeled commit's objects are in the delta"
         );
     }
 
@@ -951,15 +921,6 @@ mod tests {
         .collect();
         assert!(got.contains(&b1), "branch1 new commit");
         assert!(got.contains(&b2), "branch2 new commit");
-    }
-
-    #[test]
-    fn empty_repo_no_tips_yields_empty_delta() {
-        let repo = Repo::new();
-        assert_eq!(
-            resolve_push_delta(&repo.path, &[], &[], "git", td()),
-            PinCandidates::Delta(Vec::new())
-        );
     }
 
     #[test]

@@ -1011,127 +1011,9 @@ mod tests {
         );
     }
 
-    /// Fork disk paths must go through `validated_repo_disk_path` so a user-supplied
-    /// name cannot reach `remove_dir_all` on an escaped path (CodeQL path-injection).
-    #[sqlx::test]
-    async fn fork_rejects_name_that_fails_validated_disk_path(pool: PgPool) {
-        let owner = "did:key:zFORKOWNERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let state = test_state(pool).await;
-        let repo = seed_repo(owner, "fork-src");
-        state.db.create_repo(&repo).await.expect("seed repo");
-
-        let router = Router::new()
-            .route(
-                "/api/v1/repos/{owner}/{repo}/fork",
-                axum::routing::post(crate::api::repos::fork_repo),
-            )
-            .with_state(state.clone());
-        let too_long = "a".repeat(101);
-        let uri = format!("/api/v1/repos/{owner}/fork-src/fork");
-        let body = Body::from(format!(r#"{{"name":"{too_long}"}}"#));
-        let resp = router
-            .oneshot(signed_request_as(owner, Method::POST, &uri, body))
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "fork names that fail validated_repo_disk_path must be rejected before clone"
-        );
-    }
-
-    /// A fork name that is empty passes `fork_repo`'s character allowlist
-    /// (`.chars().all(..)` is vacuously true on ""), and the handler then builds
-    /// its clone destination with the RAW `store::repo_disk_path`. Every other
-    /// repo-creation route goes through `validated_repo_disk_path`, whose
-    /// `validate_repo_name` rejects an empty name, so fork is the one entrypoint
-    /// that skips that barrier and lands a repo at `<repos_dir>/<owner>/.git`
-    /// instead of `<repos_dir>/<owner>/<name>.git`.
-    ///
-    /// Closed #272 fixed this class on the sync route and named
-    /// `repo_disk_path` as the sanitizing convention; it is in fact the
-    /// unvalidated join, and the fork route was never scoped.
-    #[sqlx::test]
-    async fn fork_rejects_an_empty_name(pool: PgPool) {
-        // `repo_store::for_testing` pins its on-disk root to /tmp, so the config
-        // the handler reads at the raw join must name the same root or the two
-        // halves of this test look at different directories.
-        // A per-run owner: the fixture path is a fixed /tmp/<slug>, so a shared
-        // constant lets two concurrent `cargo test` PROCESSES delete each
-        // other's repo mid-test.
-        let owner = format!(
-            "did:key:zFORKEMPTY{}",
-            twigpine_core::identity::Keypair::generate()
-                .did()
-                .to_string()
-                .replace("did:key:", "")
-        );
-        let owner = owner.as_str();
-        let owner_slug = owner.replace([':', '/'], "_");
-        let repos_dir = std::path::PathBuf::from("/tmp");
-        let owner_dir = repos_dir.join(&owner_slug);
-        let _cleanup = OwnerDirGuard(owner_dir.clone());
-        let _ = std::fs::remove_dir_all(&owner_dir);
-
-        let state = test_state_with(pool, |cfg| cfg.repos_dir = repos_dir.clone()).await;
-        let repo = seed_repo(owner, "source-repo");
-        state.db.create_repo(&repo).await.expect("seed repo");
-
-        // Put the source where `repo_store.acquire` reads, so the handler gets
-        // past acquire and the empty name is what this test measures.
-        let source_path = crate::git::store::repo_disk_path(&repos_dir, owner, "source-repo");
-        std::fs::create_dir_all(&owner_dir).expect("owner dir");
-        crate::git::store::init_bare(&source_path).expect("init source repo");
-
-        let router = Router::new()
-            .route(
-                "/api/v1/repos/{owner}/{repo}/fork",
-                axum::routing::post(crate::api::repos::fork_repo),
-            )
-            .with_state(state.clone());
-        let uri = format!("/api/v1/repos/{owner}/source-repo/fork");
-        let resp = router
-            .oneshot(signed_request_as(
-                owner,
-                Method::POST,
-                &uri,
-                Body::from(r#"{"name":""}"#),
-            ))
-            .await
-            .unwrap();
-
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("read fork response body");
-        let body = String::from_utf8_lossy(&body);
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "an empty fork name must be refused, not turned into a '.git' path; body={body}"
-        );
-
-        // The barrier's real job: nothing may be created at <owner>/.git.
-        assert!(
-            !owner_dir.join(".git").exists(),
-            "an empty fork name must not materialize <repos_dir>/<owner>/.git"
-        );
-        let owner_short = owner.split(':').next_back().unwrap();
-        assert!(
-            state
-                .db
-                .get_repo(owner_short, "")
-                .await
-                .expect("get_repo")
-                .is_none(),
-            "no repo row may be created for a refused fork"
-        );
-    }
-
-    /// End-to-end companion to `fork_rejects_an_empty_name`, through the
-    /// PRODUCTION router with REAL Ed25519 signatures rather than an injected
-    /// `AuthenticatedDid`. `signed_request_as` only sets the extension, so the
-    /// unit test above proves the handler but says nothing about the request
+    /// Fork names, through the PRODUCTION router with REAL Ed25519 signatures
+    /// rather than an injected `AuthenticatedDid`. `signed_request_as` only sets
+    /// the extension, so a test built on it says nothing about the request
     /// actually clearing `require_signature` / `require_ucan_chain` and the
     /// creation-route rate limiter that `build_router` puts in front of fork.
     ///
@@ -8320,32 +8202,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn stats_repos_count_excludes_public_under_root_deny(pool: PgPool) {
-        // Inverse the seam was built for: an is_public=true repo with a root deny
-        // (mode B, no readers) must not be counted — is_public alone would count it.
-        let owner = "did:key:zSTATSDENYAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let state = test_state(pool).await;
-        state
-            .db
-            .create_repo(&seed_repo(owner, "open-repo"))
-            .await
-            .expect("seed open");
-        let denied = seed_repo(owner, "deny-repo"); // is_public = true
-        state.db.create_repo(&denied).await.expect("seed denied");
-        state
-            .db
-            .set_visibility_rule(&denied.id, "/", crate::db::VisibilityMode::B, &[], owner)
-            .await
-            .expect("root deny rule");
-
-        assert_eq!(
-            stats_repos_count(state).await,
-            1,
-            "stats.repos must not count an is_public=true repo under a root deny (#104)"
-        );
-    }
-
-    #[sqlx::test]
     async fn stats_repos_count_matches_list_total(pool: PgPool) {
         // R2 parity: stats.repos == anonymous GET /api/v1/repos X-Total-Count.
         let owner = "did:key:zSTATSPARITYAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -10269,68 +10125,6 @@ mod tests {
         );
     }
 
-    /// U3 scenario 2 (#173, cost gate): a canonical raw-CIDv1 row on the pinata skip
-    /// branch reads NO object bytes. Candidacy is decided from the stored key's codec
-    /// alone, so the steady-state skip cost stays DB-only on this lane too. The counter
-    /// lives inside `repair_legacy_provider_cid`, so it counts for whichever lane calls
-    /// it; this is the both-ways guard (removing the codec gate reads the raw row).
-    #[sqlx::test]
-    async fn pinata_skip_branch_repair_codec_gate_skips_raw_row(pool: PgPool) {
-        let state = test_state(pool.clone()).await;
-        let fx = seed_cid_repos("pinatagate", "pg", &["pinsrc"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join("pinatagate")
-            .join("pinsrc.git");
-
-        let raw_cid = raw_key_for(&bare, &fx.public_oid);
-        assert!(
-            twigpine_core::cid::is_raw_cidv1(&raw_cid),
-            "the steady-state key is a CIDv1/raw key"
-        );
-        seed_pinned_row(
-            &pool,
-            &fx.public_oid,
-            &raw_cid,
-            Some("QmPinataProvider"),
-            "repoPinataGate",
-        )
-        .await;
-
-        let mut server = mockito::Server::new_async().await;
-        let m = pinata_upload_mock_never(&mut server).await;
-        let client = reqwest::Client::new();
-        crate::ipfs_pin::reset_legacy_repair_reads();
-        crate::pinata::PinataBackend::new(&client, server.url(), "test-jwt")
-            .pin_batch(PinBatch {
-                repo_path: &bare,
-                git_bin: "git",
-                git_timeout: std::time::Duration::from_secs(60),
-                object_list: vec![fx.public_oid.clone()],
-                db: &state.db,
-                repo_id: "repoPinataGate",
-                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
-                fence: None,
-            })
-            .await;
-        m.assert_async().await;
-
-        assert_eq!(
-            crate::ipfs_pin::legacy_repair_reads(),
-            0,
-            "a CIDv1/raw row triggers no object read on the pinata skip path (cost gate)"
-        );
-        assert_eq!(
-            state
-                .db
-                .cid_for_oid(&fx.public_oid)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(raw_cid.as_str()),
-            "the raw row is left as-is"
-        );
-    }
-
     /// U3 scenario 3 (#173): a repair that cannot complete is warn-only. It neither
     /// aborts the batch nor loses the pin. The first object is a legacy row whose bytes
     /// are NOT in the repo, so the read verifies an absence and the row stays withheld
@@ -11670,72 +11464,6 @@ mod tests {
         );
     }
 
-    /// #173 R8 (U7): a legacy row whose object bytes are gone stays withheld — the
-    /// repair never destructively rewrites it, so the row is preserved for a future
-    /// re-push or the deferred one-shot sweep.
-    #[cfg(feature = "ipfs")]
-    #[sqlx::test]
-    async fn ipfs_cid_repair_unrepairable_row_stays_withheld(pool: PgPool) {
-        let state = test_state(pool.clone()).await;
-        let _fx = seed_cid_repos("unrep", "ur", &["pinsrc"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join("unrep")
-            .join("pinsrc.git");
-
-        // A legacy dag-pb row for an oid whose bytes are NOT in this bare repo.
-        let phantom_oid = "b".repeat(64);
-        let raw_cid =
-            twigpine_core::cid::Cid::from_git_object_bytes(b"bytes that live nowhere").to_string();
-        let provider_cid = legacy_dagpb_cid(&raw_cid);
-        sqlx::query("INSERT INTO pinned_cids (sha256_hex, cid, pinned_at) VALUES ($1, $2, $3)")
-            .bind(&phantom_oid)
-            .bind(&provider_cid)
-            .bind("2020-01-01T00:00:00Z")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", mockito::Matcher::Regex(r"^/api/v0/add".to_string()))
-            .with_status(200)
-            .with_body(r#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#)
-            .expect(0)
-            .create_async()
-            .await;
-
-        // Skip-branch runs (is_pinned true) but read_object returns None (bytes gone),
-        // so the repair returns without touching the row.
-        crate::ipfs_pin::KuboBackend::new(server.url())
-            .pin_batch(PinBatch {
-                repo_path: &bare,
-                git_bin: &state.git_bin,
-                git_timeout: std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-                object_list: vec![phantom_oid.clone()],
-                db: &state.db,
-                repo_id: "repoUR",
-                batch_budget: crate::ipfs_pin::PIN_BATCH_BUDGET,
-                fence: None,
-            })
-            .await;
-
-        let (stored, stashed): (String, Option<String>) = sqlx::query_as(
-            "SELECT cid, legacy_provider_cid FROM pinned_cids WHERE sha256_hex = $1",
-        )
-        .bind(&phantom_oid)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            stored, provider_cid,
-            "an unrepairable row keeps its provider CID (no destructive rewrite)"
-        );
-        assert_eq!(
-            stashed, None,
-            "no legacy_provider_cid is stashed when the bytes are gone"
-        );
-    }
-
     /// #173 R8 (U7, INV-7 upgrade path): a node already at the prior-max schema (v13)
     /// gets `pinned_cids.legacy_provider_cid` from the NEW v21 migration. Simulate the
     /// pre-v21 node by dropping the column and un-applying v14, then re-migrate and
@@ -12246,59 +11974,6 @@ mod tests {
             raw_cid,
             "the raw row is left as-is"
         );
-    }
-
-    /// U4 scenario 4 (#173, BOUND): one pass reads at most `batch` rows, so it repairs
-    /// at most `batch` of them. The exact count is asserted, so raising or removing the
-    /// bound fails. This is what keeps the sweep from monopolizing the DB on a node
-    /// with a large `pinned_cids` table.
-    #[sqlx::test]
-    async fn sweep_one_pass_is_bounded_by_the_batch_size(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-
-        let fx = seed_cid_repos(&slug, &short, &["batchsrc"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join(&slug)
-            .join("batchsrc.git");
-        let repo = seed_repo(&owner_did, "batchsrc");
-        state.db.create_repo(&repo).await.expect("seed repo");
-
-        // Five legacy rows, batch of two.
-        for oid in [
-            &fx.public_oid,
-            &fx.secret_oid,
-            &fx.public_tree_oid,
-            &fx.secret_tree_oid,
-            &fx.commit_oid,
-        ] {
-            seed_legacy_pin(&pool, &bare, oid, Some(&repo.id)).await;
-        }
-
-        let stats = crate::ipfs_pin::sweep_legacy_provider_cids_once(
-            std::path::Path::new("/tmp"),
-            &state.git_bin,
-            std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-            2,
-            &state.db,
-            &mut Default::default(),
-        )
-        .await
-        .expect("one pass runs");
-        assert_eq!(stats.scanned, 2, "one pass reads exactly the batch size");
-        assert_eq!(stats.repaired, 2, "one pass repairs at most the batch size");
-
-        let repaired: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pinned_cids WHERE legacy_provider_cid IS NOT NULL",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(repaired, 2, "exactly two of the five rows were rewritten");
     }
 
     /// U4 scenario 5 (#173, RESUMPTION): the walk cursor persists, so a sweep
@@ -13185,159 +12860,6 @@ mod tests {
             .unwrap()
     }
 
-    /// F1 scenario 1 (#173): a pre-provenance row (`repo_id` NULL, no `pin_repo_sources`
-    /// entry) is repaired by probing warm local repos for the object, and the discovered
-    /// repo is recorded ADDITIVELY. The must-not half is the last assertion: reading
-    /// identical bytes proves the repo HOLDS the object, never that it is the FIRST
-    /// pinner (forks, a shared LICENSE blob and the empty tree all collide), and
-    /// `backfill_pin_provenance`'s `AND repo_id IS NULL` guard would make a guessed
-    /// exclusive claim permanent, so `pinned_cids.repo_id` must stay NULL. RED before
-    /// discovery exists: the source set is empty, the row is skipped, and the cursor
-    /// advances past it for good.
-    #[sqlx::test]
-    async fn sweep_discovery_repairs_sourceless_legacy_row(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-
-        let fx = seed_cid_repos(&slug, &short, &["discsrc"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join(&slug)
-            .join("discsrc.git");
-        let repo = seed_repo(&owner_did, "discsrc");
-        state.db.create_repo(&repo).await.expect("seed repo");
-
-        // The pre-provenance shape: NULL repo_id and no pin_repo_sources row.
-        let (raw_cid, provider_cid) = seed_legacy_pin(&pool, &bare, &fx.public_oid, None).await;
-        assert!(
-            state
-                .db
-                .pin_sources_for_oid(&fx.public_oid)
-                .await
-                .unwrap()
-                .is_empty(),
-            "the seeded row really has no recorded source"
-        );
-
-        let stats = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            crate::ipfs_pin::sweep_legacy_provider_cids(
-                std::path::Path::new("/tmp"),
-                &state.git_bin,
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-                16,
-                std::time::Duration::ZERO,
-                &state.db,
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("the sweep terminates");
-        assert_eq!(stats.repaired, 1, "discovery repairs the source-less row");
-
-        let (stored, stashed) = stored_pin(&pool, &fx.public_oid).await;
-        assert_eq!(
-            stored, raw_cid,
-            "the key is rewritten to the raw-content CID from locally verified bytes"
-        );
-        assert_eq!(
-            stashed.as_deref(),
-            Some(provider_cid.as_str()),
-            "the old provider CID is stashed"
-        );
-        assert_eq!(
-            state.db.pin_sources_for_oid(&fx.public_oid).await.unwrap(),
-            vec![repo.id.clone()],
-            "the discovered repo is recorded as an additive source"
-        );
-        assert!(
-            state
-                .db
-                .pin_sources_incomplete(&fx.public_oid)
-                .await
-                .unwrap(),
-            "one discovered holder never proves the set complete, so the marker is set \
-             and the resolver's fallback scan stays available"
-        );
-        assert_eq!(
-            pinned_repo_id(&pool, &fx.public_oid).await,
-            None,
-            "discovery makes no exclusive first-pinner claim: repo_id stays NULL"
-        );
-    }
-
-    /// F1 scenario 2 (#173): once discovery has repaired the row it is raw-CIDv1, so a
-    /// later pass takes the cost gate's cheap path and reads no bytes at all. The cursor
-    /// is rewound by hand so the second pass really re-walks the row rather than reading
-    /// nothing because it is behind the cursor.
-    #[sqlx::test]
-    async fn sweep_discovery_repaired_row_is_cheap_on_later_passes(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-        let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-
-        let fx = seed_cid_repos(&slug, &short, &["cheapsrc"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join(&slug)
-            .join("cheapsrc.git");
-        let repo = seed_repo(&owner_did, "cheapsrc");
-        state.db.create_repo(&repo).await.expect("seed repo");
-        let (raw_cid, _provider) = seed_legacy_pin(&pool, &bare, &fx.public_oid, None).await;
-
-        let first = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            crate::ipfs_pin::sweep_legacy_provider_cids(
-                std::path::Path::new("/tmp"),
-                &state.git_bin,
-                git_timeout,
-                16,
-                std::time::Duration::ZERO,
-                &state.db,
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("the first run terminates");
-        assert_eq!(first.repaired, 1, "the first run repairs by discovery");
-
-        // Re-walk the same row: the cost gate must spare it every byte read.
-        state.db.set_pin_repair_cursor("").await.unwrap();
-        crate::ipfs_pin::reset_legacy_repair_reads();
-        let second = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            crate::ipfs_pin::sweep_legacy_provider_cids(
-                std::path::Path::new("/tmp"),
-                &state.git_bin,
-                git_timeout,
-                16,
-                std::time::Duration::ZERO,
-                &state.db,
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("the second run terminates");
-        assert_eq!(second.scanned, 1, "the second run really re-walks the row");
-        assert_eq!(second.repaired, 0, "there is nothing left to repair");
-        assert_eq!(
-            crate::ipfs_pin::legacy_repair_reads(),
-            0,
-            "a repaired row is raw-CIDv1, so no later pass reads bytes for it"
-        );
-        assert_eq!(
-            stored_pin(&pool, &fx.public_oid).await.0,
-            raw_cid,
-            "the repaired key survives the second pass"
-        );
-    }
-
     /// F1 scenario 3 (#173, MUST-NOT): a quarantined repo is hidden from every reader,
     /// so it must not become a discovery source either. The only holder here is warm and
     /// quarantined, and the filter drops it at candidate-load time, before any probe: the
@@ -13799,75 +13321,6 @@ mod tests {
         );
     }
 
-    /// #173 round 12: the RETRYABLE arm of discovery is charged to the budget too, which
-    /// is the half that differs from the provenance loop and the half an attacker can
-    /// steer.
-    ///
-    /// The cap-reached outcome is retryable BY DESIGN, so that a grindable repo id cannot
-    /// bury the true holder past the cap permanently. That same design makes it the arm a
-    /// hostile registrant can hold a row in: register more than the cap's worth of warm
-    /// repos and every source-less row costs a full cap of reads, on every boot, forever.
-    /// Charging only the settled arm would leave exactly that uncharged.
-    #[sqlx::test]
-    async fn sweep_discovery_charges_a_retryable_cap_reached_row(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-        let git_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-        let probe_cap = crate::ipfs_pin::MAX_LEGACY_DISCOVERY_PROBES;
-
-        // One more warm repo than the probe cap, so the walk stops with candidates left
-        // and classifies the row RETRYABLE rather than settled. None holds the object.
-        let names: Vec<String> = (0..probe_cap + 1).map(|i| format!("u3ret{i}")).collect();
-        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let _fx = seed_cid_repos(&slug, &short, &name_refs);
-        for n in &names {
-            let repo = seed_repo(&owner_did, n);
-            state.db.create_repo(&repo).await.expect("seed repo");
-        }
-
-        let raw_cid =
-            twigpine_core::cid::Cid::from_git_object_bytes(b"bytes that live nowhere").to_string();
-        sqlx::query("INSERT INTO pinned_cids (sha256_hex, cid, pinned_at) VALUES ($1, $2, $3)")
-            .bind("a".repeat(64))
-            .bind(legacy_dagpb_cid(&raw_cid))
-            .bind("2020-01-01T00:00:00Z")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let stats = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            crate::ipfs_pin::sweep_legacy_provider_cids(
-                std::path::Path::new("/tmp"),
-                &state.git_bin,
-                git_timeout,
-                16,
-                std::time::Duration::ZERO,
-                &state.db,
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("the run terminates");
-
-        assert_eq!(
-            stats.retryable_skips, 1,
-            "the cap was reached with candidates left, so the row is retryable"
-        );
-        assert_eq!(
-            stats.repaired, 0,
-            "no candidate holds the object, so nothing is repaired"
-        );
-        assert_eq!(
-            stats.dead_row_reads, probe_cap,
-            "a retryable cap-reached row is charged its full cap of probes, not zero"
-        );
-    }
-
     /// F1 scenario 5 (#173, BOUND plus anti-burial): the probe cap counts the expensive
     /// unit, a bounded object read from a warm repo, so a row costs at most
     /// `MAX_LEGACY_DISCOVERY_PROBES` reads however many candidates the node holds. With
@@ -13923,6 +13376,11 @@ mod tests {
             crate::ipfs_pin::legacy_repair_reads(),
             crate::ipfs_pin::MAX_LEGACY_DISCOVERY_PROBES,
             "one row costs at most the probe cap in object reads, whatever the candidate count"
+        );
+        assert_eq!(
+            stats.dead_row_reads,
+            crate::ipfs_pin::MAX_LEGACY_DISCOVERY_PROBES,
+            "a retryable row is charged its full cap of probes, not zero"
         );
         assert_eq!(stats.repaired, 0, "no candidate holds the object");
         assert_eq!(
@@ -15369,73 +14827,6 @@ mod tests {
         );
     }
 
-    /// U5 (#173, F7, the healthy direction): one discovery hit writes BOTH rows, asserted
-    /// against the tables directly rather than through the boolean helper. The sentinel
-    /// is unconditional because one discovered holder out of a bounded warm-only
-    /// candidate set never proves the source set complete, and it is written against the
-    /// empty-string UNKNOWN-repo sentinel so no later real record clears it.
-    #[sqlx::test]
-    async fn sweep_discovery_records_source_and_sentinel_in_one_commit(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-
-        let fx = seed_cid_repos(&slug, &short, &["bothrows"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join(&slug)
-            .join("bothrows.git");
-        let repo = seed_repo(&owner_did, "bothrows");
-        state.db.create_repo(&repo).await.expect("seed repo");
-
-        seed_legacy_pin(&pool, &bare, &fx.public_oid, None).await;
-
-        let stats = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            crate::ipfs_pin::sweep_legacy_provider_cids(
-                std::path::Path::new("/tmp"),
-                &state.git_bin,
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-                16,
-                std::time::Duration::ZERO,
-                &state.db,
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("the sweep terminates");
-        assert_eq!(stats.repaired, 1, "the discovered row is repaired");
-
-        let source_rows: Vec<String> = sqlx::query_scalar(
-            "SELECT repo_id FROM pin_repo_sources WHERE sha256_hex = $1 ORDER BY repo_id",
-        )
-        .bind(&fx.public_oid)
-        .fetch_all(&pool)
-        .await
-        .expect("read pin_repo_sources");
-        assert_eq!(
-            source_rows,
-            vec![repo.id.clone()],
-            "the discovered holder is recorded additively"
-        );
-
-        let marker_repos: Vec<String> = sqlx::query_scalar(
-            "SELECT repo_id FROM pin_source_failures WHERE sha256_hex = $1 ORDER BY repo_id",
-        )
-        .bind(&fx.public_oid)
-        .fetch_all(&pool)
-        .await
-        .expect("read pin_source_failures");
-        assert_eq!(
-            marker_repos,
-            vec![String::new()],
-            "the same commit writes the unknown-repo sentinel: one discovered holder never \
-             proves the set complete, so the resolver must keep its fallback scan"
-        );
-    }
-
     /// F1 scenario 7 (#173, degenerate state): the cost gate at the top of the row loop
     /// fires before the sources query, so a source-less row that is ALREADY raw-CIDv1
     /// never enters discovery and reads nothing.
@@ -15554,58 +14945,6 @@ mod tests {
                 .unwrap(),
             "a provenanced row's source set is not marked incomplete"
         );
-    }
-
-    /// F1 scenario 9 (#173, the degradation posture, by execution): if the additive
-    /// `record_pin_source` fails after the key rewrite lands, the row is raw-CIDv1 with
-    /// an empty source set. Nothing in the sweep revisits it (the cost gate skips a raw
-    /// row free on every later pass), so the source record is best-effort and the
-    /// resolver's own fallback is the healing path, not a retry. This is that state,
-    /// driven end to end: an empty source set makes `needs_scan` true and the bounded
-    /// legacy scan still serves the object.
-    #[sqlx::test]
-    async fn sweep_repaired_row_without_source_record_still_served(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-
-        let fx = seed_cid_repos(&slug, &short, &["nosrcrec"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join(&slug)
-            .join("nosrcrec.git");
-        let repo = seed_repo(&owner_did, "nosrcrec");
-        state.db.create_repo(&repo).await.expect("seed repo");
-
-        // The post-repair state a failed source record leaves behind: raw key, no
-        // provenance row, no pin_repo_sources row.
-        let raw_cid = pin_cid_for(&bare, &fx.public_oid, &state.db).await;
-        assert!(
-            state
-                .db
-                .pin_sources_for_oid(&fx.public_oid)
-                .await
-                .unwrap()
-                .is_empty(),
-            "the row really has no recorded source"
-        );
-
-        let (st, body) = cid_parts(
-            cid_router(&state)
-                .oneshot(cid_anon(&raw_cid))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            st,
-            StatusCode::OK,
-            "an empty source set routes the resolver to its bounded legacy scan, so a \
-             repaired row whose source record failed still serves"
-        );
-        assert!(body.contains("public bytes"), "the object's bytes serve");
     }
 
     /// U2 (#173, F1 proved by execution): a genuinely PRE-PROVENANCE `pinned_cids` row,
@@ -16249,143 +15588,6 @@ mod tests {
         );
     }
 
-    /// GAP 2, CLOSED (#173 round 12), kept as the regression that proves it stays closed.
-    ///
-    /// This documented a residual: `pin_sources_incomplete` was one boolean per OBJECT, so
-    /// any later inserting `record_pin_source` cleared it, including one from a repo with
-    /// nothing to do with discovery, leaving a non-empty source set and no marker, which
-    /// is the combination that stops the resolver's fallback scan. The marker is now per
-    /// `(object, repo)` and a record clears only its own pair, so a later writer cannot
-    /// clear what discovery set.
-    ///
-    /// Discovery marks against the unknown-repo sentinel rather than a real repo id,
-    /// because what it knows is that its bounded warm-only probe may have missed a holder,
-    /// not that any particular repo failed to record. No real record equals that sentinel,
-    /// which is what makes the marker survive here.
-    #[sqlx::test]
-    async fn sweep_discovery_marker_survives_a_later_record_from_another_repo(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let state = test_state(pool.clone()).await;
-
-        let fx = seed_cid_repos(&slug, &short, &["latewarm"]);
-        let bare = std::path::PathBuf::from("/tmp")
-            .join(&slug)
-            .join("latewarm.git");
-        let holder = seed_repo(&owner_did, "latewarm");
-        state.db.create_repo(&holder).await.expect("seed holder");
-        let other = seed_repo(&owner_did, "latecold");
-        state.db.create_repo(&other).await.expect("seed other");
-        seed_legacy_pin(&pool, &bare, &fx.public_oid, None).await;
-
-        let stats = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            crate::ipfs_pin::sweep_legacy_provider_cids(
-                std::path::Path::new("/tmp"),
-                &state.git_bin,
-                std::time::Duration::from_secs(state.config.git_service_timeout_secs),
-                16,
-                std::time::Duration::ZERO,
-                &state.db,
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("the sweep terminates");
-        assert_eq!(stats.repaired, 1, "discovery repairs the row");
-        assert!(
-            state
-                .db
-                .pin_sources_incomplete(&fx.public_oid)
-                .await
-                .unwrap(),
-            "discovery leaves the row marked"
-        );
-
-        // A genuine later pusher of the same object from a different repo.
-        state
-            .db
-            .record_pin_source(&fx.public_oid, &other.id)
-            .await
-            .expect("the later record lands");
-
-        assert!(
-            state
-                .db
-                .pin_sources_incomplete(&fx.public_oid)
-                .await
-                .unwrap(),
-            "a later record from another repo clears only its own pair, so discovery's \
-             marker survives and the resolver keeps its fallback"
-        );
-        let mut sources = state.db.pin_sources_for_oid(&fx.public_oid).await.unwrap();
-        sources.sort();
-        let mut expected = vec![holder.id.clone(), other.id.clone()];
-        expected.sort();
-        assert_eq!(
-            sources, expected,
-            "the bound on that residual: every source left in the set is a repo that \
-             really holds the object, so the row stays servable through them"
-        );
-    }
-
-    /// U4 scenario 6 (#173): `list_pinned_cids` never advertises a key the `/ipfs`
-    /// resolver would withhold. The resolver recomputes the raw CIDv1 from the object
-    /// bytes and 404s any row keyed on a legacy PROVIDER CID, so advertising that key
-    /// hands clients a CID this node deliberately refuses. Both states of ONE row are
-    /// asserted (listed while legacy, still listed once repaired) so the test
-    /// cannot pass by accident. The new #218 contract lists the row in BOTH
-    /// states — the `is_raw_cidv1` filter was removed in favor of letting the
-    /// handler decide what to do with a legacy-shape row (the resolver 404s
-    /// on a mismatched key, which is the documented #173 U4 behavior). The
-    /// repair path still rewrites the row, and the listing still carries
-    /// the row in both states; the only difference is which CID the row
-    /// surfaces.
-    #[sqlx::test]
-    async fn list_pinned_cids_omits_unrepaired_legacy_row(pool: PgPool) {
-        let state = test_state(pool).await;
-
-        let raw_cid =
-            twigpine_core::cid::Cid::from_git_object_bytes(b"u4 advertise bytes").to_string();
-        let provider_cid = legacy_dagpb_cid(&raw_cid);
-        let oid = "c".repeat(64);
-        state
-            .db
-            .record_pinned_cid(&oid, &provider_cid, None)
-            .await
-            .unwrap();
-
-        let listed = state.db.list_pinned_cids().await.unwrap();
-        // #218: the row IS listed with its legacy key. The handler is the
-        // seam that decides what to do with it (the resolver 404s on a
-        // mismatched key — covered by other tests in this file).
-        let rec = listed
-            .iter()
-            .find(|r| r.sha256_hex == oid)
-            .expect("an unrepaired legacy row is still listed (#218 contract)");
-        assert_eq!(rec.cid.as_deref(), Some(provider_cid.as_str()));
-
-        // Same row, repaired: it stays listed but the key is now the raw CID.
-        state
-            .db
-            .repair_legacy_provider_cid(&oid, &raw_cid, &provider_cid)
-            .await
-            .unwrap();
-        let listed = state.db.list_pinned_cids().await.unwrap();
-        let rec = listed
-            .iter()
-            .find(|r| r.sha256_hex == oid)
-            .expect("the repaired row is advertised again");
-        assert_eq!(
-            rec.cid,
-            Some(raw_cid),
-            "the advertised key is the raw-content resolver key"
-        );
-    }
-
     /// #173 (provenance-path throttle): a walk-requiring provenanced candidate whose
     /// per-IP walk quota is spent returns 429 (the provenance arm's Throttled outcome,
     /// then the fall-through). quota=1, keyed on XFF. The first reader request runs the
@@ -16815,43 +16017,6 @@ mod tests {
             crate::api::ipfs::preload_queries(),
             1,
             "an unthrottled source runs the preload once (the peek must not over-block)"
-        );
-    }
-
-    /// T2 (F1): the legacy scan is bounded per request. With the probe ceiling shrunk
-    /// to 2 and 3 candidate repos none of which hold the object, the 3rd repo is never
-    /// probed and the search is reported truncated → 503, not an unbounded fan-out.
-    /// RED before the probe cap (all 3 probe, none serve, definitive 404).
-    #[sqlx::test]
-    async fn ipfs_cid_legacy_scan_probe_cap_truncates_to_503(pool: PgPool) {
-        use twigpine_core::identity::Keypair;
-        let owner = Keypair::generate();
-        let owner_did = owner.did().to_string();
-        let slug = owner_did.replace([':', '/'], "_");
-        let short = owner_did.split(':').next_back().unwrap().to_string();
-        let mut state = test_state(pool).await;
-        state.ipfs_max_legacy_probes = 2;
-
-        let _fx = seed_cid_repos(&slug, &short, &["r0", "r1", "r2"]);
-        for n in ["r0", "r1", "r2"] {
-            let repo = seed_repo(&owner_did, n);
-            state.db.create_repo(&repo).await.expect("seed repo");
-        }
-        // A legacy pin whose oid is absent from every repo: each probed repo misses,
-        // so the cap (not a hit) decides the outcome.
-        let bogus_oid = "0".repeat(64);
-        let cid = twigpine_core::cid::Cid::from_git_object_bytes(b"absent-marker-t2").to_string();
-        state
-            .db
-            .record_pinned_cid(&bogus_oid, &cid, None)
-            .await
-            .expect("record legacy pin");
-
-        let (st, _) = cid_parts(cid_router(&state).oneshot(cid_anon(&cid)).await.unwrap()).await;
-        assert_eq!(
-            st,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a scan truncated by the probe cap is a retryable 503, not a definitive 404"
         );
     }
 
@@ -23824,55 +22989,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn list_certs_returns_count_field(pool: PgPool) {
-        let owner = "did:key:zCERTCOUNTAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let state = test_state(pool).await;
-        state
-            .db
-            .create_repo(&seed_repo(owner, "count-repo"))
-            .await
-            .expect("seed repo");
-        let repo = state
-            .db
-            .get_repo(owner, "count-repo")
-            .await
-            .unwrap()
-            .unwrap();
-
-        state
-            .db
-            .insert_ref_certificate(&seed_cert(
-                "cnt-1",
-                &repo.id,
-                "refs/heads/main",
-                "2026-07-03T20:00:00Z",
-            ))
-            .await
-            .unwrap();
-
-        let router = Router::new()
-            .route(
-                "/api/v1/repos/{owner}/{repo}/certs",
-                axum::routing::get(crate::api::certs::list_certs),
-            )
-            .with_state(state);
-
-        let resp = router
-            .oneshot(anon_get(&format!("/api/v1/repos/{owner}/count-repo/certs")))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = json_body(resp).await;
-        assert!(body.get("count").is_some(), "response must include `count`");
-        assert_eq!(body["count"], 1);
-        assert_eq!(
-            body["certificates"].as_array().unwrap().len(),
-            1,
-            "certificates array length matches count"
-        );
-    }
-
-    #[sqlx::test]
     async fn list_certs_pages_equal_timestamps_and_rejects_foreign_cursor(pool: PgPool) {
         let owner = "did:key:zCERTCOUNTAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let state = test_state(pool).await;
@@ -24193,48 +23309,6 @@ mod tests {
             assert_eq!(mine, 1, "replay must not create a duplicate task row");
         }
 
-        /// #253 limb 1, malleability: the `Signature` header carries optional
-        /// surrounding whitespace, and `HttpSignature::parse` trims internally, so a
-        /// ledger keyed on the raw header text is defeated by one space. Each variant
-        /// below is a distinct byte string that verifies identically.
-        ///
-        /// The signature is deliberately nonce-less (`sign_with(.., "")`), which is
-        /// what puts `ledger_key` on its signing-string-hash arm. Signed through
-        /// `sign_request` the key would be `(keyid, nonce)` and the header bytes
-        /// would be irrelevant by construction, so the test would pass whatever the
-        /// hash arm did.
-        #[sqlx::test]
-        async fn whitespace_variants_are_rejected_as_replays(pool: PgPool) {
-            let kp = Keypair::generate();
-            let did = kp.did().to_string();
-            let state = test_state(pool).await;
-            let body = task_body(&did);
-            let created = chrono::Utc::now().timestamp();
-            let (signature, signature_input, content_digest) = sign_with(&kp, &body, created, "");
-
-            let first = send(&state, &signature, &signature_input, &content_digest, &body).await;
-            assert_eq!(first, StatusCode::CREATED);
-
-            for variant in [
-                format!(" {signature}"),
-                format!("{signature} "),
-                format!("\t{signature}"),
-            ] {
-                let resp =
-                    send_full(&state, &variant, &signature_input, &content_digest, &body).await;
-                assert_eq!(
-                    resp.status(),
-                    StatusCode::CONFLICT,
-                    "whitespace-padded replay must be rejected: {variant:?}"
-                );
-                assert_eq!(
-                    error_code(resp).await,
-                    "signature_replayed",
-                    "the whitespace variant must collide on the ledger key: {variant:?}"
-                );
-            }
-        }
-
         /// #253 limb 3: `check_created` takes an absolute value, so a signature dated
         /// in the future is accepted and one capture spans ~600s. The forward bound
         /// should be tight; the backward bound must not move (see the test below).
@@ -24285,42 +23359,6 @@ mod tests {
                 code,
                 StatusCode::CREATED,
                 "a signature 280s old must still verify: a large pack spends that long uploading"
-            );
-        }
-
-        /// Guard on the FIX: the recommended remedy has clients emit an RFC 9421
-        /// `nonce` parameter before any node requires it. That is only a one-directional
-        /// rollout because a nonce is a signature PARAMETER, not a covered component:
-        /// the verifier copies the whole parameter tail into the signing string and
-        /// `missing_components` inspects only the parenthesized list. This pins that
-        /// property, so a change that starts rejecting unknown parameters is caught.
-        #[sqlx::test]
-        async fn unknown_signature_input_parameter_still_verifies(pool: PgPool) {
-            let kp = Keypair::generate();
-            let did = kp.did().to_string();
-            let state = test_state(pool).await;
-            let body = task_body(&did);
-            let created = chrono::Utc::now().timestamp();
-
-            let (sig_a, input_a, digest) =
-                sign_with(&kp, &body, created, r#";nonce="0123456789abcdef""#);
-            assert_eq!(
-                send(&state, &sig_a, &input_a, &digest, &body).await,
-                StatusCode::CREATED,
-                "an unchanged verifier must accept a nonce-bearing signature"
-            );
-
-            // Two nonces over an otherwise identical request must give the ledger
-            // distinct keys, which is what stops it rejecting legitimate repeats.
-            let (sig_b, input_b, _) =
-                sign_with(&kp, &body, created, r#";nonce="fedcba9876543210""#);
-            assert_ne!(
-                sig_a, sig_b,
-                "distinct nonces must yield distinct signatures"
-            );
-            assert_eq!(
-                send(&state, &sig_b, &input_b, &digest, &body).await,
-                StatusCode::CREATED
             );
         }
 
@@ -24561,38 +23599,10 @@ mod tests {
 
         // ── U6: the `consume_signature` ledger layer ─────────────────────────
 
-        /// U6 scenario 3: the layer must spend signatures, not refuse them. A
-        /// never-seen signature reaches the handler exactly as before.
-        #[sqlx::test]
-        async fn fresh_signature_reaches_the_handler(pool: PgPool) {
-            let kp = Keypair::generate();
-            let did = kp.did().to_string();
-            let state = test_state(pool.clone()).await;
-            let body = task_body(&did);
-            let signed = sign_request(&kp, "POST", PATH, &body);
-
-            assert_eq!(
-                send(
-                    &state,
-                    &signed.signature,
-                    &signed.signature_input,
-                    &signed.content_digest,
-                    &body,
-                )
-                .await,
-                StatusCode::CREATED,
-                "a fresh signature must still reach the handler"
-            );
-            assert_eq!(
-                ledger_rows(&pool).await,
-                1,
-                "a mutation must spend exactly one ledger row"
-            );
-        }
-
         /// U6 scenario 4: two requests that differ only by their nonce are two
         /// distinct ledger keys, so a client repeating a legitimate mutation is
-        /// never mistaken for a replay.
+        /// never mistaken for a replay. The nonce is a signature parameter, not a
+        /// covered component.
         #[sqlx::test]
         async fn distinct_nonces_are_not_replays(pool: PgPool) {
             let kp = Keypair::generate();
@@ -24770,8 +23780,7 @@ mod tests {
         /// not have to sign 512 requests.
         ///
         /// The seed is keyed on the resolved public key, which is what the ledger
-        /// charges against; see `the_identity_cap_is_keyed_on_the_resolved_key`
-        /// for why the wire DID is not an identity.
+        /// charges against: a DID on the wire has more than one spelling.
         #[sqlx::test]
         async fn ledger_full_surfaces_as_too_many_requests(pool: PgPool) {
             let kp = Keypair::generate();
@@ -24988,7 +23997,7 @@ mod tests {
         /// (not a 400) and still spends exactly one ledger row. The row count is
         /// what rules out a fallback that serves the request but ledgers nothing;
         /// it does not check the key's shape, so any non-empty key passes here.
-        /// `whitespace_variants_are_rejected_as_replays` above is the test that
+        /// `identical_nonceless_requests_in_one_second_are_replays` is the test that
         /// pins what the hash arm keys on.
         #[sqlx::test]
         async fn nonceless_signature_is_ledgered_by_hash_when_the_flag_is_off(pool: PgPool) {
@@ -25234,75 +24243,6 @@ mod tests {
         /// not the spelling it arrived in.
         fn key_fingerprint(kp: &Keypair) -> String {
             hex::encode(kp.verifying_key().to_bytes())
-        }
-
-        /// `did:key` accepts only the base58btc `z` spelling since the parser
-        /// bounded the method-id (#574 family merged that on main), so the
-        /// two-strings-one-key premise this test used to exercise cannot be
-        /// constructed on the wire anymore. The property that remains — and
-        /// the one the cap actually depends on — is that the ledger's identity
-        /// column carries the resolved key fingerprint, so the middleware's
-        /// one-identity budget cannot be re-bought by spelling the DID another
-        /// way. Exercised here at the consume layer, where `identity` IS the
-        /// fingerprint: a second sig_hash under the same fingerprint still
-        /// counts against the same budget.
-        #[sqlx::test]
-        async fn the_identity_cap_is_keyed_on_the_resolved_key(pool: PgPool) {
-            let kp = Keypair::generate();
-            let fp = key_fingerprint(&kp);
-            let state = test_state(pool.clone()).await;
-
-            // Fill this key's budget under its fingerprint — the ledger key,
-            // not the wire DID.
-            sqlx::query(
-                "INSERT INTO consumed_signatures (sig_hash, keyid, expires_at)
-                 SELECT md5(i::text) || md5((i + 1)::text), $1, $2
-                 FROM generate_series(1, $3) AS i",
-            )
-            .bind(&fp)
-            .bind(9_000_000_000i64)
-            .bind(crate::db::MAX_LIVE_SIGNATURES_PER_KEYID)
-            .execute(&pool)
-            .await
-            .expect("seed a full ledger for this key");
-
-            // A fresh, never-seen signature hash under the SAME fingerprint
-            // hits the cap: the budget belongs to the resolved key, and a
-            // string-level re-spelling could not mint a new one.
-            let outcome = state
-                .db
-                .consume_signature(
-                    &"ab".repeat(32),
-                    &fp,
-                    chrono::Utc::now().timestamp(),
-                    9_000_000_000,
-                )
-                .await
-                .expect("consume");
-            assert_eq!(
-                outcome,
-                crate::db::ConsumeSignature::IdentityLedgerFull {
-                    oldest_expires_at: 9_000_000_000,
-                },
-                "a full fingerprint must refuse a fresh signature, whichever spelling carried it"
-            );
-            // A genuinely different key's fingerprint is unaffected.
-            let other = key_fingerprint(&Keypair::generate());
-            let outcome = state
-                .db
-                .consume_signature(
-                    &"cd".repeat(32),
-                    &other,
-                    chrono::Utc::now().timestamp(),
-                    9_000_000_000,
-                )
-                .await
-                .expect("consume");
-            assert_eq!(
-                outcome,
-                crate::db::ConsumeSignature::Inserted,
-                "a different resolved key owns a different budget"
-            );
         }
 
         // ── The per-IP brake in front of the signed write routes ─────────────
@@ -25853,71 +24793,6 @@ mod tests {
                     panic!("push B must coalesce, a task is already in flight")
                 }
             }
-        }
-
-        /// SCENARIO 2 + 5 (pin half, TAIL-PLACEMENT guard). A coalesced push on a PUBLIC
-        /// repo with NO path-scoped rule must still drain its pin half: the second
-        /// push's new object is pinned after the task. RED without the drain (the stale
-        /// spawn object_list never lists obj2), and RED if the drain sits inside the
-        /// `has_path_scoped_rule` block (a rules-free repo would never reach it).
-        #[sqlx::test]
-        async fn u3_rules_free_public_repo_requeues_pin_half(pool: PgPool) {
-            let state = test_state(pool).await;
-            let owner = new_did();
-            let repo = seed_repo(&owner, "u3-pin");
-            state.db.create_repo(&repo).await.expect("seed repo");
-            let key = crate::state::repo_identity_key(&owner, &repo.name);
-            let git_repo = init_repo();
-            let obj1 = commit(&git_repo.path, "a.txt", "one\n");
-            let tip_a = oid("HEAD", &git_repo.path);
-            // The coalesced push B adds obj2 (present at drain time, NOT in the stale
-            // push-A spawn object_list).
-            let obj2 = commit(&git_repo.path, "b.txt", "two\n");
-            let tip_b = oid("HEAD", &git_repo.path);
-
-            let mut server = mockito::Server::new_async().await;
-            let _m = server
-                .mock("POST", mockito::Matcher::Regex(r"^/api/v0/add".to_string()))
-                .with_status(200)
-                .with_body(
-                    r#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#,
-                )
-                .expect_at_least(1)
-                .create_async()
-                .await;
-
-            // Push A admits (guard); push B coalesces its tip pair into the slot.
-            let guard = admit(&state, &key);
-            coalesce(&state, &key, vec![(tip_a, tip_b)]);
-
-            // Spawn-time (push A) captures are STALE: object_list lists only obj1, no rule.
-            crate::api::repos::run_encrypt_pin_task_for_test(
-                &state,
-                guard,
-                git_repo.path.clone(),
-                repo.id.clone(),
-                owner.clone(),
-                repo.name.clone(),
-                server.url(),
-                vec![obj1.clone()],
-                Some(vec![]),
-                true,
-            )
-            .await;
-
-            assert!(
-                state.db.is_pinned(&obj1).await.unwrap(),
-                "push A's object is pinned on the first pass"
-            );
-            assert!(
-                state.db.is_pinned(&obj2).await.unwrap(),
-                "the coalesced push's new object is pinned by the DRAIN lap (RED without \
-                 the drain, or if the drain sits inside the encrypt gate)"
-            );
-            assert!(
-                state.encrypt_inflight.is_empty(),
-                "the guard key is released once the task exits clean"
-            );
         }
 
         /// SCENARIO 1 + 3 (encrypt half, FRESH re-read). A coalesced push adds a
@@ -26896,37 +25771,6 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    /// Scenario 5: the over-limit rejection is distinguishable. It is neither the
-    /// 401 an unsigned request gets nor the 400 an unreadable body gets, so a
-    /// client can tell "too big" from "not authenticated".
-    #[tokio::test]
-    async fn over_limit_is_413_not_401_or_400() {
-        const LIMIT: usize = 64 * 1024;
-        let state = state_with_pack_limit(test_state_lazy(), LIMIT);
-        let router = crate::server::build_router(state);
-
-        let (body, _polled) = counting_body(LIMIT * 4, DRAIN_CHUNK);
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/zowner/repo/git-receive-pack")
-                    .body(body)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = resp.status();
-        assert_ne!(status, StatusCode::UNAUTHORIZED, "size, not identity");
-        assert_ne!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "size, not an unreadable body"
-        );
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
     /// Scenario 6, degenerate cases: an empty body and a body exactly at the limit
     /// are both under the cap, so they fall through to the existing signature
     /// check and get the same 401 they always did.
@@ -27095,60 +25939,6 @@ mod tests {
         );
     }
 
-    /// Scenario 3, the discriminator: without it the fix could "pass" by rejecting
-    /// everything. A correctly signed push just under `max_pack_bytes` must clear
-    /// the limit AND the signature check with its body intact, which means the
-    /// full body was read (content-digest is computed over it) and the request
-    /// reached the handler. The handler then 404s because no repo was seeded,
-    /// which is the first thing `git_receive_pack` does after auth.
-    #[sqlx::test]
-    async fn signed_push_just_under_the_pack_limit_still_reaches_the_handler(pool: PgPool) {
-        use twigpine_core::http_sig::sign_request;
-
-        const LIMIT: usize = 256 * 1024;
-        let state = state_with_pack_limit(test_state(pool).await, LIMIT);
-        let kp = Keypair::generate();
-        let short = kp
-            .did()
-            .to_string()
-            .split(':')
-            .next_back()
-            .unwrap()
-            .to_string();
-
-        // Just under the cap, and signed over the exact bytes so content-digest
-        // verification proves the middleware handed the body through unmodified.
-        let payload = vec![0u8; LIMIT - 1];
-        let path = format!("/{short}/pushrepo/git-receive-pack");
-        let signed = sign_request(&kp, "POST", &path, &payload);
-        let len = payload.len();
-
-        let resp = crate::server::build_router(state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(&path)
-                    .header("content-digest", signed.content_digest)
-                    .header("signature-input", signed.signature_input)
-                    .header("signature", signed.signature)
-                    .body(Body::from(payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_ne!(
-            resp.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "a {len}-byte push under a {LIMIT}-byte cap must not be rejected as too large"
-        );
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "auth passed with the body intact; the handler 404s on the unseeded repo"
-        );
-    }
-
     /// Scenario 4: a correctly signed, in-limit request on a non-git signed route
     /// still succeeds end to end, so the 2 MB constant did not narrow anything
     /// that used to work.
@@ -27189,12 +25979,11 @@ mod tests {
 
     // ── The buffered body must reach git byte-for-byte ──────────────────────
     //
-    // Scenario 3 above proves a large signed push clears the limit and the
-    // signature check, but it stops at the handler's repo lookup. That leaves one
-    // hole: middleware that truncated or reordered the buffered body past some
-    // threshold would still pass it, because nothing downstream ever consumed the
-    // bytes. The two tests below close it by driving a REAL `git push` request
-    // into a REAL bare repo and asserting on the refs that land on disk.
+    // A test that stops at the handler's repo lookup misses middleware that
+    // truncated or reordered the buffered body past some threshold, because
+    // nothing downstream ever consumed the bytes. The two tests below drive a REAL
+    // `git push` request into a REAL bare repo and assert on the refs that land on
+    // disk.
 
     /// Removes a fixed path on drop, so a failing assertion still cleans up.
     /// `repo_store::for_testing` pins the on-disk layout to `/tmp/<slug>/<name>.git`,

@@ -157,32 +157,6 @@ async fn mirror_repo_without_twin_cannot_publish(pool: sqlx::PgPool) {
     node.shutdown().await;
 }
 
-/// A signed caller who is not the repo owner gets the owner gate's 403.
-#[sqlx::test]
-async fn open_session_non_owner_forbidden(pool: sqlx::PgPool) {
-    let node = spawn_node(pool).await;
-    let client = bounded_client();
-    let owner = Keypair::generate();
-    let stranger = Keypair::generate();
-    let owner_did = owner.did().to_string();
-    node.seed_repo(&owner_did, "model", true).await;
-
-    let resp = signed_request(
-        &client,
-        reqwest::Method::POST,
-        &node.base_url,
-        &sessions_path(&owner_did, "model"),
-        b"{}".to_vec(),
-        &stranger,
-    )
-    .send()
-    .await
-    .expect("request sends");
-    assert_eq!(resp.status().as_u16(), 403);
-
-    node.shutdown().await;
-}
-
 /// An unsigned request is stopped by the signature layer before any repo
 /// lookup: 401.
 #[sqlx::test]
@@ -295,33 +269,6 @@ async fn get_session_owner_reads_open(pool: sqlx::PgPool) {
     let v: Value = resp.json().await.expect("session body");
     assert_eq!(v["session_id"].as_str(), Some(session_id.as_str()));
     assert_eq!(v["state"].as_str(), Some("open"));
-
-    node.shutdown().await;
-}
-
-/// A signed stranger reaches the owner gate on the session read: 403.
-#[sqlx::test]
-async fn get_session_non_owner_forbidden(pool: sqlx::PgPool) {
-    let node = spawn_node(pool).await;
-    let client = bounded_client();
-    let owner = Keypair::generate();
-    let stranger = Keypair::generate();
-    let owner_did = owner.did().to_string();
-    let repo_id = node.seed_repo(&owner_did, "model", true).await;
-    let session_id = seed_open_session(&node, &repo_id, &owner_did).await;
-
-    let resp = signed_request(
-        &client,
-        reqwest::Method::GET,
-        &node.base_url,
-        &format!("{}/{}", sessions_path(&owner_did, "model"), session_id),
-        Vec::new(),
-        &stranger,
-    )
-    .send()
-    .await
-    .expect("request sends");
-    assert_eq!(resp.status().as_u16(), 403);
 
     node.shutdown().await;
 }

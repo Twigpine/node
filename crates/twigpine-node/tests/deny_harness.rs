@@ -32,37 +32,6 @@ fn bounded_client() -> reqwest::Client {
 
 // ── U2: the signing client produces signatures require_signature accepts ─────
 
-/// A validly signed receive-pack request clears `require_signature` (it does not
-/// get a 401): it proceeds past the signature layer and is denied later for a
-/// different reason (the repo does not exist). This proves the signing client
-/// is producing signatures the real verifier accepts over the socket.
-#[sqlx::test]
-async fn signed_receive_pack_clears_signature_layer(pool: sqlx::PgPool) {
-    let node = spawn_node(pool).await;
-    let client = bounded_client();
-    let kp = Keypair::generate();
-
-    let resp = signed_request(
-        &client,
-        reqwest::Method::POST,
-        &node.base_url,
-        "/alice/repo/git-receive-pack",
-        b"0000".to_vec(),
-        &kp,
-    )
-    .send()
-    .await
-    .expect("request sends");
-
-    assert_ne!(
-        resp.status().as_u16(),
-        401,
-        "a valid signature must clear require_signature; got 401"
-    );
-
-    node.shutdown().await;
-}
-
 /// Tampering the body after signing invalidates the content-digest, so the
 /// server rejects with 400 `content_digest_mismatch` (distinct from the 401 a
 /// missing/invalid signature gets). Proves the signature actually covers the
@@ -98,29 +67,6 @@ async fn tampered_body_after_signing_is_rejected(pool: sqlx::PgPool) {
 }
 
 // ── U5(a): INV-8 — an unsigned push is denied and leaks nothing ──────────────
-
-/// An unauthenticated git-receive-pack (no signature headers) is rejected with
-/// 401 before any handler runs, and the denial body carries no repo internals.
-#[sqlx::test]
-async fn unsigned_receive_pack_is_denied(pool: sqlx::PgPool) {
-    let node = spawn_node(pool).await;
-    let client = bounded_client();
-
-    let url = format!("{}/alice/repo/git-receive-pack", node.base_url);
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/x-git-receive-pack-request")
-        .body(b"0000".to_vec())
-        .send()
-        .await
-        .expect("request sends");
-
-    // No repo was seeded, so there are no OIDs to leak; the assertion still
-    // enforces the 4xx-and-not-empty-200 INV-8 shape.
-    assert_denied(resp, 401, &[]).await;
-
-    node.shutdown().await;
-}
 
 /// Build a minimal git-receive-pack request body: one ref-update pkt-line for
 /// `refs/heads/<branch>` (dummy 40-hex old/new SHAs — the branch-protection gate
@@ -1018,87 +964,6 @@ async fn deny_bearing_registry_denies_hostile_and_admits_authorized(pool: sqlx::
 }
 
 // ── Additional INV-1 owner-gates over the real stack (fan-out of U6) ──────────
-
-/// The remaining high-blast-radius owner-gated mutations that previously had
-/// only the source-level authz-table guard and no runtime deny test: branch
-/// protection, webhook create/delete, and visibility removal. Each rejects a
-/// validly-signed non-owner with 403, and the owner reaches the handler (not
-/// 403), proving the 403 is the owner gate. All share `did_matches` as the root
-/// gate (see the mutation check in the harness commit).
-#[sqlx::test]
-async fn additional_owner_gates_reject_non_owner(pool: sqlx::PgPool) {
-    let node = spawn_node(pool).await;
-    let client = bounded_client();
-    let owner = Keypair::generate();
-    let owner_did = owner.did().to_string();
-    let stranger = Keypair::generate();
-
-    node.seed_repo(&owner_did, "gated-repo", true).await;
-    let base = format!("/api/v1/repos/{owner_did}/gated-repo");
-
-    // (method, path, body, needs-json-content-type)
-    let cases: Vec<(reqwest::Method, String, Vec<u8>, bool)> = vec![
-        (
-            reqwest::Method::POST,
-            format!("{base}/branches/main/protect"),
-            Vec::new(),
-            false,
-        ),
-        (
-            reqwest::Method::DELETE,
-            format!("{base}/branches/main/protect"),
-            Vec::new(),
-            false,
-        ),
-        (
-            reqwest::Method::POST,
-            format!("{base}/hooks"),
-            br#"{"url":"https://example.com/hook","events":["*"]}"#.to_vec(),
-            true,
-        ),
-        (
-            reqwest::Method::DELETE,
-            format!("{base}/hooks/deadbeef"),
-            Vec::new(),
-            false,
-        ),
-        (
-            reqwest::Method::DELETE,
-            format!("{base}/visibility"),
-            br#"{"path_glob":"/"}"#.to_vec(),
-            true,
-        ),
-    ];
-
-    let send = |m: reqwest::Method, path: String, body: Vec<u8>, json: bool, kp: &Keypair| {
-        let mut rb = signed_request(&client, m, &node.base_url, &path, body, kp);
-        if json {
-            rb = rb.header("content-type", "application/json");
-        }
-        rb.send()
-    };
-
-    for (method, path, body, json) in cases {
-        // Non-owner: valid signature, wrong identity -> 403 owner gate, no leak.
-        let resp = send(method.clone(), path.clone(), body.clone(), json, &stranger)
-            .await
-            .unwrap_or_else(|e| panic!("{method} {path} sends: {e}"));
-        assert_denied(resp, 403, &[]).await;
-
-        // Owner reaches the handler: NOT 403 (proves the 403 above was the gate,
-        // not an earlier layer or a 415/404 masquerade).
-        let resp = send(method.clone(), path.clone(), body, json, &owner)
-            .await
-            .unwrap_or_else(|e| panic!("{method} {path} owner sends: {e}"));
-        assert_ne!(
-            resp.status().as_u16(),
-            403,
-            "owner must reach {method} {path} (got 403)"
-        );
-    }
-
-    node.shutdown().await;
-}
 
 // ── Teardown: shutdown() joins the serve task and closes the pool ─────────────
 

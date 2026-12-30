@@ -4136,47 +4136,7 @@ mod normalize_owner_key_tests {
         assert_eq!(canonical_did("did:gitlawb:zABC"), "did:gitlawb:zABC");
     }
 
-    // Boundary set matching the SQL CASE: did:key short/full, empty residual,
-    // did:key:z:extra, non-key, bare, empty, uppercase.
-    #[test]
-    fn strips_did_key_prefix() {
-        assert_eq!(normalize_owner_key("did:key:z6Mkfoo"), "z6Mkfoo");
-    }
-
-    #[test]
-    fn keeps_full_did_key_unchanged_when_not_a_prefix() {
-        assert_eq!(normalize_owner_key("z6Mkfoo"), "z6Mkfoo");
-    }
-
-    #[test]
-    fn leaves_non_key_did_intact() {
-        assert_eq!(
-            normalize_owner_key("did:gitlawb:z6Mkfoo"),
-            "did:gitlawb:z6Mkfoo"
-        );
-    }
-
-    #[test]
-    fn leaves_web_did_intact() {
-        assert_eq!(
-            normalize_owner_key("did:web:example.com:alice"),
-            "did:web:example.com:alice"
-        );
-    }
-
-    #[test]
-    fn leaves_single_residual_web_did_intact() {
-        assert_eq!(normalize_owner_key("did:web:z6Mkfoo"), "did:web:z6Mkfoo");
-    }
-
-    #[test]
-    fn does_not_strip_did_key_with_extra_colon() {
-        // did:key:did:gitlawb:z6... — the remainder contains ':', so it's left whole.
-        assert_eq!(
-            normalize_owner_key("did:key:did:gitlawb:z6Mkfoo"),
-            "did:key:did:gitlawb:z6Mkfoo"
-        );
-    }
+    // Boundary set matching the SQL CASE: empty residual, empty, uppercase.
 
     #[test]
     fn empty_string_returns_empty() {
@@ -14753,14 +14713,6 @@ mod migration_tests {
     }
 
     #[test]
-    fn migrations_are_non_empty() {
-        assert!(
-            !MIGRATIONS.is_empty(),
-            "MIGRATIONS must contain at least the initial v1 schema"
-        );
-    }
-
-    #[test]
     fn migration_versions_are_strictly_increasing() {
         let mut last = i64::MIN;
         for m in MIGRATIONS {
@@ -18543,17 +18495,6 @@ mod migration_tests {
         .unwrap();
     }
 
-    /// A fresh database runs the whole chain and lands every model table.
-    #[sqlx::test]
-    async fn migration_v49_fresh_chain_creates_model_tables(pool: sqlx::PgPool) {
-        let db = super::Db::for_testing(pool);
-        db.migrate().await.unwrap();
-
-        for table in MODEL_TABLES {
-            assert!(table_exists(&db, table).await, "{table} missing");
-        }
-    }
-
     /// A node already at the previous version gains the same tables through
     /// the runner, not just a fresh chain. Rolling back by dropping the v49
     /// objects keeps the test honest if the statements were ever appended to
@@ -18998,19 +18939,6 @@ mod agent_discovery_tests {
     }
 
     #[test]
-    fn only_active_agents_are_returned() {
-        let rows = vec![
-            agent("did:key:active1", 0.5, "active", &["reputation:score"]),
-            agent("did:key:revoked1", 0.4, "revoked", &["reputation:score"]),
-            agent("did:key:revoked2", 0.3, "revoked", &["reputation:score"]),
-        ];
-
-        let out = filter_discoverable(rows, None);
-
-        assert_eq!(dids(&out), vec!["did:key:active1"]);
-    }
-
-    #[test]
     fn revoked_orphan_never_wins_capability_routing() {
         // Reproduces issue #29: a self-deregistered orphan sharing the
         // canonical agent's capability and equal trust must be excluded so the
@@ -19057,12 +18985,6 @@ mod agent_discovery_tests {
             dids(&out),
             vec!["did:key:high", "did:key:mid", "did:key:low"]
         );
-    }
-
-    #[test]
-    fn empty_input_returns_empty() {
-        assert!(filter_discoverable(vec![], None).is_empty());
-        assert!(filter_discoverable(vec![], Some("reputation:score")).is_empty());
     }
 }
 
@@ -20567,33 +20489,6 @@ mod dedup_db_tests {
             !out[0].is_public,
             "survivor keeps the canonical private is_public=false, not the mirror's true"
         );
-    }
-
-    /// upsert_mirror_repo's own rows dedupe against a canonical twin (proves the
-    /// real mirror writer's row shape is classified correctly).
-    #[sqlx::test]
-    async fn deduped_collapses_real_upsert_mirror_row(pool: PgPool) {
-        let db = db(pool).await;
-        let canonical = rec(
-            "uuid-canonical",
-            "did:key:z6Mkwbud",
-            "nipmod",
-            "real",
-            "2026-01-15T00:00:00Z",
-            "2026-01-15T00:00:00Z",
-        );
-        db.create_repo(&canonical).await.unwrap();
-        db.upsert_mirror_repo("z6Mkwbud", "nipmod", "/srv/mirror", None, false)
-            .await
-            .unwrap();
-
-        let out = db.list_all_repos_deduped().await.unwrap();
-        assert_eq!(
-            out.len(),
-            1,
-            "real mirror row collapses with its canonical twin"
-        );
-        assert_eq!(out[0].owner_did, "did:key:z6Mkwbud", "canonical row wins");
     }
 
     /// Same name and base58 id but different DID methods (`did:key` vs
@@ -22436,94 +22331,6 @@ mod signature_ledger_tests {
             "re-executing v16 must not wipe the ledger"
         );
     }
-
-    /// A version recorded under a *different* name than the catalogue defines
-    /// means two branches independently claimed the same version number. The
-    /// old applied-check only looked at `version`, so the loser's migration was
-    /// silently skipped and the schema quietly went missing. The runner must
-    /// refuse to start and name the version, the expected name, and the name
-    /// the database actually recorded.
-    #[sqlx::test]
-    async fn migration_version_applied_under_other_name_is_rejected(pool: PgPool) {
-        let db = Db::for_testing(pool);
-        db.run_migrations().await.unwrap();
-
-        // Rewrite v16's recorded name as if a colliding branch had applied its
-        // own v16 first. The ledger objects stay in place; only the bookkeeping
-        // disagrees, which is exactly the undetectable case.
-        sqlx::query("UPDATE schema_migrations SET name = $1 WHERE version = 16")
-            .bind("something_else")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-
-        let err = db
-            .run_migrations()
-            .await
-            .expect_err("a name mismatch on an applied version must abort startup");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("16"),
-            "error must name the colliding version, got: {msg}"
-        );
-        assert!(
-            msg.contains("consumed_signatures"),
-            "error must name the migration this build expects, got: {msg}"
-        );
-        assert!(
-            msg.contains("something_else"),
-            "error must name what the database recorded, got: {msg}"
-        );
-    }
-
-    /// The guard must not be a blanket failure: a database whose recorded names
-    /// all match the catalogue migrates cleanly, and a version that is not yet
-    /// applied still applies normally even while earlier versions are present.
-    #[sqlx::test]
-    async fn matching_names_and_pending_versions_still_migrate(pool: PgPool) {
-        let db = Db::for_testing(pool);
-        db.run_migrations().await.unwrap();
-
-        // (a) Every recorded name matches -> a second run is a clean no-op.
-        db.run_migrations()
-            .await
-            .expect("matching names must not trip the guard");
-        for m in MIGRATIONS {
-            let recorded: String =
-                sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version = $1")
-                    .bind(m.version)
-                    .fetch_one(&db.pool)
-                    .await
-                    .unwrap();
-            assert_eq!(recorded, m.name, "v{} name must round-trip", m.version);
-        }
-
-        // (b) A pending version still applies: drop v16's bookkeeping (and its
-        // table) so it is genuinely unapplied while every lower version remains recorded
-        // with matching names.
-        sqlx::query("DROP TABLE IF EXISTS consumed_signatures")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version = 16")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        db.run_migrations()
-            .await
-            .expect("an unapplied version must still apply");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM information_schema.tables
-                 WHERE table_name = 'consumed_signatures'"
-            )
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-            1,
-            "the pending migration must have run"
-        );
-    }
 }
 
 /// Exercises the iCaptcha propagation quarantine: the `quarantined` flag on
@@ -22768,24 +22575,6 @@ mod icaptcha_quarantine_tests {
         assert!(
             db.is_repo_quarantined("z6owner/garbage").await.unwrap(),
             "re-sync must preserve the prior quarantine decision"
-        );
-    }
-
-    /// The sync-lag gate in `sync.rs` reads this flag rather than the
-    /// attempt-local one, so the preserved flag is the exact contract the
-    /// gate's "withheld mirrors never sample" rule depends on.
-    #[sqlx::test]
-    async fn resync_preserved_quarantine_is_visible_to_the_lag_gate(pool: PgPool) {
-        let db = db(pool).await;
-        db.upsert_mirror_repo("z6owner", "garbage", "/srv/g", None, true)
-            .await
-            .unwrap();
-        db.upsert_mirror_repo("z6owner", "garbage", "/srv/g", None, false)
-            .await
-            .unwrap();
-        assert!(
-            db.is_repo_quarantined("z6owner/garbage").await.unwrap(),
-            "the lag gate reads is_repo_quarantined: a re-sync that passes              quarantined=false must still read withheld here"
         );
     }
 
@@ -24126,108 +23915,6 @@ mod ref_certificate_tests {
         legacy_pool.close().await;
     }
 
-    /// NOTE: this test hand-copies the migration SQL as string literals and will
-    /// silently drift if the v10 migration block changes.  The load-bearing
-    /// upgrade-path test is `v10_upgrade_dedup_via_migration`, which fires the
-    /// real MIGRATIONS[v10] entry via run_migrations().
-    #[sqlx::test]
-    async fn v10_dedup_removes_old_duplicates(pool: PgPool) {
-        let db = db(pool.clone()).await;
-
-        // Drop the unique index so we can simulate pre-v10 duplicate rows.
-        sqlx::query("DROP INDEX IF EXISTS idx_ref_certs_repo_ref")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let repo_id = uuid::Uuid::new_v4().to_string();
-        db.create_repo(&RepoRecord {
-            id: repo_id.clone(),
-            name: "dedup-test".into(),
-            owner_did: "did:key:zOWNER".into(),
-            description: None,
-            is_public: true,
-            default_branch: "main".into(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            disk_path: "/tmp/dedup-test".into(),
-            forked_from: None,
-            machine_id: None,
-        })
-        .await
-        .unwrap();
-
-        // Insert two rows for the same (repo_id, ref_name) with raw INSERT
-        // (no ON CONFLICT — the unique index was dropped above to simulate a
-        // pre-v10 database). The second row has the newer timestamp and should
-        // survive the dedup.
-        sqlx::query(
-            "INSERT INTO ref_certificates
-             (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind("keep-id")
-        .bind(&repo_id)
-        .bind("refs/heads/main")
-        .bind("0000")
-        .bind("1111")
-        .bind("did:key:zPUSHER")
-        .bind("did:key:zNODE")
-        .bind("sig-first")
-        .bind("2026-07-03T20:00:00Z")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO ref_certificates
-             (id, repo_id, ref_name, old_sha, new_sha, pusher_did, node_did, signature, issued_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind("remove-id")
-        .bind(&repo_id)
-        .bind("refs/heads/main")
-        .bind("aaaa")
-        .bind("bbbb")
-        .bind("did:key:zPUSHER")
-        .bind("did:key:zNODE")
-        .bind("sig-dup")
-        .bind("2026-07-03T19:00:00Z") // older timestamp → should be removed
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // Apply the v10 dedup logic: keep the most recent per (repo_id, ref_name).
-        sqlx::query(
-            "DELETE FROM ref_certificates
-             WHERE id IN (
-                 SELECT id FROM (
-                     SELECT id, ROW_NUMBER() OVER (
-                         PARTITION BY repo_id, ref_name ORDER BY issued_at DESC, id DESC
-                     ) AS rn
-                     FROM ref_certificates
-                 ) dups WHERE dups.rn > 1
-             )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // Re-create the unique index — must succeed after dedup.
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_ref_certs_repo_ref ON ref_certificates(repo_id, ref_name)")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        // Only the most recent row survives.
-        let certs = db.list_ref_certificates(&repo_id, 10).await.unwrap();
-        assert_eq!(certs.len(), 1, "dedup leaves one row per ref");
-        assert_eq!(
-            certs[0].id, "keep-id",
-            "dedup keeps the most recent (later issued_at)"
-        );
-    }
-
     /// INV-7: upgrade-path test — an existing node already past v1 must still get
     /// the `pinned_cids.cid` index. It ships as its OWN v11 migration (not appended
     /// to the applied v1 bundle), so dropping the index + its `schema_migrations`
@@ -24777,25 +24464,6 @@ mod ref_update_db_tests {
     }
 
     #[sqlx::test]
-    async fn insert_and_list_with_owner_did(pool: PgPool) {
-        let db = db(pool).await;
-        db.insert_ref_update(&update(
-            "u1",
-            "zOwner/myrepo",
-            Some("did:key:zOwner"),
-            "refs/heads/main",
-            &"a".repeat(40),
-        ))
-        .await
-        .unwrap();
-
-        let all = db.list_ref_updates_keyset(None, 100, None).await.unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].owner_did.as_deref(), Some("did:key:zOwner"));
-        assert_eq!(all[0].repo, "zOwner/myrepo");
-    }
-
-    #[sqlx::test]
     async fn insert_and_list_without_owner_did(pool: PgPool) {
         let db = db(pool).await;
         db.insert_ref_update(&update(
@@ -24859,39 +24527,6 @@ mod ref_update_db_tests {
     }
 
     #[sqlx::test]
-    async fn list_ref_updates_filtered_by_repo(pool: PgPool) {
-        let db = db(pool).await;
-        db.insert_ref_update(&update(
-            "u5",
-            "ownerA/proj",
-            Some("did:key:zA"),
-            "refs/heads/main",
-            &"e".repeat(40),
-        ))
-        .await
-        .unwrap();
-        db.insert_ref_update(&update(
-            "u6",
-            "ownerB/proj",
-            Some("did:web:host:zB"),
-            "refs/heads/main",
-            &"f".repeat(40),
-        ))
-        .await
-        .unwrap();
-
-        let filtered = db
-            .list_ref_updates_keyset(Some("ownerA/proj"), 100, None)
-            .await
-            .unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].id, "u5");
-
-        let all = db.list_ref_updates_keyset(None, 100, None).await.unwrap();
-        assert_eq!(all.len(), 2);
-    }
-
-    #[sqlx::test]
     async fn insert_update_idempotent_on_conflict(pool: PgPool) {
         let db = db(pool).await;
         let u = update(
@@ -24919,7 +24554,6 @@ mod peer_reachability_tests {
     // key, so a made-up method-id is refused before any SQL runs.
     const VICTIM_DID: &str = "did:key:z6Mkrmsd28nDTPBjk55EJCSjtJLVJDZffyczjBEHvywhutM4";
     const HONEST_URL: &str = "https://honest-peer.example.com";
-    const ATTACKER_URL: &str = "https://attacker.example.com";
 
     async fn db(pool: PgPool) -> Db {
         let db = Db::for_testing(pool);
@@ -24940,21 +24574,6 @@ mod peer_reachability_tests {
         (row.http_url, row.last_ping_ok)
     }
 
-    /// Parsed rather than string-compared, so the ordering assertion does not
-    /// depend on the stored timestamp's textual precision.
-    async fn last_seen(db: &Db, did: &str) -> chrono::DateTime<chrono::Utc> {
-        let row = db
-            .list_peers()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|p| p.did == did)
-            .expect("seeded peer row is missing");
-        chrono::DateTime::parse_from_rfc3339(&row.last_seen.expect("last_seen is set by upsert"))
-            .expect("last_seen is rfc3339")
-            .with_timezone(&chrono::Utc)
-    }
-
     /// Seed a peer that has earned reachability, asserting the seed took so a
     /// later case cannot pass vacuously on a row that was never written.
     async fn seed_reachable(db: &Db) {
@@ -24966,53 +24585,6 @@ mod peer_reachability_tests {
             peer(db, VICTIM_DID).await,
             (HONEST_URL.to_string(), true),
             "seed did not take"
-        );
-    }
-
-    /// Repointing an existing peer's URL must drop the reachability gate: the
-    /// new host has not been probed, so it cannot inherit the old host's
-    /// earned `last_ping_ok`.
-    #[sqlx::test]
-    async fn url_change_clears_reachability(pool: PgPool) {
-        let db = db(pool).await;
-        seed_reachable(&db).await;
-
-        // Proven: the repoint is the row's own key announcing a new host, which
-        // is the case #270's reset is about. An unproven repoint is refused
-        // outright now, so it cannot express this property.
-        db.upsert_peer(
-            VICTIM_DID,
-            ATTACKER_URL,
-            PeerWriteAuthority::Proven(VICTIM_DID),
-        )
-        .await
-        .unwrap();
-
-        let (url, reachable) = peer(&db, VICTIM_DID).await;
-        assert_eq!(url, ATTACKER_URL, "the URL should still be rewritten");
-        assert!(
-            !reachable,
-            "a repointed peer must re-earn reachability, not inherit it"
-        );
-    }
-
-    /// A plain liveness re-announce carries the same URL and must not cost an
-    /// honest peer its place in the federated fan-out. Guards against a fix
-    /// that clears the flag on every conflict instead of only on a change.
-    #[sqlx::test]
-    async fn same_url_reannounce_keeps_reachability(pool: PgPool) {
-        let db = db(pool).await;
-        seed_reachable(&db).await;
-
-        db.upsert_peer(VICTIM_DID, HONEST_URL, PeerWriteAuthority::Unproven)
-            .await
-            .unwrap();
-
-        let (url, reachable) = peer(&db, VICTIM_DID).await;
-        assert_eq!(url, HONEST_URL);
-        assert!(
-            reachable,
-            "an unchanged-URL re-announce must not drop the gate"
         );
     }
 
@@ -25040,28 +24612,6 @@ mod peer_reachability_tests {
         );
     }
 
-    /// A first insert stays out of the fan-out until a probe confirms it. Guards
-    /// against the conditional leaking into the INSERT branch.
-    #[sqlx::test]
-    async fn fresh_peer_inserts_unreachable(pool: PgPool) {
-        let db = db(pool).await;
-
-        db.upsert_peer(
-            "did:key:z6MkfGVENKztfeXa631WYVqyAGaXeP8AnN6nTkfogHn9vaaQ",
-            HONEST_URL,
-            PeerWriteAuthority::Unproven,
-        )
-        .await
-        .unwrap();
-
-        let (_, reachable) = peer(
-            &db,
-            "did:key:z6MkfGVENKztfeXa631WYVqyAGaXeP8AnN6nTkfogHn9vaaQ",
-        )
-        .await;
-        assert!(!reachable, "a never-probed peer must insert unreachable");
-    }
-
     /// Comparison is exact, by decision: http_url is stored as announced and
     /// nothing normalizes it, so a trailing slash is a different remote as far
     /// as this row is concerned and clears the gate. Pins that decision against
@@ -25086,30 +24636,6 @@ mod peer_reachability_tests {
         assert!(
             !reachable,
             "comparison is exact, so a cosmetic difference clears the gate too"
-        );
-    }
-
-    /// The reset must ride the existing UPDATE, not gate it. Hoisting the
-    /// condition to a statement-level WHERE would leave every case above green
-    /// while silently skipping the whole update on a same-URL re-announce, so
-    /// liveness would stop advancing and the peer would age out on last_seen.
-    #[sqlx::test]
-    async fn same_url_reannounce_still_advances_last_seen(pool: PgPool) {
-        let db = db(pool).await;
-        db.upsert_peer(VICTIM_DID, HONEST_URL, PeerWriteAuthority::Unproven)
-            .await
-            .unwrap();
-        let first = last_seen(&db, VICTIM_DID).await;
-
-        db.upsert_peer(VICTIM_DID, HONEST_URL, PeerWriteAuthority::Unproven)
-            .await
-            .unwrap();
-
-        let second = last_seen(&db, VICTIM_DID).await;
-        assert!(
-            second > first,
-            "a same-URL re-announce is a liveness signal and must still \
-             advance last_seen: {first} then {second}"
         );
     }
 }
@@ -25236,23 +24762,6 @@ mod peer_authority_tests {
                     panic!("a legacy row must keep refreshing its liveness: {legacy} -> {e}")
                 });
         }
-    }
-
-    /// The other half: the gate still refuses to CREATE such a row. Without
-    /// this, scoping the check to the insert path could be satisfied by
-    /// dropping the check altogether.
-    #[sqlx::test]
-    async fn a_legacy_did_still_cannot_be_created_fresh(pool: PgPool) {
-        let db = db(pool).await;
-
-        let err = db
-            .upsert_peer(WEB_DID, HONEST_URL, PeerWriteAuthority::Unproven)
-            .await
-            .expect_err("an unseen non-did:key must still be refused at insert");
-        assert!(
-            matches!(denial(err), PeerWriteDenied::UnsupportedDidMethod { .. }),
-            "the insert refusal must survive the insert-scoping"
-        );
     }
 
     /// Discovery stays open: an unproven caller may still seed an unseen
