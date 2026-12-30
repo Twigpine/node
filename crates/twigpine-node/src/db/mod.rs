@@ -14075,9 +14075,12 @@ impl Db {
         let mut idx = 1;
 
         if let Some(o) = repo_owner {
-            sql.push_str(&format!(" AND repo_owner = ${idx}"));
-            binds.push(o.to_string());
-            idx += 1;
+            // `repo_owner` holds whichever spelling the creator's URL used.
+            // Naming both keeps `idx_bounties_repo` usable.
+            sql.push_str(&format!(" AND repo_owner IN (${idx}, ${})", idx + 1));
+            binds.push(normalize_owner_key(o).to_string());
+            binds.push(canonical_did(o).into_owned());
+            idx += 2;
         }
         if let Some(n) = repo_name {
             sql.push_str(&format!(" AND repo_name = ${idx}"));
