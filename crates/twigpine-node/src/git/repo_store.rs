@@ -10,7 +10,7 @@
 //!
 //! When Tigris is disabled (bucket empty), this is a simple passthrough to local disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -108,6 +108,10 @@ pub struct RepoStore {
     /// One lock per repo for the cold download in [`RepoStore::acquire`], so a
     /// burst of readers of a repo that is not on disk shares one download.
     cold_downloads: ColdDownloadLocks,
+    /// One in-flight [`RepoStore::acquire_inflight`] per repo. Callers share
+    /// the running acquisition, and a caller that stops waiting does not cancel
+    /// it.
+    inflight_acquires: InflightAcquires,
     /// Test-only seam: when set, [`RepoStore::acquire`] fails as if the repo
     /// lock were held. Never set outside tests.
     #[cfg(test)]
@@ -131,6 +135,64 @@ pub struct RepoStore {
     /// other's uploads. See [`RepoStore::tigris_upload_site_reached`].
     #[cfg(test)]
     upload_site_reached: Arc<std::sync::atomic::AtomicUsize>,
+    /// Counts acquisitions started through [`RepoStore::acquire_inflight`], so a
+    /// test can prove concurrent callers share one.
+    #[cfg(test)]
+    acquire_starts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Why a shared in-flight acquisition failed, in a form every waiter can clone.
+#[derive(Clone)]
+pub(crate) enum AcquireFailure {
+    Busy,
+    Unavailable,
+    Other(String),
+}
+
+impl AcquireFailure {
+    fn from_error(err: &anyhow::Error) -> Self {
+        if err.is::<RepoBusy>() {
+            Self::Busy
+        } else if err.is::<RepoUnavailable>() {
+            Self::Unavailable
+        } else {
+            Self::Other(err.to_string())
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Busy => "repository busy",
+            Self::Unavailable => "repository unavailable",
+            Self::Other(message) => message,
+        }
+    }
+
+    pub(crate) fn into_app_error(self) -> crate::error::AppError {
+        match self {
+            Self::Busy => crate::error::AppError::RepoBusy,
+            Self::Unavailable => crate::error::AppError::RepoUnavailable,
+            Self::Other(message) => crate::error::AppError::Git(message),
+        }
+    }
+}
+
+type SharedAcquireResult = Result<PathBuf, AcquireFailure>;
+type SharedAcquireReceiver = tokio::sync::watch::Receiver<Option<SharedAcquireResult>>;
+type InflightAcquires = Arc<std::sync::Mutex<HashMap<String, SharedAcquireReceiver>>>;
+
+/// Removes a finished acquisition from the in-flight map, on success or panic.
+struct InflightAcquireGuard {
+    map: InflightAcquires,
+    key: String,
+}
+
+impl Drop for InflightAcquireGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key);
+        }
+    }
 }
 
 /// Per-repo locks for the cold download in [`RepoStore::acquire`].
@@ -307,6 +369,7 @@ impl RepoStore {
             lock_acquire_deadline: LOCK_ACQUIRE_DEADLINE,
             migrated: Arc::new(Mutex::new(HashSet::new())),
             cold_downloads: ColdDownloadLocks::default(),
+            inflight_acquires: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             acquire_busy: false,
             #[cfg(test)]
@@ -317,7 +380,83 @@ impl RepoStore {
             pre_unlock_gate_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             upload_site_reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            acquire_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// Start or join one in-flight acquisition for `owner_did`/`repo_name`.
+    ///
+    /// The acquisition runs on its own task, so a caller that stops waiting (a
+    /// request timeout) does not cancel a cold download. Callers that arrive
+    /// while it is still running share its result instead of starting another
+    /// acquisition. The returned receiver holds `None` until it finishes.
+    pub(crate) fn acquire_inflight(
+        &self,
+        owner_did: &str,
+        repo_name: &str,
+    ) -> SharedAcquireReceiver {
+        let key = format!("{owner_did}/{repo_name}");
+        {
+            let map = self
+                .inflight_acquires
+                .lock()
+                .expect("inflight acquires poisoned");
+            if let Some(receiver) = map.get(&key) {
+                return receiver.clone();
+            }
+        }
+        let (sender, receiver) = tokio::sync::watch::channel::<Option<SharedAcquireResult>>(None);
+        {
+            let mut map = self
+                .inflight_acquires
+                .lock()
+                .expect("inflight acquires poisoned");
+            if let Some(existing) = map.get(&key) {
+                return existing.clone();
+            }
+            map.insert(key.clone(), receiver.clone());
+        }
+        let guard = InflightAcquireGuard {
+            map: self.inflight_acquires.clone(),
+            key: key.clone(),
+        };
+        let store = self.clone();
+        let owner = owner_did.to_string();
+        let name = repo_name.to_string();
+        #[cfg(test)]
+        self.acquire_starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = store
+                .acquire(&owner, &name)
+                .await
+                .map_err(|e| AcquireFailure::from_error(&e));
+            if let Err(failure) = &result {
+                warn!(repo = %name, err = %failure.message(), "repo acquire failed");
+            }
+            let _ = sender.send(Some(result));
+        });
+        receiver
+    }
+
+    /// Test-only: number of acquisitions currently shared via
+    /// [`RepoStore::acquire_inflight`].
+    #[cfg(test)]
+    pub(crate) fn inflight_acquire_len(&self) -> usize {
+        self.inflight_acquires
+            .lock()
+            .expect("inflight acquires poisoned")
+            .len()
+    }
+
+    /// Test-only: number of acquisitions started through
+    /// [`RepoStore::acquire_inflight`].
+    #[cfg(test)]
+    pub(crate) fn acquire_starts(&self) -> usize {
+        self.acquire_starts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Ensure a repo is available on local disk, downloading from Tigris if needed.

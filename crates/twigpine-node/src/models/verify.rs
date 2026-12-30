@@ -36,40 +36,34 @@ impl Write for VerifySink {
 /// acquisition keep running if the wait expires.
 ///
 /// Dropping the acquire future would abort a cold archive GET and delete its
-/// spool, so a download slower than the deadline could never finish. The task
-/// keeps running; only the worker wait is bounded. Expiry returns
-/// `RepoUnavailable` so `verify_pass` applies outage backoff rather than
-/// counting an error against the release.
+/// spool, so a download slower than the deadline could never finish. The
+/// acquisition runs on its own task and concurrent callers for the same repo
+/// share it; only the worker wait is bounded. Expiry returns `RepoUnavailable`
+/// so `verify_pass` applies outage backoff rather than counting an error
+/// against the release.
 async fn acquire_release_repo(
     state: &AppState,
     owner_did: &str,
     repo_name: &str,
 ) -> Result<std::path::PathBuf, AppError> {
     let deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
-    let repo_store = state.repo_store.clone();
-    let owner = owner_did.to_string();
-    let name = repo_name.to_string();
-    let acquire = tokio::spawn(async move {
-        let result = repo_store.acquire(&owner, &name).await;
-        if let Err(e) = &result {
-            tracing::warn!(
-                repo = %name,
-                err = %format!("{e:#}"),
-                "model verify repo acquire failed"
-            );
-        }
-        result
-    });
-    match tokio::time::timeout(deadline, acquire).await {
-        Ok(Ok(Ok(path))) => Ok(path),
-        Ok(Ok(Err(e))) => Err(crate::api::repos::acquire_app_error(e)),
-        Ok(Err(join_err)) => Err(AppError::Internal(anyhow::anyhow!(
-            "model verify repo acquire task failed: {join_err}"
+    let mut acquire = state.repo_store.acquire_inflight(owner_did, repo_name);
+    let outcome = tokio::time::timeout(deadline, acquire.wait_for(|result| result.is_some())).await;
+    match outcome {
+        Ok(Ok(result)) => match result.as_ref() {
+            Some(Ok(path)) => Ok(path.clone()),
+            Some(Err(failure)) => Err(failure.clone().into_app_error()),
+            None => Err(AppError::Internal(anyhow::anyhow!(
+                "model verify repo acquire finished without a result"
+            ))),
+        },
+        Ok(Err(_)) => Err(AppError::Internal(anyhow::anyhow!(
+            "model verify repo acquire task ended without a result"
         ))),
         Err(_elapsed) => {
             tracing::warn!(
                 repo = %repo_name,
-                "repo acquire timed out during model verification; applying outage backoff"
+                "repo acquire timed out during model verification or cleanup; treating as unavailable"
             );
             Err(AppError::RepoUnavailable)
         }
@@ -675,28 +669,16 @@ pub(crate) async fn cleanup_rejected_release_ref(
     // A stalled archive HEAD/GET can hold acquire for minutes, and the sweep
     // runs this cleanup serially before reclamation: bound the wait (and the
     // repo-slug lock below) by the configured acquire timeout and retry on a
-    // later sweep instead of delaying the whole pass.
+    // later sweep instead of delaying the whole pass. The acquisition keeps
+    // running past the wait, so a slow download is not restarted on every sweep.
     let acquire_budget = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
-    let disk_path = match tokio::time::timeout(
-        acquire_budget,
-        state.repo_store.acquire(owner_did, repo_name),
-    )
-    .await
-    {
-        Ok(Ok(path)) => path,
-        Ok(Err(e)) => {
-            let err = crate::api::repos::acquire_app_error(e);
+    let disk_path = match acquire_release_repo(state, owner_did, repo_name).await {
+        Ok(path) => path,
+        Err(e) => {
             tracing::warn!(
                 release_id,
-                err = %err,
+                err = %e,
                 "could not reach the repo to drop a rejected release's ref; cleanup stays pending"
-            );
-            return;
-        }
-        Err(_) => {
-            tracing::warn!(
-                release_id,
-                "timed out reaching the repo to drop a rejected release's ref; cleanup stays pending"
             );
             return;
         }
@@ -2068,6 +2050,7 @@ mod tests {
                 .expect("cleanup flag");
         assert!(pending);
 
+        wait_for_no_inflight_acquires(&state).await;
         state.repo_store = state
             .repo_store
             .clone()
@@ -2115,7 +2098,19 @@ mod tests {
         );
         // Let the detached acquisition (and its pool clone) finish before the
         // test database is torn down.
-        tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+        wait_for_no_inflight_acquires(&state).await;
+    }
+
+    /// Wait until every detached acquisition started by `state` has finished.
+    async fn wait_for_no_inflight_acquires(state: &crate::state::AppState) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while state.repo_store.inflight_acquire_len() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the detached acquisition must finish on its own"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// A holder of the repo-slug advisory lock must not stall ref cleanup past
