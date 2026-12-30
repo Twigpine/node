@@ -10758,7 +10758,6 @@ pub(crate) mod tests {
 
         let fork = UnresolvedFork::new(&pool).await;
         let stamp = fork_attempt_path(&fork.clone).unwrap();
-        std::fs::set_permissions(&stamp, std::fs::Permissions::from_mode(0o444)).unwrap();
         fork.land_as(&fork.attempt);
 
         fork.mock.park_next_put();
@@ -10766,6 +10765,9 @@ pub(crate) mod tests {
             while fork.mock.captured_put().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // The clone is already marked unresolved before the upload starts;
+            // make the later plain-stamp reset fail while the upload is parked.
+            std::fs::set_permissions(&stamp, std::fs::Permissions::from_mode(0o444)).unwrap();
             sqlx::query("ALTER TABLE repos RENAME TO repos_hidden_for_test")
                 .execute(&pool)
                 .await
