@@ -6489,6 +6489,9 @@ pub async fn list_federated_repos(
 /// and inserted a row for.
 struct ForkCloneGuard {
     path: Option<PathBuf>,
+    /// Set for a clone an earlier attempt kept because its upload may have
+    /// landed. Dropping the guard leaves that clone for the next retry.
+    keep: bool,
     attempt: crate::git::publish::PublishAttemptId,
 }
 
@@ -6642,14 +6645,39 @@ impl ForkCloneGuard {
     fn new(
         path: crate::git::repo_store::ValidatedRepoDiskPath,
         attempt: crate::git::publish::PublishAttemptId,
-    ) -> Self {
+    ) -> std::result::Result<Self, AppError> {
         let path = path.into_path_buf();
         // Stamp the directory before anything can fail, so every later cleanup
         // (this guard's Drop, the handler's compensation, the background
-        // recovery) has an ownership answer to consult.
-        crate::git::repo_store::claim_fork_disk_path(&path, &attempt);
-        Self {
+        // recovery) has an ownership answer to consult. Refuse before cloning
+        // if the stamp cannot be written: an unstamped clone is one nothing
+        // can safely clean up.
+        if let Err(e) = crate::git::repo_store::claim_fork_disk_path(&path, &attempt) {
+            tracing::warn!(
+                path = %path.display(),
+                attempt = %attempt,
+                err = %e,
+                "could not stamp the fork clone with its attempt id; refusing before clone"
+            );
+            return Err(AppError::Internal(
+                anyhow::Error::new(e).context("could not stamp the fork clone"),
+            ));
+        }
+        Ok(Self {
             path: Some(path),
+            keep: false,
+            attempt,
+        })
+    }
+
+    /// Guard a clone an earlier attempt left unresolved, under that attempt's id.
+    fn resume(
+        path: crate::git::repo_store::ValidatedRepoDiskPath,
+        attempt: crate::git::publish::PublishAttemptId,
+    ) -> Self {
+        Self {
+            path: Some(path.into_path_buf()),
+            keep: true,
             attempt,
         }
     }
@@ -6667,6 +6695,9 @@ impl ForkCloneGuard {
 
 impl Drop for ForkCloneGuard {
     fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
         if let Some(path) = self.path.take() {
             crate::git::repo_store::remove_fork_clone_if_ours(
                 &path,
@@ -6784,8 +6815,62 @@ pub async fn fork_repo(
         )));
     }
 
+    // An earlier attempt whose upload may have landed kept its clone. Finish that
+    // attempt rather than cloning over it, but only for the same source: the
+    // clone holds the first source's content.
+    let unresolved = crate::git::repo_store::unresolved_fork(disk_path.as_path());
+    if let Some(kept) = &unresolved {
+        if kept.source_id != source.id {
+            return Err(AppError::Conflict(format!(
+                "an unfinished fork of another repository is using the name {fork_name}; \
+                 retry that fork or choose another name"
+            )));
+        }
+    }
+
     // Request is admissible — spend the proof now, immediately before the write.
     let verified_proof = proof.consume(&state.db).await?;
+
+    // Read the source's policy epoch AFTER the proof spend, once the source is on
+    // disk and the fork name lock is held. Both the discard decision and any
+    // stamp below use this value, so a visibility change that lands while this
+    // request waits (including while the proof is being spent) is never compared
+    // against an older snapshot.
+    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
+
+    // The source's visibility changed since the kept clone was taken, and this
+    // fork would get the new one. Drop that attempt and fork again.
+    let unresolved = match unresolved {
+        Some(kept) if kept.source_policy != source_policy => {
+            tracing::info!(
+                fork = %fork_name,
+                attempt = %kept.attempt,
+                "discarding an unresolved fork: the source's visibility has changed"
+            );
+            if !state
+                .repo_store
+                .discard_unresolved_fork(
+                    &forker_did,
+                    &fork_name,
+                    disk_path.as_path(),
+                    &kept.attempt,
+                )
+                .await
+            {
+                return Err(AppError::RepoUnavailable);
+            }
+            if disk_path.exists() {
+                tracing::warn!(
+                    fork = %fork_name,
+                    path = %disk_path.display(),
+                    "discarded fork clone is still on disk; refusing to clone over it"
+                );
+                return Err(AppError::RepoUnavailable);
+            }
+            None
+        }
+        unresolved => unresolved,
+    };
 
     // ONE identity for the whole workflow: the DB row id this request will
     // insert is also the attempt id stamped into the object's metadata and onto
@@ -6794,44 +6879,82 @@ pub async fn fork_repo(
     // rather than "does this name resolve". Stamped BEFORE the clone so the
     // guard's Drop cleans a partial mirror even when the request future is
     // cancelled mid-clone, and only ever removes the dir this attempt owns.
-    let record_id = Uuid::new_v4().to_string();
-    let attempt = crate::git::publish::PublishAttemptId::from_owned(record_id.clone());
-    let mut clone_guard = ForkCloneGuard::new(disk_path.clone(), attempt.clone());
-
-    // Clone the source repo as a mirror, bounded so a wedged clone cannot pin
-    // the held target lock (and its lock-pool connection) indefinitely. Reuses
-    // the served-git ceiling; source_path is local so a normal clone never
-    // approaches it. `kill_on_drop` tears the child down when the timeout drops
-    // the future; the clone guard removes any partial dest on every failure,
-    // timeout, or cancellation path.
-    let clone_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
-    let output = match tokio::time::timeout(
-        clone_timeout,
-        tokio::process::Command::new(&state.git_bin)
-            .args(fork_clone_args(
-                source_path.to_str().unwrap_or(""),
-                disk_path.to_str().unwrap_or(""),
-            ))
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return Err(AppError::Git(format!("git clone --mirror failed: {e}")));
-        }
-        Err(_elapsed) => {
-            tracing::warn!(fork = %fork_name, timeout_secs = clone_timeout.as_secs(), "git clone --mirror timed out");
-            return Err(AppError::Timeout("git service timed out".into()));
-        }
+    //
+    // A resumed fork keeps the first attempt's id, so a late landing of that
+    // attempt's upload is still recognised as this fork's own.
+    let resuming = unresolved.is_some();
+    let attempt = match unresolved {
+        Some(kept) => kept.attempt,
+        None => crate::git::publish::PublishAttemptId::new(),
+    };
+    let record_id = attempt.as_str().to_string();
+    let mut clone_guard = if resuming {
+        tracing::info!(fork = %fork_name, attempt = %attempt, "resuming an unresolved fork");
+        ForkCloneGuard::resume(disk_path.clone(), attempt.clone())
+    } else {
+        ForkCloneGuard::new(disk_path.clone(), attempt.clone())?
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Git(format!(
-            "git clone --mirror failed: {stderr}"
-        )));
+    if !resuming {
+        // Clone the source repo as a mirror, bounded so a wedged clone cannot pin
+        // the held target lock (and its lock-pool connection) indefinitely. Reuses
+        // the served-git ceiling; source_path is local so a normal clone never
+        // approaches it. `kill_on_drop` tears the child down when the timeout drops
+        // the future; the clone guard removes any partial dest on every failure,
+        // timeout, or cancellation path.
+        let clone_timeout = std::time::Duration::from_secs(state.config.git_service_timeout_secs);
+        let output = match tokio::time::timeout(
+            clone_timeout,
+            tokio::process::Command::new(&state.git_bin)
+                .args(fork_clone_args(
+                    source_path.to_str().unwrap_or(""),
+                    disk_path.to_str().unwrap_or(""),
+                ))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => {
+                return Err(AppError::Git(format!("git clone --mirror failed: {e}")));
+            }
+            Err(_elapsed) => {
+                tracing::warn!(fork = %fork_name, timeout_secs = clone_timeout.as_secs(), "git clone --mirror timed out");
+                return Err(AppError::Timeout("git service timed out".into()));
+            }
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Git(format!(
+                "git clone --mirror failed: {stderr}"
+            )));
+        }
+    }
+
+    // The clone is now complete. Mark it unresolved BEFORE the upload starts:
+    // if marking fails, the guard's Drop can still remove this untouched clone
+    // and the fork name stays free with no archive possibly written. Once the
+    // mark is durable, an ambiguous upload outcome needs no further stamp write
+    // and a retry can resume this exact clone.
+    if let Err(e) = state.repo_store.mark_fork_unresolved(
+        disk_path.as_path(),
+        &crate::git::repo_store::UnresolvedForkClone {
+            attempt: attempt.clone(),
+            source_id: source.id.clone(),
+            source_policy,
+        },
+    ) {
+        tracing::warn!(
+            forker = %forker_did,
+            fork = %fork_name,
+            err = %e,
+            "could not mark the fork clone as unresolved; refusing before upload"
+        );
+        return Err(AppError::Internal(
+            anyhow::Error::new(e).context("could not mark the fork clone as unresolved"),
+        ));
     }
 
     // Upload fork to Tigris. Create-only: a refused precondition means an orphan
@@ -6872,6 +6995,9 @@ pub async fn fork_repo(
                             status,
                             "fork refused: an archive already exists under the fork's key"
                         );
+                        // Also settles a resumed fork: its own upload can no
+                        // longer land here, so its clone goes too.
+                        clone_guard.keep = false;
                         return Err(AppError::RepoExists(fork_name.clone()));
                     }
                     // The store could not be asked whether the stored archive is ours,
@@ -6879,14 +7005,16 @@ pub async fn fork_repo(
                     // conflict from a transient store failure sends the client away from
                     // a name that may well be free; refuse retryably instead.
                     //
-                    // The clone guard is deliberately NOT disarmed here. Unlike the
-                    // ambiguous arm below, a lost precondition proves this attempt's PUT
-                    // was refused, so the local clone protects nothing the store does not
-                    // already hold. Keeping it would wedge the fork name: the retry this
-                    // 503 invites re-clones into the same destination and fails because
-                    // it exists, and the leftover carries a dead attempt's stamp that no
-                    // cleanup will ever claim. Let Drop remove it.
+                    // The clone was durably marked unresolved before the upload
+                    // started, so it is kept (disarmed) for the retry this 503
+                    // invites: a retry resumes this same attempt and asks the store
+                    // again, rather than re-cloning over the kept copy. Dropping it
+                    // here would throw away the only local copy under an attempt id
+                    // the stamp just recorded while the store cannot answer whether
+                    // the archive under the key is ours. A resumed clone is kept for
+                    // the same reason, as its `keep` flag already does.
                     Err(e) => {
+                        clone_guard.disarm();
                         tracing::warn!(
                             forker = %forker_did,
                             fork = %fork_name,
@@ -6904,7 +7032,7 @@ pub async fn fork_repo(
                 // guard's Drop) is safe, and the fork name is left free.
                 return Err(AppError::Git(format!("fork upload failed: {other:#}")));
             }
-            crate::git::publish::UploadError::Ambiguous { source, .. } => {
+            crate::git::publish::UploadError::Ambiguous { source: err, .. } => {
                 // THE DURABLE FAILURE MODE. The create-only PUT can commit and
                 // the response can still be lost or unparseable. Compensating
                 // that as a definite failure dropped the only local clone and
@@ -6923,7 +7051,7 @@ pub async fn fork_repo(
                     Ok(true) => {
                         tracing::warn!(
                             fork = %fork_name,
-                            err = %source,
+                            err = %err,
                             "fork upload lost its response but the stored archive is this \
                              attempt's own — recovering the committed publish"
                         );
@@ -6937,7 +7065,7 @@ pub async fn fork_repo(
                         tracing::warn!(
                             forker = %forker_did,
                             fork = %fork_name,
-                            err = %source,
+                            err = %err,
                             "fork upload outcome is unknowable — leaving the clone and any \
                              stored object in place for reconciliation rather than \
                              compensating a write that may have landed"
@@ -6994,18 +7122,89 @@ pub async fn fork_repo(
                      claiming its row"
                 );
                 clone_guard.disarm();
-                state
-                    .repo_store
-                    .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
-                    .await;
+                // Compensation may delete this attempt's archive and clone, so a
+                // retry must not resume it. If the stamp cannot be revoked, do not
+                // start the delete: the old unresolved mark would let a retry
+                // resume while it runs.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not revoke the fork stamp before compensation — refusing \
+                         without deleting"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
+                // Keep the fork-name lock held until the compensation DELETE
+                // finishes. The task owns that release, so a caller that
+                // disconnects mid-DELETE cannot cancel the compensation or free the
+                // lock early, and a retry waits on the lock until cleanup settles.
+                let repo_store = state.repo_store.clone();
+                let owner_did = forker_did.clone();
+                let fork_name_cl = fork_name.clone();
+                let disk_path_cl = disk_path.as_path().to_path_buf();
+                let attempt_cl = attempt.clone();
+                tokio::spawn(async move {
+                    repo_store
+                        .compensate_fork_archive(
+                            &owner_did,
+                            &fork_name_cl,
+                            disk_path_cl.as_path(),
+                            &attempt_cl,
+                        )
+                        .await;
+                    repo_lock.release().await;
+                });
                 return Err(AppError::RepoExists(fork_name.clone()));
             }
             Ok(ForkRowConfirmation::Absent) => {
                 clone_guard.disarm();
-                state
-                    .repo_store
-                    .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
-                    .await;
+                // The compensation may delete this attempt's archive and clone,
+                // so a retry must not resume this attempt. If the stamp cannot
+                // be revoked, do not start the delete: the old unresolved mark
+                // would let a retry resume while it runs.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not revoke the fork stamp before compensation — refusing \
+                         without deleting"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
+                // Keep the fork-name lock held until the compensation DELETE
+                // finishes. The task owns that release, so a caller that
+                // disconnects mid-DELETE cannot cancel the compensation or free the
+                // lock early, and a retry waits on the lock until cleanup settles.
+                let repo_store = state.repo_store.clone();
+                let owner_did = forker_did.clone();
+                let fork_name_cl = fork_name.clone();
+                let disk_path_cl = disk_path.as_path().to_path_buf();
+                let attempt_cl = attempt.clone();
+                let compensation = tokio::spawn(async move {
+                    repo_store
+                        .compensate_fork_archive(
+                            &owner_did,
+                            &fork_name_cl,
+                            disk_path_cl.as_path(),
+                            &attempt_cl,
+                        )
+                        .await;
+                    repo_lock.release().await;
+                });
+                // A visibility refusal tells the caller the old clone is gone;
+                // wait for that cleanup before answering. Other insert failures
+                // keep the task detached so the fork lock stays owned across a
+                // client disconnect.
+                if e.is::<crate::db::ForkSourceDenied>() {
+                    let _ = compensation.await;
+                }
                 // The forker lost access while the clone ran. Same answer as the
                 // read gate above, so the change is not disclosed.
                 if e.is::<crate::db::ForkSourceDenied>() {
@@ -7015,6 +7214,20 @@ pub async fn fork_repo(
             }
             Err(lookup_err) => {
                 clone_guard.disarm();
+                // The recovery below may delete this attempt's clone and archive,
+                // so no retry may resume it: replace any unresolved mark.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not reset the fork stamp before recovery — refusing without \
+                         scheduling recovery"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
                 let db = std::sync::Arc::clone(&state.db);
                 let repo_store = state.repo_store.clone();
                 let owner_short = forker_short.to_string();
@@ -8073,7 +8286,8 @@ mod tests {
         .expect("test fork path must validate");
         std::fs::create_dir_all(validated.as_path()).unwrap();
         {
-            let _guard = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
+            let _guard =
+                ForkCloneGuard::new(validated.clone(), PublishAttemptId::new()).expect("stamp");
             assert!(validated.exists());
         }
         assert!(
@@ -8097,10 +8311,10 @@ mod tests {
         .expect("test fork path must validate");
         std::fs::create_dir_all(validated.as_path()).unwrap();
 
-        let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new());
+        let loser = ForkCloneGuard::new(validated.clone(), PublishAttemptId::new()).expect("stamp");
         // The successor claims the path while the loser is still unwinding.
         let successor = PublishAttemptId::new();
-        crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor);
+        crate::git::repo_store::claim_fork_disk_path(validated.as_path(), &successor).unwrap();
 
         drop(loser);
         assert!(
@@ -22217,6 +22431,21 @@ exit 0
                 .is_none(),
             "no fork row may exist after the insert failure"
         );
+        // Compensation for an insert failure runs in a detached task that owns
+        // the fork lock, so wait (bounded) for it to settle before asserting
+        // removal.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while clone_dir.exists()
+            || mock
+                .object_for(&rs_tests::owner_slug_of(forker), fork_name)
+                .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compensation must remove the clone and archive"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         assert!(
             !clone_dir.exists(),
             "the cloned mirror must be removed after the failed insert — the guard              only ever compensates work stamped with this attempt's id"
