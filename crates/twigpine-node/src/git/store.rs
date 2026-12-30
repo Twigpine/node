@@ -25,10 +25,15 @@ pub(crate) const HIDDEN_REFS: &[(&str, &str)] = &[
 /// makes git log every ref update regardless of namespace, which is
 /// what the recovery gate assumes.
 pub fn init_bare(path: &Path) -> Result<()> {
-    init_bare_with_git("git", path)
+    init_bare_with_git("git", path, INITIAL_BRANCH)
 }
 
-pub(crate) fn init_bare_with_git(git_bin: &str, path: &Path) -> Result<()> {
+/// The default branch of a repo whose creator names none. Every repo created
+/// before HEAD followed the chosen branch has it in HEAD.
+const INITIAL_BRANCH: &str = "main";
+
+/// `default_branch` must already have passed [`validate_git_ref_with_git`].
+pub(crate) fn init_bare_with_git(git_bin: &str, path: &Path, default_branch: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -51,8 +56,11 @@ pub(crate) fn init_bare_with_git(git_bin: &str, path: &Path) -> Result<()> {
         bail!("git init failed: {stderr}");
     }
 
-    // Write a default HEAD pointing to main
-    std::fs::write(path.join("HEAD"), "ref: refs/heads/main\n")?;
+    // Reads, clones and forks follow HEAD, so it names the repo's default branch.
+    std::fs::write(
+        path.join("HEAD"),
+        format!("ref: {}\n", local_branch_ref(default_branch)),
+    )?;
 
     // #26 Split PR 1: turn reflogs ON for this bare repo. `core.logAllRefUpdates`
     // defaults to FALSE for bare repositories, so without this a bare repo keeps no
@@ -217,6 +225,68 @@ pub async fn verify_recovery_prereqs_bounded(
         }
     }
     Ok(())
+}
+
+/// Point HEAD at `default_branch` in a repo created when HEAD always named main.
+///
+/// Leaves HEAD alone when it names anything but main, and when main exists but
+/// the default branch does not: a clone would then have nothing to check out.
+pub(crate) async fn repair_head_bounded(
+    git_bin: &str,
+    repo_path: &Path,
+    default_branch: &str,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    if default_branch == INITIAL_BRANCH {
+        return Ok(());
+    }
+    // A row older than branch validation can hold a name that is not a branch.
+    let wanted = checked_local_branch_ref(default_branch)
+        .map_err(|e| map_ref_validation_to_anyhow("default branch", e))?;
+    let initial = local_branch_ref(INITIAL_BRANCH);
+    let repair = async {
+        let head = run_git_bounded(
+            git_bin,
+            repo_path,
+            &["symbolic-ref", "-q", "HEAD"],
+            b"",
+            timeout,
+            "git symbolic-ref",
+        )
+        .await?;
+        if !head.status.success() || String::from_utf8_lossy(&head.stdout).trim() != initial {
+            return Ok(());
+        }
+        if read_ref_bounded(git_bin, repo_path, &wanted, timeout)
+            .await?
+            .is_none()
+            && read_ref_bounded(git_bin, repo_path, &initial, timeout)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let set = run_git_bounded(
+            git_bin,
+            repo_path,
+            &["symbolic-ref", "HEAD", &wanted],
+            b"",
+            timeout,
+            "git symbolic-ref",
+        )
+        .await?;
+        if !set.status.success() {
+            bail!(
+                "git symbolic-ref HEAD {wanted} failed: {}",
+                String::from_utf8_lossy(&set.stderr).trim()
+            );
+        }
+        Ok(())
+    };
+    // One budget for the whole sequence, not one per child.
+    tokio::time::timeout(timeout, repair)
+        .await
+        .map_err(|_| anyhow::anyhow!("repairing HEAD timed out"))?
 }
 
 /// Bounded marker write through the configured git binary with timeout.

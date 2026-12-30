@@ -16,6 +16,9 @@ const STALE_VERIFY_SECS: i64 = 6 * 3600;
 /// runs, and a wedged backend would otherwise hold that lock forever.
 const BLOCK_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Rejected releases whose hidden pin cleanup is retried per sweep.
+pub(crate) const REF_CLEANUP_BATCH: i64 = 32;
+
 /// One sweep pass. The worker calls it on a tick.
 #[tracing::instrument(skip_all)]
 pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
@@ -28,8 +31,31 @@ pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
 
     // A `verifying` row that outlived its window wedges the publisher's
     // one-verifying slot; reject it (which also frees the reservation).
+    // Rejection settles the row independently of repository access, so a
+    // repo-store outage cannot keep the slot or quota held past this bound.
     for id in db.model_stale_verifying(STALE_VERIFY_SECS).await? {
-        crate::models::verify::reject_release(state, id, "verification timed out").await?;
+        if let Err(e) =
+            crate::models::verify::reject_release(state, id, "verification timed out").await
+        {
+            tracing::warn!(release_id = id, "stale release reject failed: {e}");
+        }
+    }
+
+    // Retry hidden-pin removal for rejected releases whose repository was
+    // unreachable at settle time. The row is already rejected; this only
+    // clears the leaked ref once the repo store answers again.
+    for (id, commit_sha, owner_did, repo_name) in db
+        .model_releases_pending_ref_cleanup(REF_CLEANUP_BATCH)
+        .await?
+    {
+        crate::models::verify::cleanup_rejected_release_ref(
+            state,
+            id,
+            &owner_did,
+            &repo_name,
+            &commit_sha,
+        )
+        .await;
     }
 
     // Re-mark liveness both ways: blocks that lost every live reference get

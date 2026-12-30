@@ -393,6 +393,80 @@ impl Db {
         .await?)
     }
 
+    /// Rejected releases whose hidden release ref has not been removed yet.
+    /// Returns `(release_id, commit_sha, owner_did, repo_name)`, oldest attempt
+    /// first, so the sweep can retry cleanup independently of the settle.
+    /// Attempts stamp `ref_cleanup_attempted_at`, so entries that keep failing
+    /// rotate behind others instead of starving later releases forever.
+    pub async fn model_releases_pending_ref_cleanup(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(i64, String, String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT r.id, r.commit_sha, repos.owner_did, repos.name
+             FROM model_releases r
+             JOIN repos ON repos.id = r.repo_id
+             WHERE r.ref_cleanup_pending
+             ORDER BY r.ref_cleanup_attempted_at ASC NULLS FIRST, r.id ASC LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Record that a rejected release's ref cleanup was attempted so it
+    /// rotates behind unattempted and older entries while staying pending.
+    /// Returns the stamped value, used to make completion conditional on no
+    /// newer cleanup request having been armed.
+    pub async fn model_release_ref_cleanup_attempted(&self, release_id: i64) -> Result<String> {
+        let attempted_at = ts_now();
+        sqlx::query(
+            "UPDATE model_releases SET ref_cleanup_attempted_at = $2
+             WHERE id = $1 AND ref_cleanup_pending",
+        )
+        .bind(release_id)
+        .bind(&attempted_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(attempted_at)
+    }
+
+    /// Clear a rejected release's pending ref-cleanup flag after its hidden pin
+    /// has been removed (or proved absent). Only clears the flag if the attempt
+    /// token is still the current one, so a newer re-arm is not erased.
+    pub async fn model_release_ref_cleanup_done(
+        &self,
+        release_id: i64,
+        attempted_at: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE model_releases SET ref_cleanup_pending = FALSE
+             WHERE id = $1 AND ref_cleanup_attempted_at = $2",
+        )
+        .bind(release_id)
+        .bind(attempted_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Re-arm a rejected release's hidden pin cleanup. Used when a publish path
+    /// wrote the ref after the reject's cleanup flag was already cleared, so
+    /// the sweep has another chance to remove it. Also stamps a fresh attempt
+    /// token so an in-flight cleanup's completion cannot clear this request.
+    pub async fn model_mark_rejected_ref_cleanup_pending(&self, release_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE model_releases
+             SET ref_cleanup_pending = TRUE, ref_cleanup_attempted_at = $2
+             WHERE id = $1 AND state = 'rejected'",
+        )
+        .bind(release_id)
+        .bind(ts_now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// The reconstruction object sha a release was claimed with, if any.
     /// The reconstruction GET serves by this stored ref: the manifest it
     /// names is immutable under the pinned commit and was verified at claim.
@@ -416,8 +490,46 @@ impl Db {
         Ok(row.map(Into::into))
     }
 
+    /// Transaction-scoped form of [`Db::model_release_by_id`], for a caller
+    /// that must read the release while holding a transaction (and its locks)
+    /// rather than checking out a second pool connection.
+    pub async fn model_release_by_id_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        id: i64,
+    ) -> Result<Option<ModelRelease>> {
+        let row = sqlx::query_as::<_, ReleaseTuple>(sqlx::AssertSqlSafe(format!(
+            "SELECT {RELEASE_COLS} FROM model_releases WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
     pub async fn model_begin(&self) -> Result<Transaction<'_, Postgres>> {
         Ok(self.pool.begin().await?)
+    }
+
+    /// Begin a transaction holding the repository-slug advisory lock that
+    /// `delete_repo_by_id` and repository creation take, so a caller can
+    /// re-validate a repo row and act on it without a purge or replacement
+    /// interleaving. `lock_timeout` bounds the wait for the slug lock so a
+    /// long-running holder cannot stall the caller past its acquisition budget.
+    pub async fn lock_repo_slug_tx(
+        &self,
+        owner_did: &str,
+        name: &str,
+        lock_timeout: std::time::Duration,
+    ) -> Result<Transaction<'_, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        let timeout_ms = lock_timeout.as_millis().clamp(1, i64::MAX as u128) as i64;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(format!("{timeout_ms}ms"))
+            .execute(&mut *tx)
+            .await?;
+        let slug = format!("{}/{}", super::normalize_owner_key(owner_did), name);
+        super::lock_repo_slug(&mut tx, &slug).await?;
+        Ok(tx)
     }
 
     // ── claim transaction steps ───────────────────────────────────────────
@@ -822,7 +934,7 @@ impl Db {
             .await?;
         let released: Option<(String,)> = sqlx::query_as(
             "UPDATE model_releases
-             SET state = 'rejected', failure_reason = $2
+             SET state = 'rejected', failure_reason = $2, ref_cleanup_pending = TRUE
              WHERE id = $1 AND state = 'verifying'
              RETURNING publisher_did",
         )
@@ -1145,14 +1257,14 @@ impl Db {
         .await?)
     }
 
-    /// Oldest pending jobs, bounded. A pending row is work the worker has
-    /// not completed; a `failed` row stays out of the drain (an operator
-    /// or a later fix decides it, not the loop).
+    /// Pending jobs in drain order. `updated_at` is the last-attempt stamp, so
+    /// a job deferred by one repository's outage rotates to the back instead of
+    /// occupying the oldest batch forever and starving other repositories.
     pub async fn model_durability_pending(&self, limit: i64) -> Result<Vec<DurabilityJob>> {
         Ok(sqlx::query_as::<_, DurabilityTuple>(
             "SELECT id, release_id, kind, object_key, state, attempts, provider_cid
              FROM model_durability_jobs
-             WHERE state = 'pending' ORDER BY id LIMIT $1",
+             WHERE state = 'pending' ORDER BY updated_at, id LIMIT $1",
         )
         .bind(limit)
         .fetch_all(&self.pool)
@@ -1160,6 +1272,21 @@ impl Db {
         .into_iter()
         .map(Into::into)
         .collect())
+    }
+
+    /// Rotate a still-pending job to the back of the drain order without
+    /// charging its attempt budget.
+    pub async fn model_durability_defer(&self, id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE model_durability_jobs
+             SET updated_at = $2
+             WHERE id = $1 AND state = 'pending'",
+        )
+        .bind(id)
+        .bind(ts_now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Record the provider CID and mark the job done. The CID is metadata:

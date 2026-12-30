@@ -638,6 +638,7 @@ pub async fn run() -> Result<()> {
         // P2-2). No knob: it is a natural cap (one entry per distinct repo), not a
         // sized pool.
         encrypt_inflight: crate::state::EncryptInflight::new(),
+        blob_path_cache: Default::default(),
         // Per-repo in-process write-lease serializer (#174 U2/F3): supplements the pg
         // advisory lock so a disconnected push's still-reaping git group can't be raced
         // by a second same-node push. The map is naturally capped (one entry per contended

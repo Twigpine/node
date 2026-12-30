@@ -156,15 +156,20 @@ async fn load_manifest(
     record: &RepoRecord,
     release: &ReleaseRow,
 ) -> Result<Manifest, AppError> {
-    let disk = std::path::Path::new(&record.disk_path);
-    let bytes = git_show(&state.git_bin, disk, &release.commit_sha, MANIFEST_PATH)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!(
-                "published release {} has no manifest at its commit",
-                release.id
-            ))
-        })?;
+    let disk_path = acquire_hf_repo(state, &record.owner_did, &record.name).await?;
+    let bytes = git_show(
+        &state.git_bin,
+        &disk_path,
+        &release.commit_sha,
+        MANIFEST_PATH,
+    )
+    .await?
+    .ok_or_else(|| {
+        AppError::Internal(anyhow::anyhow!(
+            "published release {} has no manifest at its commit",
+            release.id
+        ))
+    })?;
     if twigpine_core::cid::sha256_hex(&bytes) != release.manifest_sha256 {
         return Err(AppError::Internal(anyhow::anyhow!(
             "manifest sha mismatch for release {}",
@@ -359,6 +364,65 @@ pub async fn hf_refs(
     .into_response())
 }
 
+/// Wait for `repo_store.acquire` up to `git_acquire_timeout_secs`, letting the
+/// acquisition keep running if the wait expires.
+///
+/// Dropping the acquire future would abort a cold archive GET and delete its
+/// spool, so a download slower than the deadline could never finish. The
+/// acquisition runs on its own task and concurrent callers for the same repo
+/// share it; only the HTTP wait is bounded. Expiry maps to the same retryable
+/// 503 as the other read gates.
+async fn acquire_hf_repo(
+    state: &AppState,
+    owner_did: &str,
+    name: &str,
+) -> Result<std::path::PathBuf, AppError> {
+    let deadline = std::time::Duration::from_secs(state.config.git_acquire_timeout_secs);
+    let mut acquire = state.repo_store.acquire_inflight(owner_did, name);
+    let outcome = tokio::time::timeout(deadline, acquire.wait_for(|result| result.is_some())).await;
+    match outcome {
+        Ok(Ok(result)) => match result.as_ref() {
+            Some(Ok(path)) => Ok(path.clone()),
+            Some(Err(failure)) => Err(failure.clone().into_app_error()),
+            None => Err(AppError::Internal(anyhow::anyhow!(
+                "HF repo acquire finished without a result"
+            ))),
+        },
+        Ok(Err(_)) => Err(AppError::Internal(anyhow::anyhow!(
+            "HF repo acquire task ended without a result"
+        ))),
+        Err(_elapsed) => {
+            tracing::warn!(
+                repo = %name,
+                "repo acquire timed out during HF read; shedding with 503"
+            );
+            Err(AppError::Overloaded(
+                "git service acquisition timed out, retry shortly".into(),
+            ))
+        }
+    }
+}
+
+/// Acquire the repository for a Git-stored HF resolve under the read deadline
+/// (`git_acquire_timeout_secs`), then take a download permit.
+///
+/// The order matters: taking the permit first would let a cold or stalled
+/// archive fetch pin a download slot (and starve every other HF download) for
+/// as long as the backend takes to answer.
+async fn acquire_git_resolve_source(
+    state: &AppState,
+    record: &RepoRecord,
+) -> Result<(std::path::PathBuf, tokio::sync::OwnedSemaphorePermit), AppError> {
+    let disk_path = acquire_hf_repo(state, &record.owner_did, &record.name).await?;
+    let permit = state
+        .model_download_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("download semaphore closed")))?;
+    Ok((disk_path, permit))
+}
+
 /// `HEAD|GET /hf/{owner}/{repo}/resolve/{rev}/{*path}`, byte-exact,
 /// resumable file bytes (KTD9). `X-Repo-Commit` rides every answer that
 /// resolved a release (200/206/304/416/`EntryNotFound`), so a client can
@@ -479,39 +543,26 @@ pub async fn hf_resolve(
         return Ok(resp);
     }
 
-    let store: Arc<dyn BlockStore> = state
-        .block_store
-        .clone()
-        .ok_or_else(|| AppError::NotFound("model hosting not enabled".into()))?;
-    // Bound concurrent model downloads: a stalled reader upstream must not
-    // starve every other consumer of the node. Owned so the permit can ride
-    // the response stream: a chunked body pulls blocks after this handler
-    // returns, long past a borrowed permit's drop.
-    let permit = state
-        .model_download_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::Internal(anyhow::anyhow!("download semaphore closed")))?;
-
     let body = match file.storage {
         StorageKind::Git => {
             // Git-stored files are under the chunking threshold, so one
             // blob read is bounded by definition; a ranged answer slices it.
-            let bytes = git_show(
-                &state.git_bin,
-                std::path::Path::new(&record.disk_path),
-                &release.commit_sha,
-                &file.path,
-            )
-            .await?
-            .ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!(
-                    "release {} file {} missing from git",
-                    release.id,
-                    file.path
-                ))
-            })?;
+            // Acquire the repo under the read deadline BEFORE taking a
+            // download permit: a cold or stalled archive fetch must not pin
+            // a permit and starve every other HF download.
+            let (disk_path, permit) = acquire_git_resolve_source(&state, &record).await?;
+            let bytes = git_show(&state.git_bin, &disk_path, &release.commit_sha, &file.path)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!(
+                        "release {} file {} missing from git",
+                        release.id,
+                        file.path
+                    ))
+                })?;
+            // The bytes are in memory now; release the download slot before
+            // building the response body.
+            drop(permit);
             match spec {
                 RangeSpec::Full => Body::from(bytes),
                 RangeSpec::Single { start, .. } => {
@@ -523,6 +574,20 @@ pub async fn hf_resolve(
             }
         }
         StorageKind::Chunked => {
+            let store: Arc<dyn BlockStore> = state
+                .block_store
+                .clone()
+                .ok_or_else(|| AppError::NotFound("model hosting not enabled".into()))?;
+            // Bound concurrent model downloads: a stalled reader upstream must not
+            // starve every other consumer of the node. Owned so the permit can ride
+            // the response stream: a chunked body pulls blocks after this handler
+            // returns, long past a borrowed permit's drop.
+            let permit = state
+                .model_download_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::Internal(anyhow::anyhow!("download semaphore closed")))?;
             let rec_ref = manifest.reconstruction.as_ref().ok_or_else(|| {
                 AppError::Internal(anyhow::anyhow!(
                     "release {} chunked file has no reconstruction ref",
@@ -565,4 +630,269 @@ pub async fn hf_resolve(
     *resp.status_mut() = status;
     resp.headers_mut().extend(out_headers);
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A real manifest commit behind a repo store that knows where it is, so a
+    /// test can drive `load_manifest` without a release-row DB fixture.
+    struct ManifestFixture {
+        _dir: tempfile::TempDir,
+        state: AppState,
+        record: RepoRecord,
+        release: ReleaseRow,
+        manifest: Manifest,
+    }
+
+    async fn manifest_fixture(pool: sqlx::PgPool, owner_did: &str) -> ManifestFixture {
+        use twigpine_core::model::manifest::MANIFEST_SCHEMA_V1;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("model");
+        std::fs::create_dir_all(&worktree).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA_V1.to_string(),
+            repo: format!("{owner_did}/m"),
+            publisher_did: owner_did.to_string(),
+            license: "mit".to_string(),
+            parent: None,
+            files: vec![],
+            reconstruction: None,
+        };
+        let manifest_bytes = manifest.to_bytes().expect("manifest bytes");
+        std::fs::create_dir_all(worktree.join(".twigpine")).expect("mkdir");
+        std::fs::write(
+            worktree.join(".twigpine/model-release.json"),
+            &manifest_bytes,
+        )
+        .expect("manifest");
+        git(&["add", ".twigpine"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "manifest",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]);
+
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        crate::test_support::serve_repo_from(&mut state, &pool, owner_did, "m", &worktree);
+        let now = chrono::Utc::now();
+        let record = RepoRecord {
+            id: "repo-id".to_string(),
+            name: "m".to_string(),
+            owner_did: owner_did.to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: worktree.to_string_lossy().to_string(),
+            forked_from: None,
+            machine_id: None,
+        };
+        let release = ReleaseRow {
+            id: 1,
+            repo_id: record.id.clone(),
+            commit_sha: commit,
+            branch: "main".to_string(),
+            publisher_did: owner_did.to_string(),
+            state: "published".to_string(),
+            manifest_sha256: twigpine_core::cid::sha256_hex(&manifest_bytes),
+            failure_reason: None,
+            created_at: now.to_rfc3339(),
+            published_at: Some(now.to_rfc3339()),
+            request_digest: None,
+        };
+        ManifestFixture {
+            _dir: dir,
+            state,
+            record,
+            release,
+            manifest,
+        }
+    }
+
+    /// A state whose acquire takes longer than the configured HTTP wait.
+    fn stalled_state(fixture: &ManifestFixture) -> AppState {
+        let mut stalled = fixture.state.clone();
+        let mut cfg = (*stalled.config).clone();
+        cfg.git_acquire_timeout_secs = 1;
+        stalled.config = Arc::new(cfg);
+        stalled.repo_store = stalled
+            .repo_store
+            .clone()
+            .with_acquire_delay(Duration::from_secs(2));
+        stalled
+    }
+
+    async fn wait_for_no_inflight_acquire(state: &AppState) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while state.repo_store.inflight_acquire_len() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the detached acquisition must complete on its own"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A stalled repo acquire must shed with a retryable 503 on the read
+    /// deadline without taking a download permit, so other HF downloads are
+    /// not starved behind it.
+    #[sqlx::test]
+    async fn git_resolve_bounds_acquire_before_taking_a_download_permit(pool: sqlx::PgPool) {
+        let mut state = crate::test_support::test_state(pool).await;
+        let mut cfg = (*state.config).clone();
+        cfg.git_acquire_timeout_secs = 1;
+        state.config = Arc::new(cfg);
+        state.repo_store = state
+            .repo_store
+            .clone()
+            .with_acquire_delay(Duration::from_secs(2));
+        state.model_download_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        // Hold the only download permit: a handler that takes the permit before
+        // acquiring would wait on it instead of reaching the acquire deadline.
+        let held = state
+            .model_download_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let record = RepoRecord {
+            id: "repo-id".to_string(),
+            name: "m".to_string(),
+            owner_did: "did:key:z6MkHfTestOwner".to_string(),
+            description: None,
+            is_public: true,
+            default_branch: "main".to_string(),
+            created_at: now,
+            updated_at: now,
+            disk_path: "/unused/m".to_string(),
+            forked_from: None,
+            machine_id: None,
+        };
+
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            acquire_git_resolve_source(&state, &record),
+        )
+        .await
+        .expect("the acquire deadline must fire while the download permit is held");
+        let err = outcome.expect_err("a stalled acquire must not serve the file");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the client must get the retryable 503"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the handler must not wait for the download permit"
+        );
+        assert_eq!(
+            state.model_download_semaphore.available_permits(),
+            0,
+            "the held download permit must not have been consumed"
+        );
+        wait_for_no_inflight_acquire(&state).await;
+        drop(held);
+    }
+
+    /// A stalled acquire while loading a manifest must shed with the retryable
+    /// 503 instead of holding the request. The acquisition itself must keep
+    /// running past the wait, and a later call loads the manifest.
+    #[sqlx::test]
+    async fn load_manifest_bounds_acquire_without_cancelling_it(pool: sqlx::PgPool) {
+        let fixture = manifest_fixture(pool, "did:key:z6MkHfTestOwner").await;
+        let stalled = stalled_state(&fixture);
+
+        let err = load_manifest(&stalled, &fixture.record, &fixture.release)
+            .await
+            .expect_err("a stalled acquire must not serve the manifest");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the first request gets the retryable 503"
+        );
+        assert_eq!(
+            stalled.repo_store.inflight_acquire_len(),
+            1,
+            "the detached acquisition must keep running after the HTTP wait expires"
+        );
+        wait_for_no_inflight_acquire(&stalled).await;
+        let loaded = load_manifest(&fixture.state, &fixture.record, &fixture.release)
+            .await
+            .expect("a retry after the acquire completes loads the manifest");
+        assert_eq!(loaded, fixture.manifest);
+    }
+
+    /// Concurrent manifest loads for one repo share one acquisition instead of
+    /// stacking a task per timed-out request.
+    #[sqlx::test]
+    async fn concurrent_manifest_loads_share_one_inflight_acquisition(pool: sqlx::PgPool) {
+        let fixture = manifest_fixture(pool, "did:key:z6MkHfTestCoalesce").await;
+        let stalled = stalled_state(&fixture);
+
+        let run = |state: AppState, record: RepoRecord, release: ReleaseRow| {
+            tokio::spawn(async move { load_manifest(&state, &record, &release).await.map(|_| ()) })
+        };
+        let first = run(
+            stalled.clone(),
+            fixture.record.clone(),
+            fixture.release.clone(),
+        );
+        let second = run(
+            stalled.clone(),
+            fixture.record.clone(),
+            fixture.release.clone(),
+        );
+        for task in [first, second] {
+            let err = task
+                .await
+                .expect("task")
+                .expect_err("a stalled acquire must not serve the manifest");
+            assert_eq!(
+                err.into_response().status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "each caller gets the retryable 503"
+            );
+        }
+        assert_eq!(
+            stalled.repo_store.acquire_starts(),
+            1,
+            "both timed-out loads must share one acquisition"
+        );
+        assert_eq!(
+            stalled.repo_store.inflight_acquire_len(),
+            1,
+            "the shared acquisition must still be running"
+        );
+        wait_for_no_inflight_acquire(&stalled).await;
+        let loaded = load_manifest(&fixture.state, &fixture.record, &fixture.release)
+            .await
+            .expect("the shared acquisition leaves the manifest loadable");
+        assert_eq!(loaded, fixture.manifest);
+    }
 }

@@ -244,6 +244,7 @@ fn build_state(
         git_encrypt_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         pin_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         encrypt_inflight: crate::state::EncryptInflight::new(),
+        blob_path_cache: Default::default(),
         repo_write_leases: crate::state::RepoWriteLeases::new(8),
         git_read_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(16),
         git_push_advert_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(
@@ -559,24 +560,10 @@ impl TestNode {
     }
 
     /// The on-disk path `RepoStore` maps `owner_did`/`name` to, the same
-    /// location [`Self::seed_bare_repo`] creates. `git show`-based release
-    /// reads resolve through the repo row's `disk_path`, so seed the row
-    /// with [`Self::set_repo_disk_path`] after writing objects here.
+    /// location [`Self::seed_bare_repo`] creates.
     pub fn repo_git_dir(&self, owner_did: &str, name: &str) -> PathBuf {
         let slug = owner_did.replace([':', '/'], "_");
         self.repos_dir.join(&slug).join(format!("{name}.git"))
-    }
-
-    /// Repoint a repo row's `disk_path` (seeded as a `/tmp` placeholder) at a
-    /// real on-disk git directory, so `git show`-backed paths like the model
-    /// durability worker's manifest/sig reads resolve.
-    pub async fn set_repo_disk_path(&self, repo_id: &str, path: &std::path::Path) {
-        sqlx::query("UPDATE repos SET disk_path = $1 WHERE id = $2")
-            .bind(path.to_string_lossy().to_string())
-            .bind(repo_id)
-            .execute(self.db.pool())
-            .await
-            .expect("set repo disk_path");
     }
 
     /// Seed a published release row with its real pointer fields (unlike
