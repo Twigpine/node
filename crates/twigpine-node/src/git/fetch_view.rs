@@ -116,25 +116,51 @@ impl RefSnapshot {
         // a non-commit want. Ask each kind its own question: commits must be
         // reachable from the tips, blobs and trees must be among the objects the
         // tips reach. A tag no ref names cannot be reached from a commit.
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
+        for want in pending {
+            if seen.insert(want) {
+                unique.push(want);
+            }
+        }
+        let mut kinds_input = String::new();
+        for want in &unique {
+            kinds_input.push_str(want);
+            kinds_input.push('\n');
+        }
+        let (status, kinds_out, _) = run_bounded_git_raw_with_env(
+            git_bin,
+            &["cat-file", "--batch-check"],
+            repo_path,
+            kinds_input.as_bytes(),
+            deadline,
+            NO_REPLACE,
+        )?;
+        if !status.success() {
+            return Ok(false);
+        }
+        let kinds_text = String::from_utf8_lossy(&kinds_out);
+        let mut kinds_lines = kinds_text.lines();
         let mut commits = Vec::new();
         let mut objects = Vec::new();
-        for want in pending {
-            let (status, kind, _) = run_bounded_git_raw_with_env(
-                git_bin,
-                &["cat-file", "-t", want],
-                repo_path,
-                b"",
-                deadline,
-                NO_REPLACE,
-            )?;
-            if !status.success() {
+        for want in unique {
+            let Some(line) = kinds_lines.next() else {
+                return Ok(false);
+            };
+            let mut fields = line.split_whitespace();
+            let oid = fields.next().unwrap_or_default();
+            let kind = fields.next().unwrap_or_default();
+            if !oid.eq_ignore_ascii_case(want) {
                 return Ok(false);
             }
-            match String::from_utf8_lossy(&kind).trim() {
+            match kind {
                 "commit" => commits.push(want),
                 "blob" | "tree" => objects.push(want),
                 _ => return Ok(false),
             }
+        }
+        if kinds_lines.next().is_some() {
+            return Ok(false);
         }
         if !commits.is_empty() && !self.commits_covered(&commits, repo_path, git_bin, deadline)? {
             return Ok(false);
