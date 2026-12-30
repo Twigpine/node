@@ -11937,6 +11937,11 @@ pub(crate) mod tests {
     /// U6 / gap G. A reconciliation HEAD that FAILS is collapsed into "the
     /// archive is not ours" and answered with a permanent name conflict, so a
     /// storage blip burns the fork name.
+    ///
+    /// The clone was durably marked unresolved before the upload, so it must
+    /// survive the unanswered reconciliation: dropping it would discard the only
+    /// local copy under an attempt id the stamp just recorded. Once the store can
+    /// answer again, a retry resumes that attempt and finishes the fork.
     #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn a_fork_whose_reconciliation_head_fails_after_a_lost_precondition_is_refused_retryably(
@@ -11962,20 +11967,55 @@ pub(crate) mod tests {
             "a fork whose reconciliation HEAD failed must be refused retryably, not \
              reported as a permanent name conflict, got {err:?}"
         );
+        let clone = repos
+            .path()
+            .join(owner_slug_of(forker))
+            .join("headfail.git");
         assert!(
-            !repos
-                .path()
-                .join(owner_slug_of(forker))
-                .join("headfail.git")
-                .exists(),
-            "a refused precondition proves this attempt's PUT never landed, so its clone \
-             protects nothing and must not wedge the fork name against the retry the 503 \
-             invites"
+            clone.is_dir(),
+            "the durably stamped clone must survive an unanswered reconciliation"
+        );
+        let stamp = fork_attempt_path(&clone).expect("a clone has a stamp path");
+        let stamp_text = std::fs::read_to_string(&stamp).expect("the unresolved stamp survives");
+        assert!(
+            unresolved_fork(&clone).is_some(),
+            "the multi-line unresolved stamp must remain resumable, got {stamp_text:?}"
         );
         assert_eq!(
             mock.deletes(),
             0,
             "nothing may be compensated on an unanswered reconciliation"
+        );
+
+        // Once the store can answer again, the object under the key turns out to
+        // be this attempt's own archive: the retry resumes the kept clone and
+        // completes the fork under the same attempt id.
+        let attempt = stamp_text
+            .lines()
+            .next()
+            .expect("the first stamp line is the attempt id");
+        let landed = TempDir::new().unwrap();
+        marked_repo(landed.path(), "first attempt");
+        mock_tigris(&mock)
+            .upload_tracked(
+                &owner_slug_of(forker),
+                "headfail",
+                landed.path(),
+                UploadPrecondition::Unconditional,
+                PublishAttemptId::from_owned(attempt),
+                None,
+            )
+            .await
+            .expect("seed this attempt's landed archive");
+
+        let (status, id) = do_fork(&state, source_owner, "src", forker, "headfail")
+            .await
+            .expect("the retry resumes and completes the fork");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(id, attempt, "the row belongs to the resumed attempt");
+        assert!(
+            !fork_attempt_path(&clone).unwrap().exists(),
+            "a committed fork carries no attempt stamp"
         );
 
         mock.shutdown();
