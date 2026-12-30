@@ -2153,6 +2153,112 @@ mod tests {
         );
     }
 
+    /// A cleanup that deletes the pin and then races a newer re-arm must not
+    /// clear the re-armed pending flag.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn a_cleanup_completion_does_not_erase_a_late_rearm_after_deletion(pool: sqlx::PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, release_id, commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("write ref");
+        let owner_did = state
+            .db
+            .get_repo_by_id("r1")
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_did;
+        state.repo_store = state.repo_store.clone().with_acquire_busy(true);
+        reject_release(&state, release_id, "test")
+            .await
+            .expect("reject");
+        state.repo_store = state.repo_store.clone().with_acquire_busy(false);
+
+        let real_git = String::from_utf8(
+            std::process::Command::new("which")
+                .arg("git")
+                .output()
+                .expect("which git")
+                .stdout,
+        )
+        .expect("utf-8");
+        let deleted = dir.path().join("ref-deleted");
+        let resume = dir.path().join("resume-cleanup");
+        let shim = dir.path().join("fake-git");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"update-ref\" ] && [ \"$2\" = \"-d\" ]; then\n  {git} \"$@\" || exit $?\n  : > '{deleted}'\n  while [ ! -e '{resume}' ]; do sleep 0.01; done\n  exit 0\nfi\nexec {git} \"$@\"\n",
+                git = real_git.trim(),
+                deleted = deleted.display(),
+                resume = resume.display(),
+            ),
+        )
+        .expect("shim");
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        state.git_bin = shim.to_str().expect("utf-8 path").to_string();
+
+        let task = {
+            let state = state.clone();
+            let owner_did = owner_did.clone();
+            let commit = commit.clone();
+            tokio::spawn(async move {
+                cleanup_rejected_release_ref(&state, release_id, &owner_did, "model", &commit).await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !deleted.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cleanup must reach the ref delete"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // The verifier wrote its pin late and then re-armed cleanup on a
+        // publish error, while this cleanup is paused after deleting the ref.
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("late ref write");
+        state
+            .db
+            .model_mark_rejected_ref_cleanup_pending(release_id)
+            .await
+            .expect("late re-arm");
+        std::fs::write(&resume, "go").expect("resume cleanup");
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("cleanup finishes")
+            .expect("cleanup task");
+
+        assert!(
+            ref_exists(dir.path(), &commit).await,
+            "the late-written pin is still there"
+        );
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(
+            pending,
+            "the older cleanup completion must not clear the newer re-arm"
+        );
+
+        state.git_bin = "git".to_string();
+        cleanup_rejected_release_ref(&state, release_id, &owner_did, "model", &commit).await;
+        assert!(
+            !ref_exists(dir.path(), &commit).await,
+            "the re-armed cleanup removes the late pin"
+        );
+    }
+
     /// If a rejection that reached the error limit cannot settle (e.g. a
     /// transient database failure), its reason stays pending and the next pass
     /// retries the reject instead of restarting verification.
