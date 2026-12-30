@@ -21,7 +21,7 @@ use twigpine_core::model::reconstruction::{
     BlockEntry, ChunkMeta, FileEntry, Reconstruction, Term,
 };
 use twigpine_core::model::RECONSTRUCTION_SCHEMA_V1;
-use twigpine_node::test_harness::spawn_node;
+use twigpine_node::test_harness::{spawn_node, TestNode};
 
 fn owner_with_signing(seed: u8) -> (Keypair, ed25519_dalek::SigningKey) {
     let seed_bytes = [seed; 32];
@@ -82,13 +82,12 @@ fn make_release_repo(
     run_git(dir, &["rev-parse", "HEAD"])
 }
 
-async fn set_disk_path(pool: &sqlx::PgPool, repo_id: &str, dir: &std::path::Path) {
-    sqlx::query("UPDATE repos SET disk_path = $1 WHERE id = $2")
-        .bind(dir.to_str().expect("utf-8 temp path"))
-        .bind(repo_id)
-        .execute(pool)
-        .await
-        .expect("update disk_path");
+/// The directory the node serves the repo from. The seeded row's `disk_path`
+/// names no real directory, so a read that trusts it fails.
+fn repo_dir(node: &TestNode, owner_did: &str, name: &str) -> std::path::PathBuf {
+    let dir = node.repo_git_dir(owner_did, name);
+    std::fs::create_dir_all(&dir).expect("create repo dir");
+    dir
 }
 
 /// Insert a published release row with the real manifest sha (the seeded
@@ -156,7 +155,7 @@ struct Fixture {
 /// object.
 #[allow(clippy::too_many_arguments)]
 async fn seed_release(
-    node: &twigpine_node::test_harness::TestNode,
+    node: &TestNode,
     pool: &sqlx::PgPool,
     owner_did: &str,
     signing: &ed25519_dalek::SigningKey,
@@ -283,17 +282,13 @@ async fn seed_release(
     let manifest_sha = sha256_hex(&manifest_bytes);
     let sig = twigpine_core::model::manifest::sign(signing, &manifest_bytes);
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = repo_dir(node, owner_did, repo_name);
     let git_files: Vec<(&str, &[u8])> = files
         .iter()
         .filter(|(_, _, s, _)| *s == StorageKind::Git)
         .map(|(p, d, _, _)| (p.as_str(), d.as_slice()))
         .collect();
-    let commit = make_release_repo(dir.path(), &manifest_bytes, &sig, &git_files);
-    set_disk_path(pool, repo_id, dir.path()).await;
-    // Keep the tempdir alive past this function: the git dir must outlive
-    // the test's HTTP calls.
-    let _dir_path = dir.keep();
+    let commit = make_release_repo(&dir, &manifest_bytes, &sig, &git_files);
 
     seed_published_release(
         pool,
@@ -556,9 +551,8 @@ async fn pickle_entries_marked_unsafe(pool: sqlx::PgPool) {
     };
     let manifest_bytes = manifest.to_bytes().unwrap();
     let sig = twigpine_core::model::manifest::sign(&signing, &manifest_bytes);
-    let dir = tempfile::tempdir().unwrap();
-    let commit = make_release_repo(dir.path(), &manifest_bytes, &sig, &[("model.pkl", &pickle)]);
-    set_disk_path(&pool, &repo_id, dir.path()).await;
+    let dir = repo_dir(&node, &owner_did, "m");
+    let commit = make_release_repo(&dir, &manifest_bytes, &sig, &[("model.pkl", &pickle)]);
     seed_published_release(
         &pool,
         &repo_id,
@@ -673,11 +667,6 @@ async fn model_info_follows_main_not_repo_wide_newest(pool: sqlx::PgPool) {
         "main",
     )
     .await;
-    let dir_main: (String,) = sqlx::query_as("SELECT disk_path FROM repos WHERE id = $1")
-        .bind(&repo_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     // A later release on another branch gets the higher row id.
     let on_dev = seed_release(
         &node,
@@ -692,16 +681,6 @@ async fn model_info_follows_main_not_repo_wide_newest(pool: sqlx::PgPool) {
     )
     .await;
     assert_ne!(on_main.commit, on_dev.commit);
-    // Serve both commits from the one on-disk repo.
-    let dir_dev: (String,) = sqlx::query_as("SELECT disk_path FROM repos WHERE id = $1")
-        .bind(&repo_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    run_git(
-        std::path::Path::new(&dir_dev.0),
-        &["fetch", "-q", &dir_main.0, "main"],
-    );
 
     for path in [
         info_path(&owner_did, "m"),
@@ -791,12 +770,7 @@ async fn later_commit_does_not_move_hf_main(pool: sqlx::PgPool) {
     .await;
 
     // A second, unrelated commit on the same on-disk repo.
-    let record = sqlx::query_as::<_, (String,)>("SELECT disk_path FROM repos WHERE id = $1")
-        .bind(&repo_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let dir = std::path::PathBuf::from(&record.0);
+    let dir = repo_dir(&node, &owner_did, "m");
     std::fs::write(dir.join("later.txt"), b"not a release").unwrap();
     run_git(&dir, &["add", "-A"]);
     run_git(

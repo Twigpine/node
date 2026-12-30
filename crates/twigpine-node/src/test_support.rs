@@ -47,6 +47,25 @@ pub(crate) async fn test_state(pool: PgPool) -> AppState {
     build_state(db, pool)
 }
 
+/// Make `state.repo_store` hand out `tree`, a repo already initialised there, as
+/// the local copy of `owner_did`/`name`.
+#[cfg(all(test, unix))]
+pub(crate) fn serve_repo_from(
+    state: &mut AppState,
+    pool: &PgPool,
+    owner_did: &str,
+    name: &str,
+    tree: &std::path::Path,
+) {
+    let root = tree.join(".git/test-repo-store");
+    let path = crate::git::repo_store::validated_repo_disk_path(&root, owner_did, name)
+        .expect("repo path")
+        .into_path_buf();
+    std::fs::create_dir_all(path.parent().expect("owner dir")).expect("create owner dir");
+    std::os::unix::fs::symlink(tree, &path).expect("link repo tree");
+    state.repo_store = crate::git::repo_store::RepoStore::for_testing(root, pool.clone());
+}
+
 /// [`test_state`] with an explicit config override, so a test that depends on a
 /// setting pins it rather than inheriting whatever the environment supplies.
 ///
