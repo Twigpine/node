@@ -6810,6 +6810,14 @@ pub async fn fork_repo(
                     &kept.attempt,
                 )
                 .await;
+            if disk_path.exists() {
+                tracing::warn!(
+                    fork = %fork_name,
+                    path = %disk_path.display(),
+                    "discarded fork clone is still on disk; refusing to clone over it"
+                );
+                return Err(AppError::RepoUnavailable);
+            }
             None
         }
         unresolved => unresolved,
@@ -6874,6 +6882,30 @@ pub async fn fork_repo(
                 "git clone --mirror failed: {stderr}"
             )));
         }
+    }
+
+    // The clone is now complete. Mark it unresolved BEFORE the upload starts:
+    // if marking fails, the guard's Drop can still remove this untouched clone
+    // and the fork name stays free with no archive possibly written. Once the
+    // mark is durable, an ambiguous upload outcome needs no further stamp write
+    // and a retry can resume this exact clone.
+    if let Err(e) = crate::git::repo_store::mark_fork_unresolved(
+        disk_path.as_path(),
+        &crate::git::repo_store::UnresolvedForkClone {
+            attempt: attempt.clone(),
+            source_id: source.id.clone(),
+            source_policy,
+        },
+    ) {
+        tracing::warn!(
+            forker = %forker_did,
+            fork = %fork_name,
+            err = %e,
+            "could not mark the fork clone as unresolved; refusing before upload"
+        );
+        return Err(AppError::Internal(
+            anyhow::Error::new(e).context("could not mark the fork clone as unresolved"),
+        ));
     }
 
     // Upload fork to Tigris. Create-only: a refused precondition means an orphan
@@ -6982,14 +7014,6 @@ pub async fn fork_repo(
                     // guard is what preserves the only local copy.
                     Ok(false) | Err(_) => {
                         clone_guard.disarm();
-                        crate::git::repo_store::mark_fork_unresolved(
-                            disk_path.as_path(),
-                            &crate::git::repo_store::UnresolvedForkClone {
-                                attempt: attempt.clone(),
-                                source_id: source.id.clone(),
-                                source_policy,
-                            },
-                        );
                         tracing::warn!(
                             forker = %forker_did,
                             fork = %fork_name,

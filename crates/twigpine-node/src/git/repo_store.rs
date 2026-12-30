@@ -1693,9 +1693,15 @@ pub(crate) struct UnresolvedForkClone {
 ///
 /// Written aside and renamed: a failed write must not cost the clone the stamp
 /// it already has.
-pub(crate) fn mark_fork_unresolved(disk_path: &Path, fork: &UnresolvedForkClone) {
+pub(crate) fn mark_fork_unresolved(
+    disk_path: &Path,
+    fork: &UnresolvedForkClone,
+) -> std::io::Result<()> {
     let Some(path) = fork_attempt_path(disk_path) else {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "fork disk path has no stamp location",
+        ));
     };
     let staged = path.with_extension("fork-attempt.new");
     let stamp = format!(
@@ -1708,7 +1714,9 @@ pub(crate) fn mark_fork_unresolved(disk_path: &Path, fork: &UnresolvedForkClone)
             err = %e,
             "failed to mark the kept fork clone as unresolved: a retry will not resume it"
         );
+        return Err(e);
     }
+    Ok(())
 }
 
 /// The clone `mark_fork_unresolved` kept, if it is still on disk. Read under the
@@ -10267,6 +10275,88 @@ pub(crate) mod tests {
         mock.shutdown();
     }
 
+    /// A fork whose unresolved stamp cannot be written is refused BEFORE the
+    /// upload starts, so the untouched clone is removed and no archive can be
+    /// left behind under the fork's key.
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn a_fork_that_cannot_mark_its_clone_unresolved_refuses_before_upload(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let repos = TempDir::new().unwrap();
+        let source_owner = "did:key:z6MkForkSourceEEEEEEEEEEEEEEEEEEEEEEEEEE";
+        let forker = "did:key:z6MkForkerStampFailAAAAAAAAAAAAAAAAAAAAAAA";
+        let state = fork_state(&mock, &pool, repos.path(), source_owner, "src").await;
+
+        let clone = repos
+            .path()
+            .join(owner_slug_of(forker))
+            .join("unstamped.git");
+        let staged = fork_attempt_path(&clone)
+            .unwrap()
+            .with_extension("fork-attempt.new");
+        std::fs::create_dir_all(&staged).unwrap();
+
+        let err = do_fork(&state, source_owner, "src", forker, "unstamped")
+            .await
+            .expect_err("a fork that cannot stamp its clone must fail");
+        assert!(
+            matches!(err, crate::error::AppError::Internal(_)),
+            "{err:?}"
+        );
+        assert!(
+            !clone.exists(),
+            "the untouched clone is removed when the stamp cannot be written"
+        );
+        assert!(
+            mock.object_for(&owner_slug_of(forker), "unstamped")
+                .is_none(),
+            "nothing may be uploaded before the clone is marked unresolved"
+        );
+        mock.shutdown();
+    }
+
+    /// If the discarded clone cannot be removed, the retry refuses instead of
+    /// cloning into the occupied path.
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn a_failed_discard_removal_does_not_clone_over_the_kept_clone(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fork = UnresolvedFork::with_source(&pool, true).await;
+        let source = source_repo(&fork.state).await;
+        let blocked = fork.clone.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("file"), "x").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        let err = fork
+            .retry()
+            .await
+            .expect_err("the discarded clone is still on disk");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+        assert!(
+            fork.clone.join("marker").exists(),
+            "the handler must not clone over the kept clone"
+        );
+        assert!(
+            fork.mock
+                .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+                .is_none(),
+            "no new archive was published"
+        );
+
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fork.mock.shutdown();
+    }
+
     /// A fork of `src` whose publish outcome is unknown, so its clone was kept.
     /// `marker` is a file only that clone has: a re-clone would not carry it.
     #[cfg(feature = "s3")]
@@ -10691,7 +10781,7 @@ pub(crate) mod tests {
             source_id: "source-id".to_string(),
             source_policy: 7,
         };
-        mark_fork_unresolved(&disk, &kept);
+        mark_fork_unresolved(&disk, &kept).unwrap();
         assert!(unresolved_fork(&disk).is_none(), "no clone on disk");
 
         std::fs::create_dir_all(&disk).unwrap();
