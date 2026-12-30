@@ -1,3 +1,4 @@
+use super::visibility_pack::NO_REPLACE;
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -949,8 +950,10 @@ pub fn sideband_error(message: &str) -> Vec<u8> {
     packet
 }
 
-/// Run `rev-list --objects --all` under `timeout` and return the reachable object
-/// ids minus the withheld blobs. Runs under [`drive_git_child`] (async, with the
+/// Run `rev-list --objects` from `tips` under `timeout` and return the reachable
+/// object ids minus the withheld blobs. `tips` must be the ones `withheld` was
+/// computed from: resolving the refs again here would send a hidden file that was
+/// pushed in between. Runs under [`drive_git_child`] (async, with the
 /// `tokio::time::timeout` + `process_group(0)` + [`KillGroupOnDrop`] teardown), so a
 /// hung/slow enumeration is duration-bounded and reaped on client disconnect just
 /// like the pack-objects stage. A bare blocking `Command::output()` inside a
@@ -961,18 +964,22 @@ async fn rev_list_keep(
     git_bin: &str,
     repo_path: &Path,
     withheld: &HashSet<String>,
+    tips: &[String],
     timeout: Duration,
     admission: Option<AdmissionGuard>,
 ) -> Result<(Vec<String>, Option<AdmissionGuard>)> {
     let mut command = Command::new(git_bin);
     command
-        .args(["rev-list", "--objects", "--all"])
+        .args(["rev-list", "--objects", "--stdin"])
+        .envs(NO_REPLACE.iter().copied())
         .current_dir(repo_path);
+    let mut input = tips.join("\n");
+    input.push('\n');
     // The filtered-serve caller's admission rides through drive_git_child so a
     // disconnect mid-enumeration keeps the permits held until the rev-list group is
     // reaped; on success the guard comes back for the pack-objects stage (F1).
     let (stdout, admission) =
-        drive_git_child(command, Bytes::new(), timeout, "rev-list", admission).await?;
+        drive_git_child(command, input.into(), timeout, "rev-list", admission).await?;
     let mut keep = Vec::new();
     for line in String::from_utf8_lossy(&stdout).lines() {
         let oid = line.split_whitespace().next().unwrap_or("");
@@ -984,7 +991,7 @@ async fn rev_list_keep(
     Ok((keep, admission))
 }
 
-/// Build a packfile containing every object reachable from all refs EXCEPT the
+/// Build a packfile containing every object reachable from `tips` EXCEPT the
 /// given blob OIDs. Commits and trees are always included, so SHAs stay intact;
 /// only the named blobs are dropped.
 ///
@@ -1006,6 +1013,7 @@ pub async fn build_filtered_pack(
     git_bin: &str,
     repo_path: &Path,
     withheld: &HashSet<String>,
+    tips: &[String],
     timeout: Duration,
     admission: Option<AdmissionGuard>,
 ) -> Result<(Vec<u8>, Option<AdmissionGuard>)> {
@@ -1016,6 +1024,7 @@ pub async fn build_filtered_pack(
         git_bin,
         repo_path,
         withheld,
+        tips,
         deadline.saturating_duration_since(Instant::now()),
         admission,
     )
@@ -1055,12 +1064,13 @@ pub async fn build_filtered_pack(
 ///
 /// Reply only `NAK` until the client sends `done`. We don't use `want`/`have`
 /// lines to choose objects: the final round gets `NAK` and a self-contained pack
-/// across all refs minus the withheld blobs.
+/// across `tips` minus the withheld blobs.
 pub async fn upload_pack_excluding(
     git_bin: &str,
     repo_path: &Path,
     request_body: Bytes,
     withheld: &HashSet<String>,
+    tips: &[String],
     timeout: Duration,
     admission: Option<AdmissionGuard>,
 ) -> Result<(Response, bool)> {
@@ -1076,7 +1086,7 @@ pub async fn upload_pack_excluding(
     // injectable for the same fake-git testing reason as `run_git_service`
     // (production passes the configured git binary).
     let (pack, admission) =
-        build_filtered_pack(git_bin, repo_path, withheld, timeout, admission).await?;
+        build_filtered_pack(git_bin, repo_path, withheld, tips, timeout, admission).await?;
     // Both git stages are done and their groups reaped; release admission before the
     // pure in-memory response framing below.
     drop(admission);
@@ -1132,6 +1142,28 @@ pub(crate) fn request_finalizes_fetch(body: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// The payloads of the pkt-lines in `body`, across flush and delimiter packets,
+/// up to the first malformed length.
+pub(crate) fn pkt_line_payloads(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = body;
+    std::iter::from_fn(move || loop {
+        let header = rest.get(..4)?;
+        if !header.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let len = usize::from_str_radix(std::str::from_utf8(header).ok()?, 16).ok()?;
+        match len {
+            0..=2 => rest = &rest[4..],
+            3 => return None,
+            _ => {
+                let payload = rest.get(4..len)?;
+                rest = &rest[len..];
+                return Some(payload);
+            }
+        }
+    })
 }
 
 /// True if `needle` occurs anywhere in `haystack`. Small substring scan used to
@@ -1331,6 +1363,18 @@ mod tests {
     }
 
     /// List OIDs in a pack by writing it to a temp dir and running verify-pack.
+    /// For fake gits, which do not read the tips they are given.
+    static FAKE_TIPS: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec!["deadbeef".repeat(5)]);
+
+    fn tips_of(repo: &std::path::Path) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        crate::git::fetch_view::RefSnapshot::read(repo, "git", deadline)
+            .unwrap()
+            .tips()
+            .to_vec()
+    }
+
     pub(super) fn pack_object_ids(pack: &[u8]) -> std::collections::HashSet<String> {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.pack");
@@ -1401,10 +1445,16 @@ mod tests {
         let mut withheld = std::collections::HashSet::new();
         withheld.insert(secret.clone());
 
-        let (pack, _admission) =
-            build_filtered_pack("git", &bare, &withheld, Duration::from_secs(30), None)
-                .await
-                .unwrap();
+        let (pack, _admission) = build_filtered_pack(
+            "git",
+            &bare,
+            &withheld,
+            &tips_of(&bare),
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
         let ids = pack_object_ids(&pack);
         assert!(ids.contains(&public), "public blob must be in the pack");
         assert!(
@@ -1471,6 +1521,7 @@ mod tests {
             &bare,
             req.into(),
             &withheld,
+            &tips_of(&bare),
             Duration::from_secs(30),
             None,
         )
@@ -1534,6 +1585,7 @@ mod tests {
                 &bare,
                 request.into(),
                 &withheld,
+                &tips_of(&bare),
                 Duration::from_secs(30),
                 None,
             )
@@ -1575,6 +1627,7 @@ mod tests {
             &st.repo,
             body,
             &st.withheld,
+            &tips_of(&st.repo),
             Duration::from_secs(30),
             None,
         )
@@ -2153,7 +2206,14 @@ mod tests {
         for i in 0..FAKE_GIT_RETRY_ATTEMPTS {
             let result = tokio::time::timeout(
                 Duration::from_secs(10),
-                build_filtered_pack(git_bin, repo_path, withheld, stage_timeout, None),
+                build_filtered_pack(
+                    git_bin,
+                    repo_path,
+                    withheld,
+                    &FAKE_TIPS,
+                    stage_timeout,
+                    None,
+                ),
             )
             .await
             .expect(
@@ -2451,7 +2511,7 @@ mod tests {
         // grandchild inherits (holds open) the stdout pipe, so drive_git_child's
         // read_to_end blocks and the future stays pending until we drop it.
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  pack-objects) sleep 300 &\nprintf '%s\\n%s\\n' \"$$\" \"$!\" > \"{}\"\nwait ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  rev-list) cat >/dev/null; echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  pack-objects) sleep 300 &\nprintf '%s\\n%s\\n' \"$$\" \"$!\" > \"{}\"\nwait ;;\n  *) exit 1 ;;\nesac\n",
             pidfile.display()
         );
         let git_bin = write_fake_git(tmp.path(), &body);
@@ -2476,6 +2536,7 @@ mod tests {
                     git_bin.to_str().unwrap(),
                     tmp.path(),
                     &withheld,
+                    &FAKE_TIPS,
                     Duration::from_secs(60),
                     Some(admission),
                 ));
@@ -2602,6 +2663,7 @@ mod tests {
             git_bin.to_str().unwrap(),
             tmp.path(),
             &withheld,
+            &FAKE_TIPS,
             Duration::from_secs(60),
             Some(guard),
         ));
@@ -2675,6 +2737,7 @@ mod tests {
             &bare,
             Bytes::from_static(b"00000009done\n"),
             &withheld,
+            &tips_of(&bare),
             Duration::from_secs(30),
             Some(guard),
         )
@@ -2697,7 +2760,7 @@ mod tests {
     async fn build_filtered_pack_releases_admission_after_rev_list_failure() {
         let tmp = tempfile::TempDir::new().unwrap();
         let body =
-            "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo boom >&2; exit 2 ;;\n  *) : ;;\nesac\nexit 0\n";
+            "#!/bin/sh\ncase \"$1\" in\n  rev-list) cat >/dev/null; echo boom >&2; exit 2 ;;\n  *) : ;;\nesac\nexit 0\n";
         let git_bin = write_fake_git(tmp.path(), body);
         let withheld = HashSet::new();
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -2708,6 +2771,7 @@ mod tests {
                 git_bin.to_str().unwrap(),
                 tmp.path(),
                 &withheld,
+                &FAKE_TIPS,
                 Duration::from_secs(30),
                 Some(guard),
             )
@@ -2747,7 +2811,7 @@ mod tests {
     async fn build_filtered_pack_recovers_admission_after_pack_objects_timeout() {
         let tmp = tempfile::TempDir::new().unwrap();
         // rev-list returns one oid fast (guard handed back); pack-objects hangs.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  pack-objects) sleep 300 ;;\n  *) exit 1 ;;\nesac\n";
+        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) cat >/dev/null; echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  pack-objects) sleep 300 ;;\n  *) exit 1 ;;\nesac\n";
         let git_bin = write_fake_git(tmp.path(), body);
         let withheld = HashSet::new();
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -2760,6 +2824,7 @@ mod tests {
                     git_bin.to_str().unwrap(),
                     tmp.path(),
                     &withheld,
+                    &FAKE_TIPS,
                     Duration::from_millis(200),
                     Some(guard),
                 ),

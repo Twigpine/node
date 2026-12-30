@@ -5,6 +5,7 @@
 //! clears. The replication pin path uses [`withheld_object_oids_bounded`] so a
 //! withheld-subtree tree is not exported to public IPFS (#172).
 
+use super::fetch_view::RefSnapshot;
 use crate::db::VisibilityRule;
 use crate::visibility::{visibility_check, Decision};
 use anyhow::{Context, Result};
@@ -15,7 +16,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// A (oid, path) pair for a git object reachable in the repo walk.
-type ObjectPath = (String, String);
+pub(super) type ObjectPath = (String, String);
 
 /// Four sets derived from one walk: allowed blobs, allowed trees, all blob OIDs,
 /// all tree OIDs.
@@ -322,8 +323,32 @@ pub(crate) fn run_bounded_git_streaming(
     deadline: Instant,
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+    run_bounded_git_streaming_with_env(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        &[],
+        on_chunk,
+    )
+}
+
+/// [`run_bounded_git_streaming`] with extra environment variables.
+#[cfg(unix)]
+pub(super) fn run_bounded_git_streaming_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+    on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+    let mut command = git_child_command(git_bin, args, repo_path, false, &[]);
+    command.envs(env.iter().copied());
     run_bounded_git_sink_impl(
-        git_child_command(git_bin, args, repo_path, false, &[]),
+        command,
         args.first().copied().unwrap_or("git"),
         stdin_bytes,
         deadline,
@@ -342,7 +367,30 @@ pub(crate) fn run_bounded_git_streaming(
     deadline: Instant,
     on_chunk: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
-    let (status, out, err) = run_bounded_git_raw(git_bin, args, repo_path, stdin_bytes, deadline)?;
+    run_bounded_git_streaming_with_env(
+        git_bin,
+        args,
+        repo_path,
+        stdin_bytes,
+        deadline,
+        &[],
+        on_chunk,
+    )
+}
+
+/// Non-Unix fallback: buffers, then delivers the output to the sink in one piece.
+#[cfg(not(unix))]
+pub(super) fn run_bounded_git_streaming_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+    on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+    let (status, out, err) =
+        run_bounded_git_raw_with_env(git_bin, args, repo_path, stdin_bytes, deadline, env)?;
     let stopped = !on_chunk(&out);
     Ok((status, err, stopped))
 }
@@ -424,6 +472,25 @@ pub(crate) fn run_bounded_git_raw_isolated_https_with_config(
     )
 }
 
+/// Read objects as stored. `git upload-pack` ignores `refs/replace/*`, so a walk
+/// deciding what it may serve has to ignore them too.
+pub(super) const NO_REPLACE: &[(&str, &str)] = &[("GIT_NO_REPLACE_OBJECTS", "1")];
+
+/// [`run_bounded_git_raw`] with extra environment variables.
+pub(super) fn run_bounded_git_raw_with_env(
+    git_bin: &str,
+    args: &[&str],
+    repo_path: &Path,
+    stdin_bytes: &[u8],
+    deadline: Instant,
+    env: &[(&str, &str)],
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut command = git_child_command(git_bin, args, repo_path, false, &[]);
+    command.envs(env.iter().copied());
+    let label = args.first().copied().unwrap_or("git");
+    run_bounded_git_raw_impl(command, label, stdin_bytes, deadline)
+}
+
 /// Bounded git returning only stdout, `bail!`ing on any nonzero exit. The thin
 /// wrapper the walk callers use. Probes that must distinguish exit classes —
 /// `git cat-file` absence vs an object-store access failure — call
@@ -447,9 +514,8 @@ pub(crate) fn run_bounded_git_with_env(
     env: &[(&str, &str)],
 ) -> Result<Vec<u8>> {
     let label = args.first().copied().unwrap_or("git");
-    let mut command = git_child_command(git_bin, args, repo_path, false, &[]);
-    command.envs(env.iter().copied());
-    let (status, out, err) = run_bounded_git_raw_impl(command, label, stdin_bytes, deadline)?;
+    let (status, out, err) =
+        run_bounded_git_raw_with_env(git_bin, args, repo_path, stdin_bytes, deadline, env)?;
     if !status.success() {
         anyhow::bail!("git {label} failed: {}", String::from_utf8_lossy(&err));
     }
@@ -895,12 +961,13 @@ fn walk_tree_oids_inner(
     // filtered pack serves trees by OID, so omitting the tree
     // would let a withheld subtree leak its parent.
     budget.insert_tree(trees, (tree_oid.to_string(), String::new()))?;
-    let ls = run_bounded_git(
+    let ls = run_bounded_git_with_env(
         git_bin,
         &["ls-tree", "-z", tree_oid],
         repo_path,
         b"",
         deadline,
+        NO_REPLACE,
     )?;
     budget.check_output(ls.len())?;
     let stdout = match std::str::from_utf8(&ls) {
@@ -966,6 +1033,29 @@ fn walk_tree_oids_inner(
 }
 fn blob_paths(repo_path: &Path, git_bin: &str, timeout: Duration) -> Result<Vec<ObjectPath>> {
     blob_paths_until(repo_path, git_bin, Instant::now() + timeout)
+}
+
+/// [`blob_paths`] over exactly what `snapshot` reaches, with objects read as
+/// stored, so the result matches a pack built from the same snapshot.
+pub(super) fn blob_paths_at(
+    repo_path: &Path,
+    git_bin: &str,
+    deadline: Instant,
+    snapshot: &RefSnapshot,
+) -> Result<Vec<ObjectPath>> {
+    let mut out = object_paths_at(repo_path, git_bin, deadline, snapshot.tips())?.blobs;
+    let mut budget = WalkBudget::unbounded();
+    let nc = classify_ref_targets(
+        repo_path,
+        git_bin,
+        &snapshot.refs,
+        deadline,
+        &mut budget,
+        TagChains::Skip,
+    )?;
+    out.extend(nc.blobs);
+    out.extend(nc.trees);
+    Ok(out.into_iter().collect())
 }
 
 fn blob_paths_until(repo_path: &Path, git_bin: &str, deadline: Instant) -> Result<Vec<ObjectPath>> {
@@ -1144,10 +1234,18 @@ pub(crate) fn non_commit_ref_sets(
     budget: &mut WalkBudget,
     tag_chains: TagChains,
 ) -> Result<NonCommitRefSets> {
-    let mut blobs: HashSet<ObjectPath> = HashSet::new();
-    let mut trees: HashSet<ObjectPath> = HashSet::new();
-    let mut tag_oids: Vec<String> = Vec::new();
-    let refs_out = run_bounded_git(
+    let refs = list_ref_targets(repo_path, git_bin, deadline)?;
+    budget.check_output(refs.len())?;
+    classify_ref_targets(repo_path, git_bin, &refs, deadline, budget, tag_chains)
+}
+
+/// One line per ref: its target and type, then the peeled pair for a tag.
+pub(super) fn list_ref_targets(
+    repo_path: &Path,
+    git_bin: &str,
+    deadline: Instant,
+) -> Result<String> {
+    let out = run_bounded_git_with_env(
         git_bin,
         &[
             "for-each-ref",
@@ -1156,10 +1254,24 @@ pub(crate) fn non_commit_ref_sets(
         repo_path,
         b"",
         deadline,
+        NO_REPLACE,
     )?;
-    budget.check_output(refs_out.len())?;
-    let refs_stdout = String::from_utf8_lossy(&refs_out);
-    for line in refs_stdout.lines() {
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// [`non_commit_ref_sets`] over refs already read by [`list_ref_targets`].
+fn classify_ref_targets(
+    repo_path: &Path,
+    git_bin: &str,
+    refs: &str,
+    deadline: Instant,
+    budget: &mut WalkBudget,
+    tag_chains: TagChains,
+) -> Result<NonCommitRefSets> {
+    let mut blobs: HashSet<ObjectPath> = HashSet::new();
+    let mut trees: HashSet<ObjectPath> = HashSet::new();
+    let mut tag_oids: Vec<String> = Vec::new();
+    for line in refs.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1244,20 +1356,22 @@ pub(crate) fn non_commit_ref_sets(
                 // blob/tree, but the recursive `rev-parse ^{}` already
                 // bounds by the walk's shared deadline.
                 "tag" => {
-                    let full = run_bounded_git(
+                    let full = run_bounded_git_with_env(
                         git_bin,
                         &["rev-parse", &format!("{oid}^{{}}")],
                         repo_path,
                         b"",
                         deadline,
+                        NO_REPLACE,
                     )?;
                     let full_oid = String::from_utf8_lossy(&full).trim().to_string();
-                    let ty_out = run_bounded_git(
+                    let ty_out = run_bounded_git_with_env(
                         git_bin,
                         &["cat-file", "-t", &full_oid],
                         repo_path,
                         b"",
                         deadline,
+                        NO_REPLACE,
                     )?;
                     let ty = String::from_utf8_lossy(&ty_out).trim().to_string();
                     match ty.as_str() {
@@ -1693,12 +1807,10 @@ pub fn withheld_blob_oids(
     )
 }
 
-/// [`withheld_blob_oids`] with an injectable `git_bin` and walk `timeout`. Served
-/// handlers call this with the operator-configured git binary and
-/// `TWIGPINE_GIT_SERVICE_TIMEOUT_SECS`, so the whole walk is bounded by the same
-/// budget as the other served-git ops and a fake `git` can drive its teardown in
-/// tests. The `git_bin`-less wrapper above keeps the fixed [`WALK_TIMEOUT`] for the
-/// classification tests that run against real git.
+/// [`withheld_blob_oids`] with an injectable `git_bin` and walk `timeout`. Runs the
+/// same walk and policy as the fetch handler, which goes through
+/// [`super::fetch_view::plan_fetch`] to reuse the walk between requests.
+#[cfg(test)]
 pub fn withheld_blob_oids_bounded(
     repo_path: &Path,
     git_bin: &str,
@@ -1708,7 +1820,9 @@ pub fn withheld_blob_oids_bounded(
     owner_did: &str,
     caller: Option<&str>,
 ) -> Result<HashSet<String>> {
-    let pairs = blob_paths(repo_path, git_bin, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let snapshot = RefSnapshot::read(repo_path, git_bin, deadline)?;
+    let pairs = blob_paths_at(repo_path, git_bin, deadline, &snapshot)?;
     withheld_from_pairs(&pairs, rules, is_public, owner_did, caller, None)
 }
 
@@ -1884,7 +1998,7 @@ pub fn withheld_object_oids(
 /// at. Split out so a caller that already walked `blob_paths` (e.g.
 /// `withheld_blob_recipients`) reuses the listing instead of walking history
 /// again. Per-pair policy is [`pair_decision`], shared with the allow side.
-fn withheld_from_pairs(
+pub(super) fn withheld_from_pairs(
     pairs: &[(String, String)],
     rules: &[VisibilityRule],
     is_public: bool,
@@ -2265,15 +2379,49 @@ fn object_paths_from(
     include_trees: bool,
     roots: &[String],
 ) -> Result<HistoryPaths> {
+    walk_history(
+        repo_path,
+        git_bin,
+        deadline,
+        include_trees,
+        &["--all"],
+        roots,
+        &[],
+    )
+}
+
+/// [`object_paths`] from `tips` alone, with objects read as stored.
+fn object_paths_at(
+    repo_path: &Path,
+    git_bin: &str,
+    deadline: Instant,
+    tips: &[String],
+) -> Result<HistoryPaths> {
+    // Given no revision at all, git log would start from HEAD.
+    if tips.is_empty() {
+        return Ok(HistoryPaths::default());
+    }
+    walk_history(repo_path, git_bin, deadline, false, &[], tips, NO_REPLACE)
+}
+
+fn walk_history(
+    repo_path: &Path,
+    git_bin: &str,
+    deadline: Instant,
+    include_trees: bool,
+    from: &[&str],
+    roots: &[String],
+    env: &[(&str, &str)],
+) -> Result<HistoryPaths> {
     for root in roots {
         anyhow::ensure!(
             matches!(root.len(), 40 | 64) && root.bytes().all(|b| b.is_ascii_hexdigit()),
             "withheld walk root is not an object id: {root:?}"
         );
     }
-    let mut args = vec![
-        "log",
-        "--all",
+    let mut args = vec!["log"];
+    args.extend(from);
+    args.extend([
         "--raw",
         "-r",
         "-z",
@@ -2291,7 +2439,7 @@ fn object_paths_from(
         "--no-notes",
         "--no-show-signature",
         "--no-color",
-    ];
+    ]);
     if include_trees {
         args.push("-t");
     }
@@ -2308,11 +2456,18 @@ fn object_paths_from(
 
     let mut raw = RawHistory::default();
     let mut parse_result = Ok(());
-    let (status, stderr, _) =
-        run_bounded_git_streaming(git_bin, &args, repo_path, &stdin, deadline, &mut |chunk| {
+    let (status, stderr, _) = run_bounded_git_streaming_with_env(
+        git_bin,
+        &args,
+        repo_path,
+        &stdin,
+        deadline,
+        env,
+        &mut |chunk| {
             parse_result = raw.chunk(chunk, include_trees);
             parse_result.is_ok()
-        })?;
+        },
+    )?;
     parse_result?;
     anyhow::ensure!(
         status.success(),

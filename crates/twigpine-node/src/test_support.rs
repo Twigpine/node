@@ -47,6 +47,25 @@ pub(crate) async fn test_state(pool: PgPool) -> AppState {
     build_state(db, pool)
 }
 
+/// Make `state.repo_store` hand out `tree`, a repo already initialised there, as
+/// the local copy of `owner_did`/`name`.
+#[cfg(all(test, unix))]
+pub(crate) fn serve_repo_from(
+    state: &mut AppState,
+    pool: &PgPool,
+    owner_did: &str,
+    name: &str,
+    tree: &std::path::Path,
+) {
+    let root = tree.join(".git/test-repo-store");
+    let path = crate::git::repo_store::validated_repo_disk_path(&root, owner_did, name)
+        .expect("repo path")
+        .into_path_buf();
+    std::fs::create_dir_all(path.parent().expect("owner dir")).expect("create owner dir");
+    std::os::unix::fs::symlink(tree, &path).expect("link repo tree");
+    state.repo_store = crate::git::repo_store::RepoStore::for_testing(root, pool.clone());
+}
+
 /// [`test_state`] with an explicit config override, so a test that depends on a
 /// setting pins it rather than inheriting whatever the environment supplies.
 ///
@@ -148,6 +167,7 @@ fn build_state(db: Arc<crate::db::Db>, pool: PgPool) -> AppState {
         git_encrypt_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         pin_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
         encrypt_inflight: crate::state::EncryptInflight::new(),
+        blob_path_cache: Default::default(),
         repo_write_leases: crate::state::RepoWriteLeases::new(8),
         git_read_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(16),
         git_push_advert_per_caller: crate::rate_limit::PerCallerConcurrency::with_default_max_keys(
