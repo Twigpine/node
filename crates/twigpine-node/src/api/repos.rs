@@ -23222,6 +23222,21 @@ exit 0
                 .is_none(),
             "no fork row may exist after the insert failure"
         );
+        // Compensation for an insert failure runs in a detached task that owns
+        // the fork lock, so wait (bounded) for it to settle before asserting
+        // removal.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while clone_dir.exists()
+            || mock
+                .object_for(&rs_tests::owner_slug_of(forker), fork_name)
+                .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compensation must remove the clone and archive"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         assert!(
             !clone_dir.exists(),
             "the cloned mirror must be removed after the failed insert — the guard              only ever compensates work stamped with this attempt's id"
