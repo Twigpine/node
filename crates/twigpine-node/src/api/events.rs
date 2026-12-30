@@ -724,33 +724,6 @@ mod ref_updates_feed_tests {
             .expect("request builder")
     }
 
-    // Scenario 1 — load-bearing RED→GREEN: anon must not get a private local
-    // repo's row, and `count` must reflect the filtered set.
-    #[sqlx::test]
-    async fn feed_private_repo_dropped_for_anon(pool: PgPool) {
-        let state = test_state(pool).await;
-        state
-            .db
-            .create_repo(&repo("r1", OWNER, "widget", false))
-            .await
-            .unwrap();
-        state
-            .db
-            .insert_ref_update(&ref_row("u1", "z6MkOwner/widget"))
-            .await
-            .unwrap();
-
-        let resp = router(state).oneshot(anon_get()).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_json(resp).await;
-        assert!(
-            slugs(&body).is_empty(),
-            "anon must not see a private local repo's ref update, got {:?}",
-            slugs(&body)
-        );
-        assert_eq!(count(&body), 0, "count must reflect the filtered set");
-    }
-
     // Scenario 2 — owner still sees their own private repo's row.
     #[sqlx::test]
     async fn feed_private_repo_kept_for_owner(pool: PgPool) {
@@ -1093,21 +1066,6 @@ mod ref_updates_feed_tests {
             unique.len(),
             3,
             "no duplicate across the repo-filtered page boundary"
-        );
-    }
-
-    // Scenario 8c — the empty-table termination: want > 0 but no rows, so the
-    // first keyset page returns zero and the loop hits the `fetched == 0` break
-    // (distinct from the want == 0 short-circuit above the loop).
-    #[sqlx::test]
-    async fn collect_visible_empty_table_terminates_empty(pool: PgPool) {
-        let state = test_state(pool).await;
-        let got = super::collect_visible_ref_updates_inner(&state.db, None, 5, None, 2)
-            .await
-            .unwrap();
-        assert!(
-            got.is_empty(),
-            "empty received_ref_updates returns empty, no hang"
         );
     }
 

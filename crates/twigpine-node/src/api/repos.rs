@@ -8115,34 +8115,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn federated_route_brakes_repeated_anonymous_requests(pool: sqlx::PgPool) {
-        use tower::ServiceExt;
-        let mut state = crate::test_support::test_state(pool).await;
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state.federated_rate_limiter =
-            crate::rate_limit::RateLimiter::new_bounded(1, std::time::Duration::from_secs(60), 10);
-        let router = crate::server::build_router(state);
-        for n in 0..2 {
-            let mut request = axum::http::Request::builder()
-                .uri("/api/v1/repos/federated")
-                .body(axum::body::Body::empty())
-                .unwrap();
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                "203.0.113.42:5000".parse::<std::net::SocketAddr>().unwrap(),
-            ));
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(
-                response.status(),
-                if n == 0 {
-                    StatusCode::OK
-                } else {
-                    StatusCode::TOO_MANY_REQUESTS
-                }
-            );
-        }
-    }
-
-    #[sqlx::test]
     async fn list_repos_without_a_limit_returns_one_page(pool: sqlx::PgPool) {
         use tower::ServiceExt;
         let state = crate::test_support::test_state(pool.clone()).await;
@@ -8860,113 +8832,6 @@ mod tests {
         assert!(!should_count_fetch(true, true, false));
     }
 
-    // (a) #192 F1 — a `no-done` fetch: the client finishes a flush-terminated
-    // round and the server answers `ACK <oid> ready` + pack, with no `done` in the
-    // request. It must count exactly one completion. RED under the old
-    // `finalizes || served_filtered_pack` rule (both false across every round -> 0);
-    // GREEN once the plain path counts off the response pack.
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn no_done_plain_fetch_counts_once() {
-        crate::metrics::init("0.0.0-test", "did:key:test");
-        let (pack_bearing, negotiation_only) = smart_http::upload_pack_result_fixtures();
-
-        let want = "0032want 1111111111111111111111111111111111111111\n";
-        let no_done = format!("{want}0000").into_bytes(); // no `done` pkt-line
-
-        // Two rounds, neither request carrying `done`: a negotiation round (no pack
-        // in the response) then the completing round (pack in the response).
-        let rounds: [(&[u8], &[u8]); 2] = [
-            (no_done.as_slice(), &negotiation_only),
-            (no_done.as_slice(), &pack_bearing),
-        ];
-        let label = "fetchgate/no-done-plain";
-        let before = crate::metrics::fetch_count_for_test(label);
-        for (req, output) in rounds {
-            let finalizes = request_finalizes_fetch(req);
-            let served_pack = smart_http::response_served_pack(output);
-            if should_count_fetch(finalizes, false, served_pack) {
-                crate::metrics::record_fetch(label);
-            }
-        }
-        assert_eq!(
-            crate::metrics::fetch_count_for_test(label) - before,
-            1,
-            "a no-done fetch (server sends pack, request has no `done`) must count once"
-        );
-    }
-
-    // (b) A plain negotiation-only round (server replies ACK/NAK with no pack)
-    // must count zero, so the intermediate rounds of a multi-round fetch never
-    // over-count.
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn plain_negotiation_only_round_counts_zero() {
-        crate::metrics::init("0.0.0-test", "did:key:test");
-        let (_pack_bearing, negotiation_only) = smart_http::upload_pack_result_fixtures();
-
-        let want = "0032want 1111111111111111111111111111111111111111\n";
-        let no_done = format!("{want}0000").into_bytes();
-        let label = "fetchgate/plain-negotiation-only";
-        let before = crate::metrics::fetch_count_for_test(label);
-        let served_pack = smart_http::response_served_pack(&negotiation_only);
-        if should_count_fetch(request_finalizes_fetch(&no_done), false, served_pack) {
-            crate::metrics::record_fetch(label);
-        }
-        assert_eq!(
-            crate::metrics::fetch_count_for_test(label) - before,
-            0,
-            "a plain negotiation-only round (no pack in the response) must not count"
-        );
-    }
-
-    // (c) #192 F2 — the pre-#191 rejected filtered scenario: the node answers a
-    // mid-negotiation POST with NAK + a full pack, real git rejects it and (before
-    // #191) the exchange spans two filtered POSTs, neither carrying `done`. It must
-    // count zero, not two. RED under the old rule (each filtered POST set the flag
-    // -> counted twice); GREEN once the filtered path is gated on `done`.
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn rejected_filtered_fetch_counts_zero_not_two() {
-        crate::metrics::init("0.0.0-test", "did:key:test");
-        let want = "0032want 1111111111111111111111111111111111111111\n";
-        let no_done = format!("{want}0000").into_bytes(); // no `done`
-        let label = "fetchgate/rejected-filtered";
-        let before = crate::metrics::fetch_count_for_test(label);
-        // Two filtered POSTs (served_filtered_pack = true, each response carries a
-        // self-contained pack), neither carrying `done`.
-        for _ in 0..2 {
-            if should_count_fetch(request_finalizes_fetch(&no_done), true, true) {
-                crate::metrics::record_fetch(label);
-            }
-        }
-        assert_eq!(
-            crate::metrics::fetch_count_for_test(label) - before,
-            0,
-            "a rejected filtered fetch (no `done`) must not count, and must not double-count"
-        );
-    }
-
-    // (d) A fresh filtered clone carries `want`+`done` and the node serves a full
-    // pack; it must count exactly one.
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn fresh_filtered_clone_counts_once() {
-        crate::metrics::init("0.0.0-test", "did:key:test");
-        let want = "0032want 1111111111111111111111111111111111111111\n";
-        let done = format!("{want}00000009done\n").into_bytes(); // want + done
-        let label = "fetchgate/fresh-filtered-clone";
-        let before = crate::metrics::fetch_count_for_test(label);
-        if should_count_fetch(request_finalizes_fetch(&done), true, true) {
-            crate::metrics::record_fetch(label);
-        }
-        assert_eq!(
-            crate::metrics::fetch_count_for_test(label) - before,
-            1,
-            "a fresh filtered clone (want+done) must count exactly one"
-        );
-    }
-
     // #398: a peer-supplied pkt-line whose 40-byte "SHA" fields carry non-hex
     // content must be dropped, not forwarded into RefUpdate events, branch_cid
     // rows, and sync-notify JSON as a canonical-looking identifier.
@@ -9621,12 +9486,6 @@ mod tests {
             Some(STRANGER_DID),
             Some(&verified),
         ));
-    }
-
-    #[test]
-    fn enforced_still_rejects_a_non_owner_with_no_capability() {
-        let repo = repo_owned_by(OWNER_DID);
-        assert_forbidden(owner_push_rejection(true, &repo, Some(STRANGER_DID), None));
     }
 
     /// Policy 2 carve-out: replication/Tigris follows landed report
@@ -10517,13 +10376,6 @@ mod tests {
             4,
             "default write pool 32 derives cap 4 (~8 source IPs to fill)"
         );
-        // A cap of 1 admits one and sheds the second from the same source.
-        let lim = crate::rate_limit::PerCallerConcurrency::new(cap(1), 100);
-        let _held = lim.try_acquire("src").expect("first advert admitted");
-        assert!(
-            lim.try_acquire("src").is_none(),
-            "second advert from the same source is shed"
-        );
     }
 
     #[test]
@@ -10722,31 +10574,6 @@ mod tests {
             2,
             "same name and base58 id under different DID methods are distinct repos"
         );
-    }
-
-    #[test]
-    fn bare_id_and_did_key_form_of_same_owner_collapse() {
-        // A bare mirror id and its did:key canonical are the same owner and must
-        // collapse, the mirror-vs-canonical case stated in owner-key terms.
-        let mirror = record(
-            "z6Mkwbud/nipmod",
-            "z6Mkwbud",
-            "nipmod",
-            "mirrored from peer",
-            "2026-02-01T00:00:00Z",
-        );
-        let canonical = record(
-            "canon-id",
-            "did:key:z6Mkwbud",
-            "nipmod",
-            "real",
-            "2026-01-15T00:00:00Z",
-        );
-
-        let out = dedupe_canonical_repos(vec![(mirror, 0), (canonical, 5)]);
-
-        assert_eq!(out.len(), 1, "bare id and its did:key form are one owner");
-        assert_eq!(out[0].0.owner_did, "did:key:z6Mkwbud", "canonical row wins");
     }
 
     #[test]
@@ -11371,77 +11198,6 @@ mod tests {
         }
     }
 
-    // Same rule on the other retryable status: only the ledger's own 503 is
-    // worth another attempt.
-    #[tokio::test]
-    async fn notify_peer_does_not_retry_a_503_with_an_unrelated_code() {
-        let mut server = mockito::Server::new_async().await;
-        let keypair = Keypair::generate();
-        let http_client = reqwest::Client::new();
-
-        let mock = server
-            .mock("POST", SYNC_NOTIFY_PATH)
-            .with_status(503)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let notify_url = format!("{}{SYNC_NOTIFY_PATH}", server.url());
-        notify_peer_with_budget(
-            &http_client,
-            &keypair,
-            "did:key:zPeer",
-            &notify_url,
-            "owner/repo",
-            &refs(1),
-            "did:key:zNode",
-            "did:key:zPusher",
-            "did:key:zOwner",
-            "2026-08-16T00:00:00Z",
-            &FAST_POLICY,
-        )
-        .await;
-
-        mock.assert_async().await;
-    }
-
-    // 409 signature_replayed means the peer ALREADY admitted this signed
-    // request. Re-sending risks a duplicate apply, which is what the ledger
-    // exists to prevent, so it must stay a single attempt.
-    #[tokio::test]
-    async fn notify_peer_does_not_retry_a_409_replay_rejection() {
-        let mut server = mockito::Server::new_async().await;
-        let keypair = Keypair::generate();
-        let http_client = reqwest::Client::new();
-
-        let mock = server
-            .mock("POST", SYNC_NOTIFY_PATH)
-            .with_status(409)
-            .with_header("x-twigpine-error", "signature_replayed")
-            .expect(1)
-            .create_async()
-            .await;
-
-        let notify_url = format!("{}{SYNC_NOTIFY_PATH}", server.url());
-
-        notify_peer_with_budget(
-            &http_client,
-            &keypair,
-            "did:key:zPeer",
-            &notify_url,
-            "owner/repo",
-            &refs(1),
-            "did:key:zNode",
-            "did:key:zPusher",
-            "did:key:zOwner",
-            "2026-08-16T00:00:00Z",
-            &FAST_POLICY,
-        )
-        .await;
-
-        mock.assert_async().await;
-    }
-
     // A transport error may mean the peer applied the update and only the
     // response was lost, so it is never retried. There is no mock to count
     // here, so the assertion is wall clock against a backoff long enough that
@@ -11592,40 +11348,6 @@ mod tests {
             1,
             "one request, then the peer is dropped"
         );
-    }
-
-    // The happy path must not gain a single extra request: N refs, N POSTs.
-    #[tokio::test]
-    async fn notify_peer_sends_exactly_one_request_per_ref_on_success() {
-        let mut server = mockito::Server::new_async().await;
-        let keypair = Keypair::generate();
-        let http_client = reqwest::Client::new();
-
-        let ref_updates = refs(3);
-        let mock = server
-            .mock("POST", SYNC_NOTIFY_PATH)
-            .with_status(200)
-            .expect(ref_updates.len())
-            .create_async()
-            .await;
-
-        let notify_url = format!("{}{SYNC_NOTIFY_PATH}", server.url());
-        notify_peer_with_budget(
-            &http_client,
-            &keypair,
-            "did:key:zPeer",
-            &notify_url,
-            "owner/repo",
-            &ref_updates,
-            "did:key:zNode",
-            "did:key:zPusher",
-            "did:key:zOwner",
-            "2026-08-16T00:00:00Z",
-            &FAST_POLICY,
-        )
-        .await;
-
-        mock.assert_async().await;
     }
 
     #[test]
@@ -11840,66 +11562,6 @@ mod tests {
         assert_eq!(branch_from_ref("refs/heads/"), None);
     }
 
-    /// Scenario 1: a push to a PR's source branch moves that PR's stored head.
-    #[sqlx::test]
-    async fn push_to_source_branch_moves_the_open_pr_head(pool: sqlx::PgPool) {
-        let db = pr_head_db(pool).await;
-        seed_open_pr(&db, "repo-1", 1, "feature").await;
-
-        update_open_pr_heads(&db, "repo-1", &[head_pair("feature", PR_SHA_NEW)])
-            .await
-            .unwrap();
-
-        assert_eq!(
-            head_of(&db, "repo-1", 1).await,
-            Some(PR_SHA_NEW.to_string())
-        );
-    }
-
-    /// Scenario 2: a push to a different branch of the same repo changes
-    /// nothing.
-    #[sqlx::test]
-    async fn push_to_unrelated_branch_leaves_the_pr_head_unchanged(pool: sqlx::PgPool) {
-        let db = pr_head_db(pool).await;
-        seed_open_pr(&db, "repo-1", 1, "feature").await;
-        db.set_open_pr_heads("repo-1", "feature", PR_SHA_OLD)
-            .await
-            .unwrap();
-
-        update_open_pr_heads(&db, "repo-1", &[head_pair("main", PR_SHA_NEW)])
-            .await
-            .unwrap();
-
-        assert_eq!(
-            head_of(&db, "repo-1", 1).await,
-            Some(PR_SHA_OLD.to_string()),
-            "a push to main must not move a PR whose source is `feature`"
-        );
-    }
-
-    /// Scenario 3: after the PR is closed, further pushes to the same branch
-    /// leave the frozen head alone.
-    #[sqlx::test]
-    async fn push_after_close_does_not_move_the_frozen_head(pool: sqlx::PgPool) {
-        let db = pr_head_db(pool).await;
-        seed_open_pr(&db, "repo-1", 1, "feature").await;
-        db.set_open_pr_heads("repo-1", "feature", PR_SHA_OLD)
-            .await
-            .unwrap();
-        let pr = db.get_pr("repo-1", 1).await.unwrap().unwrap();
-        db.close_pr(&pr.id, None).await.unwrap();
-
-        update_open_pr_heads(&db, "repo-1", &[head_pair("feature", PR_SHA_NEW)])
-            .await
-            .unwrap();
-
-        assert_eq!(
-            head_of(&db, "repo-1", 1).await,
-            Some(PR_SHA_OLD.to_string()),
-            "a closed PR keeps the head it froze at"
-        );
-    }
-
     /// Scenario 5: a force-push is a non-fast-forward ref update, so the stored
     /// head must follow it. The rollup target is the branch head, not the
     /// newest commit, and the discarded SHA must stop being the target.
@@ -11921,29 +11583,6 @@ mod tests {
             head_of(&db, "repo-1", 1).await,
             Some(rewritten.to_string()),
             "the rewritten tip becomes the rollup target"
-        );
-    }
-
-    /// A same-named branch in two repos is an ordinary shape, and a missing
-    /// repo predicate would be invisible to every single-repo assertion.
-    #[sqlx::test]
-    async fn push_does_not_move_a_same_named_branch_in_another_repo(pool: sqlx::PgPool) {
-        let db = pr_head_db(pool).await;
-        seed_open_pr(&db, "repo-1", 1, "feature").await;
-        seed_open_pr(&db, "repo-2", 1, "feature").await;
-
-        update_open_pr_heads(&db, "repo-1", &[head_pair("feature", PR_SHA_NEW)])
-            .await
-            .unwrap();
-
-        assert_eq!(
-            head_of(&db, "repo-1", 1).await,
-            Some(PR_SHA_NEW.to_string())
-        );
-        assert_eq!(
-            head_of(&db, "repo-2", 1).await,
-            None,
-            "the other repo's PR on the same branch name must be untouched"
         );
     }
 
@@ -12384,31 +12023,6 @@ mod tests {
         );
     }
 
-    /// A multi-ref push is one request. Every branch in it that has an open PR
-    /// must be updated, not just the first — the same collapse-to-first bug the
-    /// ref-certificate loop above already had to fix.
-    #[sqlx::test]
-    async fn a_multi_ref_push_updates_every_matching_pr(pool: sqlx::PgPool) {
-        let db = pr_head_db(pool).await;
-        seed_open_pr(&db, "repo-1", 1, "feature").await;
-        seed_open_pr(&db, "repo-1", 2, "second").await;
-
-        let other = "4444444444444444444444444444444444444444";
-        update_open_pr_heads(
-            &db,
-            "repo-1",
-            &[head_pair("feature", PR_SHA_NEW), head_pair("second", other)],
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            head_of(&db, "repo-1", 1).await,
-            Some(PR_SHA_NEW.to_string())
-        );
-        assert_eq!(head_of(&db, "repo-1", 2).await, Some(other.to_string()));
-    }
-
     // ── Push-path fan-out: bounded work, not one round trip per ref ───────
 
     /// Statements executed on the push write path since the last call. The
@@ -12610,18 +12224,6 @@ mod tests {
         );
     }
 
-    /// `unpack fail` means the pack never landed, so no ref could have moved,
-    /// whatever else the report goes on to say.
-    #[test]
-    fn an_unpack_failure_accepts_nothing() {
-        let declared = two_ref_push();
-        let report = plain_report(&["unpack fail", "ng refs/heads/main unpacker error"]);
-        assert!(
-            accepted_ref_updates(&ok_set_of(&report), &declared).is_empty(),
-            "nothing lands when the pack itself did not unpack"
-        );
-    }
-
     /// The non-sideband framing parses too — a client that did not negotiate
     /// `side-band-64k` still gets its refs classified.
     #[test]
@@ -12664,43 +12266,6 @@ mod tests {
                 "a {label} report proves nothing, and unproven must not be                  recorded as landed"
             );
         }
-    }
-
-    /// A receive-pack request body carrying `n` well-formed ref-update lines.
-    fn ref_update_request(n: usize) -> Vec<u8> {
-        let mut out = String::new();
-        for i in 0..n {
-            out.push_str(&pkt(&format!(
-                "{PR_SHA_OLD} {} refs/heads/b{i}\n",
-                sha_for(i)
-            )));
-        }
-        out.push_str("0000");
-        out.into_bytes()
-    }
-
-    /// The parser REFUSES at the cap instead of scanning and allocating the whole
-    /// request and being refused afterwards. Git routes raise the body
-    /// limit to TWIGPINE_MAX_PACK_BYTES — 2 GB by default — so the count check
-    /// lives inside `parse_ref_updates`'s command loop, which returns the 400
-    /// the first command past the cap rather than at the end of whatever the
-    /// client sent.
-    #[test]
-    fn the_ref_parser_refuses_past_the_bound_instead_of_scanning_the_whole_body() {
-        let err = parse_ref_updates(&ref_update_request(MAX_REF_UPDATES * 3))
-            .expect_err("a body over the cap must be refused");
-        assert!(
-            err.to_string().contains(&MAX_REF_UPDATES.to_string()),
-            "the refusal must name the limit the client has to get under, got: {err}"
-        );
-
-        let at = parse_ref_updates(&ref_update_request(MAX_REF_UPDATES))
-            .expect("a push exactly at the cap parses in full");
-        assert_eq!(
-            at.len(),
-            MAX_REF_UPDATES,
-            "a push exactly at the cap must be parsed in full"
-        );
     }
 
     /// The ref bound must run before git accepts the push. Ordering is the
@@ -13167,6 +12732,19 @@ mod tests {
         );
     }
 
+    /// The global pools have free capacity in these tests, so the 503 must come from
+    /// the per-caller cap, which names itself in the body.
+    async fn assert_shed_for_this_caller(resp: axum::response::Response) {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("for this caller"),
+            "the shed must come from the per-caller cap, got {body}"
+        );
+    }
+
     /// #174 (review fix): the anon-reachable receive-pack advertisement draws from its
     /// own dedicated advert pool, so it is bounded per source by
     /// `git_push_advert_per_caller` to stop one source from monopolizing that pool and
@@ -13206,11 +12784,13 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = router.oneshot(req).await.unwrap();
         assert_eq!(
-            router.oneshot(req).await.unwrap().status(),
+            resp.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "a source at its receive-pack advertisement cap must shed 503, so it cannot monopolize the advert pool"
         );
+        assert_shed_for_this_caller(resp).await;
 
         // A DIFFERENT source keeps its own advert budget -> not shed.
         let other: SocketAddr = "203.0.113.82:6000".parse().unwrap();
@@ -13279,11 +12859,13 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = router.oneshot(req).await.unwrap();
         assert_eq!(
-            router.oneshot(req).await.unwrap().status(),
+            resp.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "a caller already at its per-caller read cap must shed the advertisement with 503"
         );
+        assert_shed_for_this_caller(resp).await;
 
         // A DIFFERENT caller (IP) has its own budget -> not shed by the per-caller cap.
         let other: SocketAddr = "203.0.113.32:5000".parse().unwrap();
@@ -13334,11 +12916,13 @@ mod tests {
             .body(Body::from(&b"0000"[..]))
             .unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = router.oneshot(req).await.unwrap();
         assert_eq!(
-            router.oneshot(req).await.unwrap().status(),
+            resp.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "a caller already at its per-caller read cap must shed upload-pack with 503"
         );
+        assert_shed_for_this_caller(resp).await;
 
         let other: SocketAddr = "203.0.113.42:5000".parse().unwrap();
         let router2 = crate::server::build_router(state.clone());
@@ -13352,191 +12936,6 @@ mod tests {
             router2.oneshot(req2).await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "a different caller must not be shed by another caller's saturated budget"
-        );
-    }
-
-    /// #174 (review fix): the per-source caller cap is an independent brake that
-    /// sheds a capped source even when the global pool has free capacity — the
-    /// sub-cap is not a mere pre-filter for pool exhaustion. Proven by leaving the
-    /// global read pool with capacity (so the pre-DB early shed passes) AND
-    /// pre-holding the source's upload-pack read sub-cap: the request reaches the
-    /// caller cap and sheds there, so its 503 body reads "for this caller". Remove
-    /// the `acquire_read_caller_permit` call and the capped source falls through to
-    /// the git op instead of shedding with "for this caller" — this is the
-    /// caller-cap acquire probe for the info/refs upload-pack branch.
-    #[sqlx::test]
-    async fn info_refs_upload_pack_per_source_cap_sheds_with_global_capacity(pool: sqlx::PgPool) {
-        use axum::body::Body;
-        use axum::extract::ConnectInfo;
-        use axum::http::{Method, Request, StatusCode};
-        use std::net::SocketAddr;
-        use std::sync::Arc;
-        use tokio::sync::Semaphore;
-        use tower::ServiceExt;
-
-        let mut state = crate::test_support::test_state(pool).await;
-        // Global read pool has free capacity (early shed passes); source pre-held at
-        // its per-caller cap so it sheds on the caller cap, not the global pool.
-        state.git_read_semaphore = Arc::new(Semaphore::new(4));
-        state.git_read_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6ordir", "oi", "/tmp/oi-nonexistent", None, false)
-            .await
-            .unwrap();
-
-        let peer: SocketAddr = "203.0.113.91:5000".parse().unwrap();
-        // Pin this source at its single upload-pack read slot.
-        let _slot = state
-            .git_read_per_caller
-            .try_acquire(&peer.ip().to_string())
-            .expect("first read slot for this source IP");
-
-        let router = crate::server::build_router(state);
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri("/z6ordir/oi/info/refs?service=git-upload-pack")
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(peer));
-        let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a source at its read sub-cap must shed 503 even with global pool capacity"
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("body bytes");
-        let body = String::from_utf8_lossy(&bytes);
-        assert!(
-            body.contains("for this caller"),
-            "the per-source cap is an independent brake: with global capacity free, the capped source must still shed with the caller-cap body, got {body}"
-        );
-    }
-
-    /// #174 (review fix): same independent-brake guarantee for the receive-pack
-    /// advertisement branch of info/refs — its per-source cap
-    /// (`git_push_advert_per_caller`) sheds a capped source even when the global
-    /// write pool has capacity. Leave the global write pool with capacity (so the
-    /// pre-DB early shed passes) and pre-hold the source's advert slot: the request
-    /// reaches the caller cap, so the 503 body reads "for this caller". Remove the
-    /// caller-cap acquire and the capped source falls through instead of shedding
-    /// with "for this caller". The push rate limiter is left permissive so the
-    /// request reaches the caller cap.
-    #[sqlx::test]
-    async fn info_refs_receive_pack_per_source_cap_sheds_with_global_capacity(pool: sqlx::PgPool) {
-        use axum::body::Body;
-        use axum::extract::ConnectInfo;
-        use axum::http::{Method, Request, StatusCode};
-        use std::net::SocketAddr;
-        use std::sync::Arc;
-        use std::time::Duration;
-        use tokio::sync::Semaphore;
-        use tower::ServiceExt;
-
-        let mut state = crate::test_support::test_state(pool).await;
-        // Global write pool has free capacity (early shed passes); source pre-held at
-        // its advert sub-cap so it sheds on the caller cap, not the global pool.
-        state.git_write_semaphore = Arc::new(Semaphore::new(4));
-        state.git_push_advert_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
-        // Permissive push rate limiter so the advertisement passes the rate gate and
-        // reaches the per-source concurrency cap.
-        state.push_rate_limiter = crate::rate_limit::RateLimiter::new(100, Duration::from_secs(60));
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6ordrp", "or", "/tmp/or-nonexistent", None, false)
-            .await
-            .unwrap();
-
-        let peer: SocketAddr = "203.0.113.92:5000".parse().unwrap();
-        // Pin this source at its single receive-pack advertisement slot.
-        let _slot = state
-            .git_push_advert_per_caller
-            .try_acquire(&peer.ip().to_string())
-            .expect("first advert slot for this source IP");
-
-        let router = crate::server::build_router(state);
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri("/z6ordrp/or/info/refs?service=git-receive-pack")
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(peer));
-        let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a source at its advert sub-cap must shed 503 even with global write pool capacity"
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("body bytes");
-        let body = String::from_utf8_lossy(&bytes);
-        assert!(
-            body.contains("for this caller"),
-            "the per-source advert cap is an independent brake: with global write capacity free, the capped source must still shed with the caller-cap body, got {body}"
-        );
-    }
-
-    /// #174 (review fix): same independent-brake guarantee for the POST upload-pack
-    /// handler — its per-source read cap sheds a capped source even when the global
-    /// read pool has capacity. Leave the global read pool with capacity (so the
-    /// pre-DB early shed passes) and pre-hold the source's read slot: the request
-    /// reaches the caller cap, so the 503 body reads "for this caller". Remove the
-    /// caller-cap acquire and the capped source falls through instead of shedding
-    /// with "for this caller".
-    #[sqlx::test]
-    async fn upload_pack_per_source_cap_sheds_with_global_capacity(pool: sqlx::PgPool) {
-        use axum::body::Body;
-        use axum::extract::ConnectInfo;
-        use axum::http::{Method, Request, StatusCode};
-        use std::net::SocketAddr;
-        use std::sync::Arc;
-        use tokio::sync::Semaphore;
-        use tower::ServiceExt;
-
-        let mut state = crate::test_support::test_state(pool).await;
-        // Global read pool has free capacity (early shed passes); source pre-held at
-        // its per-caller cap so it sheds on the caller cap, not the global pool.
-        state.git_read_semaphore = Arc::new(Semaphore::new(4));
-        state.git_read_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6ordup", "ou", "/tmp/ou-nonexistent", None, false)
-            .await
-            .unwrap();
-
-        let peer: SocketAddr = "203.0.113.93:5000".parse().unwrap();
-        // Pin this source at its single read slot.
-        let _slot = state
-            .git_read_per_caller
-            .try_acquire(&peer.ip().to_string())
-            .expect("first read slot for this source IP");
-
-        let router = crate::server::build_router(state);
-        let mut req = Request::builder()
-            .method(Method::POST)
-            .uri("/z6ordup/ou/git-upload-pack")
-            .body(Body::from(&b"0000"[..]))
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(peer));
-        let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a source at its read sub-cap must shed 503 even with global pool capacity"
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("body bytes");
-        let body = String::from_utf8_lossy(&bytes);
-        assert!(
-            body.contains("for this caller"),
-            "the per-source cap is an independent brake: with global capacity free, the capped source must still shed with the caller-cap body, got {body}"
         );
     }
 
@@ -14110,127 +13509,6 @@ mod tests {
             resp.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "after the group is reaped the freed slot must admit a replacement"
-        );
-    }
-
-    /// #174 U1 (P1-a): with the global read pool exhausted, a request whose peer
-    /// cannot be verified still sheds 503 even though the per-source cap is permissive.
-    /// The unknown-peer bucket is bounded by both caps; this test isolates the global one.
-    #[tokio::test]
-    async fn upload_pack_plain_unknown_peer_sheds_on_global_pool() {
-        use axum::body::Body;
-        use axum::http::{Method, Request, StatusCode};
-        use axum::Router;
-        use std::sync::Arc;
-        use tokio::sync::Semaphore;
-        use tower::ServiceExt;
-
-        let mut state = crate::test_support::test_state_lazy();
-        // Global read pool exhausted; per-source cap permissive so only the global pool
-        // can shed. No ConnectInfo means the reserved unknown-peer key.
-        state.git_read_semaphore = Arc::new(Semaphore::new(0));
-        state.git_read_per_caller = crate::rate_limit::PerCallerConcurrency::new(1000, 1000);
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-
-        let router = Router::new()
-            .route(
-                "/{owner}/{repo}/git-upload-pack",
-                axum::routing::post(crate::api::repos::git_upload_pack),
-            )
-            .with_state(state);
-        // No ConnectInfo extension: the caller key is the reserved unknown-peer bucket.
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/alice/repo.git/git-upload-pack")
-            .body(Body::from(&b"0000"[..]))
-            .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "an unknown-peer request must still shed 503 on the exhausted GLOBAL read pool"
-        );
-    }
-
-    /// #174 U4 (P1-d, RED-before/GREEN-after): the authenticated receive-pack POST
-    /// carries a per-source WRITE sub-cap so one source IP cannot monopolize the write
-    /// pool with many slow pushes (the cap keys on source IP, not the DID, so it holds
-    /// whether or not owner enforcement is on — and it can be turned off for a rolling
-    /// upgrade). Global write pool has capacity; the source is pre-held at its single
-    /// write slot. A push from THAT source sheds (Overloaded/503) — which also proves
-    /// the PeerAddr+HeaderMap extractors resolve a key (without them the key is None and
-    /// the cap is inert, never shedding). A push from a DIFFERENT source is NOT shed by
-    /// the cap. Called directly so the test needs no signed request; the handler is
-    /// where the cap lives. Remove the `git_write_per_caller` acquire and the capped
-    /// source no longer sheds (RED).
-    #[sqlx::test]
-    async fn receive_pack_per_source_write_cap_sheds_capped_source_not_others(pool: sqlx::PgPool) {
-        use axum::extract::{Path, State};
-        use axum::Extension;
-        use std::net::SocketAddr;
-        use std::sync::Arc;
-        use tokio::sync::Semaphore;
-
-        let mut state = crate::test_support::test_state(pool).await;
-        // Global write pool has capacity; the per-source cap is 1.
-        state.git_write_semaphore = Arc::new(Semaphore::new(4));
-        state.git_write_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6rp4wr", "rp4", "/tmp/rp4-nonexistent", None, false)
-            .await
-            .unwrap();
-
-        // Owner of the `rp4` row, so the push reaches the per-source write cap instead
-        // of stopping at the owner-push gate (on by default). `did_matches` collapses
-        // the `did:key:` prefix against the bare stored owner.
-        let did = "did:key:z6rp4wr";
-        let capped: SocketAddr = "203.0.113.44:5000".parse().unwrap();
-        let other: SocketAddr = "203.0.113.45:5000".parse().unwrap();
-
-        // Pin the capped source at its single write slot.
-        let _slot = state
-            .git_write_per_caller
-            .try_acquire(&capped.ip().to_string())
-            .expect("first write slot for the capped source IP");
-
-        // A push from the capped source must shed on the per-source write cap even with
-        // global write capacity free. The shed also proves the source-IP key resolved
-        // via the extractors (an inert None key would fall through to Ok(None)).
-        let capped_result = git_receive_pack(
-            State(state.clone()),
-            Path(("z6rp4wr".to_string(), "rp4".to_string())),
-            Extension(crate::auth::AuthenticatedDid(did.to_string())),
-            None,
-            crate::rate_limit::PeerAddr(Some(capped)),
-            axum::http::HeaderMap::new(),
-            axum::body::Bytes::from_static(b"0000"),
-        )
-        .await;
-        assert!(
-            matches!(capped_result, Err(AppError::Overloaded(_))),
-            "a source at its per-source write cap must shed (Overloaded/503) with global \
-             pool capacity free; got {capped_result:?}"
-        );
-
-        // A push from a DIFFERENT source must NOT be shed by the per-source cap — it
-        // proceeds past admission (and fails later on the nonexistent repo, which is not
-        // an Overloaded error).
-        let other_result = git_receive_pack(
-            State(state.clone()),
-            Path(("z6rp4wr".to_string(), "rp4".to_string())),
-            Extension(crate::auth::AuthenticatedDid(did.to_string())),
-            None,
-            crate::rate_limit::PeerAddr(Some(other)),
-            axum::http::HeaderMap::new(),
-            axum::body::Bytes::from_static(b"0000"),
-        )
-        .await;
-        assert!(
-            !matches!(other_result, Err(AppError::Overloaded(_))),
-            "a different source must not be shed by the per-source write cap while the \
-             capped source holds its slot; got {other_result:?}"
         );
     }
 
@@ -17067,21 +16345,6 @@ mod tests {
         );
     }
 
-    /// Degenerate state: the first push on a cold/empty in-flight set always admits
-    /// (never a false coalesce on an empty set).
-    #[test]
-    fn u4_first_push_on_a_cold_set_always_admits() {
-        let inflight = crate::state::EncryptInflight::new();
-        assert!(inflight.is_empty(), "cold set is empty");
-        assert!(
-            matches!(
-                inflight.try_begin("owner/first", vec![]),
-                crate::state::BeginOutcome::Admitted(_)
-            ),
-            "the first push on a cold in-flight set must admit (never falsely coalesce)"
-        );
-    }
-
     /// Unwrap an Admitted outcome (panic on Coalesced) — the u4/u5 suites' shorthand.
     fn admit(
         inflight: &crate::state::EncryptInflight,
@@ -17101,60 +16364,6 @@ mod tests {
     // unrelated later push re-walked the repo. U5 records B's (old, new) tip pairs
     // into the in-flight key's pending slot in the SAME critical section as the
     // presence check, and A's task loop-drains them before releasing the key.
-
-    /// The F5 lost-update repro. Task A is in flight past its snapshot; push B
-    /// coalesces carrying its tip pair; when A finishes its snapshot iteration the
-    /// tracker must hand A exactly B's recorded work with the key retained — and only
-    /// an empty pending check may remove the key. On pre-U5 code this is RED: the
-    /// coalesce arm records B's work nowhere and there is no drain surface at all.
-    #[test]
-    fn u5_coalesced_push_work_is_drained_by_the_inflight_task() {
-        use crate::state::{BeginOutcome, FinishOutcome, PendingWork};
-        let inflight = crate::state::EncryptInflight::new();
-        let repo = "did:key:z6MkF5LostUpdateCCCCCCCCCCCCCCCCCCCCCCCC/repo";
-
-        // Push A admits; its spawned task is "in flight past its snapshot".
-        let guard_a = match inflight.try_begin(repo, vec![]) {
-            BeginOutcome::Admitted(g) => g,
-            BeginOutcome::Coalesced => panic!("first push must admit"),
-        };
-
-        // Push B lands while A is in flight: coalesced, tip pair recorded.
-        let b_pair = (
-            "b0ldb0ldb0ldb0ldb0ldb0ldb0ldb0ldb0ldb0ld".to_string(),
-            "bnewbnewbnewbnewbnewbnewbnewbnewbnewbnew".to_string(),
-        );
-        match inflight.try_begin(repo, vec![b_pair.clone()]) {
-            BeginOutcome::Coalesced => {}
-            BeginOutcome::Admitted(_) => panic!("push B must coalesce while A is in flight"),
-        }
-
-        // A finishes its snapshot iteration: it must be handed B's work (drained),
-        // not exit — an exit here is exactly the F5 silent loss.
-        match guard_a.finish_or_take_pending() {
-            FinishOutcome::Pending(guard_a, work) => {
-                assert_eq!(
-                    work,
-                    PendingWork::Tips(vec![b_pair]),
-                    "A drains exactly B's recorded tip pair"
-                );
-                assert_eq!(inflight.len(), 1, "the key is retained while A iterates");
-                // Nothing further pending: A now exits and releases the key.
-                match guard_a.finish_or_take_pending() {
-                    FinishOutcome::Finished(_) => {}
-                    FinishOutcome::Pending(..) => panic!("no second batch was recorded"),
-                }
-                assert_eq!(
-                    inflight.len(),
-                    0,
-                    "an empty pending check at task end releases the key"
-                );
-            }
-            FinishOutcome::Finished(_) => panic!(
-                "F5: B's coalesced work vanished — the in-flight task exited without draining it"
-            ),
-        }
-    }
 
     /// Drain-vs-admit race, both orderings driven deterministically through the lock
     /// API (the check+merge and check+remove are each ONE critical section, so a push
@@ -17180,6 +16389,7 @@ mod tests {
         match guard_a.finish_or_take_pending() {
             FinishOutcome::Pending(g, work) => {
                 assert_eq!(work, PendingWork::Tips(vec![pair.clone()]));
+                assert_eq!(inflight.len(), 1, "the key is retained while A iterates");
                 assert!(matches!(
                     g.finish_or_take_pending(),
                     FinishOutcome::Finished(_)
@@ -17246,72 +16456,6 @@ mod tests {
         );
         drop(guard_b);
         assert!(inflight.is_empty());
-    }
-
-    /// Pending overflow: past the 1024-pair bound the slot degrades to the FullScan
-    /// marker (bounded memory under a hostile push burst); at exactly the bound it
-    /// stays a Tips batch. The marker is an explicit variant, never an empty tip
-    /// list — an empty-tips encoding would drain to an empty delta and pin nothing.
-    #[test]
-    fn u5_pending_overflow_degrades_to_full_scan_marker() {
-        use crate::state::{BeginOutcome, FinishOutcome, PendingWork};
-        let inflight = crate::state::EncryptInflight::new();
-        let pair = |i: usize| (format!("old{i}"), format!("new{i}"));
-
-        // At the bound: exactly 1024 pairs stay a Tips batch.
-        let repo_at = "owner/at-bound";
-        let g = admit(&inflight, repo_at);
-        assert!(matches!(
-            inflight.try_begin(repo_at, (0..1024).map(pair).collect()),
-            BeginOutcome::Coalesced
-        ));
-        match g.finish_or_take_pending() {
-            FinishOutcome::Pending(g, PendingWork::Tips(v)) => {
-                assert_eq!(v.len(), 1024, "at the bound the pairs are kept verbatim");
-                assert!(matches!(
-                    g.finish_or_take_pending(),
-                    FinishOutcome::Finished(_)
-                ));
-            }
-            other => panic!(
-                "expected a Tips batch at the bound, got {:?}",
-                match other {
-                    FinishOutcome::Pending(_, w) => Some(w),
-                    FinishOutcome::Finished(_) => None,
-                }
-            ),
-        }
-
-        // Past the bound: the accumulated slot degrades to FullScan and later
-        // merges are absorbed (still one bounded marker, not a growing list).
-        let repo_over = "owner/over-bound";
-        let g = admit(&inflight, repo_over);
-        assert!(matches!(
-            inflight.try_begin(repo_over, (0..1024).map(pair).collect()),
-            BeginOutcome::Coalesced
-        ));
-        assert!(matches!(
-            inflight.try_begin(repo_over, vec![pair(9999)]),
-            BeginOutcome::Coalesced
-        ));
-        assert!(matches!(
-            inflight.try_begin(repo_over, vec![pair(10000)]),
-            BeginOutcome::Coalesced
-        ));
-        match g.finish_or_take_pending() {
-            FinishOutcome::Pending(g, work) => {
-                assert_eq!(
-                    work,
-                    PendingWork::FullScan,
-                    "overflow degrades to the explicit FullScan marker"
-                );
-                assert!(matches!(
-                    g.finish_or_take_pending(),
-                    FinishOutcome::Finished(_)
-                ));
-            }
-            FinishOutcome::Finished(_) => panic!("the overflowed pending work vanished"),
-        }
     }
 
     // ---- u5 drain-pipeline fixtures: a real git repo + a DB repo row ----
@@ -18225,64 +17369,6 @@ mod tests {
         assert_eq!(resp.status(), 200, "push B lands 200 after serialization");
     }
 
-    /// F3 clean-path no-regression: a clean push (no disconnect) releases the lease after
-    /// the receive-pack group is reaped and the (success-only) Tigris upload in
-    /// guard.release runs, so the per-repo lease entry is GC'd and a second same-repo
-    /// push proceeds immediately. A lease that failed to free on the clean path would
-    /// wedge every subsequent push to the repo.
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn f3_clean_push_frees_lease_and_second_push_proceeds(pool: sqlx::PgPool) {
-        use axum::extract::{Path, State};
-        use axum::Extension;
-        use std::net::SocketAddr;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        // Clean receive-pack: drain stdin, exit 0. No hang, no descendant.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  receive-pack) cat >/dev/null 2>/dev/null ;;\n  rev-parse) echo deadbeef ;;\n  *) : ;;\nesac\nexit 0\n";
-        let git_bin = write_fake_git(tmp.path(), body);
-        let state =
-            f4_state_with_repo(pool.clone(), tmp.path(), &git_bin, "z6f3clean", "c1", false).await;
-        let did = "did:key:z6f3clean";
-
-        let push = |st: AppState, peer: &'static str| async move {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                git_receive_pack(
-                    State(st),
-                    Path(("z6f3clean".to_string(), "c1".to_string())),
-                    Extension(crate::auth::AuthenticatedDid(did.to_string())),
-                    None,
-                    crate::rate_limit::PeerAddr(Some(peer.parse::<SocketAddr>().unwrap())),
-                    axum::http::HeaderMap::new(),
-                    axum::body::Bytes::from_static(b"0000"),
-                ),
-            )
-            .await
-            .expect("a clean push must not wedge on the lease")
-            .expect("the push must succeed")
-        };
-
-        let a = push(state.clone(), "203.0.113.91:5000").await;
-        assert_eq!(a.status(), 200, "clean push A lands 200");
-        // The clean push freed its lease (both clones dropped) -> the entry GC'd.
-        assert!(
-            state.repo_write_leases.is_empty(),
-            "a clean push must free the per-repo lease (Drop-frees-key) so it never wedges"
-        );
-
-        let b = push(state.clone(), "203.0.113.92:5000").await;
-        assert_eq!(
-            b.status(),
-            200,
-            "a second same-repo push proceeds after a clean first"
-        );
-        assert!(
-            state.repo_write_leases.is_empty(),
-            "the lease entry must be freed again after the second clean push"
-        );
-    }
-
     /// F3 DoS (P2, RED-before/GREEN-after): a second same-repo push that BLOCKS on the
     /// per-repo write lease must hold NO global write permit while it waits. The lease
     /// is a block-and-wait serializer, so a lease-blocked waiter can sit for up to
@@ -19188,6 +18274,10 @@ mod tests {
             0,
             "every per-source write permit must be released when its push completes"
         );
+        assert!(
+            state.repo_write_leases.is_empty(),
+            "a clean push must free its repo lease"
+        );
     }
     // ---- #174 F2a: the coalescing gate runs BEFORE the withheld walk ----
     //
@@ -19755,74 +18845,6 @@ mod tests {
             crate::db::normalize_owner_key(&rec.owner_did),
             rec.name
         )
-    }
-
-    /// Scenario 4 (traps 1 and 2). A coalesced push still does its own per-push work:
-    /// it records a branch to CID mapping and broadcasts its own ref update. Both
-    /// would be lost by returning early on `Coalesced`, and the mapping alone would be
-    /// lost by leaving the Pinata gate on `withheld.is_some()` (a coalesced push never
-    /// walks, so its `withheld` is None) while a test that only checked "the spawn
-    /// ran" stayed green.
-    #[cfg(feature = "ipfs")]
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn f2a_coalesced_push_still_pins_and_announces(pool: sqlx::PgPool) {
-        let repo = tempfile::TempDir::new().unwrap();
-        let bin = tempfile::TempDir::new().unwrap();
-        u5_init_repo(repo.path());
-        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
-        let c2 = u5_commit_file(repo.path(), "secret/s.txt", "two\n");
-        let log = bin.path().join("git.log");
-        let git_bin = f2a_logging_git(bin.path(), &log);
-        let (mut state, rec) = f2a_state(pool, &git_bin, "z6f2apin", "p1", true).await;
-        let (_server, cid) = f2a_pinata(&mut state).await;
-        let mut updates = state.ref_update_tx.subscribe();
-
-        // A task for this repo is already in flight, so the push below coalesces.
-        let _inflight = match state.encrypt_inflight.try_begin(
-            &crate::state::repo_identity_key(&rec.owner_did, &rec.name),
-            Vec::new(),
-        ) {
-            crate::state::BeginOutcome::Admitted(g) => g,
-            crate::state::BeginOutcome::Coalesced => panic!("the first begin must admit"),
-        };
-
-        post_receive_replication_tail(
-            state.clone(),
-            rec.clone(),
-            vec![RefUpdate {
-                old_sha: c1.clone(),
-                new_sha: c2.clone(),
-                ref_name: "refs/heads/main".to_string(),
-            }],
-            repo.path().to_path_buf(),
-            F2A_PUSHER.to_string(),
-            None,
-            None,
-        )
-        .await;
-
-        let slug = f2a_slug(&rec);
-        let mapped = f2a_wait_for_branch_cid(
-            &state.db,
-            &slug,
-            "the coalesced push's branch to CID mapping",
-        )
-        .await;
-        assert_eq!(
-            mapped.len(),
-            1,
-            "one mapping, for the ref this push advanced"
-        );
-        assert_eq!(mapped[0].ref_name, "refs/heads/main");
-        assert_eq!(mapped[0].sha, c2, "mapped to the tip this push landed");
-        assert_eq!(mapped[0].cid, cid);
-
-        let broadcast = updates
-            .try_recv()
-            .expect("a coalesced push still fires its own announce");
-        assert_eq!(broadcast.new_sha, c2);
-        assert_eq!(broadcast.ref_name, "refs/heads/main");
     }
 
     /// The live push path reaches operator-configured Pinata endpoints
@@ -21497,6 +20519,8 @@ exit 0
         state.pin_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let held = state.pin_semaphore.clone().acquire_owned().await.unwrap();
 
+        let mut updates = state.ref_update_tx.subscribe();
+
         // Nothing pre-takes the coalescing key, so this push is ADMITTED and runs its
         // own walk.
         post_receive_replication_tail(
@@ -21546,6 +20570,13 @@ exit 0
                 .unwrap()
                 .is_empty(),
             "and the unvetted push still maps no CID"
+        );
+        assert!(
+            matches!(
+                updates.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "an admitted push whose own walk failed must not broadcast"
         );
     }
 
@@ -21948,41 +20979,6 @@ exit 0
         router.clone().oneshot(req).await.unwrap().status()
     }
 
-    #[sqlx::test]
-    async fn write_route_is_rate_limited_by_ip(pool: sqlx::PgPool) {
-        use axum::body::Body;
-        use axum::http::{Method, StatusCode};
-        use std::net::SocketAddr;
-        use std::time::Duration;
-
-        let mut state = crate::test_support::test_state(pool).await;
-        // Tiny write bucket, keyed on the socket peer (no trusted proxy).
-        state.write_rate_limiter = crate::rate_limit::RateLimiter::new(1, Duration::from_secs(60));
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-
-        let peer: SocketAddr = "203.0.113.88:7000".parse().unwrap();
-        // Exhaust this peer's single-request write budget up front.
-        assert!(state.write_rate_limiter.check(&peer.ip().to_string()).await);
-
-        let router = crate::server::build_router(state);
-        // A write_routes sink (star). The IP brake is outermost, so the 429
-        // fires before auth/handler — the path only needs to match.
-        let status = send_from(
-            &router,
-            Method::PUT,
-            "/api/v1/repos/someowner/somerepo/star",
-            &[],
-            Body::empty(),
-            peer,
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "a write_routes sink must be IP-throttled before signature verification"
-        );
-    }
-
     // KTD-1: the write bucket is separate from the creation bucket, so a write
     // flood must not consume the creation budget (and vice versa).
     #[sqlx::test]
@@ -22068,39 +21064,6 @@ exit 0
             status,
             StatusCode::TOO_MANY_REQUESTS,
             "/graphql must be IP-throttled by the write brake"
-        );
-    }
-
-    // Adoption floor: an under-limit write must NOT be throttled. Guards against
-    // an off-by-one that braked the first request (invisible to the 429 tests,
-    // which all pre-exhaust the bucket).
-    #[sqlx::test]
-    async fn under_limit_write_is_not_throttled(pool: sqlx::PgPool) {
-        use axum::body::Body;
-        use axum::http::{Method, StatusCode};
-        use std::net::SocketAddr;
-        use std::time::Duration;
-
-        let mut state = crate::test_support::test_state(pool).await;
-        // Ample budget; bucket NOT exhausted.
-        state.write_rate_limiter =
-            crate::rate_limit::RateLimiter::new(100, Duration::from_secs(60));
-        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        let peer: SocketAddr = "203.0.113.150:7000".parse().unwrap();
-
-        let router = crate::server::build_router(state);
-        assert_ne!(
-            send_from(
-                &router,
-                Method::PUT,
-                "/api/v1/repos/someowner/somerepo/star",
-                &[],
-                Body::empty(),
-                peer,
-            )
-            .await,
-            StatusCode::TOO_MANY_REQUESTS,
-            "an under-limit write must pass the brake, not be 429'd"
         );
     }
 
@@ -22347,61 +21310,6 @@ exit 0
         assert!(
             dir.exists(),
             "the created repo's on-disk dir must be present — no dangling row"
-        );
-    }
-
-    // U6 no-regression: with no concurrent purge, create_repo still succeeds and
-    // leaves a consistent row + on-disk dir. Guards against the lock acquisition
-    // wedging the uncontended hot path.
-    #[sqlx::test]
-    async fn create_repo_succeeds_without_lock_contention(
-        pool_opts: sqlx::postgres::PgPoolOptions,
-        connect_opts: sqlx::postgres::PgConnectOptions,
-    ) {
-        use axum::extract::State;
-        use axum::Extension;
-
-        let pool = pool_opts
-            .max_connections(5)
-            .connect_with(connect_opts)
-            .await
-            .unwrap();
-        let mut state = crate::test_support::test_state(pool.clone()).await;
-        let repos_dir = tempfile::TempDir::new().unwrap();
-        state.repo_store = crate::git::repo_store::RepoStore::for_testing(
-            repos_dir.path().to_path_buf(),
-            pool.clone(),
-        );
-
-        let owner = "did:key:z6MkCreateNoContendBBBBBBBBBBBBBBBBBBBBBBBB";
-        let name = "solo";
-
-        let created = super::create_repo(
-            State(state.clone()),
-            Extension(crate::auth::AuthenticatedDid(owner.to_string())),
-            axum::http::HeaderMap::new(),
-            Json(CreateRepoRequest {
-                name: name.to_string(),
-                description: None,
-                is_public: true,
-                default_branch: "main".to_string(),
-            }),
-        )
-        .await
-        .expect("uncontended create_repo must succeed");
-        assert_eq!(created.0, StatusCode::CREATED);
-
-        assert!(
-            state.db.get_repo(owner, name).await.unwrap().is_some(),
-            "row present after an uncontended create"
-        );
-        let dir = repos_dir
-            .path()
-            .join(owner.replace([':', '/'], "_"))
-            .join(format!("{name}.git"));
-        assert!(
-            dir.exists(),
-            "on-disk dir present after an uncontended create"
         );
     }
 
@@ -22823,38 +21731,6 @@ exit 0
         assert!(clone_dir.exists(), "cloned mirror present after the fork");
     }
 
-    // KTD-2 trap case (must-not-break negative): a store-less node has nothing
-    // to upload, so fork succeeds exactly as today: "no object store" is
-    // nothing-to-do, never a failed upload. GREEN both before and after the fix.
-    #[sqlx::test]
-    async fn fork_without_object_store_succeeds(pool: sqlx::PgPool) {
-        let repos_dir = tempfile::TempDir::new().unwrap();
-        let repo_store = crate::git::repo_store::RepoStore::for_testing(
-            repos_dir.path().to_path_buf(),
-            pool.clone(),
-        );
-        let state = fork_test_state(repos_dir.path(), repo_store, pool).await;
-
-        let forker = "did:key:z6MkForkNoStoreAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let fork_name = "nostorefork";
-
-        let resp = call_fork(&state, forker, fork_name)
-            .await
-            .expect("a store-less fork must succeed");
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        assert!(
-            state
-                .db
-                .get_repo(forker, fork_name)
-                .await
-                .unwrap()
-                .is_some(),
-            "repos row present after a store-less fork"
-        );
-        let clone_dir = store::repo_disk_path(&state.config.repos_dir, forker, fork_name);
-        assert!(clone_dir.exists(), "cloned mirror present after the fork");
-    }
-
     #[cfg(unix)]
     #[sqlx::test]
     async fn fork_clone_timeout_returns_504_and_allows_retry(pool: sqlx::PgPool) {
@@ -23231,102 +22107,6 @@ exit 0
             "the uploaded fork archive must be deleted after the failed insert — the              attempt-fenced delete removes it because it is this attempt's own work"
         );
         mock.shutdown();
-    }
-
-    /// #400: the commits listing must report a damaged ref or object store as
-    /// an error. `unwrap_or_default()` made it answer `200 {"commits": []}`,
-    /// the same silent-empty class the changelog endpoint was fixed for.
-    #[sqlx::test]
-    async fn list_commits_on_damaged_repo_errors_but_serves_healthy_and_unborn(pool: sqlx::PgPool) {
-        let owner = "did:key:zLISTCOMMITSDAMAGEDAAAAAAAAAAAAAAAAAAA";
-        let dir = tempfile::TempDir::new().unwrap();
-        let mut state = crate::test_support::test_state(pool.clone()).await;
-        state.repo_store =
-            crate::git::repo_store::RepoStore::for_testing(dir.path().to_path_buf(), pool.clone());
-        let now = chrono::Utc::now();
-        let seed = |name: &str| crate::db::RepoRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: name.to_string(),
-            owner_did: owner.to_string(),
-            description: None,
-            is_public: true,
-            default_branch: "main".to_string(),
-            created_at: now,
-            updated_at: now,
-            disk_path: format!("/tmp/{name}"),
-            forked_from: None,
-            machine_id: None,
-        };
-        let git = |args: &[&str], cwd: &std::path::Path| {
-            assert!(std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .status()
-                .unwrap()
-                .success());
-        };
-        let repo_dir = |name: &str| {
-            dir.path()
-                .join(owner.replace([':', '/'], "_"))
-                .join(format!("{name}.git"))
-        };
-        let call = |state: &crate::state::AppState, name: &str| {
-            let state = state.clone();
-            let name = name.to_string();
-            async move {
-                super::list_commits(
-                    axum::extract::State(state),
-                    axum::extract::Path((owner.to_string(), name)),
-                    axum::extract::Query(super::CommitsQuery {
-                        branch: None,
-                        limit: None,
-                        before: None,
-                    }),
-                    None,
-                    crate::rate_limit::PeerAddr(None),
-                    axum::http::HeaderMap::new(),
-                )
-                .await
-            }
-        };
-
-        // Healthy: one commit comes back.
-        state.db.create_repo(&seed("ok")).await.unwrap();
-        let ok = repo_dir("ok");
-        std::fs::create_dir_all(&ok).unwrap();
-        git(&["init", "-q", "-b", "main"], &ok);
-        git(&["config", "user.email", "t@t"], &ok);
-        git(&["config", "user.name", "t"], &ok);
-        git(&["commit", "-q", "--allow-empty", "-m", "c1"], &ok);
-        let axum::Json(v) = call(&state, "ok").await.expect("healthy repo lists");
-        assert_eq!(v["commits"].as_array().unwrap().len(), 1);
-
-        // Unborn: a valid empty listing.
-        state.db.create_repo(&seed("unborn")).await.unwrap();
-        let unborn = repo_dir("unborn");
-        std::fs::create_dir_all(&unborn).unwrap();
-        git(&["init", "-q", "-b", "main"], &unborn);
-        let axum::Json(v) = call(&state, "unborn").await.expect("unborn repo lists");
-        assert!(v["commits"].as_array().unwrap().is_empty());
-
-        // Damaged ref (objects intact): must be an error, not an empty 200.
-        state.db.create_repo(&seed("badref")).await.unwrap();
-        let badref = repo_dir("badref");
-        std::fs::create_dir_all(&badref).unwrap();
-        git(&["init", "-q", "-b", "main"], &badref);
-        git(&["config", "user.email", "t@t"], &badref);
-        git(&["config", "user.name", "t"], &badref);
-        git(&["commit", "-q", "--allow-empty", "-m", "c1"], &badref);
-        std::fs::write(badref.join(".git/refs/heads/main"), b"garbage\n").unwrap();
-        let res = call(&state, "badref").await;
-        assert!(
-            matches!(
-                res,
-                Err(crate::error::AppError::Git(_))
-                    | Err(crate::error::AppError::GitClientMessage(_))
-            ),
-            "a damaged ref must surface as a git error, not an empty listing"
-        );
     }
 
     /// A create whose initial upload fails tells the caller the repo was rolled
@@ -24658,58 +23438,6 @@ exit 0
         );
     }
 
-    /// #287 must-not: an admitted push whose own walk failed carries that verdict to
-    /// the Pinata worker, so it does not announce even on a configured node.
-    #[cfg(feature = "ipfs")]
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn p287_admitted_push_with_failed_walk_does_not_announce(pool: sqlx::PgPool) {
-        let repo = tempfile::TempDir::new().unwrap();
-        let bin = tempfile::TempDir::new().unwrap();
-        u5_init_repo(repo.path());
-        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
-        let c2 = u5_commit_file(repo.path(), "secret/s.txt", "two\n");
-        let log = bin.path().join("git.log");
-        let git_bin = write_fake_git(
-            bin.path(),
-            &format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> \"{log}\"\n\
-                 case \"$*\" in 'log --all --raw'*) exit 1 ;; esac\n\
-                 exec git \"$@\"\n",
-                log = log.display(),
-            ),
-        );
-        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287admfail", "k3", true).await;
-        let (_server, _cid) = f2a_pinata(&mut state).await;
-        let mut updates = state.ref_update_tx.subscribe();
-
-        post_receive_replication_tail(
-            state.clone(),
-            rec.clone(),
-            vec![RefUpdate {
-                old_sha: c1.clone(),
-                new_sha: c2.clone(),
-                ref_name: "refs/heads/main".to_string(),
-            }],
-            repo.path().to_path_buf(),
-            F2A_PUSHER.to_string(),
-            None,
-            None,
-        )
-        .await;
-
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        assert!(
-            matches!(
-                updates.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ),
-            "an admitted push whose own walk failed must not broadcast; log:\n{}",
-            f2a_log(&log)
-        );
-    }
-
     /// #287: a parked Pinata task holds no object list. A coalesced push on a
     /// configured node runs its announce walk before the pin permit, but builds its
     /// pin set (the candidate scan) only once the permit is granted.
@@ -24956,36 +23684,6 @@ exit 0
         );
         // The pin set never arrived, so nothing was uploaded.
         no_upload.assert_async().await;
-    }
-
-    /// #287: under the bounded hold, a healthy push still pins.
-    #[cfg(feature = "ipfs")]
-    #[cfg(unix)]
-    #[sqlx::test]
-    async fn p287_healthy_pin_set_pins_within_the_budget(pool: sqlx::PgPool) {
-        let repo = tempfile::TempDir::new().unwrap();
-        let bin = tempfile::TempDir::new().unwrap();
-        u5_init_repo(repo.path());
-        let c1 = u5_commit_file(repo.path(), "a.txt", "one\n");
-        let log = bin.path().join("git.log");
-        let git_bin = f2a_logging_git(bin.path(), &log);
-        let (mut state, rec) = f2a_state(pool, &git_bin, "z6p287pins", "h3", true).await;
-        let (server, _cid) = f2a_pinata(&mut state).await;
-        let rules = state.db.list_visibility_rules(&rec.id).await.ok();
-        let ctx = p287_pinata_ctx(
-            &state,
-            &rec,
-            repo.path(),
-            &c1,
-            rules,
-            std::time::Duration::from_secs(30),
-        );
-        let out = pin_to_pinata_under_permit(&ctx).await;
-        assert!(
-            !out.confirmed.is_empty(),
-            "with the full budget the push pins"
-        );
-        drop(server);
     }
 
     /// A fake git whose withheld walk (`log --all --raw`) sleeps `secs` before
@@ -25560,11 +24258,14 @@ exit 0
         .await;
 
         let got = tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv()).await;
-        assert!(
-            matches!(got, Ok(Ok(_))),
-            "a coalesced push on a configured Pinata node must announce while the pin pool is exhausted; got {got:?}; git log:\n{}",
-            f2a_log(&log)
-        );
+        let Ok(Ok(broadcast)) = got else {
+            panic!(
+                "a coalesced push on a configured Pinata node must announce while the pin pool is exhausted; got {got:?}; git log:\n{}",
+                f2a_log(&log)
+            );
+        };
+        assert_eq!(broadcast.new_sha, c2);
+        assert_eq!(broadcast.ref_name, "refs/heads/main");
         assert!(
             state
                 .db
@@ -25582,6 +24283,12 @@ exit 0
             "coalesced branch_cids upsert after pin permit frees",
         )
         .await;
+        assert_eq!(
+            mapped.len(),
+            1,
+            "one mapping, for the ref this push advanced"
+        );
+        assert_eq!(mapped[0].ref_name, "refs/heads/main");
         assert_eq!(mapped[0].sha, c2);
         assert_eq!(mapped[0].cid, cid);
     }

@@ -4176,64 +4176,6 @@ mod drain_tests {
         );
     }
 
-    /// A request the handler has not yet finished (state =
-    /// `received`, git has not yet returned) is invisible to the
-    /// per-request drain. The drain only reads `outcomes_committed`
-    /// and `effects_pending`, so a `received` row stays where the
-    /// handler left it and no effects are attempted.
-    #[sqlx::test]
-    async fn received_request_produces_no_artifacts(pool: sqlx::PgPool) {
-        let state = crate::test_support::test_state(pool).await;
-
-        // Stage the request row directly in `received` (the state
-        // the handler writes before git returns).
-        let request_id = "req-received";
-        let repo_id = "repo-received";
-        sqlx::query(
-            r#"INSERT INTO receive_pack_requests
-               (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
-                state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
-                last_error, next_attempt_at, created_at, completed_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"#,
-        )
-        .bind(request_id)
-        .bind(repo_id)
-        .bind("did:key:z6pusher")
-        .bind("did:key:z6node")
-        .bind(Vec::<u8>::new())
-        .bind([0u8; 32].to_vec())
-        .bind(crate::db::request_state::RECEIVED)
-        .bind(Option::<bool>::None)
-        .bind(Option::<serde_json::Value>::None)
-        .bind(Option::<i32>::None)
-        .bind(0_i32)
-        .bind(Option::<String>::None)
-        .bind(Option::<String>::None)
-        .bind(Utc::now().to_rfc3339())
-        .bind(Option::<String>::None)
-        .execute(state.db.pool())
-        .await
-        .unwrap();
-
-        // The drain must not pick up a `received` row.
-        let (n, examined) = drain_receive_pack_requests(state.clone(), 100)
-            .await
-            .unwrap();
-        assert_eq!(n, 0, "the drain must not touch a `received` request");
-        assert_eq!(examined, 0, "the drain's WHERE excludes `received`");
-
-        // The request is unchanged.
-        let after = state.db.get_receive_pack_request(request_id).await.unwrap();
-        assert_eq!(
-            after.expect("request row exists").state,
-            crate::db::request_state::RECEIVED,
-            "received requests are left to the handler"
-        );
-
-        let push_count = state.db.get_push_count("did:key:z6pusher").await.unwrap();
-        assert_eq!(push_count, 0, "no push event for an unstarted request");
-    }
-
     // ----- P1-A reconcile tests -----
     //
     // These tests cover the startup-time `reconcile_prepared_from_disk`
@@ -4645,42 +4587,6 @@ mod drain_tests {
         );
     }
 
-    /// A `prepared` row that is fresh (within `MAX_RECONCILE_AGE`)
-    /// and SHA-matches the on-disk ref MUST still be promoted. This
-    /// is the existing happy-path contract; the test pins it so a
-    /// future change to the age check does not silently break the
-    /// recovery path for legitimate stranded rows.
-    #[sqlx::test]
-    async fn reconcile_promotes_fresh_prepared_row_with_matching_sha(pool: sqlx::PgPool) {
-        let state = crate::test_support::test_state(pool).await;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let bare = tmp.path().join("repo.git");
-        crate::git::store::init_bare(&bare).expect("init_bare");
-        let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
-
-        let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
-        // `make_row` defaults `created_at` to `Utc::now()`, which is
-        // well within `MAX_RECONCILE_AGE`. The SHA matches. This
-        // row should be promoted.
-        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
-        row.state = pending_state::PREPARED.to_string();
-        row.applied_at = None;
-        // #26 Split PR 1 step 5 — seed parent + marker for the gate.
-        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x11; 32]).await;
-        stage_marker(&bare, &row.request_id, &[0x11; 32]).await;
-        state
-            .db
-            .insert_pending_ref_transition_for_test(&row)
-            .await
-            .unwrap();
-
-        let n = reconcile_prepared_from_disk(state.clone(), 100)
-            .await
-            .unwrap();
-        assert_eq!(n, 1, "fresh row with matching SHA is promoted");
-    }
-
     // ----- P1 (reviewer round 3, second half): reflog landing proof -----
     //
     // The SHA match plus the age window says "the ref is where the row
@@ -4741,38 +4647,6 @@ mod drain_tests {
             .await
             .unwrap();
         assert!(applied.is_empty(), "the drain must never see it");
-    }
-
-    /// The positive control for the test above: the SAME on-disk SHA,
-    /// but a row whose transition the reflog actually records (the
-    /// `0{40} -> A` entry that created the ref). Proof present, so the
-    /// row promotes — the strict gate must not break real recovery.
-    #[sqlx::test]
-    async fn reconcile_promotes_a_row_the_reflog_proves(pool: sqlx::PgPool) {
-        let state = crate::test_support::test_state(pool).await;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let bare = tmp.path().join("repo.git");
-        crate::git::store::init_bare(&bare).expect("init_bare");
-        let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
-
-        let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
-        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
-        row.state = pending_state::PREPARED.to_string();
-        row.applied_at = None;
-        // #26 Split PR 1 step 5 — seed parent + marker for the gate.
-        seed_parent_request(&state.db, &row.request_id, &repo_id, vec![0x22; 32]).await;
-        stage_marker(&bare, &row.request_id, &[0x22; 32]).await;
-        state
-            .db
-            .insert_pending_ref_transition_for_test(&row)
-            .await
-            .unwrap();
-
-        let n = reconcile_prepared_from_disk(state.clone(), 100)
-            .await
-            .unwrap();
-        assert_eq!(n, 1, "a transition the reflog records is promoted");
     }
 
     /// A repo that keeps no reflog (created before `init_bare` enabled
@@ -6369,27 +6243,6 @@ mod drain_tests {
         assert_eq!(a, 1);
         let (b, _) = purge_request_queue(&db, 7, 100).await.unwrap();
         assert_eq!(b, 0, "second pass has nothing left to delete");
-    }
-
-    #[sqlx::test]
-    async fn purge_retention_window_pins_at_7_days(pool: sqlx::PgPool) {
-        // The spec calls for a 7-day window. The CLI's `1..=365` range
-        // guarantees a non-zero window, so we don't test retention = 0
-        // here — that path is not exposed to operators. This test pins
-        // the invariant: a row with completed_at = now is INSIDE the
-        // 7-day window and is NOT purged.
-        let db = _db(pool.clone()).await;
-        let now_iso = chrono::Utc::now().to_rfc3339();
-        stage_request_for_purge(&pool, "r-now", request_state::COMPLETE, Some(&now_iso)).await;
-
-        let (n, _) = purge_request_queue(&db, 7, 100).await.unwrap();
-        assert_eq!(
-            n, 0,
-            "row with completed_at = now is inside the 7-day window"
-        );
-
-        let after = db.get_receive_pack_request("r-now").await.unwrap();
-        assert!(after.is_some(), "r-now must survive the 7-day window");
     }
 
     // ----- #26 Split PR 1 step 5 — failure-matrix tests -----

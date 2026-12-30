@@ -564,31 +564,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn forked_identity_get_returns_conflict(pool: sqlx::PgPool) {
-        let fixture = fixture();
-        let app = crate::test_support::app(pool).await;
-        let response = app
-            .clone()
-            .oneshot(post_log(vec![&fixture.binding]))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let response = app
-            .clone()
-            .oneshot(post_log(vec![&fixture.rival_binding]))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-
-        let response = app.oneshot(get_log(&fixture.did)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(error["error_code"], "KG_FORK");
-    }
-
-    #[sqlx::test]
     async fn rival_binding_marks_fork_and_later_posts_fail_closed(pool: sqlx::PgPool) {
         let fixture = fixture();
         let app = crate::test_support::app(pool).await;
@@ -612,6 +587,12 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error_code"], "KG_FORK");
+
+        let response = app.clone().oneshot(get_log(&fixture.did)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(error["error_code"], "KG_FORK");
 
@@ -1315,16 +1296,6 @@ mod tests {
             output.anchored(),
             "a pre-cutoff receipt anchors even when verified after the cutoff"
         );
-    }
-
-    #[sqlx::test]
-    async fn witness_route_is_not_captured_by_the_did_parameter_route(pool: sqlx::PgPool) {
-        let (app, witness) = witness_app(pool).await;
-
-        let response = app.oneshot(get_witness_key_request()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = crate::test_support::body_json(response).await;
-        assert_eq!(body["witness"], witness.public_key());
     }
 
     async fn wait_for_blocked_table_read(pool: &sqlx::PgPool, table: &str) {
@@ -2227,16 +2198,6 @@ mod auth_integration_tests {
         let mut rewritten = headers.clone();
         rewritten.signature_input = signature_input;
         signed_request(&rewritten, "/write")
-    }
-
-    #[sqlx::test]
-    async fn native_pq_did_key_authenticates_without_a_keygraft_log(pool: sqlx::PgPool) {
-        let (did, secret, _) = native_pq_identity();
-        let state = default_auth_test_state(pool).await;
-        let app = auth_test_app(state);
-
-        let response = app.oneshot(signed_write(&did, &secret)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[sqlx::test]

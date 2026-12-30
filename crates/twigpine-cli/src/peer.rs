@@ -324,7 +324,7 @@ mod tests {
     /// message is the Display of `PeerWriteDenied::UnprovenRepoint`, declared
     /// in `crates/twigpine-node/src/db/mod.rs`. The executable detector for a
     /// wording change is the node-side pin
-    /// `announce_unsigned_repoint_is_a_403_denial` in
+    /// `router_unsigned_announce_cannot_repoint_an_existing_row` in
     /// `crates/twigpine-node/src/api/peers.rs`, which asserts this same
     /// substring against a response driven through the real router, so
     /// rewording the Display turns that test red and the grep for the old

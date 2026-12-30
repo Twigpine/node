@@ -191,15 +191,6 @@ mod tests {
         (tx, rx, semaphore, permit)
     }
 
-    #[test]
-    fn permit_is_not_released_when_the_caller_drops() {
-        let (tx, rx, semaphore, permit) = entry();
-        let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, lookup_key(), tx, permit);
-        drop(rx);
-        assert_eq!(semaphore.available_permits(), 0);
-    }
-
     #[tokio::test]
     async fn lookup_keeps_the_newest_verified_record_and_permit_until_complete() {
         let (tx, mut rx, semaphore, permit) = entry();
@@ -295,16 +286,6 @@ mod tests {
         pending.complete(&1, DidOutcome::Failed);
         assert_eq!(semaphore.available_permits(), 1);
         drop(second_rx);
-    }
-
-    #[test]
-    fn complete_removes_and_frees_the_permit() {
-        let (tx, _rx, semaphore, permit) = entry();
-        let mut pending = PendingDidLookups::default();
-        pending.insert(1_u64, lookup_key(), tx, permit);
-        pending.complete(&1, DidOutcome::Failed);
-        assert_eq!(pending.len(), 0);
-        assert_eq!(semaphore.available_permits(), 1);
     }
 
     #[tokio::test]

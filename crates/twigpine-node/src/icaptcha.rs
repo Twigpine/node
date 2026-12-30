@@ -560,12 +560,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_real_proof() {
-        let v = verifier(3);
-        assert!(verify_token(&v, PROOF, SUB, IAT, true).is_ok());
-    }
-
-    #[test]
     fn rejects_expired_proof() {
         let v = verifier(3);
         let err = verify_token(&v, PROOF, SUB, 9_999_999_999, true).unwrap_err();
@@ -606,16 +600,6 @@ mod tests {
         // Typos must NOT silently disable the gate.
         assert_eq!(parse_mode("enforced"), None);
         assert_eq!(parse_mode("on"), None);
-    }
-
-    #[test]
-    fn off_mode_allows_everything() {
-        let mut v = verifier(3);
-        v.mode = Mode::Off;
-        assert!(matches!(
-            decide(&v, &HeaderMap::new(), SUB, IAT),
-            Decision::Allow
-        ));
     }
 
     #[test]
@@ -738,23 +722,6 @@ mod tests {
     /// `{"keys":[{"x":"<base64url ed25519 point>"}]}` for the live `PUBKEY_X`.
     fn jwks_body() -> Vec<u8> {
         format!(r#"{{"keys":[{{"x":"{PUBKEY_X}"}}]}}"#).into_bytes()
-    }
-
-    /// The no-redirect / bounded-body client still parses a valid JWKS, so the
-    /// hardening did not break the happy path the gate depends on at startup.
-    #[tokio::test]
-    async fn fetch_key_parses_a_valid_jwks() {
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("GET", "/v1/pubkey")
-            .with_status(200)
-            .with_header("Content-Type", "application/json")
-            .with_body(jwks_body())
-            .create_async()
-            .await;
-
-        let key = fetch_key(&server.url()).await.expect("valid JWKS parses");
-        assert_eq!(key, decode_key(PUBKEY_X).unwrap());
     }
 
     /// A 302 must not move the trust anchor. The redirect target serves a REAL

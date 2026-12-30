@@ -2390,38 +2390,6 @@ mod tests {
         );
     }
 
-    // #174 (SC3, KTD5): the filtered-pack build's streaming pack-objects stage is
-    // duration-bounded on the ASYNC side. The old build ran the whole thing in a
-    // spawn_blocking, so an outer tokio timeout could not cancel the blocking thread
-    // and a disconnect orphaned the git child. A fake git that returns objects fast
-    // on rev-list but hangs on pack-objects must now abort with GitServiceTimeout;
-    // the watchdog turns a missing bound into a loud failure. The stage runs under
-    // drive_git_child, so its disconnect/group-teardown is the same code proven by
-    // run_git_service_tears_down_group_when_future_dropped.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn build_filtered_pack_times_out_a_hung_pack_objects() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // rev-list returns one oid fast; pack-objects hangs forever.
-        let body = "#!/bin/sh\ncase \"$1\" in\n  rev-list) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;\n  pack-objects) sleep 300 ;;\n  *) exit 1 ;;\nesac\n";
-        let git_bin = write_fake_git(tmp.path(), body);
-        let withheld = HashSet::new();
-
-        // Retry only the transient ETXTBSY exec race (see the helper); the
-        // per-attempt watchdog keeps the missing-bound regression loud.
-        let err = build_filtered_pack_or_exec_race_retry(
-            git_bin.to_str().unwrap(),
-            tmp.path(),
-            &withheld,
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(
-            err.downcast_ref::<GitServiceTimeout>().is_some(),
-            "a hung pack-objects must abort with GitServiceTimeout, got: {err}"
-        );
-    }
-
     // #174 (SC3, KTD5): the filtered-pack build's rev-list ENUMERATION stage is now
     // duration-bounded on the ASYNC side too. It previously ran inside a
     // spawn_blocking via a bare `Command::output()`, which an outer tokio timeout

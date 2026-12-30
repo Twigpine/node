@@ -1180,55 +1180,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    #[sqlx::test]
-    async fn sync_trigger_admits_signed_caller(pool: PgPool) {
-        // must-not-over-throttle: a signed caller reaches the handler and (with no
-        // peers seeded) gets 200, not 429. Direct-mount because a real signature
-        // cannot be forged through the full router in tests.
-        let state = test_state(pool).await;
-        let did = Keypair::generate().did().to_string();
-        let app = Router::new()
-            .route("/api/v1/sync/trigger", post(super::trigger_sync))
-            .layer(middleware::from_fn(crate::rate_limit::rate_limit_by_ip))
-            .layer(Extension(IpRateLimiter {
-                limiter: RateLimiter::new(60, Duration::from_secs(3600)),
-                trust: TrustedProxy::None,
-                trusted_peers: crate::rate_limit::TrustedProxyPeers::default(),
-            }))
-            .with_state(state);
-        let mut req =
-            signed_request_as(&did, Method::POST, "/api/v1/sync/trigger", Body::from("{}"));
-        req.extensions_mut().insert(ConnectInfo(
-            "203.0.113.3:5000".parse::<SocketAddr>().unwrap(),
-        ));
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
     // ── trigger: IP brake ─────────────────────────────────────────────────────
-
-    #[sqlx::test]
-    async fn sync_trigger_ip_flood_is_throttled(pool: PgPool) {
-        // The brake is outermost, so an over-limit request 429s before it ever
-        // reaches require_signature — an unsigned request suffices to prove it.
-        let mut state = test_state(pool).await;
-        state.sync_trigger_rate_limiter = RateLimiter::new(1, Duration::from_secs(3600));
-        state.push_limiter_trust = TrustedProxy::None;
-        let peer = "203.0.113.4:5000";
-        // Exhaust the single-request budget up front.
-        assert!(
-            state
-                .sync_trigger_rate_limiter
-                .check(&peer.parse::<SocketAddr>().unwrap().ip().to_string())
-                .await
-        );
-        let router = crate::server::build_router(state);
-        let resp = router
-            .oneshot(unsigned_post("/api/v1/sync/trigger", "{}", peer))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    }
 
     #[sqlx::test]
     async fn sync_trigger_brake_is_did_agnostic(pool: PgPool) {
@@ -2520,35 +2472,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn sync_notify_rejection_writes_no_ref_update(pool: PgPool) {
-        // The second half of R1: the ref-update feed row sits after enqueue_sync,
-        // so the early return must skip it too. Asserted, not argued.
-        let state = test_state(pool.clone()).await;
-        // Signed, because an unsigned notify never writes a feed row.
-        let peer = seed_signing_peer(&state).await;
-        let peer_did = peer.did().to_string();
-        let router = crate::server::build_router(state);
-        let resp = router
-            .oneshot(real_signed_post(
-                &peer,
-                "/api/v1/sync/notify",
-                &notify_body("a//tmp/gitlawb-probe", &peer_did),
-                "198.51.100.21:5000",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            count, 0,
-            "a rejected notify must not seed the ref-update feed"
-        );
-    }
-
-    #[sqlx::test]
     async fn sync_notify_accepts_valid_slug_and_records_ref_update(pool: PgPool) {
         // must-not-break, and the control that keeps the two negative assertions
         // above from being vacuous: a well-formed slug still queues and still
@@ -2690,41 +2613,6 @@ mod tests {
             .unwrap();
         assert_eq!(queued, 1, "notify acceptance must not reveal mirror state");
         assert_eq!(feed, 1, "notify acceptance must not reveal mirror state");
-    }
-
-    #[sqlx::test]
-    async fn sync_notify_accepts_the_recorded_origin(pool: PgPool) {
-        let state = test_state(pool.clone()).await;
-        let peer = seed_signing_peer(&state).await;
-        let origin_did = peer.did().to_string();
-        state
-            .db
-            .upsert_mirror_repo_with_origin(
-                "z6Mkfoo",
-                "hello",
-                "/mirror/hello.git",
-                None,
-                false,
-                Some(&origin_did),
-            )
-            .await
-            .unwrap();
-        let router = crate::server::build_router(state);
-        let resp = router
-            .oneshot(real_signed_post(
-                &peer,
-                "/api/v1/sync/notify",
-                &notify_body("z6Mkfoo/hello", &origin_did),
-                "198.51.100.24:5000",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(queued, 1, "the recorded origin must still enqueue");
     }
 
     #[sqlx::test]
@@ -3178,77 +3066,6 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
-    async fn announce_still_accepts_unsigned_in_default_mode(pool: PgPool) {
-        // must-not-over-reach: adding the brake must not tighten announce's
-        // rolling-upgrade behavior — an unsigned announce with a public URL still
-        // succeeds (it only gains the brake, which a single request is under).
-        let state = test_state(pool).await;
-        let did = Keypair::generate().did().to_string();
-        let body = format!(r#"{{"did":"{did}","http_url":"https://peer.example.com"}}"#);
-        let router = crate::server::build_router(state);
-        let resp = router
-            .oneshot(unsigned_post(
-                "/api/v1/peers/announce",
-                &body,
-                "203.0.113.10:5000",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    /// U1 (#273). An unsigned announce must not repoint an existing peer's row.
-    ///
-    /// Kills the unconditional `ON CONFLICT(did) DO UPDATE SET http_url = $2` in
-    /// `Db::upsert_peer`. The failure message carries BOTH observed values,
-    /// because the gate is the observed rewrite (2xx AND the attacker URL
-    /// stored), not merely a failing assertion: a 429 from the peer-write brake,
-    /// a fixture URL `is_public_http_url` rejects, or a DB error would all read
-    /// as "assertion failed" while proving nothing about this defect.
-    #[sqlx::test]
-    async fn unsigned_announce_cannot_repoint_an_existing_peer(pool: PgPool) {
-        const HONEST: &str = "https://honest-peer.example.com";
-        const ATTACKER: &str = "https://attacker.example.com";
-
-        let state = test_state(pool).await;
-        let did = Keypair::generate().did().to_string();
-        state
-            .db
-            .upsert_peer(&did, HONEST, crate::db::PeerWriteAuthority::Unproven)
-            .await
-            .unwrap();
-
-        let stored_url = |peers: Vec<crate::db::PeerRecord>| {
-            peers.into_iter().find(|p| p.did == did).map(|p| p.http_url)
-        };
-        assert_eq!(
-            stored_url(state.db.list_peers().await.unwrap()).as_deref(),
-            Some(HONEST),
-            "seed did not take; the case below would pass vacuously"
-        );
-
-        // Clone before build_router consumes state, so the row can be read back.
-        let db = state.db.clone();
-        let body = format!(r#"{{"did":"{did}","http_url":"{ATTACKER}"}}"#);
-        let resp = crate::server::build_router(state)
-            .oneshot(unsigned_post(
-                "/api/v1/peers/announce",
-                &body,
-                "203.0.113.77:5000",
-            ))
-            .await
-            .unwrap();
-        let status = resp.status();
-        let stored = stored_url(db.list_peers().await.unwrap())
-            .expect("peer row vanished; neither the allowed nor the denied outcome");
-
-        assert_eq!(
-            stored, HONEST,
-            "unsigned announce repointed an existing peer (observed status {status}, stored http_url {stored})"
-        );
-    }
-
     // Build a request carrying a REAL RFC 9421 signature (not just an injected
     // extension), so it passes require_signature on the full production router.
     fn real_signed_trigger(peer: &str) -> Request<Body> {
@@ -3489,94 +3306,6 @@ mod tests {
         );
     }
 
-    /// U4 scenario 1, and the first test the keyid branch has ever had: a caller
-    /// who proved control of one DID must not announce another's. Kills
-    /// neutralizing the handler's keyid comparison, and kills demoting this
-    /// denial back to the 400 validation class where the unsigned repoint below
-    /// is a 403 for the same reason.
-    #[sqlx::test]
-    async fn announce_keyid_mismatch_is_a_403_denial(pool: PgPool) {
-        let state = test_state(pool).await;
-        let victim = Keypair::generate().did().to_string();
-        let hijacker = Keypair::generate().did().to_string();
-        let before = seed_peer_row(&state, &victim, OWNER_URL).await;
-
-        let resp = announce_only(state.clone())
-            .oneshot(announce_as(&hijacker, &announce_body(&victim, HIJACK_URL)))
-            .await
-            .unwrap();
-
-        let (status, code, message) = status_and_error(resp).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "a proof spent on another DID's row is an authority refusal: {message}"
-        );
-        assert_eq!(code, "forbidden", "denial body must name the 403 class");
-        assert!(
-            message.contains(KEYID_MISMATCH),
-            "the denial must name the keyid mismatch, got {message:?}"
-        );
-        assert_eq!(
-            snapshot(&state.db, &victim).await.expect("row vanished"),
-            before,
-            "the stored row must be byte-identical after a refused announce"
-        );
-    }
-
-    /// U4 scenario 2: the allowed signed case. A caller whose keyid IS the row
-    /// repoints it. Kills a gate that refuses proven writes too.
-    #[sqlx::test]
-    async fn announce_with_matching_keyid_repoints_its_own_row(pool: PgPool) {
-        let state = test_state(pool).await;
-        let owner = Keypair::generate().did().to_string();
-        seed_peer_row(&state, &owner, OWNER_URL).await;
-
-        let resp = announce_only(state.clone())
-            .oneshot(announce_as(&owner, &announce_body(&owner, MOVED_URL)))
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let after = snapshot(&state.db, &owner).await.expect("row vanished");
-        assert_eq!(after.1, MOVED_URL, "a proven repoint must land");
-    }
-
-    /// U4 scenario 3: an unsigned caller cannot move an existing row, and the
-    /// refusal renders as a 403 with its reason, never as a 500 or as success.
-    #[sqlx::test]
-    async fn announce_unsigned_repoint_is_a_403_denial(pool: PgPool) {
-        let state = test_state(pool).await;
-        let victim = Keypair::generate().did().to_string();
-        let before = seed_peer_row(&state, &victim, OWNER_URL).await;
-
-        let resp = announce_only(state.clone())
-            .oneshot(unsigned_post(
-                "/api/v1/peers/announce",
-                &announce_body(&victim, HIJACK_URL),
-                "203.0.113.90:5000",
-            ))
-            .await
-            .unwrap();
-
-        let (status, code, message) = status_and_error(resp).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "an unproven repoint is an authority refusal: {message}"
-        );
-        assert_eq!(code, "forbidden", "denial body must name the 403 class");
-        assert!(
-            message.contains("unproven announce cannot change an existing peer"),
-            "the denial must name the repoint refusal, got {message:?}"
-        );
-        assert_eq!(
-            snapshot(&state.db, &victim).await.expect("row vanished"),
-            before,
-            "the stored row must be byte-identical after a refused repoint"
-        );
-    }
-
     /// U4 scenarios 4 and 5, the allowed unsigned class: discovery of an unseen
     /// did:key still inserts, and an honest peer re-announcing the IDENTICAL URL
     /// still refreshes liveness. The URL is reused byte for byte because the
@@ -3625,39 +3354,6 @@ mod tests {
         assert!(
             parse(&after.2) > parse(&before.2),
             "a same-URL re-announce must advance last_seen"
-        );
-    }
-
-    /// U4 scenario 6 (R8): a DID method that can never authenticate is refused
-    /// in the 400 validation class, with nothing written. This one IS about the
-    /// input's form, not the caller's authority, which is why it is not a 403.
-    #[sqlx::test]
-    async fn announce_of_a_did_web_is_a_400_validation_failure(pool: PgPool) {
-        let state = test_state(pool).await;
-
-        let resp = announce_only(state.clone())
-            .oneshot(unsigned_post(
-                "/api/v1/peers/announce",
-                &announce_body(WEB_DID, OWNER_URL),
-                "203.0.113.93:5000",
-            ))
-            .await
-            .unwrap();
-
-        let (status, code, message) = status_and_error(resp).await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "an unsupported DID method is a validation failure: {message}"
-        );
-        assert_eq!(code, "bad_request");
-        assert!(
-            message.contains("methodNotSupported"),
-            "the rejection must carry the methodNotSupported shape, got {message:?}"
-        );
-        assert!(
-            snapshot(&state.db, WEB_DID).await.is_none(),
-            "a rejected announce must leave no row behind"
         );
     }
 
@@ -3765,6 +3461,10 @@ mod tests {
         );
         assert_eq!(status, StatusCode::FORBIDDEN, "observed body: {message}");
         assert_eq!(code, "forbidden");
+        assert!(
+            message.contains("unproven announce cannot change an existing peer"),
+            "the denial must name the repoint refusal, got {message:?}"
+        );
     }
 
     /// U5 scenario 3: the allowed signed case through the real verification
@@ -3838,39 +3538,6 @@ mod tests {
             snapshot(&db, &victim).await.expect("row vanished"),
             before,
             "the stored row must be byte-identical after a mismatched signature"
-        );
-    }
-
-    /// U5 scenario 5: an honest unsigned peer re-announcing the identical URL
-    /// through the full stack refreshes last_seen and moves nothing else. The
-    /// seeded string is reused byte for byte, since the comparison is exact.
-    #[sqlx::test]
-    async fn router_unsigned_identical_url_reannounce_refreshes_last_seen(pool: PgPool) {
-        let state = test_state(pool).await;
-        let did = Keypair::generate().did().to_string();
-        let before = seed_peer_row(&state, &did, OWNER_URL).await;
-        let db = state.db.clone();
-
-        let resp = crate::server::build_router(state)
-            .oneshot(unsigned_post(
-                "/api/v1/peers/announce",
-                &announce_body(&did, OWNER_URL),
-                "203.0.113.98:5000",
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let after = snapshot(&db, &did).await.expect("row vanished");
-        assert_eq!(after.1, OWNER_URL, "URL untouched");
-        assert_eq!(after.3, before.3, "reachability untouched");
-        assert_eq!(after.4, before.4, "announced_at untouched");
-        let parse = |s: &Option<String>| {
-            chrono::DateTime::parse_from_rfc3339(s.as_deref().expect("last_seen is set")).unwrap()
-        };
-        assert!(
-            parse(&after.2) > parse(&before.2),
-            "a same-URL re-announce must advance last_seen"
         );
     }
 

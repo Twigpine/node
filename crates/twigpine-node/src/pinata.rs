@@ -2094,6 +2094,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let _mock = server
             .mock("POST", "/")
+            .match_header("authorization", "Bearer test-jwt")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"data":{"cid":"QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG","name":"git-deadbeef.bin","size":20}}"#)
@@ -2175,31 +2176,5 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("no 'data.cid'"));
-    }
-
-    #[tokio::test]
-    async fn test_pin_uses_bearer_auth() {
-        let mut server = mockito::Server::new_async().await;
-        let _mock = server
-            .mock("POST", "/")
-            .match_header("authorization", "Bearer my-pinata-jwt")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"data":{"cid":"QmTest","name":"git-deadbeef.bin","size":4}}"#)
-            .create_async()
-            .await;
-
-        let client = reqwest::Client::new();
-        let result = pin_object(
-            &client,
-            &server.url(),
-            "my-pinata-jwt",
-            "deadbeef00000000",
-            b"data",
-        )
-        .await;
-
-        assert!(result.is_ok());
-        _mock.assert_async().await;
     }
 }

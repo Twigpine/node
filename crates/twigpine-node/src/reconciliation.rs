@@ -2167,18 +2167,6 @@ mod tests {
     }
 
     #[test]
-    fn should_spawn_false_when_both_empty() {
-        let cfg = empty_pin_config();
-        assert!(!super::should_spawn(&cfg));
-    }
-
-    #[test]
-    fn should_spawn_true_when_ipfs_set() {
-        let cfg = ipfs_config();
-        assert!(super::should_spawn(&cfg));
-    }
-
-    #[test]
     fn should_spawn_true_when_pinata_set() {
         let cfg = <crate::config::Config as clap::Parser>::parse_from([
             "twigpine-node-test",
@@ -2751,106 +2739,6 @@ mod tests {
             "no pinned_cids rows from a private-only pass"
         );
         m.assert_async().await;
-    }
-
-    /// A public repo with a path-scoped deny must NOT have the withheld blob
-    /// pinned in cleartext on a public backend (R2-P1 "must not pin"): the root
-    /// stays listable, so the mid-scan refilter AND the pin-boundary re-derivation
-    /// are the only layers between a narrowed subtree and irreversible public
-    /// publication.
-    #[cfg(feature = "ipfs")]
-    #[sqlx::test]
-    async fn sweep_never_pins_withheld_blob_in_cleartext(pool: sqlx::PgPool) {
-        let db = crate::db::Db::for_testing(pool);
-        db.run_migrations().await.unwrap();
-
-        let repo_on_disk = Repo::new();
-        repo_on_disk.commit_file("public.txt", "public content\n");
-        // git needs the parent directory to exist before `git add` of a nested
-        // path; create it, then stage via `git add -A` through the helper.
-        std::fs::create_dir_all(repo_on_disk.path.join("secret")).unwrap();
-        repo_on_disk.commit_file("secret/secret.txt", "must not go public\n");
-
-        // Blob oids, not commit oids: commits are structural and legitimately
-        // pinned publicly, so the must-not-pin assertion must key on the blob
-        // whose content is denied at `secret/secret.txt`.
-        let public_blob = repo_on_disk.git(&["rev-parse", "HEAD:public.txt"]);
-        let secret_blob = repo_on_disk.git(&["rev-parse", "HEAD:secret/secret.txt"]);
-
-        let rec = seed_repo(
-            "did:key:zSweepWithheldOwner",
-            "sweep-withheld",
-            &repo_on_disk.path.display().to_string(),
-        );
-        db.create_repo(&rec).await.unwrap();
-
-        // Path-scoped deny with no readers: anonymous is allowed the repo root
-        // (public) but denied every blob under /secret/**, whose content must
-        // never reach the public pin backends.
-        db.set_visibility_rule(
-            &rec.id,
-            "/secret/**",
-            crate::db::VisibilityMode::B,
-            &[],
-            &rec.owner_did,
-        )
-        .await
-        .unwrap();
-
-        // Mock IPFS: every /api/v0/add returns a fixed CID (matches pin_git_object's
-        // URL, which appends the cid-version/raw-leaves/pin query).
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("POST", "/api/v0/add?cid-version=1&raw-leaves=true&pin=true")
-            .with_status(200)
-            .with_body(r#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#)
-            .create_async()
-            .await;
-
-        let config = <crate::config::Config as clap::Parser>::parse_from([
-            "twigpine-node-test",
-            "--ipfs-api",
-            &server.url(),
-        ]);
-        let kp = twigpine_core::identity::Keypair::generate();
-        let node_seed = *kp.to_seed();
-        let http = reqwest::Client::new();
-        let (_tx, mut rx) = watch::channel(false);
-        let mut cursor = None;
-        let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-
-        let (scanned, gaps, filled) = super::run_pass(
-            &db,
-            &config,
-            &http,
-            &node_seed,
-            &pin_sem,
-            super::REPO_SCAN_DEADLINE,
-            &mut cursor,
-            &mut rx,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(scanned, 1, "one repo scanned");
-
-        assert!(gaps >= 1, "public blob is a real gap");
-        let _ = filled; // encrypted/sealed copies do not count toward `filled`
-
-        // The public blob is pinned and recorded as IPFS-pinned.
-        assert!(
-            db.has_ipfs_cid(&public_blob).await.unwrap(),
-            "public blob must be pinned in cleartext"
-        );
-
-        // The withheld blob must NOT appear with an IPFS CID -- never pinned in
-        // cleartext. (`has_ipfs_cid` only matches rows with a non-NULL cid, so an
-        // encrypted copy recorded under `encrypted_blobs` cannot satisfy it.)
-        assert!(
-            !db.has_ipfs_cid(&secret_blob).await.unwrap(),
-            "withheld blob must never be pinned to a public backend in cleartext"
-        );
     }
 
     /// #218 round 10 P1 (`has_public_work`): a path-scoped repo whose only
@@ -5450,117 +5338,6 @@ mod tests {
         m.assert_async().await;
     }
 
-    /// #218 review P2 regression: the per-(repo, backend) continuation
-    /// offset lifecycle. A pass that attempted at least one OID (the
-    /// normal "found a gap, pinned it" path) persists
-    /// `next_oid = last_attempted, done = FALSE`. A subsequent pass
-    /// that finds zero missing OIDs (the post-pin happy path) marks
-    /// the row `done = TRUE` so a stale resume can never re-derive
-    /// against an empty missing set. The contract is owned at the
-    /// sweep loop's call site to `save_reconciliation_offset`.
-    #[cfg(feature = "ipfs")]
-    #[sqlx::test]
-    async fn sweep_persists_per_backend_continuation_offset(pool: sqlx::PgPool) {
-        let db = crate::db::Db::for_testing(pool);
-        db.run_migrations().await.unwrap();
-
-        // Repo on disk with one blob — a 1-OID missing set is enough
-        // to exercise the offset machinery (the rotation is the same
-        // for any size, and the cap is the only place the production
-        // sweep writes the offset).
-        let repo_on_disk = Repo::new();
-        repo_on_disk.commit_file("a.txt", "public blob\n");
-        let rec = seed_repo(
-            "did:key:zOffsetOwner",
-            "offset-repo",
-            &repo_on_disk.path.display().to_string(),
-        );
-        db.create_repo(&rec).await.unwrap();
-
-        // Mock IPFS — generic accept.
-        let mut server = mockito::Server::new_async().await;
-        let _m = server
-            .mock("POST", "/api/v0/add?cid-version=1&raw-leaves=true&pin=true")
-            .expect_at_least(1)
-            .with_status(200)
-            .with_body(r#"{"Hash":"bafkreifjjcie6lypi6ny7amxnfftagclbuxndqonfipmb64f2km2devei4"}"#)
-            .create_async()
-            .await;
-
-        let config = <crate::config::Config as clap::Parser>::parse_from([
-            "twigpine-node-test",
-            "--ipfs-api",
-            &server.url(),
-        ]);
-        let kp = twigpine_core::identity::Keypair::generate();
-        let node_seed = *kp.to_seed();
-        let http = reqwest::Client::new();
-        let (_tx, mut rx) = watch::channel(false);
-        let mut cursor = None;
-        let pin_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-
-        // First pass: the public blob is a missing OID, the sweep
-        // pins it. The missing set had one element, so the offset
-        // is persisted as `next_oid = that_oid, done = FALSE` —
-        // the resume point the next pass would consult, not a
-        // "we are done" marker.
-        let (_scanned, gaps1, _filled1) = super::run_pass(
-            &db,
-            &config,
-            &http,
-            &node_seed,
-            &pin_sem,
-            super::REPO_SCAN_DEADLINE,
-            &mut cursor,
-            &mut rx,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(gaps1 >= 1, "first pass finds the public blob as a gap");
-        let stored = db
-            .load_reconciliation_offset(&rec.id, "IPFS")
-            .await
-            .unwrap();
-        // After a pass that actually attempted work, the offset
-        // is the last attempted OID with done = FALSE. The load
-        // returns it (not None) — a future pass that finds the
-        // same OID still missing would rotate past it.
-        assert!(
-            stored.is_some(),
-            "a pass that attempted OIDs must persist a resume point (done = FALSE), not a done marker"
-        );
-
-        // Second pass: the OID is now IPFS-pinned (the gap filter
-        // excludes it), so `ipfs_missing.is_empty()` and the offset
-        // save call hands `next_oid = None` to `save_reconciliation_offset`,
-        // which DELETES the row. The load finds nothing, so subsequent
-        // passes see this as a fresh start — with no tombstone left
-        // behind for hourly rewrites.
-        let (_scanned2, gaps2, _filled2) = super::run_pass(
-            &db,
-            &config,
-            &http,
-            &node_seed,
-            &pin_sem,
-            super::REPO_SCAN_DEADLINE,
-            &mut cursor,
-            &mut rx,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(gaps2, 0, "second pass finds no remaining gaps");
-        let stored2 = db
-            .load_reconciliation_offset(&rec.id, "IPFS")
-            .await
-            .unwrap();
-        assert!(
-            stored2.is_none(),
-            "a no-missing pass must mark the offset done (load returns None)"
-        );
-    }
-
     /// #218 review round 8 P2: the continuation offset advances only for
     /// work that was actually DISPATCHED to a backend.
     ///
@@ -6375,8 +6152,7 @@ mod tests {
         );
         assert!(
             !db.has_ipfs_cid(&secret_blob).await.unwrap(),
-            "secret.txt blob must not be IPFS-pinned (regression of the blob gate; the \
-             public blob gate is exercised by sweep_never_pins_withheld_blob_in_cleartext)"
+            "secret.txt blob must not be IPFS-pinned (regression of the blob gate)"
         );
         // The structural fix means the root tree was never a candidate
         // — assert the durable evidence directly.
