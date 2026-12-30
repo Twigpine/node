@@ -10725,6 +10725,53 @@ pub(crate) mod tests {
         fork.mock.shutdown();
     }
 
+    /// The source is private when it is cloned and public before the fork's row is
+    /// written. The fork would take the new visibility with the old content.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_fork_is_refused_when_visibility_changes_during_its_upload(pool: PgPool) {
+        // Settle the setup's unresolved attempt so the next fork is a plain one.
+        let fork = UnresolvedFork::with_source(&pool, true).await;
+        remove_fork_clone_if_ours(
+            &fork.clone,
+            &PublishAttemptId::from_owned(fork.attempt.clone()),
+            "test",
+        );
+        let source = source_repo(&fork.state).await;
+
+        fork.mock.park_next_put();
+        let publish_source = async {
+            while fork.mock.captured_put().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            fork.state
+                .db
+                .remove_visibility_rule(&source.id, "/")
+                .await
+                .unwrap();
+            assert_eq!(fork.mock.replay_captured(), 200, "the archive is stored");
+            loop {
+                fork.mock.open_gate();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = fork.retry() => result,
+            () = publish_source => unreachable!("the gate loop never ends"),
+        };
+        let err = result.expect_err("the clone predates the source's visibility");
+        assert!(
+            matches!(err, crate::error::AppError::RepoUnavailable),
+            "{err:?}"
+        );
+        assert!(!fork.clone.exists(), "the clone is removed");
+        assert_eq!(fork.mock.deletes(), 1, "the archive is removed");
+
+        let (status, _) = fork.retry().await.expect("the name is free again");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        fork.mock.shutdown();
+    }
+
     /// A failed archive delete must not discard the kept clone and stamp while
     /// the old archive may still sit under the key: a fresh fork would collide
     /// with it and be refused as RepoExists. Keep the clone so the next retry
