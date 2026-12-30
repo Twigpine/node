@@ -6782,12 +6782,6 @@ pub async fn fork_repo(
         )));
     }
 
-    // Read the source's policy epoch once the source is on disk and the fork
-    // name lock is held. Both the discard decision and any ambiguous-outcome
-    // stamp below use this value, so a visibility change that lands while this
-    // request waits is never compared against an older snapshot.
-    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
-
     // An earlier attempt whose upload may have landed kept its clone. Finish that
     // attempt rather than cloning over it, but only for the same source: the
     // clone holds the first source's content.
@@ -6803,6 +6797,13 @@ pub async fn fork_repo(
 
     // Request is admissible — spend the proof now, immediately before the write.
     let verified_proof = proof.consume(&state.db).await?;
+
+    // Read the source's policy epoch AFTER the proof spend, once the source is on
+    // disk and the fork name lock is held. Both the discard decision and any
+    // stamp below use this value, so a visibility change that lands while this
+    // request waits (including while the proof is being spent) is never compared
+    // against an older snapshot.
+    let source_policy = state.db.repo_policy_epoch(&source.id).await?;
 
     // The source's visibility changed since the kept clone was taken, and this
     // fork would get the new one. Drop that attempt and fork again.
@@ -7086,10 +7087,42 @@ pub async fn fork_repo(
                      claiming its row"
                 );
                 clone_guard.disarm();
-                state
-                    .repo_store
-                    .compensate_fork_archive(&forker_did, &fork_name, disk_path.as_path(), &attempt)
-                    .await;
+                // Compensation may delete this attempt's archive and clone, so a
+                // retry must not resume it. If the stamp cannot be revoked, do not
+                // start the delete: the old unresolved mark would let a retry
+                // resume while it runs.
+                if let Err(stamp_err) =
+                    crate::git::repo_store::claim_fork_disk_path(disk_path.as_path(), &attempt)
+                {
+                    tracing::warn!(
+                        fork = %fork_name,
+                        attempt = %attempt,
+                        err = %stamp_err,
+                        "could not revoke the fork stamp before compensation — refusing \
+                         without deleting"
+                    );
+                    return Err(AppError::RepoUnavailable);
+                }
+                // Keep the fork-name lock held until the compensation DELETE
+                // finishes. The task owns that release, so a caller that
+                // disconnects mid-DELETE cannot cancel the compensation or free the
+                // lock early, and a retry waits on the lock until cleanup settles.
+                let repo_store = state.repo_store.clone();
+                let owner_did = forker_did.clone();
+                let fork_name_cl = fork_name.clone();
+                let disk_path_cl = disk_path.as_path().to_path_buf();
+                let attempt_cl = attempt.clone();
+                tokio::spawn(async move {
+                    repo_store
+                        .compensate_fork_archive(
+                            &owner_did,
+                            &fork_name_cl,
+                            disk_path_cl.as_path(),
+                            &attempt_cl,
+                        )
+                        .await;
+                    repo_lock.release().await;
+                });
                 return Err(AppError::RepoExists(fork_name.clone()));
             }
             Ok(ForkRowConfirmation::Absent) => {
@@ -7111,9 +7144,9 @@ pub async fn fork_repo(
                     return Err(AppError::RepoUnavailable);
                 }
                 // Keep the fork-name lock held until the compensation DELETE
-                // finishes. Otherwise a caller that disconnects mid-DELETE lets a
-                // retry resume and commit while the old DELETE still removes its
-                // archive.
+                // finishes. The task owns that release, so a caller that
+                // disconnects mid-DELETE cannot cancel the compensation or free the
+                // lock early, and a retry waits on the lock until cleanup settles.
                 let repo_store = state.repo_store.clone();
                 let owner_did = forker_did.clone();
                 let fork_name_cl = fork_name.clone();

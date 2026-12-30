@@ -10195,6 +10195,26 @@ pub(crate) mod tests {
         forker: &str,
         fork_name: &str,
     ) -> std::result::Result<(axum::http::StatusCode, String), crate::error::AppError> {
+        do_fork_with_headers(
+            state,
+            source_owner,
+            source_name,
+            forker,
+            fork_name,
+            axum::http::HeaderMap::new(),
+        )
+        .await
+    }
+
+    #[cfg(feature = "s3")]
+    async fn do_fork_with_headers(
+        state: &crate::state::AppState,
+        source_owner: &str,
+        source_name: &str,
+        forker: &str,
+        fork_name: &str,
+        headers: axum::http::HeaderMap,
+    ) -> std::result::Result<(axum::http::StatusCode, String), crate::error::AppError> {
         crate::api::repos::fork_repo(
             axum::extract::State(state.clone()),
             axum::Extension(crate::auth::AuthenticatedDid(forker.to_string())),
@@ -10202,7 +10222,7 @@ pub(crate) mod tests {
                 crate::db::normalize_owner_key(source_owner).to_string(),
                 source_name.to_string(),
             )),
-            axum::http::HeaderMap::new(),
+            headers,
             axum::Json(crate::api::repos::ForkRepoRequest {
                 name: Some(fork_name.to_string()),
             }),
@@ -10805,6 +10825,103 @@ pub(crate) mod tests {
             .await
             .unwrap();
         held.release().await;
+
+        let (status, id) = retry
+            .await
+            .unwrap()
+            .expect("a fresh fork after the visibility change");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert!(
+            !fork.clone.join("marker").exists(),
+            "the clone taken while the source was private was published"
+        );
+        assert!(fork.clone.is_dir(), "the source was cloned again");
+        assert_ne!(id, fork.attempt);
+        assert_eq!(fork.mock.deletes(), 1, "the old archive is removed");
+        let stored = fork
+            .mock
+            .object_for(&owner_slug_of(UNRESOLVED_FORKER), "kept")
+            .expect("the fresh archive is published");
+        assert_eq!(stored.attempt.as_deref(), Some(id.as_str()));
+        fork.mock.shutdown();
+    }
+
+    /// A visibility change that lands while the retry is spending its iCaptcha
+    /// proof must still discard the kept clone: the policy epoch is read after
+    /// `proof.consume`, not before it.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn an_unresolved_fork_is_taken_again_after_a_visibility_change_during_proof_spend(
+        pool: PgPool,
+    ) {
+        let mut fork = UnresolvedFork::with_source(&pool, true).await;
+        fork.land_as(&fork.attempt);
+        let source = source_repo(&fork.state).await;
+        // A verified proof would otherwise apply the default agent-age gate.
+        std::sync::Arc::make_mut(&mut fork.state.config).repo_creation_min_age_secs = Some(0);
+
+        let jti = format!("fork-proof-{}", uuid::Uuid::new_v4());
+        // Hold an uncommitted ledger row on a dedicated connection so the
+        // handler's single-use proof insert blocks inside `proof.consume`
+        // without consuming a connection from the test pool.
+        use sqlx::Connection as _;
+        let mut proof_conn = sqlx::PgConnection::connect_with(&pool.connect_options())
+            .await
+            .unwrap();
+        let mut proof_tx = proof_conn.begin().await.unwrap();
+        sqlx::query("INSERT INTO icaptcha_consumed_proofs (jti, expires_at) VALUES ($1, $2)")
+            .bind(&jti)
+            .bind(9_999_999_999_i64)
+            .execute(&mut *proof_tx)
+            .await
+            .unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(crate::icaptcha::TEST_PROOF_JTI_HEADER, jti.parse().unwrap());
+        let state = fork.state.clone();
+        let retry = tokio::spawn(async move {
+            do_fork_with_headers(
+                &state,
+                UNRESOLVED_SOURCE,
+                "src",
+                UNRESOLVED_FORKER,
+                "kept",
+                headers,
+            )
+            .await
+        });
+
+        // Wait until the handler's proof insert is blocked on the held row.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pid <> pg_backend_pid()
+                       AND wait_event_type = 'Lock'
+                       AND query ILIKE '%icaptcha_consumed_proofs%'
+                 )",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the retry must block inside proof.consume"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        fork.state
+            .db
+            .remove_visibility_rule(&source.id, "/")
+            .await
+            .unwrap();
+        proof_tx.rollback().await.unwrap();
 
         let (status, id) = retry
             .await
