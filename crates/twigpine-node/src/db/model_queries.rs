@@ -416,37 +416,52 @@ impl Db {
 
     /// Record that a rejected release's ref cleanup was attempted so it
     /// rotates behind unattempted and older entries while staying pending.
-    pub async fn model_release_ref_cleanup_attempted(&self, release_id: i64) -> Result<()> {
+    /// Returns the stamped value, used to make completion conditional on no
+    /// newer cleanup request having been armed.
+    pub async fn model_release_ref_cleanup_attempted(&self, release_id: i64) -> Result<String> {
+        let attempted_at = ts_now();
         sqlx::query(
             "UPDATE model_releases SET ref_cleanup_attempted_at = $2
              WHERE id = $1 AND ref_cleanup_pending",
         )
         .bind(release_id)
-        .bind(ts_now())
+        .bind(&attempted_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(attempted_at)
+    }
+
+    /// Clear a rejected release's pending ref-cleanup flag after its hidden pin
+    /// has been removed (or proved absent). Only clears the flag if the attempt
+    /// token is still the current one, so a newer re-arm is not erased.
+    pub async fn model_release_ref_cleanup_done(
+        &self,
+        release_id: i64,
+        attempted_at: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE model_releases SET ref_cleanup_pending = FALSE
+             WHERE id = $1 AND ref_cleanup_attempted_at = $2",
+        )
+        .bind(release_id)
+        .bind(attempted_at)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Clear a rejected release's pending ref-cleanup flag after its hidden pin
-    /// has been removed (or proved absent).
-    pub async fn model_release_ref_cleanup_done(&self, release_id: i64) -> Result<()> {
-        sqlx::query("UPDATE model_releases SET ref_cleanup_pending = FALSE WHERE id = $1")
-            .bind(release_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Re-arm a rejected release's hidden pin cleanup. Used when a publish path
     /// wrote the ref after the reject's cleanup flag was already cleared, so
-    /// the sweep has another chance to remove it.
+    /// the sweep has another chance to remove it. Also stamps a fresh attempt
+    /// token so an in-flight cleanup's completion cannot clear this request.
     pub async fn model_mark_rejected_ref_cleanup_pending(&self, release_id: i64) -> Result<()> {
         sqlx::query(
-            "UPDATE model_releases SET ref_cleanup_pending = TRUE
+            "UPDATE model_releases
+             SET ref_cleanup_pending = TRUE, ref_cleanup_attempted_at = $2
              WHERE id = $1 AND state = 'rejected'",
         )
         .bind(release_id)
+        .bind(ts_now())
         .execute(&self.pool)
         .await?;
         Ok(())

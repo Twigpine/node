@@ -387,7 +387,20 @@ pub async fn verify_release(state: &AppState, release_id: i64) -> Result<(), App
         }
         crate::db::model_queries::PublishOutcome::NotVerifying => {
             // The row settled while this pass ran: a rejected release's ref
-            // must go, but a concurrently published one owns its ref.
+            // must go, but a concurrently published one owns its ref. Re-arm
+            // rejected cleanup before the state re-read, so a database error
+            // while reading still leaves this pass's pin on the sweep's list.
+            if let Err(mark_err) = state
+                .db
+                .model_mark_rejected_ref_cleanup_pending(release_id)
+                .await
+            {
+                tracing::warn!(
+                    release_id,
+                    err = %mark_err,
+                    "could not re-arm rejected release ref cleanup after a non-publishing outcome"
+                );
+            }
             let rejected = state
                 .db
                 .model_release_by_id(release_id)
@@ -601,18 +614,24 @@ pub(crate) async fn cleanup_rejected_release_ref(
 ) {
     // Stamp the attempt before touching the repo so entries whose cleanup keeps
     // failing (or stalls) rotate behind unattempted and older entries instead
-    // of holding the front of the sweep's batch forever.
-    if let Err(e) = state
+    // of holding the front of the sweep's batch forever. Keep the stamped value
+    // as the token for the completion update: a newer re-arm changes it, and
+    // then this cleanup must not clear the newer request.
+    let cleanup_token = match state
         .db
         .model_release_ref_cleanup_attempted(release_id)
         .await
     {
-        tracing::warn!(
-            release_id,
-            err = %e,
-            "could not record a rejected release's ref-cleanup attempt"
-        );
-    }
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!(
+                release_id,
+                err = %e,
+                "could not record a rejected release's ref-cleanup attempt"
+            );
+            return;
+        }
+    };
     // A stalled archive HEAD/GET can hold acquire for minutes, and the sweep
     // runs this cleanup serially before reclamation: bound the wait (and the
     // repo-slug lock below) by the configured acquire timeout and retry on a
@@ -690,7 +709,11 @@ pub(crate) async fn cleanup_rejected_release_ref(
             state = %release.state,
             "release is no longer rejected; preserving the repository's hidden pin"
         );
-        if let Err(e) = state.db.model_release_ref_cleanup_done(release_id).await {
+        if let Err(e) = state
+            .db
+            .model_release_ref_cleanup_done(release_id, &cleanup_token)
+            .await
+        {
             tracing::warn!(
                 release_id,
                 err = %e,
@@ -724,7 +747,11 @@ pub(crate) async fn cleanup_rejected_release_ref(
         return;
     }
     let _ = tx.commit().await;
-    if let Err(e) = state.db.model_release_ref_cleanup_done(release_id).await {
+    if let Err(e) = state
+        .db
+        .model_release_ref_cleanup_done(release_id, &cleanup_token)
+        .await
+    {
         tracing::warn!(
             release_id,
             err = %e,
@@ -1997,6 +2024,62 @@ mod tests {
         assert!(
             !ref_exists(dir.path(), &commit).await,
             "cleanup completes once the repo-slug lock is free"
+        );
+    }
+
+    /// A cleanup completion from before a newer re-arm must not clear the
+    /// newly armed pending flag.
+    #[sqlx::test]
+    async fn a_newer_cleanup_rearm_is_not_erased_by_an_older_completion(pool: sqlx::PgPool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, release_id, commit) =
+            verify_fixture(&pool, dir.path(), &[("a.txt", b"hi\n")], &["a.txt"]).await;
+        write_release_ref(&state.git_bin, dir.path(), &commit)
+            .await
+            .expect("write ref");
+        state
+            .db
+            .model_reject_release(release_id, "test")
+            .await
+            .expect("reject");
+
+        let old_token = state
+            .db
+            .model_release_ref_cleanup_attempted(release_id)
+            .await
+            .expect("attempt token");
+        state
+            .db
+            .model_mark_rejected_ref_cleanup_pending(release_id)
+            .await
+            .expect("newer re-arm");
+        state
+            .db
+            .model_release_ref_cleanup_done(release_id, &old_token)
+            .await
+            .expect("older completion");
+        let pending: bool =
+            sqlx::query_scalar("SELECT ref_cleanup_pending FROM model_releases WHERE id = $1")
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await
+                .expect("cleanup flag");
+        assert!(
+            pending,
+            "the newer re-arm must survive the older completion"
+        );
+
+        let owner_did = state
+            .db
+            .get_repo_by_id("r1")
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_did;
+        cleanup_rejected_release_ref(&state, release_id, &owner_did, "model", &commit).await;
+        assert!(
+            !ref_exists(dir.path(), &commit).await,
+            "the re-armed cleanup removes the pin"
         );
     }
 
