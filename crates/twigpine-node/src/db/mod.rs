@@ -13106,11 +13106,16 @@ fn row_to_status_projection(r: sqlx::postgres::PgRow) -> StatusProjection {
 }
 
 fn row_to_webhook(r: sqlx::postgres::PgRow) -> Webhook {
+    let id: String = r.get("id");
     let events_str: String = r.get("events");
-    let events: Vec<String> =
-        serde_json::from_str(&events_str).unwrap_or_else(|_| vec!["*".into()]);
+    // An unreadable list matches no event: falling back to "*" would send the
+    // hook events its owner never asked for.
+    let events: Vec<String> = serde_json::from_str(&events_str).unwrap_or_else(|err| {
+        tracing::warn!(webhook_id = %id, %err, "webhook event list is unreadable; delivering nothing");
+        Vec::new()
+    });
     Webhook {
-        id: r.get("id"),
+        id,
         repo_id: r.get("repo_id"),
         url: r.get("url"),
         secret: r.get::<Option<String>, _>("secret").map(WebhookSecret::new),
@@ -26758,5 +26763,57 @@ mod webhook_claim_tests {
             .await
             .unwrap()
             .is_some());
+    }
+}
+
+#[cfg(test)]
+mod webhook_events_tests {
+    use super::{Db, Webhook};
+    use sqlx::PgPool;
+
+    /// An unreadable event list says nothing about what the owner subscribed
+    /// to, so it must match no event. The hook stays listed for its owner to
+    /// see and delete.
+    #[sqlx::test]
+    async fn an_unreadable_event_list_matches_no_event(pool: PgPool) {
+        let db = Db::for_testing(pool);
+        db.run_migrations().await.unwrap();
+        db.create_webhook(&Webhook {
+            id: "hook".into(),
+            repo_id: "repo".into(),
+            url: "https://webhook.example/".into(),
+            secret: None,
+            events: vec!["push".into()],
+            created_by_did: "did:key:test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+        for (stored, push, merged) in [
+            (r#"["push"]"#, 1, 0),
+            (r#"["*"]"#, 1, 1),
+            ("[]", 0, 0),
+            ("", 0, 0),
+            ("push", 0, 0),
+            (r#""push""#, 0, 0),
+            ("null", 0, 0),
+            (r#"["push""#, 0, 0),
+            (r#"["push", 1]"#, 0, 0),
+            (r#"{"push": true}"#, 0, 0),
+        ] {
+            sqlx::query("UPDATE webhooks SET events = $1 WHERE id = 'hook'")
+                .bind(stored)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            for (event, want) in [("push", push), ("pull_request.merged", merged)] {
+                let got = db.list_webhooks_for_event("repo", event).await.unwrap();
+                assert_eq!(got.len(), want, "stored {stored:?}, event {event}");
+            }
+            assert_eq!(db.list_webhooks("repo").await.unwrap().len(), 1);
+            assert!(db.get_webhook("hook").await.unwrap().is_some());
+        }
     }
 }
