@@ -2015,9 +2015,25 @@ fn build_gossip_ping_client() -> reqwest::Result<reqwest::Client> {
     ))
 }
 
+/// Name lookups all push notifications together may have open. More than one
+/// push has in flight, because a stalled lookup outlives its request.
+const PEER_NOTIFY_LOOKUPS: usize = 64;
+
+/// Process-wide client for push notifications: `build_http_client` with its own
+/// limit on name lookups, for the same reason as `build_gossip_ping_client`.
+pub(crate) fn peer_notify_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        build_http_client_with(resolver_policy::ResolverPolicy::with_own_slots(
+            PEER_NOTIFY_LOOKUPS,
+        ))
+        .expect("failed to build peer notify http client")
+    })
+}
+
 /// `build_http_client` over a caller-supplied resolver, so tests can inject the
 /// lookup. Production code passes `ResolverPolicy::production()`.
-fn build_http_client_with(
+pub(crate) fn build_http_client_with(
     resolver: resolver_policy::ResolverPolicy,
 ) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -2054,7 +2070,7 @@ const OUTBOUND_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// Whether a request never left because every name lookup slot was taken, which
 /// says nothing about the peer.
-fn refused_for_lookup_slots(error: &reqwest::Error) -> bool {
+pub(crate) fn refused_for_lookup_slots(error: &reqwest::Error) -> bool {
     std::iter::successors(std::error::Error::source(error), |e| e.source()).any(|e| {
         matches!(
             e.downcast_ref::<resolver_policy::Denial>(),
@@ -2169,8 +2185,8 @@ const GOSSIP_PING_CONCURRENCY: usize = 16;
 /// because a stalled lookup outlives its probe.
 const GOSSIP_PING_LOOKUPS: usize = 4 * GOSSIP_PING_CONCURRENCY;
 
-/// How long a probe waits before it asks again for a lookup slot.
-const GOSSIP_PING_SLOT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long an outbound call waits before it asks again for a lookup slot.
+pub(crate) const LOOKUP_SLOT_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How long into a round a peer probe may keep retrying for a busy lookup slot.
 /// A system lookup that is stuck holds its slot past the resolver deadline, so
@@ -2237,7 +2253,7 @@ async fn gossip_ping_round_with_slot_wait(
                             skipped.fetch_add(1, Ordering::SeqCst);
                             return;
                         }
-                        tokio::time::sleep(GOSSIP_PING_SLOT_RETRY.min(slot_deadline - now)).await;
+                        tokio::time::sleep(LOOKUP_SLOT_RETRY.min(slot_deadline - now)).await;
                     }
                 } else {
                     warn!(did = %peer.did, "peer url refused by address policy; not pinging");
