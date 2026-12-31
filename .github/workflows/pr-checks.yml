@@ -269,8 +269,11 @@ jobs:
       - name: Test download-and-run comment check
         run: node scripts/test-hide-download-run-comments.mjs
 
+  # The node's unit tests take most of this job, so two runners share the suite.
+  # Both halves use the same filters, one to select and one to skip, so every
+  # test runs in exactly one of them.
   test:
-    name: test (${{ matrix.toolchain }})
+    name: test (${{ matrix.toolchain }}, ${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -279,6 +282,7 @@ jobs:
       fail-fast: false
       matrix:
         toolchain: [stable, beta]
+        part: [api, rest]
     # Beta is informational: an upstream beta regression should warn, not block merges.
     continue-on-error: ${{ matrix.toolchain == 'beta' }}
     # Postgres for the DB-backed integration tests (#[sqlx::test] provisions an
@@ -320,29 +324,16 @@ jobs:
           # `--workspace`, or `-p <crate>...` for the crates a PR touches plus
           # every crate that depends on them.
           PACKAGES: ${{ needs.changes.outputs.rust_packages }}
+          PART: ${{ matrix.part }}
         run: |
+          filters=(api:: test_support::)
+          case "$PART" in
+            api) args=("${filters[@]}") ;;
+            rest) args=("${filters[@]/#/--skip=}") ;;
+            *) echo "::error::unknown test part: $PART"; exit 1 ;;
+          esac
           # shellcheck disable=SC2086 # PACKAGES is a word list by design
-          cargo test --locked $PACKAGES
-
-      # The real-node deny harness is behind the `test-harness` feature (so its
-      # spawn surface never compiles into the production binary), which means
-      # `--workspace` above skips it. Run it explicitly so the trust-boundary
-      # regression cases (INV-1/INV-2/INV-8) execute on every PR. Uses the same
-      # Postgres service; `#[sqlx::test]` provisions an isolated DB per test.
-      # Stable only: the beta lane is informational (continue-on-error), and
-      # this suite re-runs what stable already gates on the same tree. On beta
-      # it costs ~15 runner-min per PR run for compiler-compat signal that
-      # `cargo test` above already provides.
-      - name: cargo test (real-node deny harness)
-        if: matrix.toolchain == 'stable'
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
-        run: |
-          # Only test_harness's own tests need the feature-enabled lib build;
-          # the rest of the lib suite already ran in the step above, and
-          # re-running it here costs ~12 minutes per job.
-          cargo test --locked -p twigpine-node --features test-harness --lib -- test_harness::
-          cargo test --locked -p twigpine-node --features test-harness --test deny_harness --test models_api --test hf_api --test blob_content_security
+          cargo test --locked $PACKAGES -- "${args[@]}"
 
       # Evidence capture for the intermittent pin fault-continuation flake.
       # Only runs when the suite above failed, and never masks that failure:
@@ -350,7 +341,7 @@ jobs:
       # the next recurrence leaves a trace of which object/fanout the loop
       # stalled on. Output is bounded; the step log keeps the tail.
       - name: pin fault-continuation diagnostics
-        if: failure()
+        if: failure() && matrix.part == 'rest'
         continue-on-error: true
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
@@ -372,6 +363,55 @@ jobs:
           tail -n 200 pin-fault-continuation.log > pin-fault-continuation.tail
           mv pin-fault-continuation.tail pin-fault-continuation.log
           exit $status
+
+  # The real-node deny harness is behind the `test-harness` feature (so its spawn
+  # surface never compiles into the production binary), which means the `test`
+  # job skips it. Run it explicitly so the trust-boundary regression cases
+  # execute on every PR.
+  test-deny-harness:
+    name: test (real-node deny harness)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gitlawb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@c676846f29d98ff6b0106d3608c7ffd4048af17b # v2.9.0
+        with:
+          key: deny-harness
+
+      - name: cargo test (real-node deny harness)
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/gitlawb_test
+        run: |
+          # Only test_harness's own tests need the feature-enabled lib build;
+          # the `test` job runs the rest of the lib suite.
+          cargo test --locked -p twigpine-node --features test-harness --lib -- test_harness::
+          cargo test --locked -p twigpine-node --features test-harness --test deny_harness --test models_api --test hf_api --test blob_content_security
 
   test-reduced-node:
     name: test reduced node (${{ matrix.feature }})
