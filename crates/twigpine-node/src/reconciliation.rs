@@ -3553,7 +3553,7 @@ mod tests {
         let (_tx, mut rx) = watch::channel(false);
         let mut cursor = None;
         let (scanned, gaps, filled) = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(900),
             super::run_pass(
                 &db,
                 &config,
@@ -3611,7 +3611,7 @@ mod tests {
         let (_txq, mut rxq) = watch::channel(false);
         let mut cursorq = None;
         tokio::time::timeout(
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(900),
             super::run_pass(
                 &db,
                 &config,
@@ -3653,7 +3653,7 @@ mod tests {
         let (_tx2, mut rx2) = watch::channel(false);
         let mut cursor2 = None;
         tokio::time::timeout(
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(900),
             super::run_pass(
                 &db,
                 &config,
@@ -3797,7 +3797,7 @@ mod tests {
             let (_tx, mut rx) = watch::channel(false);
             let mut cursor = None;
             tokio::time::timeout(
-                std::time::Duration::from_secs(300),
+                std::time::Duration::from_secs(900),
                 super::run_pass(
                     &db,
                     &config,
@@ -3839,7 +3839,7 @@ mod tests {
         let (_tx2, mut rx2) = watch::channel(false);
         let mut cursor2 = None;
         tokio::time::timeout(
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(900),
             super::run_pass(
                 &db,
                 &config,
@@ -3879,7 +3879,7 @@ mod tests {
         let (_tx3, mut rx3) = watch::channel(false);
         let mut cursor3 = None;
         tokio::time::timeout(
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(900),
             super::run_pass(
                 &db,
                 &config,

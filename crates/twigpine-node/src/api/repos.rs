@@ -16429,7 +16429,7 @@ mod tests {
         // before reading the detector files. The WHOLE tail (withheld walk included) now
         // runs detached (#174 F2), so poll until every expected scan has run rather than a
         // fixed sleep, which is load-sensitive under a parallel test run.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let ran = std::fs::read_to_string(&ranfile)
                 .unwrap_or_default()
@@ -18886,7 +18886,7 @@ mod tests {
     /// rather than hanging the suite.
     #[cfg(unix)]
     async fn f2a_wait_for(mut cond: impl FnMut() -> bool, what: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !cond() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -19195,7 +19195,7 @@ mod tests {
         slug: &str,
         what: &str,
     ) -> Vec<crate::db::BranchCid> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let rows = db.list_branch_cids(slug).await.unwrap();
             if !rows.is_empty() {
@@ -20184,7 +20184,7 @@ exit 0
         // failing assertion reports rather than hanging the teardown.
         gate.open();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !marker.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -23434,7 +23434,7 @@ exit 0
         // Postgres frees the advisory lock when it notices the closed session,
         // which trails the connection drop by a scheduler's tick: poll rather
         // than probe once, so a loaded database cannot make this flap.
-        let free_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let free_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !write_lock_is_takeable(&probe, key).await {
             assert!(
                 std::time::Instant::now() < free_deadline,

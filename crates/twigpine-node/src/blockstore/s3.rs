@@ -606,8 +606,9 @@ mod tests {
         Query(q): Query<HashMap<String, String>>,
     ) -> Response {
         if q.contains_key("uploadId") {
-            *st.aborts.lock().unwrap() += 1;
+            // Count last: a test that waits for the abort then checks the parts.
             st.parts.lock().unwrap().retain(|(k, _), _| k != &key);
+            *st.aborts.lock().unwrap() += 1;
         } else {
             st.map.lock().unwrap().remove(&key);
         }
