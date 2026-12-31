@@ -876,8 +876,8 @@ pub struct RepoReplica {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinnedCidRecord {
     pub sha256_hex: String,
-    /// Local IPFS CID.  NULL for Pinata-only rows where the object was never
-    /// fetched by this node's IPFS instance.
+    /// The raw CID the `/ipfs` resolver looks up. NULL for a Pinata-only row an
+    /// earlier release stored without one.
     pub cid: Option<String>,
     pub pinned_at: String,
     pub pinata_cid: Option<String>,
@@ -3446,6 +3446,17 @@ const MIGRATIONS: &[Migration] = &[
             )
             UPDATE repos SET policy_epoch = policy_epoch + 1
             WHERE id IN (SELECT repo_id FROM fixed)"#],
+    },
+    Migration {
+        version: 67,
+        name: "pinata_raw_cid_resolver_key",
+        // When Pinata returned the raw CID itself the row was stored without a
+        // resolver key, so the object could not be found by its own CID. The
+        // pattern is every CIDv1/raw/sha-256 in base32 and nothing else: a
+        // dag-pb provider CID does not hash the object's bytes and must not
+        // become a key.
+        stmts: &["UPDATE pinned_cids SET cid = pinata_cid
+             WHERE cid IS NULL AND pinata_cid ~ '^bafkrei[a-z2-7]{52}$'"],
     },
 ];
 
@@ -11037,7 +11048,8 @@ impl Db {
         // P1a): when a Pinata-only row had `cid = NULL` (the
         // `raw_cid == pinata_cid` shape produced by
         // `record_pinata_cid`), the new local pin fills the resolver
-        // key with the local raw CID. A pre-existing non-NULL `cid`
+        // key with the local raw CID (only earlier releases left it NULL).
+        // A pre-existing non-NULL `cid`
         // (a real local pin's raw CID, or one set by
         // `repair_legacy_provider_cid`) is preserved — `EXCLUDED.cid`
         // is identical to it in normal cases, and COALESCE is
@@ -11609,9 +11621,10 @@ impl Db {
     /// Inserts the row if it doesn't exist (an object pinned directly to Pinata with
     /// no prior local IPFS pin gets `cid = raw_cid`, never the provider CID — a dag-pb
     /// provider CID must never become an alias that serves raw bytes that do not hash
-    /// to it, #173). On conflict `cid` is left untouched: a prior local pin already
-    /// stored the correct raw CID, and the COALESCE backfills a NULL provenance from a
-    /// known source while keeping first-pinner-owns.
+    /// to it, #173). On conflict a prior local pin's `cid` is left untouched, while a
+    /// missing one, or one that only repeats the provider CID, becomes `raw_cid`. The
+    /// COALESCE backfills a NULL provenance from a known source while keeping
+    /// first-pinner-owns.
     ///
     /// **This writer does NOT establish local-IPFS provenance** (#218 review P1):
     /// `local_ipfs_provenance` is left at its DEFAULT FALSE (or the value the row
@@ -11619,8 +11632,7 @@ impl Db {
     /// here, only to Pinata. The resolver's `has_ipfs_cid` / `filter_ipfs_pinned_oids`
     /// keys on `local_ipfs_provenance = TRUE`, so a Pinata-only row never reads as a
     /// real local pin. If IPFS is enabled later, the reconciliation sweep will
-    /// re-derive provenance by re-pinning these objects (their `cid IS NULL` or
-    /// `pinata_cid` shape keeps them out of the gap filter's "already done" set).
+    /// re-derive provenance by re-pinning these objects.
     /// Fenced Pinata record (P2 reviewer round 9): `fence_epoch ==
     /// i64::MAX` is the "no fence" sentinel used by the pre-existing
     /// unfenced callers (test fixtures, the reconciliation path)
@@ -11670,26 +11682,21 @@ impl Db {
                 }
             }
         }
-        // Same INSERT as the unfenced `record_pinata_cid`. The
-        // `cid`-NULLs-on-Pinata-only path is the same: a
-        // dag-pb provider CID must not become the alias under
-        // which `/ipfs/{cid}` serves raw bytes.
-        let cid = if raw_cid == pinata_cid {
-            None
-        } else {
-            Some(raw_cid)
-        };
+        // `raw_cid` is stored even when Pinata returned the same CID, or the
+        // object could not be found by it. A stored key that only repeats the
+        // old provider CID is replaced.
         sqlx::query(
             "INSERT INTO pinned_cids (sha256_hex, cid, pinned_at, pinata_cid, repo_id)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT(sha256_hex) DO UPDATE SET
                  pinata_cid = EXCLUDED.pinata_cid,
-                 cid = CASE WHEN pinned_cids.cid = pinned_cids.pinata_cid
-                            THEN NULL ELSE pinned_cids.cid END,
+                 cid = CASE WHEN pinned_cids.cid IS NULL
+                              OR pinned_cids.cid = pinned_cids.pinata_cid
+                            THEN EXCLUDED.cid ELSE pinned_cids.cid END,
                  repo_id = COALESCE(pinned_cids.repo_id, EXCLUDED.repo_id)",
         )
         .bind(sha256_hex)
-        .bind(cid)
+        .bind(raw_cid)
         .bind(Utc::now().to_rfc3339())
         .bind(pinata_cid)
         .bind(repo_id)
@@ -11734,15 +11741,8 @@ impl Db {
         if stored_pinata.as_deref() != Some(pinata_cid) {
             return Ok(false);
         }
-        // Mirror the record shape: equal CIDs store cid NULL, distinct
-        // CIDs store the raw resolver key.
         let stored_cid: Option<String> = row.get("cid");
-        let cid_ok = if raw_cid == pinata_cid {
-            stored_cid.is_none()
-        } else {
-            stored_cid.as_deref() == Some(raw_cid)
-        };
-        if !cid_ok {
+        if stored_cid.as_deref() != Some(raw_cid) {
             return Ok(false);
         }
         if fence_epoch != i64::MAX {
@@ -14750,6 +14750,10 @@ mod migration_tests {
         (
             66,
             "0fcaa5f2be4b4ecd9266d352c221e912d494a7c2c4460e4408da1882b0548c71",
+        ),
+        (
+            67,
+            "5d60e73d96cdf280f261f562f03559cfb99b691e1bea3eaf490b50c8572367a5",
         ),
     ];
 
@@ -18269,6 +18273,115 @@ mod migration_tests {
         );
     }
 
+    /// Pinata can return the raw CID itself. The object must still resolve by it,
+    /// without reading as a local pin.
+    #[sqlx::test]
+    async fn an_object_whose_pinata_cid_is_the_raw_cid_resolves(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.migrate().await.unwrap();
+        let raw = |b: &[u8]| twigpine_core::cid::Cid::from_git_object_bytes(b).to_string();
+
+        let equal = raw(b"equal");
+        db.record_pinata_cid("sha_equal", &equal, &equal, None, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(db.oids_for_cid(&equal).await.unwrap(), ["sha_equal"]);
+        assert!(!db.has_ipfs_cid("sha_equal").await.unwrap());
+        // Recording the same pin again must not clear the key.
+        db.record_pinata_cid("sha_equal", &equal, &equal, None, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(db.oids_for_cid(&equal).await.unwrap(), ["sha_equal"]);
+
+        // A row an earlier release stored without a key gets it.
+        let keyless = raw(b"keyless");
+        sqlx::query(
+            "INSERT INTO pinned_cids (sha256_hex, cid, pinned_at, pinata_cid)
+             VALUES ('sha_keyless', NULL, '2026-07-01T12:00:00Z', 'QmProvider')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        db.record_pinata_cid("sha_keyless", &keyless, "QmProvider", None, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(db.oids_for_cid(&keyless).await.unwrap(), ["sha_keyless"]);
+
+        // The provider's own CID never becomes a key.
+        assert!(db.oids_for_cid("QmProvider").await.unwrap().is_empty());
+    }
+
+    /// The timeout check must accept exactly the row the writer stores.
+    #[sqlx::test]
+    async fn verify_pinata_record_accepts_an_equal_raw_cid(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.migrate().await.unwrap();
+        db.upsert_mirror_repo("z6MkVerify", "r", "/tmp/r", None, false)
+            .await
+            .unwrap();
+        let raw = twigpine_core::cid::Cid::from_git_object_bytes(b"verify").to_string();
+        let verify = || db.verify_pinata_record("sha_v", &raw, &raw, "z6MkVerify/r", i64::MAX);
+        assert!(!verify().await.unwrap(), "no row yet");
+        db.record_pinata_cid("sha_v", &raw, &raw, Some("z6MkVerify/r"), i64::MAX)
+            .await
+            .unwrap();
+        assert!(verify().await.unwrap());
+        sqlx::query("UPDATE pinned_cids SET cid = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !verify().await.unwrap(),
+            "a row without its key is not durable"
+        );
+    }
+
+    #[sqlx::test]
+    async fn migration_restores_raw_cids_stored_only_as_pinata_cids(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.migrate().await.unwrap();
+        let raw = twigpine_core::cid::Cid::from_git_object_bytes(b"lost key").to_string();
+        // Same digest length, dag-pb codec: a provider CID that is no resolver key.
+        let dag_pb = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        for (sha, cid, pinata) in [
+            ("sha_raw", None, Some(raw.as_str())),
+            ("sha_dag_pb", None, Some(dag_pb)),
+            (
+                "sha_v0",
+                None,
+                Some("QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"),
+            ),
+            ("sha_long", None, Some(&format!("{raw}a")[..])),
+            ("sha_keyed", Some("QmKeep"), Some(raw.as_str())),
+        ] {
+            sqlx::query(
+                "INSERT INTO pinned_cids (sha256_hex, cid, pinned_at, pinata_cid)
+                 VALUES ($1, $2, '2026-07-01T12:00:00Z', $3)",
+            )
+            .bind(sha)
+            .bind(cid)
+            .bind(pinata)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("DELETE FROM schema_migrations WHERE version >= 67")
+            .execute(&pool)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+
+        assert_eq!(db.cid_for_oid("sha_raw").await.unwrap(), Some(raw.clone()));
+        assert!(!db.has_ipfs_cid("sha_raw").await.unwrap());
+        for sha in ["sha_dag_pb", "sha_v0", "sha_long"] {
+            assert_eq!(db.cid_for_oid(sha).await.unwrap(), None, "{sha}");
+        }
+        assert_eq!(
+            db.cid_for_oid("sha_keyed").await.unwrap().as_deref(),
+            Some("QmKeep")
+        );
+    }
+
     /// `list_pinned_cids` must map a SQL NULL `cid` (Pinata-only row) to
     /// `None`. The old `try_get("cid").ok()` conflated NULL with a decode
     /// failure, so `/api/v1/ipfs/pins` could silently omit or misrepresent a
@@ -18463,11 +18576,10 @@ mod migration_tests {
         assert_eq!(cid, "QmCorrect", "stale wrong CID must be repaired");
     }
 
-    /// record_pinata_cid must clear a legacy cid = pinata_cid fallback (v27's
-    /// belt-and-suspenders) so a later Pinata-only row is never misread as a
-    /// local IPFS pin.
+    /// record_pinata_cid must replace a legacy cid = pinata_cid fallback with
+    /// the raw CID, so the provider CID never stays a resolver key.
     #[sqlx::test]
-    async fn record_pinata_cid_clears_legacy_equal_cid(pool: sqlx::PgPool) {
+    async fn record_pinata_cid_replaces_legacy_equal_cid(pool: sqlx::PgPool) {
         let db = super::Db::for_testing(pool);
         db.migrate().await.unwrap();
 
@@ -18482,7 +18594,7 @@ mod migration_tests {
         .await
         .unwrap();
 
-        // Recording a new (different) Pinata CID must NULL the stale fallback cid.
+        // Recording a new (different) Pinata CID must replace the stale fallback cid.
         db.record_pinata_cid(
             "sha_fallback",
             "QmRawFallback",
@@ -18498,7 +18610,11 @@ mod migration_tests {
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(cid, None, "legacy equal-cid fallback must be cleared");
+        assert_eq!(
+            cid.as_deref(),
+            Some("QmRawFallback"),
+            "legacy equal-cid fallback must become the raw CID"
+        );
 
         // But a genuine local pin plus a distinct Pinata CID is preserved.
         db.record_pinned_cid("sha_genuine", "QmLocalGenuine", None)
