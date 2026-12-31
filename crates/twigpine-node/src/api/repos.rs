@@ -16195,6 +16195,15 @@ mod tests {
             purged.iter().any(|(id, _)| id == &req_id),
             "empty terminal aggregate is purge-eligible, got {purged:?}"
         );
+        assert!(
+            state
+                .db
+                .get_receive_pack_request(&req_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "purge deletes the empty terminal aggregate"
+        );
     }
 
     /// `unpack_ok: false` with a per-ref `ok: true` bit and exit zero must
