@@ -37,7 +37,7 @@ const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 /// startup, BEFORE the drain.
 ///
 /// This is the second half of the P1-A fix. The first half is the
-/// live handler's `mark_pending_ref_transitions_applied` call, which
+/// live handler's `commit_request_outcomes_atomically` call, which
 /// can fail or be interrupted AFTER `receive_pack` returned `Ok`. A
 /// `prepared` row whose target ref actually landed on disk has no
 /// recovery path without this step: the drain's WHERE clause does not
@@ -4289,7 +4289,7 @@ mod drain_tests {
         // Persist a `prepared` row whose `new_sha` matches the on-disk
         // SHA. This simulates the crash window the reviewer flagged:
         // receive_pack returned Ok and the ref landed, but the
-        // handler never reached `mark_pending_ref_transitions_applied`.
+        // handler never reached `commit_request_outcomes_atomically`.
         let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
         let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
         row.state = pending_state::PREPARED.to_string();
@@ -4363,7 +4363,7 @@ mod drain_tests {
         // disagrees with the row's `new_sha`. Only the disk-SHA guard can
         // refuse this row: the reflog proves the claimed transition, the
         // parent and marker are present, and no other request competes for
-        // the tuple. This models a row stranded by a `mark_applied` failure
+        // the tuple. This models a row stranded by an outcome-commit failure
         // on a push whose target was rolled back, or any case where the
         // recorded `new_sha` does not match reality.
         let on_disk_sha = seed_ref_on_bare_with_message(&bare, "refs/heads/main", "a later push");
@@ -4530,7 +4530,7 @@ mod drain_tests {
         // Build a `prepared` row whose SHA matches the on-disk ref,
         // but whose `created_at` is older than `MAX_RECONCILE_AGE`.
         // This models a row that was stranded by an ancient
-        // `mark_applied` failure and then re-introduced the same
+        // outcome-commit failure and then re-introduced the same
         // SHA via a later push.
         let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
         let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);

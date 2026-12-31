@@ -740,8 +740,7 @@ fn inv26_step3_live_and_drain_share_apply_request_effects() {
 /// Assertions:
 /// 1. `lib.rs` calls `purge_request_queue` once at boot (well, on
 ///    the spawn-task interval) and the spawn function exists.
-/// 2. The DB helpers `purge_completed_receive_pack_requests` and
-///    `purge_completed_pending_ref_transitions` exist in `db/mod.rs`.
+/// 2. The DB helper `purge_terminal_batch` exists in `db/mod.rs`.
 /// 3. The config knobs `queue_retention_days` and `queue_purge_batch` exist
 ///    on `Config`.
 /// 4. `quarantined` is NOT in the purge WHERE clause (step 4 does not
@@ -760,12 +759,8 @@ fn inv26_step4_queue_lifecycle_purge_is_wired() {
 
     let db_src = src("db/mod.rs");
     assert!(
-        db_src.contains("purge_completed_receive_pack_requests"),
-        "db/mod.rs must expose purge_completed_receive_pack_requests"
-    );
-    assert!(
-        db_src.contains("purge_completed_pending_ref_transitions"),
-        "db/mod.rs must expose purge_completed_pending_ref_transitions"
+        db_src.contains("pub async fn purge_terminal_batch"),
+        "db/mod.rs must expose purge_terminal_batch"
     );
 
     let config_src = src("config.rs");

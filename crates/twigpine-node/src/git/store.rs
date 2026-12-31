@@ -1218,7 +1218,7 @@ fn log_with(
     Ok(parse_log_output(&output.stdout))
 }
 
-const LOG_FORMAT: &str = "--format=%H%n%an%n%ae%n%at%n%s";
+const LOG_FORMAT: &str = "--format=%H%n%an%n%at%n%s";
 
 fn parse_log_output(stdout: &[u8]) -> Vec<CommitInfo> {
     let stdout = String::from_utf8_lossy(stdout);
@@ -1231,14 +1231,12 @@ fn parse_log_output(stdout: &[u8]) -> Vec<CommitInfo> {
             _ => break,
         };
         let author_name = lines.next().unwrap_or("").to_string();
-        let author_email = lines.next().unwrap_or("").to_string();
         let timestamp: i64 = lines.next().unwrap_or("0").parse().unwrap_or(0);
         let subject = lines.next().unwrap_or("").to_string();
 
         commits.push(CommitInfo {
             hash,
             author_name,
-            author_email,
             timestamp,
             subject,
         });
@@ -2081,9 +2079,6 @@ pub struct CommitInfo {
     pub hash: String,
     #[serde(rename = "author")]
     pub author_name: String,
-    #[serde(skip)]
-    #[allow(dead_code)]
-    pub author_email: String,
     #[serde(rename = "date", serialize_with = "serialize_timestamp")]
     pub timestamp: i64,
     #[serde(rename = "message")]
@@ -5789,7 +5784,6 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].subject, "c5");
         assert_eq!(first[0].author_name, "Test Author");
-        assert_eq!(first[0].author_email, "author@example.com");
         assert_eq!(first[0].timestamp, T0 + 500);
     }
 
@@ -5806,7 +5800,7 @@ mod tests {
              \x20 if [ \"$arg\" = \"--no-show-signature\" ]; then found=1; fi\n\
              done\n\
              if [ \"$found\" != 1 ]; then echo missing-no-show-signature >&2; exit 1; fi\n\
-             printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'Test Author' 'author@example.com' '1700000100' 'signed row'\n",
+             printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'Test Author' '1700000100' 'signed row'\n",
         );
 
         let rows = super::log_bounded(fake.to_str().unwrap(), td.path(), "head", 1, far_deadline())

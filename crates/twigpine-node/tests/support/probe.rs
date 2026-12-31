@@ -896,7 +896,7 @@ pub struct Probe {
     /// Private tokens (secret content, blob OID) that the DENY body must not echo.
     /// Non-empty only for read-gate hostile probes, where a private repo/blob is
     /// actually seeded; the owner-gate (403) and signature (401) hostile probes
-    /// fire on NO_ENTITY repos before any entity lookup, so there is genuinely
+    /// fire before any entity lookup, so there is genuinely
     /// nothing seeded to leak and an empty list is the honest assertion there.
     pub withheld: Vec<String>,
 }
@@ -1077,16 +1077,6 @@ pub fn probes_for(row: &Row, fixture: &Fixture) -> Vec<Probe> {
                     // content, so nothing is withheld from it.
                     withheld: Vec::new(),
                 },
-                Reach::SiblingPublic(sibling) => Probe {
-                    label: format!("{} read-reachability twin (sibling public)", row.handler),
-                    method,
-                    path: fill(sibling, fixture, &fixture.private_repo, row.id_source),
-                    body,
-                    signer: Signer::Anon,
-                    json,
-                    expect: Expect::Ok2xx,
-                    withheld: Vec::new(),
-                },
                 Reach::PublicRepoWithQuery(query) => Probe {
                     label: format!("{} read-reachability twin (public repo)", row.handler),
                     method,
@@ -1116,7 +1106,7 @@ pub fn probes_for(row: &Row, fixture: &Fixture) -> Vec<Probe> {
                 json,
                 expect: Expect::Deny(401),
                 // The 401 fires at the signature layer before any repo/entity is
-                // looked up (NO_ENTITY substrate), so nothing private is in scope.
+                // looked up, so nothing private is in scope.
                 withheld: Vec::new(),
             }]
         }
@@ -1232,7 +1222,6 @@ mod tests {
             gate: GateClass::OwnerGate,
             handler: "visibility::set_visibility",
             body: Some(r#"{"path_glob":"/"}"#),
-            needs: &[],
             reach: Reach::None,
             principals: &[],
             id_source: crate::support::routes::IdSource::Fixed,
@@ -1249,7 +1238,7 @@ mod tests {
         );
         assert_eq!(ps[1].signer, Signer::Owner);
         assert!(matches!(ps[1].expect, Expect::Not403));
-        // Owner-gate hostile fires on a NO_ENTITY public repo before any lookup, so
+        // Owner-gate hostile fires on a public repo before any lookup, so
         // there is nothing private seeded to leak: an empty withheld list is honest.
         assert!(
             ps[0].withheld.is_empty(),
@@ -1265,7 +1254,6 @@ mod tests {
             gate: GateClass::ReadGate,
             handler: "repos::get_blob",
             body: None,
-            needs: &[],
             reach: Reach::ReaderReads,
             principals: &[],
             id_source: crate::support::routes::IdSource::Fixed,
@@ -1329,7 +1317,6 @@ mod tests {
             gate: GateClass::SignatureRequired,
             handler: "repos::git_receive_pack",
             body: None,
-            needs: &[],
             reach: Reach::None,
             principals: &[],
             id_source: crate::support::routes::IdSource::Fixed,
@@ -1347,41 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn read_gate_sibling_public_twin_reads_the_sibling_path_anon() {
-        let row = Row {
-            method: "GET",
-            path: "/api/v1/repos/{owner}/{repo}/blob/secret/x.txt",
-            gate: GateClass::ReadGate,
-            handler: "repos::get_blob",
-            body: None,
-            needs: &[],
-            reach: Reach::SiblingPublic("/api/v1/repos/{owner}/{repo}/blob/{*path}"),
-            principals: &[],
-            id_source: crate::support::routes::IdSource::Fixed,
-            anon_read: crate::support::routes::AnonRead::Deny404,
-        };
-        let ps = probes_for(&row, &fx());
-        // anon hostile, signed-stranger hostile (#195 F1), sibling-public twin.
-        assert_eq!(ps.len(), 3);
-        // Hostile: anon on the withheld path -> 404.
-        assert_eq!(ps[0].signer, Signer::Anon);
-        assert!(matches!(ps[0].expect, Expect::Deny(404)));
-        assert!(ps[0].path.ends_with("/blob/secret/x.txt"));
-        // Signed non-reader on the withheld path -> 404 too.
-        assert_eq!(ps[1].signer, Signer::Stranger);
-        assert!(matches!(ps[1].expect, Expect::Deny(404)));
-        assert!(ps[1].path.ends_with("/blob/secret/x.txt"));
-        // Twin: anon on the sibling PUBLIC path -> non-empty 2xx (proves the 404
-        // is path-scoped withholding, not a blanket refusal).
-        assert_eq!(ps[2].signer, Signer::Anon);
-        assert!(matches!(ps[2].expect, Expect::Ok2xx));
-        assert!(
-            ps[2].path.contains("public/a.txt"),
-            "sibling template's {{*path}} is filled from the fixture content path"
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "has no Reach twin")]
     fn read_gate_row_without_a_reach_twin_panics() {
         // A read-gate row with Reach::None is a registry bug the U1 consistency
@@ -1393,7 +1345,6 @@ mod tests {
             gate: GateClass::ReadGate,
             handler: "issues::list_issues",
             body: None,
-            needs: &[],
             reach: Reach::None,
             principals: &[],
             id_source: crate::support::routes::IdSource::Fixed,

@@ -8318,11 +8318,17 @@ mod tests {
         state.db.create_repo(&repo).await.unwrap();
         state.db.register_agent(owner, &[]).await.unwrap();
         for commit in ["first", "second"] {
-            state
-                .db
-                .record_push(owner, &repo.id, commit, 1)
-                .await
-                .unwrap();
+            sqlx::query(
+                "INSERT INTO push_events (id, agent_did, repo_id, commit_hash, object_count, pushed_at)
+                 VALUES ($1, $2, $3, $1, 1, $4)",
+            )
+            .bind(commit)
+            .bind(owner)
+            .bind(&repo.id)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
         }
 
         let router = crate::server::build_router(state.clone());

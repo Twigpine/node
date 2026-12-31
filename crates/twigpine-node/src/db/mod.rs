@@ -5913,29 +5913,6 @@ impl Db {
         Ok(())
     }
 
-    #[allow(dead_code)] // legacy live-path entry; PR 3 owns the deprecation decision
-    pub async fn record_push(
-        &self,
-        agent_did: &str,
-        repo_id: &str,
-        commit_hash: &str,
-        object_count: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO push_events (id, agent_did, repo_id, commit_hash, object_count, pushed_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(agent_did)
-        .bind(repo_id)
-        .bind(commit_hash)
-        .bind(object_count)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn get_push_count(&self, agent_did: &str) -> Result<i64> {
         let row = sqlx::query("SELECT COUNT(*) as cnt FROM push_events WHERE agent_did = $1")
             .bind(agent_did)
@@ -7866,7 +7843,7 @@ impl Db {
     // re-fired transition to a no-op.
     //
     // The handler is responsible for calling `insert_prepared` before the
-    // `smart_http::receive_pack` call and `mark_applied` / `mark_cancelled`
+    // `smart_http::receive_pack` call and `commit_request_outcomes_atomically`
     // after. The `drain_applied` method is called once at startup, after
     // migrations and before serving. Wiring those into the handler is
     // tracked as the next slice of work; this commit adds the durable
@@ -8426,107 +8403,6 @@ impl Db {
         Ok(row.0)
     }
 
-    /// #26 Split PR 1 step 4 — bounded retirement. Deletes terminal
-    /// `receive_pack_requests` rows whose `completed_at` is older
-    /// than `older_than_iso`. Only `complete` and `rejected_at_git`
-    /// rows are eligible; `outcomes_committed` / `effects_pending`
-    /// are never purged (the drain is responsible for them), and
-    /// `received` rows are never purged (the handler is
-    /// responsible for them).
-    ///
-    /// The `idx_receive_pack_requests_completed_at` partial index
-    /// (built by v30) keeps this scan cheap. PostgreSQL does not
-    /// accept `LIMIT` directly inside a `DELETE`, so the limit is
-    /// applied via a subquery selecting the ids to delete.
-    #[allow(dead_code)]
-    pub async fn purge_completed_receive_pack_requests(
-        &self,
-        older_than_iso: &str,
-        limit: i64,
-    ) -> Result<u64> {
-        let ids = self
-            .purge_completed_receive_pack_requests_returning(older_than_iso, limit)
-            .await?;
-        Ok(ids.len() as u64)
-    }
-
-    /// Same as [`Db::purge_completed_receive_pack_requests`] but
-    /// returns the deleted `(request_id, repo_id)` pairs so the caller
-    /// can retire Git-side marker refs for the same requests. Keeps
-    /// SQL and Git-side retention from diverging.
-    pub async fn purge_completed_receive_pack_requests_returning(
-        &self,
-        older_than_iso: &str,
-        limit: i64,
-    ) -> Result<Vec<(String, String)>> {
-        let limit = limit.max(1);
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"DELETE FROM receive_pack_requests
-               WHERE id IN (
-                   SELECT id FROM receive_pack_requests
-                   WHERE state IN ($1, $2)
-                     AND completed_at IS NOT NULL
-                     AND completed_at < $3
-                   LIMIT $4
-               )
-               RETURNING id, repo_id"#,
-        )
-        .bind(request_state::COMPLETE)
-        .bind(request_state::REJECTED_AT_GIT)
-        .bind(older_than_iso)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
-    }
-
-    /// #26 Split PR 1 step 4 — bounded retirement. Deletes
-    /// `pending_ref_transitions` children whose parent request is
-    /// terminal (`complete` or `rejected_at_git`) AND whose
-    /// `applied_at` (for accepted children) or `cancelled_at` (for
-    /// rejected children) is older than `older_than_iso`. Children
-    /// in `prepared` / `uncertain` are NEVER purged — those are
-    /// the reconcile walk's responsibility.
-    ///
-    /// Parent terminality is enforced in the query itself via a
-    /// join, not by call order: an old `applied` child under a
-    /// still-executable `outcomes_committed`/`effects_pending`
-    /// parent is never eligible, and the startup purge racing the
-    /// reconcile cannot delete live work.
-    ///
-    /// Callers MUST purge the parent requests first so this scan
-    /// has a clear contract. The `purge_request_queue` helper in
-    /// `durable_outbox.rs` enforces the order.
-    #[allow(dead_code)]
-    pub async fn purge_completed_pending_ref_transitions(
-        &self,
-        older_than_iso: &str,
-        limit: i64,
-    ) -> Result<u64> {
-        let limit = limit.max(1);
-        let res = sqlx::query(
-            r#"DELETE FROM pending_ref_transitions
-               WHERE id IN (
-                   SELECT c.id FROM pending_ref_transitions c
-                   JOIN receive_pack_requests p ON p.id = c.request_id
-                   WHERE c.state IN ($1, $2)
-                     AND p.state IN ($5, $6)
-                     AND ((c.state = $1 AND c.applied_at IS NOT NULL AND c.applied_at < $3)
-                       OR (c.state = $2 AND c.cancelled_at IS NOT NULL AND c.cancelled_at < $3))
-                   LIMIT $4
-               )"#,
-        )
-        .bind(pending_state::APPLIED)
-        .bind(pending_state::CANCELLED)
-        .bind(older_than_iso)
-        .bind(limit)
-        .bind(request_state::COMPLETE)
-        .bind(request_state::REJECTED_AT_GIT)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
     /// Promote the request aggregate and merge later-page children into an
     /// already-executable parent without changing the request's event identity.
     /// The first promotion sets both the report and `accepted_ordinal`
@@ -8888,128 +8764,6 @@ impl Db {
         Ok(())
     }
 
-    /// Flip every `prepared` row attached to `request_id` to `applied`.
-    /// Called after `smart_http::receive_pack` returns Ok. A `prepared`
-    /// row that the handler never reaches this point for stays in
-    /// `prepared` and is dropped by the drain (the row is NEVER promoted
-    /// by anything other than this method), which is what closes the
-    /// reviewer's "a failed or cancelled receive-pack must not turn a
-    /// prepared intent into completed accounting or anchoring" invariant.
-    #[allow(dead_code)] // wired by the handler refactor in the next slice
-    pub async fn mark_pending_ref_transitions_applied(&self, request_id: &str) -> Result<u64> {
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, applied_at = $2
-               WHERE request_id = $3 AND state = $4"#,
-        )
-        .bind(pending_state::APPLIED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Flip every `prepared` row attached to `request_id` to `cancelled`.
-    /// Called when the receive_pack call returns Err or the handler
-    /// future is dropped. The drain does not promote `cancelled` rows.
-    #[allow(dead_code)]
-    pub async fn mark_pending_ref_transitions_cancelled(&self, request_id: &str) -> Result<u64> {
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, cancelled_at = $2
-               WHERE request_id = $3 AND state = $4"#,
-        )
-        .bind(pending_state::CANCELLED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Per-ref variant of [`mark_pending_ref_transitions_applied`]:
-    /// flip to `applied` only the rows whose `ref_name` is in
-    /// `ref_names`. Used by the live handler when the report-status
-    /// confirms per-ref `ok` results — refs the report rejected or
-    /// did not mention are left alone so the next call can flip them
-    /// to `cancelled` / `uncertain` independently.
-    #[allow(dead_code)]
-    pub async fn mark_pending_ref_transitions_applied_for_names(
-        &self,
-        request_id: &str,
-        ref_names: &[&str],
-    ) -> Result<u64> {
-        if ref_names.is_empty() {
-            return Ok(0);
-        }
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, applied_at = $2
-               WHERE request_id = $3 AND state = $4 AND ref_name = ANY($5)"#,
-        )
-        .bind(pending_state::APPLIED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .bind(ref_names)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Per-ref variant of [`mark_pending_ref_transitions_cancelled`]:
-    /// flip to `cancelled` only the rows whose `ref_name` is in
-    /// `ref_names`. Used by the live handler to mark specifically the
-    /// refs that the report-status listed as `ng` so their durable
-    /// effects are skipped.
-    #[allow(dead_code)]
-    pub async fn mark_pending_ref_transitions_cancelled_for_names(
-        &self,
-        request_id: &str,
-        ref_names: &[&str],
-    ) -> Result<u64> {
-        if ref_names.is_empty() {
-            return Ok(0);
-        }
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE pending_ref_transitions
-               SET state = $1, cancelled_at = $2
-               WHERE request_id = $3 AND state = $4 AND ref_name = ANY($5)"#,
-        )
-        .bind(pending_state::CANCELLED)
-        .bind(&now)
-        .bind(request_id)
-        .bind(pending_state::PREPARED)
-        .bind(ref_names)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    /// Count the `applied` rows remaining in the table. Used by the
-    /// startup drain to decide whether the residual pass has work
-    /// left or whether the backlog was fully consumed.
-    #[allow(dead_code)]
-    pub async fn count_pending_ref_transitions_applied(&self) -> Result<i64> {
-        let row =
-            sqlx::query("SELECT COUNT(*) AS cnt FROM pending_ref_transitions WHERE state = $1")
-                .bind(pending_state::APPLIED)
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(row.get::<i64, _>("cnt"))
-    }
-
-    /// Return every `applied` row, oldest first. The startup drain calls
-    /// this once and processes each row by re-deriving the push event,
-    /// the per-ref cert, and the anchor handoff.
-    #[allow(dead_code)] // wired by the handler refactor in the next slice
     /// The instant this request's refs actually moved: the latest `applied_at`
     /// stamp across its applied transitions, or `None` when none are applied
     /// yet. Shared definition of "push landed" for the live replication tail,
@@ -9026,7 +8780,7 @@ impl Db {
     }
 
     /// Test-only: the drain callers that used this moved to the request-scoped
-    /// `request_push_landed_at` and count helpers; kept for the transition-state
+    /// `request_push_landed_at`; kept for the transition-state
     /// tests below.
     #[cfg(test)]
     pub async fn list_pending_ref_transitions_applied(
@@ -9058,10 +8812,10 @@ impl Db {
     /// each row's `new_sha` against the on-disk ref via
     /// `git::store::list_refs`, and promotes the rows whose target
     /// actually landed to `applied`. Rows that did NOT land (ref
-    /// rejected by receive_pack, or a `mark_applied` error stranded
+    /// rejected by receive_pack, or an outcome-commit error stranded
     /// the row in `prepared` with the ref still on the old SHA) stay
     /// in `prepared`.
-    #[allow(dead_code)] // wired by the startup reconcile
+    #[cfg(test)]
     pub async fn list_pending_ref_transitions_prepared(
         &self,
         limit: i64,
@@ -9339,7 +9093,7 @@ impl Db {
     /// `(repo_id, ref_name)` is what makes the recovery exactly-once,
     /// because a second insert for the same `(repo_id, ref_name)`
     /// returns `None` rather than overwriting the existing cert.
-    #[allow(dead_code)] // wired by the handler refactor in the next slice
+    #[cfg(test)]
     pub async fn insert_ref_certificate_idempotent(
         &self,
         cert: &RefCertificate,
@@ -9513,7 +9267,7 @@ impl Db {
     /// Insert a durable versioned proof record. Idempotent by request_id;
     /// body-digest-bound so downstream cert/anchor consumers can verify
     /// the named pusher authorized the exact bytes.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn insert_request_proof_idempotent(&self, proof: &RequestProof) -> Result<bool> {
         let res = sqlx::query(
             r#"INSERT INTO request_proofs
@@ -25611,6 +25365,23 @@ mod pending_ref_transition_tests {
         db
     }
 
+    async fn commit_outcomes(db: &Db, request_id: &str, ok: &[&str], ng: &[&str]) {
+        db.commit_request_outcomes_atomically(
+            request_id,
+            ok,
+            ng,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
     fn ref_update(name: &str, old: &str, new: &str) -> RefUpdate {
         RefUpdate {
             ref_name: name.to_string(),
@@ -25621,9 +25392,9 @@ mod pending_ref_transition_tests {
 
     /// The producer contract: every ref update in a push gets a `prepared`
     /// row carrying the verified pusher, the signature header, and the
-    /// request id. `mark_applied` flips exactly those rows.
+    /// request id. Committing the outcomes flips exactly those rows.
     #[sqlx::test]
-    async fn insert_then_mark_applied_flips_state_for_every_ref(pool: PgPool) {
+    async fn insert_then_commit_flips_state_for_every_ref(pool: PgPool) {
         let db = db(pool).await;
         let updates = vec![
             ref_update(
@@ -25653,11 +25424,13 @@ mod pending_ref_transition_tests {
         assert_eq!(rows.len(), 2, "one row per ref update");
         assert!(rows.iter().all(|r| r.state == pending_state::PREPARED));
 
-        let flipped = db
-            .mark_pending_ref_transitions_applied("req-1")
-            .await
-            .unwrap();
-        assert_eq!(flipped, 2, "every prepared row for the request flips");
+        commit_outcomes(
+            &db,
+            "req-1",
+            &["refs/heads/main", "refs/heads/feature"],
+            &[],
+        )
+        .await;
 
         let drained = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert_eq!(drained.len(), 2);
@@ -25669,45 +25442,6 @@ mod pending_ref_transition_tests {
                 .all(|r| r.signature_header == "Signature: sig=..."),
             "the original signature header must survive the round trip — \
              recovery re-derives the cert and the anchor under the original identity"
-        );
-    }
-
-    /// A second `mark_applied` for the same request is a no-op — the row is
-    /// already in `applied` and the state predicate prevents re-flipping.
-    /// This is what makes a recovery re-pass safe.
-    #[sqlx::test]
-    async fn mark_applied_is_idempotent_on_repeat(pool: PgPool) {
-        let db = db(pool).await;
-        db.insert_pending_ref_transitions(
-            "req-2",
-            "repo-1",
-            "did:key:node",
-            "did:key:pusher",
-            &[ref_update(
-                "refs/heads/main",
-                "a".repeat(40).as_str(),
-                "b".repeat(40).as_str(),
-            )],
-            "Signature: sig=...",
-            "Signature-Input: ...",
-            "Content-Digest: ...",
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            db.mark_pending_ref_transitions_applied("req-2")
-                .await
-                .unwrap(),
-            1,
-            "first call flips the one row"
-        );
-        assert_eq!(
-            db.mark_pending_ref_transitions_applied("req-2")
-                .await
-                .unwrap(),
-            0,
-            "second call flips nothing — the row is already applied"
         );
     }
 
@@ -25734,9 +25468,7 @@ mod pending_ref_transition_tests {
         )
         .await
         .unwrap();
-        db.mark_pending_ref_transitions_cancelled("req-3")
-            .await
-            .unwrap();
+        commit_outcomes(&db, "req-3", &[], &["refs/heads/main"]).await;
 
         let drained = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert!(
@@ -25750,7 +25482,7 @@ mod pending_ref_transition_tests {
     /// crashed between `insert_prepared` and `mark_applied` / never
     /// reached either post-receive branch) is also never drained. The
     /// recovery cannot promote a `prepared` row by itself — only the
-    /// handler's post-Ok code does, by calling `mark_applied`.
+    /// handler's post-Ok code does, by committing the outcomes.
     #[sqlx::test]
     async fn prepared_rows_are_not_returned_by_the_drain(pool: PgPool) {
         let db = db(pool).await;
@@ -25770,13 +25502,13 @@ mod pending_ref_transition_tests {
         )
         .await
         .unwrap();
-        // No mark_applied / mark_cancelled call. The row stays `prepared`.
+        // The outcomes are never committed. The row stays `prepared`.
 
         let drained = db.list_pending_ref_transitions_applied(100).await.unwrap();
         assert!(
             drained.is_empty(),
             "a row the handler never reached the post-Ok branch for must not \
-             be drained; only `mark_applied` flips a row, only the drain \
+             be drained; only committed outcomes flip a row, only the drain \
              picks up `applied` rows"
         );
     }
@@ -25975,57 +25707,13 @@ mod pending_ref_transition_tests {
         let _ = (a2,);
     }
 
-    /// `mark_cancelled` is also idempotent. The state predicate is
-    /// `state = 'prepared'`, so a second call flips nothing.
+    /// A push can have one ref accepted, one rejected and one the report never
+    /// mentions. Each must end in its own state, or a rejected ref gets a cert.
     #[sqlx::test]
-    async fn mark_cancelled_is_idempotent_on_repeat(pool: PgPool) {
+    async fn mixed_report_gives_each_ref_its_own_outcome(pool: PgPool) {
         let db = db(pool).await;
         db.insert_pending_ref_transitions(
-            "req-6",
-            "repo-1",
-            "did:key:node",
-            "did:key:pusher",
-            &[ref_update(
-                "refs/heads/main",
-                "a".repeat(40).as_str(),
-                "b".repeat(40).as_str(),
-            )],
-            "Signature: sig=...",
-            "Signature-Input: ...",
-            "Content-Digest: ...",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            db.mark_pending_ref_transitions_cancelled("req-6")
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.mark_pending_ref_transitions_cancelled("req-6")
-                .await
-                .unwrap(),
-            0
-        );
-    }
-
-    // ----- P1 round 4: per-ref variant tests -----
-    //
-    // The new per-ref helpers are the foundation of the
-    // ref-by-ref outcome model. A mixed push where one ref was
-    // rejected and one was accepted must:
-    //   1. flip ONLY the accepted ref to `applied`
-    //   2. flip ONLY the rejected ref to `cancelled`
-    //   3. leave any ref the report did not mention as `prepared`
-    // The bulk helpers were the bug that issued certs for the
-    // rejected ref; the per-ref helpers are the fix.
-
-    #[sqlx::test]
-    async fn per_ref_applied_only_flips_named_refs(pool: PgPool) {
-        let db = db(pool).await;
-        db.insert_pending_ref_transitions(
-            "req-per-ref-1",
+            "req-mixed",
             "repo-1",
             "did:key:node",
             "did:key:pusher",
@@ -26041,54 +25729,28 @@ mod pending_ref_transition_tests {
         .await
         .unwrap();
 
-        // Flip only `main` and `feature` (the OK refs); the
-        // tag stays `prepared` for the next call to handle.
-        let n = db
-            .mark_pending_ref_transitions_applied_for_names(
-                "req-per-ref-1",
-                &["refs/heads/main", "refs/heads/feature"],
-            )
-            .await
-            .unwrap();
-        assert_eq!(n, 2, "exactly the two named rows flip");
-
-        // The tag row is still `prepared`.
-        let applied = db.list_pending_ref_transitions_applied(100).await.unwrap();
-        assert_eq!(applied.len(), 2, "two rows in applied");
-        let names: std::collections::HashSet<&str> =
-            applied.iter().map(|r| r.ref_name.as_str()).collect();
-        assert!(names.contains("refs/heads/main"));
-        assert!(names.contains("refs/heads/feature"));
-        assert!(!names.contains("refs/tags/v1"));
-    }
-
-    #[sqlx::test]
-    async fn per_ref_cancelled_only_flips_named_refs(pool: PgPool) {
-        let db = db(pool).await;
-        db.insert_pending_ref_transitions(
-            "req-per-ref-2",
-            "repo-1",
-            "did:key:node",
-            "did:key:pusher",
-            &[
-                ref_update("refs/heads/main", &"a".repeat(40), &"b".repeat(40)),
-                ref_update("refs/heads/feature", &"c".repeat(40), &"d".repeat(40)),
-            ],
-            "Signature: sig=...",
-            "Signature-Input: ...",
-            "Content-Digest: ...",
+        commit_outcomes(
+            &db,
+            "req-mixed",
+            &["refs/heads/main"],
+            &["refs/heads/feature"],
         )
+        .await;
+
+        let applied = db.list_pending_ref_transitions_applied(100).await.unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].ref_name, "refs/heads/main");
+        let prepared = db.list_pending_ref_transitions_prepared(100).await.unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].ref_name, "refs/tags/v1");
+        let rejected: (String, bool) = sqlx::query_as(
+            "SELECT state, cancelled_at IS NOT NULL FROM pending_ref_transitions
+             WHERE ref_name = 'refs/heads/feature'",
+        )
+        .fetch_one(db.pool())
         .await
         .unwrap();
-        // The report rejected only `main`.
-        let n = db
-            .mark_pending_ref_transitions_cancelled_for_names("req-per-ref-2", &["refs/heads/main"])
-            .await
-            .unwrap();
-        assert_eq!(n, 1, "only the rejected ref flips");
-        let still_prepared = db.list_pending_ref_transitions_prepared(100).await.unwrap();
-        assert_eq!(still_prepared.len(), 1);
-        assert_eq!(still_prepared[0].ref_name, "refs/heads/feature");
+        assert_eq!(rejected, (pending_state::CANCELLED.to_string(), true));
     }
 
     #[sqlx::test]
@@ -26130,17 +25792,6 @@ mod pending_ref_transition_tests {
             rows[0].cancelled_at.is_none(),
             "uncertain row must leave cancelled_at null"
         );
-    }
-
-    #[sqlx::test]
-    async fn count_pending_ref_transitions_applied_reports_zero_after_drain(pool: PgPool) {
-        // P3 (reviewer-2 round 4): the residual-backlog warning
-        // key on REMAINING, not on EXAMINED. A backlog of exactly
-        // `per_pass_limit * (max_passes + 1)` rows that fully
-        // drains must report `remaining == 0` so the warning does
-        // not fire on a clean drain.
-        let db = db(pool).await;
-        assert_eq!(db.count_pending_ref_transitions_applied().await.unwrap(), 0);
     }
 
     /// P2 (reviewer-2 round 2): the multi-row `insert_pending_ref_transitions`
@@ -26551,9 +26202,20 @@ mod policy_fence_tests {
         // Nothing applied yet: the caller must fall back to created_at.
         assert_eq!(db.request_push_landed_at("req-live").await.unwrap(), None);
 
-        db.mark_pending_ref_transitions_applied("req-live")
-            .await
-            .unwrap();
+        db.commit_request_outcomes_atomically(
+            "req-live",
+            &["refs/heads/main", "refs/heads/dev"],
+            &[],
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let landed = db.request_push_landed_at("req-live").await.unwrap();
         assert!(
             landed.is_some(),

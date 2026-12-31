@@ -945,7 +945,7 @@ pub async fn run() -> Result<()> {
     // P1-A: the reconcile step runs FIRST and promotes any `prepared`
     // or `uncertain` row whose target SHA actually landed on disk.
     // This is the path that recovers a ref when the post-receive
-    // `mark_pending_ref_transitions_applied` call errored or was
+    // `commit_request_outcomes_atomically` call errored or was
     // interrupted after `receive_pack` returned Ok, or when
     // receive-pack returned Err but some refs may have landed
     // (the `uncertain` state). Without this step, the drain (gated
