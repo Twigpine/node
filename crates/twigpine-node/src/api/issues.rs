@@ -290,7 +290,9 @@ pub async fn create_issue_comment(
     ticket.spend(&state).await?;
 
     let lookup_id = issue_id.clone();
-    super::repos::run_repo_git_read(
+    // The path may carry a unique prefix. Store the full id, which is what the
+    // listing looks up.
+    let (full_id, _) = super::repos::run_repo_git_read(
         &state,
         &headers,
         peer,
@@ -306,7 +308,7 @@ pub async fn create_issue_comment(
 
     let comment = IssueComment {
         id: Uuid::new_v4().to_string(),
-        issue_id: issue_id.clone(),
+        issue_id: full_id,
         author_did: auth.0,
         body: req.body,
         created_at: Utc::now().to_rfc3339(),
@@ -2175,6 +2177,55 @@ exec git "$@"
             let (status, Json(issue)) = write.await.unwrap().expect("create issue");
             assert_eq!(status, StatusCode::CREATED);
             assert!(git_issues::get_issue(&live, &issue.id).unwrap().is_some());
+        }
+
+        async fn list(state: &AppState, issue: &str) -> Vec<String> {
+            let Json(body) = list_issue_comments(
+                State(state.clone()),
+                Path((OWNER.to_string(), REPO.to_string(), issue.to_string())),
+                None,
+                crate::rate_limit::PeerAddr(Some("203.0.113.62:7000".parse().unwrap())),
+                axum::http::HeaderMap::new(),
+            )
+            .await
+            .expect("list comments");
+            body["comments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// Issue lookups accept a unique prefix, so a comment posted through one
+        /// belongs to the issue it resolved to.
+        #[sqlx::test]
+        async fn a_comment_posted_by_short_issue_id_is_listed(pool: PgPool) {
+            let (state, live, _disk) = fixture(&pool, "#!/bin/sh\nexec git \"$@\"\n").await;
+            let target = "abc12345-0000-4000-8000-000000000001";
+            let sibling = "abc12399-0000-4000-8000-000000000002";
+            for id in [target, sibling] {
+                git_issues::create_issue(&live, id, "{}").unwrap();
+            }
+
+            let mut posted = Vec::new();
+            for id in [target, "abc12345", "abc1234"] {
+                let (status, Json(saved)) = comment(state.clone(), id).await.expect("comment");
+                assert_eq!(status, StatusCode::CREATED);
+                assert_eq!(saved.issue_id, target, "posted as {id}");
+                posted.push(saved.id);
+            }
+            assert_eq!(list(&state, target).await, posted);
+            assert_eq!(list(&state, "abc12345").await, posted);
+            assert!(list(&state, sibling).await.is_empty());
+
+            // A prefix of both issues names neither, so nothing is stored.
+            assert!(comment(state.clone(), "abc123").await.is_err());
+            let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issue_comments")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(stored, 3);
         }
 
         #[sqlx::test]
