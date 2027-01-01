@@ -9669,13 +9669,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn write_fake_git(dir: &std::path::Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
+    pub(super) fn write_fake_git(dir: &std::path::Path, body: &str) -> String {
         let p = dir.join("fakegit");
-        std::fs::write(&p, body).unwrap();
-        let mut perm = std::fs::metadata(&p).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).unwrap();
+        crate::test_support::write_fake_git(&p, body);
         p.to_str().unwrap().to_string()
     }
 
@@ -25522,13 +25518,7 @@ mod commits_tags_tests {
 
     #[cfg(unix)]
     fn fake_git(dir: &Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let p = dir.join("fakegit");
-        std::fs::write(&p, body).unwrap();
-        let mut perm = std::fs::metadata(&p).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).unwrap();
-        p.to_str().unwrap().to_string()
+        super::tests::write_fake_git(dir, body)
     }
 
     fn router(state: &AppState, did: Option<&str>) -> axum::Router {
