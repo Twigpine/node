@@ -21,7 +21,10 @@ use std::time::Instant;
 /// snapshots of a repo reach the same files.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RefSnapshot {
-    /// `for-each-ref` output in the format `visibility_pack` classifies.
+    /// Ref targets in the format `visibility_pack` classifies. Issue records are
+    /// left out: whoever may read the repo may read its issues, so no path rule
+    /// applies to them. A record that is also a file or another ref's target is
+    /// still classified there.
     pub(super) refs: String,
     /// Sorted, unique object ids of every ref target and HEAD.
     tips: Vec<String>,
@@ -29,12 +32,24 @@ pub struct RefSnapshot {
 
 impl RefSnapshot {
     pub fn read(repo_path: &Path, git_bin: &str, deadline: Instant) -> Result<Self> {
-        let refs = super::visibility_pack::list_ref_targets(repo_path, git_bin, deadline)?;
-        let mut tips: Vec<String> = refs
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .map(str::to_string)
-            .collect();
+        let named = super::visibility_pack::list_named_ref_targets(repo_path, git_bin, deadline)?;
+        let mut refs = String::new();
+        let mut tips: Vec<String> = Vec::new();
+        for line in named.lines() {
+            // A line without a name goes to the classifier whole, which refuses
+            // anything it cannot read.
+            let (target, name) = match line.rsplit_once(' ') {
+                Some((target, name)) if name.starts_with("refs/") => (target, name),
+                _ => (line, ""),
+            };
+            let mut fields = target.split_whitespace();
+            tips.extend(fields.next().map(str::to_string));
+            if name.starts_with("refs/gitlawb/issues/") && fields.next() == Some("blob") {
+                continue;
+            }
+            refs.push_str(target);
+            refs.push('\n');
+        }
         // A detached HEAD can reach commits that no ref does. Exit 1 is an unborn
         // HEAD; anything else means HEAD could not be read.
         let (status, out, err) = run_bounded_git_raw_with_env(
@@ -515,6 +530,74 @@ mod tests {
             assert!(!covers(&[uncovered]), "{uncovered:?}");
             assert!(!covers(&[&second, uncovered]), "tip and {uncovered:?}");
         }
+    }
+
+    /// An issue record is readable by anyone who may read the repo. Its ref must
+    /// not release anything else: not a hidden file it happens to name, and not a
+    /// blob that some other ref names too.
+    #[test]
+    fn an_issue_ref_releases_only_its_own_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        commit(dir, "secret/a", "SECRET");
+        let secret = git(dir, &["rev-parse", "HEAD:secret/a"]);
+        let blob = |text: &str| {
+            std::fs::write(dir.join("scratch"), text).unwrap();
+            git(dir, &["hash-object", "-w", "scratch"])
+        };
+        let (issue, shared, marker, lookalike, tagged) = (
+            blob("issue"),
+            blob("shared"),
+            blob("marker"),
+            blob("lookalike"),
+            blob("tagged"),
+        );
+        git(dir, &["tag", "-am", "t", "blobtag", &tagged]);
+        let tag = git(dir, &["rev-parse", "blobtag"]);
+        git(dir, &["tag", "-d", "blobtag"]);
+        for (name, oid) in [
+            ("refs/gitlawb/issues/i1", &issue),
+            ("refs/gitlawb/issues/i2", &secret),
+            ("refs/gitlawb/issues/i3", &shared),
+            ("refs/gitlawb/issues/i4", &tag),
+            ("refs/x/shared", &shared),
+            ("refs/gitlawb/requests/r1", &marker),
+            ("refs/gitlawb/issuesx/i5", &lookalike),
+        ] {
+            git(dir, &["update-ref", name, oid]);
+        }
+
+        let rule = VisibilityRule {
+            id: "r".into(),
+            repo_id: "repo".into(),
+            path_glob: "/secret/**".into(),
+            mode: crate::db::VisibilityMode::B,
+            reader_dids: vec![],
+            created_by: "did:key:zOwner".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let plan = plan_fetch(
+            &BlobPathCache::default(),
+            "repo",
+            dir,
+            "git",
+            deadline(),
+            &[rule],
+            true,
+            "did:key:zOwner",
+            None,
+            b"",
+        )
+        .unwrap();
+        let FetchPlan::Filtered { withheld, tips } = plan else {
+            panic!("a repo with hidden files needs a filtered fetch");
+        };
+        assert_eq!(
+            withheld,
+            HashSet::from([secret, shared, marker, lookalike, tagged])
+        );
+        assert!(tips.contains(&issue), "the issue is still offered");
     }
 
     /// `rev-list --objects` prints a wanted blob or tree even when `^tip`
