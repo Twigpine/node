@@ -20516,6 +20516,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&bounty).await.unwrap();
@@ -20555,6 +20556,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&bounty).await.unwrap();
@@ -20604,6 +20606,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         }
     }
@@ -20938,6 +20941,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&private_bounty).await.unwrap();
@@ -20963,6 +20967,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&public_bounty).await.unwrap();
@@ -21009,6 +21014,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             };
             state.db.create_bounty(&b).await.unwrap();
@@ -21616,6 +21622,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -21641,6 +21648,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -21699,6 +21707,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -21723,6 +21732,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -21818,6 +21828,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -21872,6 +21883,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -21938,6 +21950,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         }
     }
@@ -22207,6 +22220,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -22232,6 +22246,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -22285,6 +22300,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             })
             .await
@@ -22527,6 +22543,7 @@ mod tests {
                 submitted_at: None,
                 completed_at: None,
                 deadline_secs: 86400,
+                escrow_tx_hash: None,
                 tx_hash: None,
             };
             state.db.create_bounty(&b).await.unwrap();
@@ -22554,6 +22571,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&pub_bounty).await.unwrap();
@@ -22764,6 +22782,58 @@ mod tests {
         }
     }
 
+    /// The escrow and payout hashes are two transactions: recording one must
+    /// not lose the other.
+    #[sqlx::test]
+    async fn bounty_keeps_escrow_and_payout_hashes(pool: PgPool) {
+        let state = test_state(pool).await;
+        seed_deadline_repo(&state).await;
+        let router = crate::server::build_router(state);
+        let creator = Keypair::generate();
+        let worker = Keypair::generate();
+        let post = async |who: &Keypair, uri: String, body: String| {
+            let resp = router
+                .clone()
+                .oneshot(signed_bounty_post(who, &uri, body.as_bytes()))
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "{uri}: {}", resp.status());
+            json_body(resp).await
+        };
+        let read = async |id: &str| {
+            let uri = format!("/api/v1/bounties/{id}");
+            json_body(router.clone().oneshot(anon_get(&uri)).await.unwrap()).await
+        };
+
+        for (escrow, payout) in [
+            (Some("0xescrow"), Some("0xpayout")),
+            (Some("0xescrow"), None),
+            (None, Some("0xpayout")),
+            (None, None),
+        ] {
+            let created = post(
+                &creator,
+                format!("/api/v1/repos/{DEADLINE_REPO_OWNER}/deadline-repo/bounties"),
+                serde_json::json!({"title": "t", "amount": 1, "tx_hash": escrow}).to_string(),
+            )
+            .await;
+            let id = created["id"].as_str().unwrap();
+            assert_eq!(created["escrow_tx_hash"].as_str(), escrow);
+            assert_eq!(read(id).await, created, "a read must match the 201");
+
+            let action = |name: &str| format!("/api/v1/bounties/{id}/{name}");
+            post(&worker, action("claim"), "{}".into()).await;
+            post(&worker, action("submit"), r#"{"pr_id":"pr"}"#.into()).await;
+            let body = serde_json::json!({"tx_hash": payout}).to_string();
+            let approved = post(&creator, action("approve"), body).await;
+            for row in [&approved, &read(id).await] {
+                assert_eq!(row["status"], "completed");
+                assert_eq!(row["escrow_tx_hash"].as_str(), escrow);
+                assert_eq!(row["tx_hash"].as_str(), payout);
+            }
+        }
+    }
+
     /// Seeds a claimed bounty holding `deadline_secs` as an older node could have
     /// stored it, then has its creator dispute it `claimed_ago` seconds in.
     async fn dispute_stored_deadline(pool: PgPool, cases: &[(&str, i64, i64, StatusCode)]) {
@@ -22873,6 +22943,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&bounty).await.unwrap();
@@ -22924,6 +22995,7 @@ mod tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         state.db.create_bounty(&bounty).await.unwrap();
