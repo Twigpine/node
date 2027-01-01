@@ -689,7 +689,7 @@ When an integration is omitted, the node rejects these settings at startup:
 | `ipfs` | Non-empty `TWIGPINE_IPFS_API` or `TWIGPINE_PINATA_JWT` |
 | `metrics` | Non-empty `TWIGPINE_METRICS_ADDR` |
 
-Builds without `chain` return null chain fields from `/api/v1/contracts`.
+Builds without `chain` return null chain fields from `/api/v1/contracts`. Other builds ask `TWIGPINE_CHAIN_RPC_URL` for its chain id: `chain_id` is null while the RPC gives no answer, and `chain` is null for any chain other than Base and Base Sepolia.
 Builds without `p2p` default their P2P port to `0`. Filesystem storage and PostgreSQL are unaffected.
 
 Run tests:
