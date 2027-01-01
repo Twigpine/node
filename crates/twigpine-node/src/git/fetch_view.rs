@@ -541,7 +541,7 @@ mod tests {
         let dir = tmp.path();
         git(dir, &["init", "-q", "-b", "main"]);
         commit(dir, "secret/a", "SECRET");
-        let secret = git(dir, &["rev-parse", "HEAD:secret/a"]);
+        let hidden = git(dir, &["rev-parse", "HEAD:secret/a"]);
         let blob = |text: &str| {
             std::fs::write(dir.join("scratch"), text).unwrap();
             git(dir, &["hash-object", "-w", "scratch"])
@@ -558,7 +558,7 @@ mod tests {
         git(dir, &["tag", "-d", "blobtag"]);
         for (name, oid) in [
             ("refs/gitlawb/issues/i1", &issue),
-            ("refs/gitlawb/issues/i2", &secret),
+            ("refs/gitlawb/issues/i2", &hidden),
             ("refs/gitlawb/issues/i3", &shared),
             ("refs/gitlawb/issues/i4", &tag),
             ("refs/x/shared", &shared),
@@ -595,7 +595,7 @@ mod tests {
         };
         assert_eq!(
             withheld,
-            HashSet::from([secret, shared, marker, lookalike, tagged])
+            HashSet::from([hidden, shared, marker, lookalike, tagged])
         );
         assert!(tips.contains(&issue), "the issue is still offered");
     }
