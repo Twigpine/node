@@ -501,6 +501,27 @@ pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
     );
 }
 
+/// Enumerate exactly the objects a repo physically holds, so tests assert on
+/// what bytes actually crossed the wire.
+///
+/// Reads the local object store only: `git cat-file -e` lazily fetches a
+/// missing object from the promisor remote, and `GIT_NO_LAZY_FETCH` does not
+/// exist before Git 2.45 while the node supports Git 2.37+.
+#[cfg(test)]
+pub(crate) fn local_object_ids(repo: &std::path::Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["cat-file", "--batch-all-objects", "--batch-check"])
+        .current_dir(repo)
+        .output()
+        .expect("git cat-file --batch-all-objects runs");
+    assert!(
+        out.status.success(),
+        "git cat-file --batch-all-objects: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26352,14 +26373,9 @@ mod tests {
             .into_make_service_with_connect_info::<std::net::SocketAddr>();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let has = |dest: &std::path::Path, oid: &str| {
-            Command::new("git")
-                .args(["cat-file", "-e", oid])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .current_dir(dest)
-                .output()
-                .unwrap()
-                .status
-                .success()
+            local_object_ids(dest)
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(oid))
         };
 
         for with_issue in [false, true] {
@@ -26383,7 +26399,8 @@ mod tests {
             .unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "with_issue={with_issue}: {err}");
-            assert!(has(&dest, "main"), "the commit arrives");
+            let main = git(&dest, &["rev-parse", "refs/heads/main"]);
+            assert!(has(&dest, &main), "the commit arrives");
             assert!(!has(&dest, &secret), "the hidden file stays withheld");
             if let Some(issue) = issue {
                 assert!(has(&dest, &issue), "the issue arrives");
