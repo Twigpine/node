@@ -7622,12 +7622,6 @@ fn ref_is_internal_namespace(ref_name: &str) -> bool {
     ref_name == "refs/gitlawb" || ref_name.starts_with("refs/gitlawb/")
 }
 
-/// A git object id is 40 hex chars; length alone is not enough, since a peer
-/// can send 40 arbitrary bytes (#398).
-pub(crate) fn is_hex_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn parse_ref_updates(body: &[u8]) -> Result<Vec<RefUpdate>> {
     parse_push_ref_updates(body, false)
 }
