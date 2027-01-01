@@ -1176,6 +1176,9 @@ pub struct BountyRecord {
     pub submitted_at: Option<String>,
     pub completed_at: Option<String>,
     pub deadline_secs: i64,
+    /// Escrow deposit, reported by the creator when the bounty is created.
+    pub escrow_tx_hash: Option<String>,
+    /// Payout, reported by the creator on approval.
     pub tx_hash: Option<String>,
 }
 
@@ -3457,6 +3460,13 @@ const MIGRATIONS: &[Migration] = &[
         // become a key.
         stmts: &["UPDATE pinned_cids SET cid = pinata_cid
              WHERE cid IS NULL AND pinata_cid ~ '^bafkrei[a-z2-7]{52}$'"],
+    },
+    Migration {
+        version: 68,
+        name: "bounties_escrow_tx_hash",
+        // The escrow hash was accepted at creation and never stored. It needs
+        // its own column because approval writes the payout hash to `tx_hash`.
+        stmts: &["ALTER TABLE bounties ADD COLUMN IF NOT EXISTS escrow_tx_hash TEXT"],
     },
 ];
 
@@ -13746,8 +13756,8 @@ impl Db {
         lock_repo_slug(&mut tx, &slug).await?;
         sqlx::query(
             r#"INSERT INTO bounties
-                (id, repo_owner, repo_name, issue_id, title, amount, creator_did, status, created_at, deadline_secs)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"#,
+                (id, repo_owner, repo_name, issue_id, title, amount, creator_did, status, created_at, deadline_secs, escrow_tx_hash)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
         )
         .bind(&b.id)
         .bind(&b.repo_owner)
@@ -13759,6 +13769,7 @@ impl Db {
         .bind(&b.status)
         .bind(&b.created_at)
         .bind(b.deadline_secs)
+        .bind(&b.escrow_tx_hash)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -13799,8 +13810,8 @@ impl Db {
 
         sqlx::query(
             r#"INSERT INTO bounties
-                (id, repo_owner, repo_name, issue_id, title, amount, creator_did, status, created_at, deadline_secs)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"#,
+                (id, repo_owner, repo_name, issue_id, title, amount, creator_did, status, created_at, deadline_secs, escrow_tx_hash)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
         )
         .bind(&b.id)
         .bind(&b.repo_owner)
@@ -13812,6 +13823,7 @@ impl Db {
         .bind(&b.status)
         .bind(&b.created_at)
         .bind(b.deadline_secs)
+        .bind(&b.escrow_tx_hash)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -14101,6 +14113,7 @@ impl Db {
             submitted_at: r.get("submitted_at"),
             completed_at: r.get("completed_at"),
             deadline_secs: r.get("deadline_secs"),
+            escrow_tx_hash: r.get("escrow_tx_hash"),
             tx_hash: r.get("tx_hash"),
         }
     }
@@ -14519,6 +14532,10 @@ mod migration_tests {
         (
             67,
             "5d60e73d96cdf280f261f562f03559cfb99b691e1bea3eaf490b50c8572367a5",
+        ),
+        (
+            68,
+            "3a03d878fda0aa9d96a4039aafa1bc5059c6910f7f41705f5b0d31c40f8ef4f2",
         ),
     ];
 
@@ -19331,6 +19348,7 @@ mod dedup_db_tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 604_800,
+            escrow_tx_hash: None,
             tx_hash: None,
         })
         .await
@@ -19448,6 +19466,7 @@ mod dedup_db_tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 604_800,
+            escrow_tx_hash: None,
             tx_hash: None,
         })
         .await
@@ -19689,6 +19708,7 @@ mod dedup_db_tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 604_800,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         db.create_bounty(&bounty("bnt-victim", owner, "victim", "open"))
@@ -20251,6 +20271,7 @@ mod dedup_db_tests {
             submitted_at: None,
             completed_at: None,
             deadline_secs: 86_400,
+            escrow_tx_hash: None,
             tx_hash: None,
         };
         let pool_for_bounty = db.pool().clone();

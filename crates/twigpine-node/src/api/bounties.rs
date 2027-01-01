@@ -19,7 +19,8 @@ pub struct CreateBountyRequest {
     pub title: String,
     pub amount: i64,
     pub issue_id: Option<String>,
-    /// On-chain tx hash of the escrow deposit (optional — verified by clients)
+    /// On-chain tx hash of the escrow deposit (optional, verified by clients),
+    /// returned as `escrow_tx_hash`
     pub tx_hash: Option<String>,
     /// Seconds a claimant has before the claim can be disputed (default 7 days,
     /// 1 hour to 365 days)
@@ -120,7 +121,8 @@ pub async fn create_bounty(
         submitted_at: None,
         completed_at: None,
         deadline_secs,
-        tx_hash: req.tx_hash,
+        escrow_tx_hash: req.tx_hash,
+        tx_hash: None,
     };
 
     if !state
