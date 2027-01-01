@@ -5376,6 +5376,23 @@ impl Db {
             .await?;
         }
 
+        // A full pin-source set may have turned a live repo away, and being full is
+        // what keeps the resolver's scan fallback on. Freeing a slot below would end
+        // that, so leave the unknown-repo marker that keeps it on.
+        sqlx::query(
+            "INSERT INTO pin_source_failures (sha256_hex, repo_id)
+             SELECT s.sha256_hex, '' FROM pin_repo_sources s
+             JOIN pinned_cids p ON p.sha256_hex = s.sha256_hex
+             WHERE s.repo_id = $1
+               AND (SELECT count(*) FROM pin_repo_sources c
+                    WHERE c.sha256_hex = s.sha256_hex) >= $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(MAX_PIN_SOURCES)
+        .execute(&mut *tx)
+        .await?;
+
         // Direct children keyed on repos.id.
         for table in [
             "push_events",
@@ -5393,6 +5410,8 @@ impl Db {
             "repo_icaptcha_proofs",
             "status_claims",
             "repo_push_events",
+            "pin_repo_sources",
+            "pin_source_failures",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE repo_id = $1"
@@ -19131,6 +19150,55 @@ mod dedup_db_tests {
                 "repo_id-keyed child ({table}) must be deleted"
             );
         }
+    }
+
+    /// A purged repo gives back its source slots. Only an object whose set was full
+    /// is marked incomplete by that: a later source may have been turned away.
+    #[sqlx::test]
+    async fn delete_repo_by_id_frees_its_pin_source_slots(pool: PgPool) {
+        let db = db(pool).await;
+        let at = "2026-01-01T00:00:00Z";
+        for id in ["gone", "kept"] {
+            db.create_repo(&rec(id, "did:key:z6MkPinSourceOwner", id, "d", at, at))
+                .await
+                .unwrap();
+        }
+        for oid in ["full", "roomy", "failed"] {
+            db.record_pinned_cid(oid, oid, Some("kept")).await.unwrap();
+            db.record_pin_source(oid, "kept").await.unwrap();
+        }
+        for oid in ["full", "roomy"] {
+            db.record_pin_source(oid, "gone").await.unwrap();
+        }
+        db.mark_pin_sources_incomplete("failed", "gone")
+            .await
+            .unwrap();
+        for i in 2..super::MAX_PIN_SOURCES {
+            db.record_pin_source("full", &format!("other-{i}"))
+                .await
+                .unwrap();
+        }
+        assert!(db.pin_sources_at_cap("full").await.unwrap());
+
+        assert_eq!(db.delete_repo_by_id("gone").await.unwrap(), 1);
+
+        assert_eq!(db.pin_sources_for_oid("roomy").await.unwrap(), ["kept"]);
+        assert!(!db.pin_sources_at_cap("full").await.unwrap());
+        for (oid, incomplete) in [("full", true), ("roomy", false), ("failed", false)] {
+            assert_eq!(
+                db.pin_sources_incomplete(oid).await.unwrap(),
+                incomplete,
+                "{oid}"
+            );
+        }
+        // The freed slot is usable, and filling it does not hide the missing source.
+        db.record_pin_source("full", "new").await.unwrap();
+        assert!(db
+            .pin_sources_for_oid("full")
+            .await
+            .unwrap()
+            .contains(&"new".to_string()));
+        assert!(db.pin_sources_incomplete("full").await.unwrap());
     }
 
     fn fork_of(source: &RepoRecord, id: &str) -> RepoRecord {

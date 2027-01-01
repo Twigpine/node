@@ -8879,14 +8879,24 @@ mod tests {
 
         // Attacker fills the ENTIRE MAX_PIN_SOURCES window with deny-anon (non-existent)
         // sources BEFORE the public repo registers, so the cap is full.
+        // The last one is a real row, so it can be purged below.
+        let mut purged = seed_repo(&owner_did, "purged");
+        purged.is_public = false;
+        state.db.create_repo(&purged).await.unwrap();
         let cap = crate::db::MAX_PIN_SOURCES;
-        for i in 0..cap {
+        for i in 0..cap - 1 {
             state
                 .db
                 .record_pin_source(&fx.public_oid, &format!("00-attacker-{i:02}"))
                 .await
                 .expect("attacker source");
         }
+        state
+            .db
+            .record_pin_source(&fx.public_oid, &purged.id)
+            .await
+            .unwrap();
+        assert!(state.db.pin_sources_at_cap(&fx.public_oid).await.unwrap());
 
         // A PUBLIC repo pushes the SAME object through the real pin path. Already pinned
         // (skip branch), so it only tries record_pin_source — which NO-OPS because the
@@ -8932,6 +8942,13 @@ mod tests {
             body.contains("public bytes"),
             "the served body is the buried public object's bytes"
         );
+
+        // Purging a source takes the set below the cap, which must not make it look
+        // complete: pubburied is still missing from it.
+        assert_eq!(state.db.delete_repo_by_id(&purged.id).await.unwrap(), 1);
+        assert!(!state.db.pin_sources_at_cap(&fx.public_oid).await.unwrap());
+        let (st, _) = cid_parts(cid_router(&state).oneshot(cid_anon(&cid)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::OK, "after the purge");
     }
 
     /// #173 (jatmn round 8, F1 — bound, R2): the per-object source set is capped at
