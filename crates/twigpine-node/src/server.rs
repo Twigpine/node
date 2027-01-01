@@ -1311,10 +1311,11 @@ async fn contracts_info(
     let chain_enabled = cfg!(feature = "chain");
     let did_registry = state.config.contract_did_registry.as_str();
     let name_registry = state.config.contract_name_registry.as_str();
-    let rpc_url = chain_enabled.then_some(state.config.chain_rpc_url.as_str());
-    let chain_id = match rpc_url {
-        Some(url) if !url.is_empty() => chain_ids.get(url).await,
-        _ => None,
+    let rpc_url = state.config.chain_rpc_url.as_str();
+    let chain_id = if chain_enabled && !rpc_url.is_empty() {
+        chain_ids.get(rpc_url).await
+    } else {
+        None
     };
     let chain = match chain_id {
         Some(8453) => Some("base"),
@@ -1324,7 +1325,6 @@ async fn contracts_info(
     Json(serde_json::json!({
         "chain": chain,
         "chain_id": chain_id,
-        "rpc_url": rpc_url,
         "contracts": {
             "did_registry": (chain_enabled && !did_registry.is_empty()).then_some(did_registry),
             "name_registry": (chain_enabled && !name_registry.is_empty()).then_some(name_registry),
@@ -1421,18 +1421,16 @@ mod tests {
             json!({
                 "chain": "base-sepolia",
                 "chain_id": 84532,
-                "rpc_url": url,
                 "contracts": {"did_registry": "0x1", "name_registry": "0x2"},
             })
         } else {
             json!({
                 "chain": null,
                 "chain_id": null,
-                "rpc_url": null,
                 "contracts": {"did_registry": null, "name_registry": null},
             })
         };
-        for key in ["chain", "chain_id", "rpc_url", "contracts"] {
+        for key in ["chain", "chain_id", "contracts"] {
             assert_eq!(info.get(key), expected.get(key), "{key}");
         }
         assert_eq!(
@@ -1477,6 +1475,22 @@ mod tests {
                 unknown,
                 "{url:?}"
             );
+        }
+    }
+
+    /// Providers put the API key in the path, the query or the userinfo.
+    #[tokio::test]
+    async fn contracts_info_does_not_reveal_the_rpc_url() {
+        let (url, _) = fake_chain_rpc(json!({"result": "0x2105"})).await;
+        let host = url.trim_start_matches("http://").trim_end_matches('/');
+        for rpc_url in [
+            format!("http://{host}/?apikey=secret-key"),
+            format!("http://user:secret-key@{host}/"),
+            format!("http://{host}/v2/secret-key"),
+        ] {
+            let info = get_contracts(&contracts_router(&rpc_url)).await.to_string();
+            assert!(!info.contains("secret-key"), "{info}");
+            assert!(!info.contains(host), "{info}");
         }
     }
 
