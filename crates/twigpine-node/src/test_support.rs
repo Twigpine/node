@@ -478,8 +478,6 @@ pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
     use std::process::Command;
     // std has no stable `ErrorKind` for ETXTBSY. EAGAIN is a transient spawn
     // failure under process pressure; neither means the script ran.
-    const ETXTBSY: i32 = 26;
-    const EAGAIN: i32 = 11;
     let (shebang, rest) = body
         .split_once('\n')
         .expect("a fake git body starts with a shebang line");
@@ -489,7 +487,7 @@ pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
     for _ in 0..100 {
         match Command::new(path).env("FAKE_GIT_SETTLE", "1").status() {
             Ok(_) => return,
-            Err(e) if matches!(e.raw_os_error(), Some(ETXTBSY | EAGAIN)) => {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ETXTBSY | libc::EAGAIN)) => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => panic!("settle exec of fake git failed: {}: {e}", path.display()),
