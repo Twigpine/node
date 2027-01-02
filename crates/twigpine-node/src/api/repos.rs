@@ -3162,7 +3162,8 @@ fn classify_notify_status(status: reqwest::StatusCode, code: Option<&str>) -> No
 /// `acquire_write` download replaces the local repo with the stale
 /// archive, erasing the acknowledged landing (and its marker) before
 /// startup reconcile can prove it. So `release_ok` also covers exit-ok
-/// pushes with no report (`report_absent`), while `spawn_tail` stays
+/// pushes whose report is missing or leaves out a declared ref
+/// (`report_incomplete`), while `spawn_tail` stays
 /// proven-refs-only: uploading the post-push disk state is always safe,
 /// announcing unproven refs is not. The deferred tail for late-proved
 /// refs runs from the drain, which claims it with `claim_announcement`.
@@ -3177,12 +3178,12 @@ fn post_git_disposition(
     exit_ok: bool,
     any_ref_ok: bool,
     outcome_commit_ok: bool,
-    report_absent: bool,
+    report_incomplete: bool,
 ) -> PostGitDisposition {
     let landed = exit_ok && any_ref_ok;
     PostGitDisposition {
         spawn_tail: landed,
-        release_ok: exit_ok && (any_ref_ok || report_absent),
+        release_ok: exit_ok && (any_ref_ok || report_incomplete),
         run_effects: landed && outcome_commit_ok,
     }
 }
@@ -4962,8 +4963,9 @@ pub async fn git_receive_pack(
     //
     // MUTATION (RED): gating `spawn_tail`/`release_ok` on
     // `outcome_commit_ok` breaks `post_git_disposition_replication_carve_out`.
+    let report_incomplete = report.is_none() || !uncertain_names.is_empty();
     let disposition =
-        post_git_disposition(exit_ok, any_ref_ok, outcome_commit_ok, report.is_none());
+        post_git_disposition(exit_ok, any_ref_ok, outcome_commit_ok, report_incomplete);
 
     // One replication tail per push, on the proven-landed ref set the
     // disposition selected. When a release ordering is armed below, the
@@ -9699,7 +9701,7 @@ mod tests {
         // No report with exit ok: refs may have landed, so the shared
         // copy is refreshed (no stale-download erasure) but nothing is
         // announced and no effects run until reconcile proves the landing.
-        // MUTATION (RED): dropping `report_absent` from `release_ok`
+        // MUTATION (RED): dropping `report_incomplete` from `release_ok`
         // reintroduces the stale-Tigris erasure of acknowledged pushes.
         assert_eq!(
             post_git_disposition(true, false, true, true),
@@ -16209,6 +16211,181 @@ mod tests {
             state.repo_store.tigris_upload_site_reached(),
             1,
             "exit-ok push must reach the Tigris upload site with or without a report"
+        );
+    }
+
+    /// Push `refs/heads/topic` and `second` at an existing commit on a node with
+    /// storage, then start another write, which restores the stored archive.
+    /// Returns the refs that survive and each pushed ref's recorded state once
+    /// startup recovery has run.
+    #[cfg(all(feature = "s3", unix))]
+    async fn push_two_refs_then_write_again(
+        pool: sqlx::PgPool,
+        fake_git: Option<&str>,
+        second: &str,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        use crate::git::repo_store::tests as rs_tests;
+        use axum::extract::{Path, State};
+
+        let (owner, name) = ("did:key:z6partialreport", "p1");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mock = rs_tests::S3Mock::start().await;
+        let archive = rs_tests::mock_tigris(&mock);
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
+        state.repo_store = crate::git::repo_store::RepoStore::for_testing_with_tigris(
+            tmp.path().join("repos"),
+            pool.clone(),
+            archive.clone(),
+        );
+        let mut cfg = (*state.config).clone();
+        cfg.enforce_owner_push = false;
+        state.config = std::sync::Arc::new(cfg);
+        state.git_bin = match fake_git {
+            Some(script) => write_fake_git(tmp.path(), script),
+            None => "git".to_string(),
+        };
+        let bare = crate::git::repo_store::validated_repo_disk_path(
+            &tmp.path().join("repos"),
+            owner,
+            name,
+        )
+        .unwrap();
+        crate::git::store::init_bare(&bare).unwrap();
+        seed_canonical_repo(&state.db, "z6partialreport", name, bare.to_str().unwrap()).await;
+        let work = tempfile::TempDir::new().unwrap();
+        u5_init_repo(work.path());
+        let tip = u5_commit_file(work.path(), "a.txt", "one\n");
+        u5_git(
+            work.path(),
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        archive
+            .upload(
+                &rs_tests::owner_slug_of(owner),
+                name,
+                &bare,
+                crate::git::publish::UploadPrecondition::Unconditional,
+            )
+            .await
+            .unwrap();
+
+        let mut body = pkt(&format!(
+            "{ZERO_SHA} {tip} refs/heads/topic\0report-status side-band-64k"
+        ));
+        body.push_str(&pkt(&format!("{ZERO_SHA} {tip} {second}")));
+        body.push_str("0000");
+        let mut body = body.into_bytes();
+        // The commit is already there, so the pack is empty.
+        body.extend_from_slice(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00");
+        body.extend(hex::decode("029d08823bd8a8eab510ad6ac75c823cfd3ed31e").unwrap());
+        let response = git_receive_pack(
+            State(state.clone()),
+            Path((owner.to_string(), name.to_string())),
+            axum::Extension(crate::auth::AuthenticatedDid(owner.to_string())),
+            None,
+            crate::rate_limit::PeerAddr(Some("203.0.113.97:5000".parse().unwrap())),
+            axum::http::HeaderMap::new(),
+            body.into(),
+        )
+        .await
+        .expect("push");
+        assert_eq!(response.status(), 200);
+        assert!(
+            crate::git::store::read_ref(&bare, "refs/heads/topic")
+                .unwrap()
+                .is_some(),
+            "git must have created the branch"
+        );
+
+        let guard = state.repo_store.acquire_write(owner, name).await.unwrap();
+        let _ = guard.release(false).await;
+        let mut kept = Vec::new();
+        for name in ["refs/heads/topic", second] {
+            if crate::git::store::read_ref(&bare, name).unwrap().is_some() {
+                kept.push(name.to_string());
+            }
+        }
+        crate::durable_outbox::reconcile_prepared_from_disk(state.clone(), 100)
+            .await
+            .unwrap();
+        let states =
+            sqlx::query_as("SELECT ref_name, state FROM pending_ref_transitions ORDER BY ordinal")
+                .fetch_all(state.db.pool())
+                .await
+                .unwrap();
+        mock.shutdown();
+        (kept, states)
+    }
+
+    /// Git's answer names one ref and leaves out another that landed. The push
+    /// has to reach storage, or the next write replaces it with the old copy.
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn a_push_whose_report_leaves_out_a_ref_is_stored(pool: sqlx::PgPool) {
+        let script = "#!/bin/sh\n\
+             case \"$1\" in receive-pack) ;; *) exec git \"$@\" ;; esac\n\
+             cat >/dev/null\n\
+             for repo; do :; done\n\
+             git -C \"$repo\" update-ref refs/heads/topic refs/heads/main || exit 1\n\
+             printf '002c\\001unpack ok\\nng refs/heads/second refused\\n0000'\n";
+        let (kept, states) =
+            push_two_refs_then_write_again(pool, Some(script), "refs/heads/second").await;
+        assert_eq!(kept, ["refs/heads/topic"]);
+        assert_eq!(
+            states[0],
+            ("refs/heads/topic".to_string(), "applied".to_string()),
+            "recovery must still find the ref: {states:?}"
+        );
+    }
+
+    /// Git answered for every ref and refused them all, so nothing changed and
+    /// there is nothing to upload.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn a_push_git_refused_in_full_is_not_stored(pool: sqlx::PgPool) {
+        use axum::extract::{Path, State};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git_bin = write_fake_git(
+            tmp.path(),
+            "#!/bin/sh\ncat >/dev/null\nprintf '002a\\001unpack ok\\nng refs/heads/main refused\\n0000'\n",
+        );
+        let (owner, name) = ("z6refusedpush", "r1");
+        let mut state = f4_state_with_repo(pool, tmp.path(), &git_bin, owner, name, false).await;
+        let mut cfg = (*state.config).clone();
+        cfg.enforce_owner_push = false;
+        state.config = std::sync::Arc::new(cfg);
+        let response = git_receive_pack(
+            State(state.clone()),
+            Path((owner.to_string(), name.to_string())),
+            axum::Extension(crate::auth::AuthenticatedDid(format!("did:key:{owner}"))),
+            None,
+            crate::rate_limit::PeerAddr(Some("203.0.113.96:5000".parse().unwrap())),
+            axum::http::HeaderMap::new(),
+            ref_update_body("3333333333333333333333333333333333333333"),
+        )
+        .await
+        .expect("git's refusal is passed through");
+        assert_eq!(response.status(), 200);
+        let child: String = sqlx::query_scalar("SELECT state FROM pending_ref_transitions")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(child, "cancelled");
+        assert_eq!(state.repo_store.tigris_upload_site_reached(), 0);
+    }
+
+    /// Real git, and a branch name that ends in a Unicode space.
+    #[cfg(all(feature = "s3", unix))]
+    #[sqlx::test]
+    async fn a_push_with_a_unicode_space_in_a_branch_name_is_stored(pool: sqlx::PgPool) {
+        let second = "refs/heads/end\u{3000}";
+        let (kept, states) = push_two_refs_then_write_again(pool, None, second).await;
+        assert_eq!(kept, ["refs/heads/topic", second]);
+        assert!(
+            states.is_empty(),
+            "a fully reported push is settled at once: {states:?}"
         );
     }
 
