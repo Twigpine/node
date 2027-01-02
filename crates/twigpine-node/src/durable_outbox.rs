@@ -1820,6 +1820,24 @@ pub async fn apply_request_effects(
         }
     }
 
+    // Resolve the repo before the announcement claim is consumed. The
+    // deferred tail takes this record by value and does no further lookup,
+    // so a lookup failure here can still leave the announcement owed (a
+    // repeated announcement is harmless; a lost one is not).
+    let repo = if bundle_owed {
+        match state.db.get_repo_by_id(&req.repo_id).await {
+            Ok(Some(r)) => Some(r),
+            Ok(None) => {
+                return Ok(EffectsOutcome::Retry {
+                    last_error: format!("repo {} not found", req.repo_id),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+
     // Phase 2 — request completion gate. Wait (without retry accounting)
     // while a reconcile-resolvable sibling remains (`prepared`/`uncertain`
     // are reconciliation evidence the startup walk may still promote);
@@ -1839,8 +1857,10 @@ pub async fn apply_request_effects(
     {
         // The refs this pass accounted for are deleted, so no later pass can
         // announce them. Leave the claim: the siblings may still land.
-        if bundle_owed && state.db.announce_pending(request_id).await.unwrap_or(true) {
-            spawn_deferred_tail(state, &req, &accepted_children);
+        if let Some(repo) = &repo {
+            if state.db.announce_pending(request_id).await.unwrap_or(true) {
+                spawn_deferred_tail(state, &req, &accepted_children, repo.clone());
+            }
         }
         return Ok(EffectsOutcome::AwaitingSiblings);
     }
@@ -1852,13 +1872,14 @@ pub async fn apply_request_effects(
             last_error: "divergent applied children need operator review".to_string(),
         });
     }
-    if bundle_owed {
+    if let Some(repo) = repo {
         // A push the live handler did not announce: git's answer was missing
         // or incomplete, the request was interrupted, or the process died
         // first. The claim is what the live tail takes too, so only one of
-        // them sends.
+        // them sends. The repo is resolved before the claim, so the tail has
+        // no fallible lookup that could lose the announcement afterward.
         if claim_announcement(&state.db, request_id).await {
-            spawn_deferred_tail(state, &req, &accepted_children);
+            spawn_deferred_tail(state, &req, &accepted_children, repo);
         }
         Ok(EffectsOutcome::Done)
     } else {
@@ -1867,16 +1888,17 @@ pub async fn apply_request_effects(
 }
 
 /// Spawn the replication tail for refs the live handler never announced. The
-/// caller decides that it is owed. Accepted children
-/// are passed by value (rebuilt from the in-memory rows before deletion,
-/// so no landing-history query is needed). Best-effort fire-and-forget
-/// like the live spawn: replication must not fail accounting.
+/// caller decides that it is owed and resolves the repo before the claim, so
+/// the tail does no fallible lookup after the announcement is consumed.
+/// Accepted children are passed by value (rebuilt from the in-memory rows
+/// before deletion, so no landing-history query is needed). Best-effort
+/// fire-and-forget like the live spawn: replication must not fail accounting.
 fn spawn_deferred_tail(
     state: &AppState,
     req: &crate::db::ReceivePackRequest,
     accepted: &[&PendingRefTransition],
+    repo: crate::db::RepoRecord,
 ) {
-    let repo_id = req.repo_id.clone();
     let pusher_did = req.pusher_did.clone();
     // The truest landing instant available: the applied_at stamp on the
     // accepted transitions (written when the refs actually moved), with the
@@ -1893,24 +1915,6 @@ fn spawn_deferred_tail(
         .collect();
     let state_clone = state.clone();
     tokio::spawn(async move {
-        let repo = match state_clone.db.get_repo_by_id(&repo_id).await {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                tracing::warn!(
-                    repo_id = %repo_id,
-                    "deferred tail: repo row missing, skipping replication"
-                );
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    err = %e,
-                    repo_id = %repo_id,
-                    "deferred tail: repo lookup failed, skipping replication"
-                );
-                return;
-            }
-        };
         let ref_updates: Vec<crate::api::repos::RefUpdate> = landed
             .into_iter()
             .map(
