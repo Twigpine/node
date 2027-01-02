@@ -52,6 +52,7 @@ pub async fn create_issue(
     // Mirrors create_issue_comment / create_review / create_bounty.
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, Some(auth.0.as_str()), "/").await?;
+    crate::api::refuse_mirror_write(&record)?;
 
     let issue_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -373,19 +374,14 @@ pub async fn close_issue(
     // Rate limiting runs AFTER this gate so a 429 cannot distinguish a hidden
     // repo from a missing one (INV-12 read-denial status contract).
     //
-    // mirror-rows-handled: a repo row synced from a peer is stored public and
-    // carries none of the owner's visibility rules, so for such a row this gate
-    // can only return allow. That is deliberate rather than overlooked, and it
-    // is the same verdict every other read gate in this API reaches for one.
-    // Refusing instead would deny the repo's real owner and the issue's real
-    // author on any node whose only copy of the repo is a synced one, which is
-    // an ordinary state here, and it would not buy the protection it appears
-    // to, because a synced row's recorded owner comes from the peer that sent
-    // it. The expensive work this check guards is bounded ahead of it by the
-    // per-IP limiter and the read pool slot taken below, and the authoritative
-    // owner-or-author decision still runs below and again under the write lock.
+    // mirror-rows-handled: a mirror row is stored public and carries none of the
+    // owner's visibility rules, so this gate can only allow it. The refusal below
+    // then stops every close on a mirror, its owner's and the issue author's
+    // included: the next sync would reopen the issue, so the close belongs on the
+    // node that hosts the repo.
     let (record, _rules) =
         crate::api::authorize_repo_read(&state, &owner, &repo, Some(auth.0.as_str()), "/").await?;
+    crate::api::refuse_mirror_write(&record)?;
 
     // Per-IP flood brake, layered on the same shared limiter and trusted-proxy
     // policy as the push advertisement. The pre-lock snapshot downloads the
@@ -744,26 +740,14 @@ mod tests {
         let state = crate::test_support::test_state(pool.clone()).await;
 
         let owner = "did:key:z6MkU7Owner";
-        state
-            .db
-            .upsert_mirror_repo("z6MkU7Owner", "u7repo", "/tmp/u7repo", None, true)
-            .await
-            .expect("seed repo");
+        crate::test_support::seed_hosted_row(&state.db, "z6MkU7Owner", "u7repo", "/tmp/u7repo")
+            .await;
         let record = state
             .db
             .get_repo("z6MkU7Owner", "u7repo")
             .await
             .expect("get_repo")
             .expect("repo exists");
-        // upsert_mirror_repo seeds the row quarantined, and the read gate now
-        // hides quarantined rows as opaque 404 before the owner-or-author check
-        // this test names. Release it so the stranger is refused by the 403, not
-        // by the quarantine short-circuit.
-        state
-            .db
-            .set_repo_quarantine(&record.id, false)
-            .await
-            .expect("release seed quarantine");
 
         // An independent session holds the repo's write lock for the whole call.
         let key = crate::git::repo_store::advisory_lock_key_for_test(
@@ -823,10 +807,9 @@ mod tests {
     ///
     /// Two things are asserted, and the second is why the first is acceptable.
     /// The gate's verdict for such a row is allow for an arbitrary caller, and the
-    /// handler still refuses that caller afterwards, because the decision that
-    /// matters is the owner-or-author check rather than this one. If a later change
-    /// makes the gate the load-bearing decision for this route, the first assertion
-    /// breaks and this comment is where to start.
+    /// handler still refuses that caller afterwards, because a mirror takes no
+    /// writes. If a later change makes the gate the load-bearing decision for this
+    /// route, the first assertion breaks and this comment is where to start.
     #[sqlx::test]
     async fn a_synced_row_is_not_gated_by_its_own_visibility(pool: PgPool) {
         let state = crate::test_support::test_state(pool.clone()).await;
@@ -871,7 +854,7 @@ mod tests {
              handler's mirror-rows-handled note records",
         );
 
-        // So the refusal has to come from the decision that is actually load-bearing.
+        // So the refusal has to come from the mirror check after the gate.
         let stranger = crate::auth::AuthenticatedDid("did:key:z6MkSyncStranger".to_string());
         let outcome = close_issue(
             axum::extract::State(state.clone()),
@@ -887,13 +870,9 @@ mod tests {
         )
         .await;
         assert!(
-            outcome.is_err(),
-            "a stranger must still be refused on a synced row, gate or no gate",
-        );
-        let body = format!("{:?}", outcome.err().unwrap());
-        assert!(
-            !body.contains("syncrepo/") && !body.to_lowercase().contains("issue body"),
-            "the refusal must not leak repo contents: {body}",
+            matches!(&outcome, Err(AppError::Conflict(m)) if m == crate::api::MIRROR_READ_ONLY_MESSAGE),
+            "a mirror must refuse the close with the fixed message, got {:?}",
+            outcome.err(),
         );
     }
 
@@ -953,13 +932,9 @@ mod tests {
         issue_id: &str,
         author_did: &str,
     ) -> std::path::PathBuf {
-        state
-            .db
-            .upsert_mirror_repo(owner_slug, repo, "/unused", None, true)
-            .await
-            .expect("seed repo row");
-        // Seed at the path the HANDLER will resolve. upsert_mirror_repo stores the
-        // bare slug in owner_did, and close_issue resolves from record.owner_did, so
+        crate::test_support::seed_hosted_row(&state.db, owner_slug, repo, "/unused").await;
+        // Seed at the path the HANDLER will resolve. The row stores the bare slug
+        // in owner_did, and close_issue resolves from record.owner_did, so
         // seeding from the full did:key would create the repo in a different
         // directory and the handler would find nothing.
         let record = state
@@ -968,15 +943,6 @@ mod tests {
             .await
             .expect("get_repo")
             .expect("seeded repo exists");
-        // upsert_mirror_repo seeds the admission flag as quarantined, but the
-        // gate now hides quarantined rows from every caller class. Release it
-        // so these tests exercise what they name: the owner-or-author check
-        // after the read gate, not the quarantine short-circuit.
-        state
-            .db
-            .set_repo_quarantine(&record.id, false)
-            .await
-            .expect("release seed quarantine");
         let _ = owner_did;
         let path = state
             .repo_store
@@ -1005,7 +971,7 @@ mod tests {
     /// The read gate blocks the owner (and any caller) before the
     /// owner-or-author checks: even the owner gets the opaque 404 on a
     /// quarantined repo, and the seeded row's quarantined flag is left set
-    /// deliberately. The released-mirror variants above exercise the
+    /// deliberately. The `seed_repo_with_issue` tests exercise the
     /// owner-or-author path.
     #[sqlx::test]
     async fn quarantined_repo_close_is_opaque_404(pool: PgPool) {

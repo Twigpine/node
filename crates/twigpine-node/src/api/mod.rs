@@ -17,6 +17,8 @@ pub mod ipfs;
 pub mod issues;
 pub mod keygraft;
 pub mod labels;
+#[cfg(test)]
+mod mirror_write_tests;
 pub mod models;
 pub mod peers;
 pub mod profiles;
@@ -245,6 +247,20 @@ pub(crate) fn require_repo_owner(record: &RepoRecord, caller: &str) -> Result<()
     } else {
         Err(AppError::Forbidden(REPO_OWNER_ONLY_MESSAGE.into()))
     }
+}
+
+/// Client-facing refusal for a write to a mirror's git data.
+pub(crate) const MIRROR_READ_ONLY_MESSAGE: &str =
+    "this node only mirrors this repo; make this change on the node that hosts it";
+
+/// 409 for a write to a mirror's git data. Each sync fetches the origin's refs
+/// over the local ones, so a write accepted here would vanish. Call it after the
+/// access gates, so it never tells a denied caller more than their denial does.
+pub(crate) fn refuse_mirror_write(record: &RepoRecord) -> Result<()> {
+    if record.is_mirror_row() {
+        return Err(AppError::Conflict(MIRROR_READ_ONLY_MESSAGE.into()));
+    }
+    Ok(())
 }
 
 /// Validate a branch name using the configured git binary (storage boundaries).

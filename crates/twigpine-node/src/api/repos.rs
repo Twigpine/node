@@ -1534,6 +1534,12 @@ pub async fn git_info_refs(
         }
     }
 
+    // Refuse here so a pusher hears it before building a pack. The POST repeats
+    // the check, because a client can skip the advertisement.
+    if push_advert {
+        crate::api::refuse_mirror_write(&record)?;
+    }
+
     // Push flood brake on the advertisement phase. A push always hits this
     // GET first, and for receive-pack it forces a fresh Tigris download below;
     // throttling only the receive-pack POST would leave the expensive
@@ -3849,6 +3855,7 @@ pub async fn git_receive_pack(
         );
         return Err(err);
     }
+    crate::api::refuse_mirror_write(&record)?;
 
     // ── Branch protection check ──────────────────────────────────────────
     // Uses the same verified identity as the owner-push gate above, but a STRICTER
@@ -9263,17 +9270,13 @@ mod tests {
         let owner = "z6sha256gate";
         let name = "sg1";
         let state = crate::test_support::test_state(pool.clone()).await;
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6sha256gate-sg1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6sha256gate-sg1").await;
         let repo_id = state
             .db
             .get_repo(owner, name)
             .await
             .unwrap()
-            .expect("mirror row exists")
+            .expect("repo row exists")
             .id;
 
         let body = format!(
@@ -12933,11 +12936,7 @@ mod tests {
         // Tiny limit, keyed on the socket peer (no trusted proxy).
         state.push_rate_limiter = crate::rate_limit::RateLimiter::new(1, Duration::from_secs(60));
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6advowner", "adv", "/tmp/adv", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, "z6advowner", "adv", "/tmp/adv").await;
 
         let peer: SocketAddr = "203.0.113.55:6000".parse().unwrap();
         // Exhaust this peer's single-request budget up front.
@@ -13035,11 +13034,16 @@ mod tests {
             state.git_write_semaphore = Arc::new(Semaphore::new(write_permits));
             state.git_push_advert_semaphore = Arc::new(Semaphore::new(advert_permits));
             state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-            state
-                .db
-                .upsert_mirror_repo("z6wpadv", "wp", "/tmp/wp-nonexistent", None, false)
-                .await
-                .unwrap();
+            // Called once per scenario on one database.
+            if state.db.get_repo("z6wpadv", "wp").await.unwrap().is_none() {
+                crate::test_support::seed_hosted_row(
+                    &state.db,
+                    "z6wpadv",
+                    "wp",
+                    "/tmp/wp-nonexistent",
+                )
+                .await;
+            }
             let peer: SocketAddr = "203.0.113.61:6000".parse().unwrap();
             let router = crate::server::build_router(state);
             let mut req = Request::builder()
@@ -13143,11 +13147,7 @@ mod tests {
         let mut state = crate::test_support::test_state(pool).await;
         state.git_read_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6wpc", "wp", "/tmp/wp-nonexistent", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, "z6wpc", "wp", "/tmp/wp-nonexistent").await;
 
         let peer: SocketAddr = "203.0.113.71:6000".parse().unwrap();
         // Exhaust the source IP's single READ per-caller slot, as concurrent clones
@@ -13202,11 +13202,8 @@ mod tests {
         let mut state = crate::test_support::test_state(pool).await;
         state.git_push_advert_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6advcap", "ac", "/tmp/ac-nonexistent", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, "z6advcap", "ac", "/tmp/ac-nonexistent")
+            .await;
 
         let peer: SocketAddr = "203.0.113.81:6000".parse().unwrap();
         // Fill this source IP's single receive-pack-advertisement slot.
@@ -13982,7 +13979,7 @@ mod tests {
         let owner = "z6acqdead";
         let name = "acq1";
         // owner_slug as local_path() computes it from the record's owner_did. The
-        // mirror row stores the short owner as owner_did, so slug == owner (no ':'/'/').
+        // row stores the short owner as owner_did, so slug == owner (no ':'/'/').
         let owner_slug = owner.replace([':', '/'], "_");
         let lock_key = advisory_lock_key(&owner_slug, name);
 
@@ -14003,11 +14000,7 @@ mod tests {
         cfg.git_service_timeout_secs = 600;
         state.config = std::sync::Arc::new(cfg);
 
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6acqdead-acq1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6acqdead-acq1").await;
 
         // Hold the advisory lock on a dedicated pooled connection (a distinct session),
         // so the handler's pg_try_advisory_lock($lock_key) returns false every iteration
@@ -14171,17 +14164,13 @@ mod tests {
         cfg.git_acquire_timeout_secs = 2;
         cfg.git_service_timeout_secs = 600;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6refuseagg-ra1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6refuseagg-ra1").await;
         let repo_id = state
             .db
             .get_repo(owner, name)
             .await
             .unwrap()
-            .expect("mirror row exists")
+            .expect("repo row exists")
             .id;
 
         // Stall acquire_write on a second pooled connection.
@@ -14357,13 +14346,9 @@ mod tests {
         // does not reject the proof DID before receive-pack runs.
         cfg.enforce_owner_push = false;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6disc-dc1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6disc-dc1").await;
 
-        // The mirror row stores the short owner as owner_did, so the slug is the owner.
+        // The row stores the short owner as owner_did, so the slug is the owner.
         // Import the production derivation rather than hand-copying it: a local copy
         // silently diverged when the key moved to SHA-256 (#210).
         use crate::git::repo_store::advisory_lock_key;
@@ -14534,11 +14519,7 @@ mod tests {
         let mut cfg = (*state.config).clone();
         cfg.enforce_owner_push = false;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6succ-sc1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6succ-sc1").await;
 
         use crate::git::repo_store::advisory_lock_key;
         let key = advisory_lock_key(&owner.replace([':', '/'], "_"), name);
@@ -14761,11 +14742,7 @@ mod tests {
         cfg.enforce_owner_push = false;
         cfg.git_write_keepalive_secs = 1;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6keepalive-ka1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6keepalive-ka1").await;
         let server = include_str!("../server.rs");
         let mount = server
             .find("\"/{owner}/{repo}/git-receive-pack\"")
@@ -14897,11 +14874,7 @@ mod tests {
         let mut cfg = (*state.config).clone();
         cfg.enforce_owner_push = false;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6intent-in1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6intent-in1").await;
 
         let pusher = "did:key:z6MkIntentProofDidAAAAAAAAAAAAAAAAAA";
         let resp = git_receive_pack(
@@ -14984,11 +14957,7 @@ mod tests {
             crate::git::repo_store::build_lock_pool(&pool, 1, std::time::Duration::from_secs(1)),
             std::time::Duration::from_secs(300),
         );
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6lockpool-lp1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6lockpool-lp1").await;
 
         let did = "did:key:z6lockpool";
         let peer: SocketAddr = "203.0.113.71:5000".parse().unwrap();
@@ -15892,17 +15861,14 @@ mod tests {
         let state =
             crate::test_support::test_state_with(pool.clone(), |cfg| cfg.enforce_owner_push = true)
                 .await;
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6refcapowner-rc1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6refcapowner-rc1")
+            .await;
         let repo_id = state
             .db
             .get_repo(owner, name)
             .await
             .unwrap()
-            .expect("mirror row exists")
+            .expect("repo row exists")
             .id;
 
         let pusher = "did:key:z6refcapother";
@@ -15962,17 +15928,14 @@ mod tests {
         let state =
             crate::test_support::test_state_with(pool.clone(), |cfg| cfg.enforce_owner_push = true)
                 .await;
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6refcapowner-boundary", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6refcapowner-boundary")
+            .await;
         let repo_id = state
             .db
             .get_repo(owner, name)
             .await
             .unwrap()
-            .expect("mirror row exists")
+            .expect("repo row exists")
             .id;
 
         let pusher = "did:key:z6refcapother";
@@ -16032,17 +15995,13 @@ mod tests {
         cfg.git_acquire_timeout_secs = 2;
         cfg.git_service_timeout_secs = 600;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6dupintent-di1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6dupintent-di1").await;
         let repo_id = state
             .db
             .get_repo(owner, name)
             .await
             .unwrap()
-            .expect("mirror row exists")
+            .expect("repo row exists")
             .id;
 
         // Stall acquire_write on a second pooled connection so the push stops
@@ -18198,11 +18157,13 @@ mod tests {
     /// lease is confined to that repo.
     #[cfg(unix)]
     async fn f1_add_repo(state: &AppState, owner: &str, name: &str) -> String {
-        state
-            .db
-            .upsert_mirror_repo(owner, name, &format!("/unused-{owner}-{name}"), None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(
+            &state.db,
+            owner,
+            name,
+            &format!("/unused-{owner}-{name}"),
+        )
+        .await;
         let rec = state.db.get_repo(owner, name).await.unwrap().unwrap();
         state
             .repo_store
@@ -18746,17 +18707,13 @@ mod tests {
         state.git_write_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
         for name in ["k1", "k2"] {
-            state
-                .db
-                .upsert_mirror_repo(
-                    "z6f1key",
-                    name,
-                    &format!("/tmp/f1-key-{name}-nonexistent"),
-                    None,
-                    false,
-                )
-                .await
-                .unwrap();
+            crate::test_support::seed_hosted_row(
+                &state.db,
+                "z6f1key",
+                name,
+                &format!("/tmp/f1-key-{name}-nonexistent"),
+            )
+            .await;
         }
 
         // The pusher must be the repos' owner: this test is about the write-cap key's
@@ -18822,11 +18779,13 @@ mod tests {
         state.git_write_semaphore = Arc::new(Semaphore::new(4));
         state.git_write_per_caller = crate::rate_limit::PerCallerConcurrency::new(1, 100);
         state.push_limiter_trust = crate::rate_limit::TrustedProxy::None;
-        state
-            .db
-            .upsert_mirror_repo("z6f1none", "n1", "/tmp/f1-none-nonexistent", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(
+            &state.db,
+            "z6f1none",
+            "n1",
+            "/tmp/f1-none-nonexistent",
+        )
+        .await;
         let _slot = state
             .git_write_per_caller
             .try_acquire(crate::rate_limit::UNKNOWN_PEER_KEY)
@@ -23451,11 +23410,13 @@ exit 0
         let name_b = "otherrepo";
         let mut repo_a_id = String::new();
         for (owner, name) in [(&owner_a, name_a), (&owner_b, name_b)] {
-            state
-                .db
-                .upsert_mirror_repo(owner, name, &format!("/unused/{owner}/{name}"), None, false)
-                .await
-                .unwrap();
+            crate::test_support::seed_hosted_row(
+                &state.db,
+                owner,
+                name,
+                &format!("/unused/{owner}/{name}"),
+            )
+            .await;
             let rec = state.db.get_repo(owner, name).await.unwrap().unwrap();
             state
                 .repo_store
@@ -23616,11 +23577,7 @@ exit 0
         cfg.git_service_timeout_secs = 600;
         cfg.enforce_owner_push = false;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6deadline-dl1", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6deadline-dl1").await;
 
         use crate::git::repo_store::advisory_lock_key;
         let key = advisory_lock_key(&owner.replace([':', '/'], "_"), name);
@@ -23817,11 +23774,7 @@ exit 0
         cfg.git_service_timeout_secs = 600;
         cfg.enforce_owner_push = false;
         state.config = std::sync::Arc::new(cfg);
-        state
-            .db
-            .upsert_mirror_repo(owner, name, "/tmp/z6shedtwo-shed2", None, false)
-            .await
-            .unwrap();
+        crate::test_support::seed_hosted_row(&state.db, owner, name, "/tmp/z6shedtwo-shed2").await;
         let rec = state.db.get_repo(owner, name).await.unwrap().unwrap();
         // The tree must exist so the pre-git children actually spawn in it.
         let bare = crate::git::repo_store::validated_repo_disk_path(
