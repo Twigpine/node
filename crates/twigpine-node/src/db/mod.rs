@@ -403,7 +403,7 @@ pub struct StatusClaim {
     // back to answer a duplicate write with the original claim's sequence.
     pub seq: i64,
     pub repo_id: String,
-    /// Lowercase 40-character hex commit SHA. Never existence-checked.
+    /// Lowercase 40 or 64 character hex commit SHA. Never existence-checked.
     pub commit_sha: String,
     pub state: String,
     pub context: String,
