@@ -1261,6 +1261,7 @@ pub(crate) fn upload_pack_result_fixtures() -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::local_object_ids;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -1705,17 +1706,6 @@ mod tests {
             td.path(),
         );
         (work, bare, secret_oid, public_oid)
-    }
-
-    /// Enumerate exactly the objects a repo physically has (no promisor lazy
-    /// fetch), so tests assert on what bytes actually crossed the wire.
-    fn local_object_ids(repo: &std::path::Path) -> String {
-        let out = Command::new("git")
-            .args(["cat-file", "--batch-all-objects", "--batch-check"])
-            .current_dir(repo)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     /// End-to-end: a real `git` client clones through `info_refs` +

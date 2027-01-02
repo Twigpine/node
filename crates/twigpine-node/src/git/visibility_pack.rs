@@ -1240,17 +1240,25 @@ pub(crate) fn non_commit_ref_sets(
 }
 
 /// One line per ref: its target and type, then the peeled pair for a tag.
-pub(super) fn list_ref_targets(
+fn list_ref_targets(repo_path: &Path, git_bin: &str, deadline: Instant) -> Result<String> {
+    let format = "--format=%(objectname) %(objecttype) %(*objectname) %(*objecttype)";
+    list_refs(repo_path, git_bin, deadline, format)
+}
+
+/// [`list_ref_targets`] with the ref's name at the end of each line.
+pub(super) fn list_named_ref_targets(
     repo_path: &Path,
     git_bin: &str,
     deadline: Instant,
 ) -> Result<String> {
+    let format = "--format=%(objectname) %(objecttype) %(*objectname) %(*objecttype) %(refname)";
+    list_refs(repo_path, git_bin, deadline, format)
+}
+
+fn list_refs(repo_path: &Path, git_bin: &str, deadline: Instant, format: &str) -> Result<String> {
     let out = run_bounded_git_with_env(
         git_bin,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(objecttype) %(*objectname) %(*objecttype)",
-        ],
+        &["for-each-ref", format],
         repo_path,
         b"",
         deadline,
