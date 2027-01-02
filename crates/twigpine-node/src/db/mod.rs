@@ -3468,6 +3468,21 @@ const MIGRATIONS: &[Migration] = &[
         // its own column because approval writes the payout hash to `tx_hash`.
         stmts: &["ALTER TABLE bounties ADD COLUMN IF NOT EXISTS escrow_tx_hash TEXT"],
     },
+    Migration {
+        version: 69,
+        name: "receive_pack_announce_pending",
+        // Whether a push still has to be announced used to be read out of the
+        // wording of `last_error`. The update covers pushes already waiting:
+        // one that has not been settled was never announced, and the message
+        // is how the old build marked the one case it did handle.
+        stmts: &[
+            "ALTER TABLE receive_pack_requests ADD COLUMN IF NOT EXISTS announce_pending BOOLEAN NOT NULL DEFAULT FALSE",
+            "UPDATE receive_pack_requests SET announce_pending = TRUE
+             WHERE state IN ('received', 'rejected_at_git')
+                OR (state IN ('outcomes_committed', 'effects_pending')
+                    AND last_error = 'no report-status: awaiting request-bound disk evidence')",
+        ],
+    },
 ];
 
 // ── HTTP-signature replay ledger ──────────────────────────────────────────────
@@ -8009,8 +8024,9 @@ impl Db {
                (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
                 state, git_exit_ok, parsed_report, accepted_ordinal, attempt_count,
                 last_error, next_attempt_at, created_at, completed_at,
-                signature_header, signature_input, content_digest, archive_pending)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)"#,
+                signature_header, signature_input, content_digest, archive_pending,
+                announce_pending)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, TRUE)"#,
         )
         .bind(&req.id)
         .bind(&req.repo_id)
@@ -9208,6 +9224,29 @@ impl Db {
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    /// Does this push still have to be announced?
+    pub(crate) async fn announce_pending(&self, request_id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT announce_pending FROM receive_pack_requests WHERE id = $1")
+                .bind(request_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Take the announcement of this push. True for exactly one caller, so the
+    /// push handler and the recovery drain cannot both send it.
+    pub(crate) async fn claim_announcement(&self, request_id: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE receive_pack_requests SET announce_pending = FALSE
+             WHERE id = $1 AND announce_pending",
+        )
+        .bind(request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
     }
 
     pub(crate) async fn confirm_archive_publication(&self, request_id: &str) -> Result<()> {
@@ -14650,6 +14689,10 @@ mod migration_tests {
             68,
             "3a03d878fda0aa9d96a4039aafa1bc5059c6910f7f41705f5b0d31c40f8ef4f2",
         ),
+        (
+            69,
+            "36ba0002d5a7e9bb2f9e37120a1574e201227308eb97224a9d74c56dfa7cd562",
+        ),
     ];
 
     #[test]
@@ -18229,6 +18272,51 @@ mod migration_tests {
             !verify().await.unwrap(),
             "a row without its key is not durable"
         );
+    }
+
+    /// The upgrade marks pushes that were never settled, and the one case the
+    /// old build recorded by message. Settled pushes were announced live.
+    #[sqlx::test]
+    async fn migration_marks_unsettled_pushes_for_announcement(pool: sqlx::PgPool) {
+        let db = super::Db::for_testing(pool.clone());
+        db.migrate().await.unwrap();
+        let no_report = Some(crate::durable_outbox::NO_REPORT_AWAITING_EVIDENCE);
+        let cases = [
+            ("received", None, true),
+            ("rejected_at_git", Some("anything"), true),
+            ("outcomes_committed", no_report, true),
+            ("effects_pending", no_report, true),
+            ("outcomes_committed", None, false),
+            ("effects_pending", Some("push event: x"), false),
+            ("complete", no_report, false),
+            ("quarantined", no_report, false),
+        ];
+        for (i, (state, last_error, _)) in cases.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO receive_pack_requests
+                 (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
+                  state, attempt_count, last_error, created_at)
+                 VALUES ($1, 'r', 'p', 'n', '', '', $2, 0, $3, '2026-12-01T00:00:00Z')",
+            )
+            .bind(i.to_string())
+            .bind(state)
+            .bind(last_error)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 69")
+            .execute(&pool)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        for (i, (state, last_error, owed)) in cases.iter().enumerate() {
+            assert_eq!(
+                db.announce_pending(&i.to_string()).await.unwrap(),
+                *owed,
+                "{state} {last_error:?}"
+            );
+        }
     }
 
     #[sqlx::test]
