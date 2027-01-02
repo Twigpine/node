@@ -3165,7 +3165,7 @@ fn classify_notify_status(status: reqwest::StatusCode, code: Option<&str>) -> No
 /// pushes with no report (`report_absent`), while `spawn_tail` stays
 /// proven-refs-only: uploading the post-push disk state is always safe,
 /// announcing unproven refs is not. The deferred tail for late-proved
-/// refs runs from the drain (see `tail_owed_after_proof`).
+/// refs runs from the drain, which claims it with `claim_announcement`.
 #[derive(Debug, PartialEq, Eq)]
 struct PostGitDisposition {
     spawn_tail: bool,
@@ -5051,6 +5051,21 @@ pub async fn git_receive_pack(
                     .ok()
                     .flatten()
                     .unwrap_or(fallback);
+                // One confirmation-and-claim gate before the tail. An
+                // unconfirmed verdict is left to the recovery drain: the tail
+                // waits for the verdict again and must not be able to announce
+                // later without ever owning the claim.
+                let durability = Some(durability_slot);
+                if !tail_announcement_claimed(
+                    &durability,
+                    durability_wait(&state),
+                    &state.db,
+                    &request_id,
+                )
+                .await
+                {
+                    return;
+                }
                 post_receive_replication_tail(
                     state,
                     record,
@@ -5058,7 +5073,7 @@ pub async fn git_receive_pack(
                     disk_path,
                     did,
                     Some(push_landed_at),
-                    Some(durability_slot),
+                    durability,
                 )
                 .await;
             });
@@ -5350,6 +5365,17 @@ impl Drop for PublishDurabilitySlot {
     }
 }
 
+/// How long a tail waits for the publish verdict: the release-side transfer
+/// bound plus slack.
+fn durability_wait(state: &AppState) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        state
+            .config
+            .lock_held_transfer_timeout_secs
+            .saturating_add(5),
+    )
+}
+
 /// May the detached replication tail run?
 ///
 /// ONLY on `Released`, which is the outcome that means the store acknowledged
@@ -5387,6 +5413,22 @@ async fn publish_durability_confirmed(
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+/// May this live tail announce? Only when the publish is confirmed AND this
+/// caller owns the announcement. One gate for both: `post_receive_replication_tail`
+/// waits for the verdict on its own, so an unconfirmed verdict that still
+/// reached the tail could turn into an announcement with no claim behind it.
+async fn tail_announcement_claimed(
+    slot: &Option<Arc<std::sync::Mutex<Option<crate::git::repo_store::ReleaseOutcome>>>>,
+    wait: std::time::Duration,
+    db: &crate::db::Db,
+    request_id: &str,
+) -> bool {
+    if !publish_durability_confirmed(slot, wait).await {
+        return false;
+    }
+    crate::durable_outbox::claim_announcement(db, request_id).await
 }
 
 /// Chunk size for the batched post-receive writers below: bounded per
@@ -5641,12 +5683,7 @@ pub(crate) async fn post_receive_replication_tail(
         Arc<std::sync::Mutex<Option<crate::git::repo_store::ReleaseOutcome>>>,
     >,
 ) {
-    let durability_wait = std::time::Duration::from_secs(
-        state
-            .config
-            .lock_held_transfer_timeout_secs
-            .saturating_add(5),
-    );
+    let durability_wait = durability_wait(&state);
     // The sync-lag origin: the instant this push landed, captured BEFORE the
     // durability wait so a slow publish does not shrink the lag a mirror
     // measures. Travels to receiving peers as RefUpdateEvent::lag_origin
@@ -8165,6 +8202,45 @@ mod tests {
                 "{refused:?} is not a confirmed publish and must not admit the tail"
             );
         }
+    }
+
+    /// A live tail needs BOTH a confirmed publish and the announcement claim.
+    /// An unconfirmed verdict must leave the announcement owed for the recovery
+    /// drain rather than reach a tail that re-checks durability on its own.
+    #[sqlx::test]
+    async fn tail_announcement_claim_requires_a_confirmed_publish(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        sqlx::query(
+            "INSERT INTO receive_pack_requests
+             (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
+              state, attempt_count, last_error, created_at, announce_pending)
+             VALUES ('req-tail-gate', 'r', 'p', 'n', '', '', 'outcomes_committed', 0, NULL,
+                     '2026-12-01T00:00:00Z', TRUE)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let short = std::time::Duration::from_millis(30);
+
+        // No verdict within the bounded wait: no tail, and the claim stays owed.
+        let empty = Some(Arc::new(std::sync::Mutex::new(None)));
+        assert!(!tail_announcement_claimed(&empty, short, &state.db, "req-tail-gate").await);
+        assert!(state.db.announce_pending("req-tail-gate").await.unwrap());
+
+        // A refused verdict is the same.
+        let refused = Some(Arc::new(std::sync::Mutex::new(Some(
+            ReleaseOutcome::UploadUnknowable,
+        ))));
+        assert!(!tail_announcement_claimed(&refused, short, &state.db, "req-tail-gate").await);
+        assert!(state.db.announce_pending("req-tail-gate").await.unwrap());
+
+        // A confirmed publish takes the claim exactly once.
+        let released = Some(Arc::new(std::sync::Mutex::new(Some(
+            ReleaseOutcome::Released,
+        ))));
+        assert!(tail_announcement_claimed(&released, short, &state.db, "req-tail-gate").await);
+        assert!(!state.db.announce_pending("req-tail-gate").await.unwrap());
+        assert!(!tail_announcement_claimed(&released, short, &state.db, "req-tail-gate").await);
     }
 
     #[sqlx::test]
@@ -19869,11 +19945,82 @@ mod tests {
             0,
             "no PUT may have reached the store at any point"
         );
+        let owed: bool = sqlx::query_scalar("SELECT announce_pending FROM receive_pack_requests")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert!(
+            owed,
+            "the announcement must stay owed until the push is durable"
+        );
 
         // Release the parked blocking task so the runtime can tear down cleanly.
         gate.open();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         server.abort();
+    }
+
+    /// The handler's tail and the effects it runs inline both reach for the
+    /// announcement of an ordinary push. Exactly one of them sends it.
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn an_ordinary_push_is_announced_once(pool: sqlx::PgPool) {
+        use axum::extract::{Path, State};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git_bin = write_fake_git(
+            tmp.path(),
+            "#!/bin/sh\n\
+             case \"$1\" in receive-pack) cat >/dev/null; printf '0022\\001unpack ok\\nok refs/heads/main\\n0000'; exit 0 ;; esac\n\
+             exec git \"$@\"\n",
+        );
+        let (owner, name) = ("z6announceonce", "a1");
+        let mut state = f4_state_with_repo(pool, tmp.path(), &git_bin, owner, name, false).await;
+        let mut cfg = (*state.config).clone();
+        cfg.enforce_owner_push = false;
+        state.config = std::sync::Arc::new(cfg);
+        let record = state.db.get_repo(owner, name).await.unwrap().unwrap();
+        let bare = state
+            .repo_store
+            .acquire(&record.owner_did, name)
+            .await
+            .unwrap();
+        // The commit git would have unpacked.
+        let work = tempfile::TempDir::new().unwrap();
+        u5_init_repo(work.path());
+        let tip = u5_commit_file(work.path(), "a.txt", "one\n");
+        u5_git(
+            work.path(),
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+
+        let mut updates = state.ref_update_tx.subscribe();
+        let response = git_receive_pack(
+            State(state.clone()),
+            Path((owner.to_string(), name.to_string())),
+            axum::Extension(crate::auth::AuthenticatedDid(format!("did:key:{owner}"))),
+            None,
+            crate::rate_limit::PeerAddr(Some("203.0.113.98:5000".parse().unwrap())),
+            axum::http::HeaderMap::new(),
+            ref_update_body(&tip),
+        )
+        .await
+        .expect("push");
+        assert_eq!(response.status(), 200);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(20), updates.recv())
+            .await
+            .expect("the push must be announced")
+            .unwrap();
+        assert_eq!(first.new_sha, tip);
+        let again = tokio::time::timeout(std::time::Duration::from_secs(3), updates.recv()).await;
+        assert!(again.is_err(), "announced twice: {again:?}");
+        let (state_after, owed): (String, bool) =
+            sqlx::query_as("SELECT state, announce_pending FROM receive_pack_requests")
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(state_after, crate::db::request_state::COMPLETE);
+        assert!(!owed);
     }
 
     #[cfg(all(feature = "s3", unix))]

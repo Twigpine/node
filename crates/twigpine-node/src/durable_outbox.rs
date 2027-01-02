@@ -1169,26 +1169,23 @@ pub async fn drain_marker_cleanup_queue(
 /// covers the waiting executable states and cancels the remaining
 /// `prepared`/`uncertain` children in the same transaction.
 ///
-/// `last_error` marker for capability-free pushes whose `report-status`
-/// was absent: children stay `uncertain` until reconcile proves the
-/// landing. Single source for the string the handler stamps and the drain
-/// matches on (notably [`tail_owed_after_proof`]); a literal in either
-/// place would silently fork the contract.
+/// `last_error` for capability-free pushes whose `report-status` was absent:
+/// children stay `uncertain` until reconcile proves the landing. For the
+/// operator only; nothing decides on it.
 pub const NO_REPORT_AWAITING_EVIDENCE: &str =
     "no report-status: awaiting request-bound disk evidence";
 
-/// True when an aggregate completing in the drain never had a live
-/// replication tail: the live handler spawns the tail only for proven
-/// landings, so a no-report aggregate reaching `Done` via reconcile
-/// promotion still owes pins/announce/peer-notify. The drain spawns the
-/// deferred tail exactly once, on the completing pass (accepted children
-/// are deleted and the parent completes, so no later pass re-fires).
-/// Residual: a transient effect failure overwrites `last_error` via the
-/// retry scheduler before completion, and the tail is then missed — data
-/// stays durable (upload) and accounted (drain), only replication lags;
-/// acceptable best-effort, logged where it happens.
-fn tail_owed_after_proof(req: &crate::db::ReceivePackRequest) -> bool {
-    req.last_error.as_deref() == Some(NO_REPORT_AWAITING_EVIDENCE)
+/// [`crate::db::Db::claim_announcement`], answering true when the claim cannot
+/// be read: a repeated announcement is harmless and a lost one is not.
+pub(crate) async fn claim_announcement(db: &crate::db::Db, request_id: &str) -> bool {
+    db.claim_announcement(request_id).await.unwrap_or_else(|e| {
+        tracing::warn!(
+            err = %e,
+            request_id = %request_id,
+            "could not claim the push announcement; announcing anyway"
+        );
+        true
+    })
 }
 
 #[derive(Debug)]
@@ -1311,6 +1308,7 @@ async fn heads_still_at_tip_bounded(
 /// leftover, and `Done` / `Nothing` only when every sibling is cancelled
 /// or gone. `Ok(Retry{..})` retries the bundle; `Err` propagates hard
 /// errors (e.g. proof-table failure) for the drain's `Err` retry arm.
+#[allow(clippy::too_many_arguments)]
 async fn run_effect_bundle(
     state: &AppState,
     req: &crate::db::ReceivePackRequest,
@@ -1319,18 +1317,10 @@ async fn run_effect_bundle(
     accepted_children: &[&PendingRefTransition],
     ok_ref_names: &std::collections::HashSet<String>,
     accepted_ordinal: i32,
+    // Resolved before any child is deleted, so neither the bundle nor the
+    // deferred tail does a fallible repo lookup after the cleanup.
+    repo: crate::db::RepoRecord,
 ) -> anyhow::Result<EffectsOutcome> {
-    // 5. Look up the repo for cert/webhook payload construction. If
-    //    the row is missing (deleted under us), bail with Retry so
-    //    the drain re-runs later when the cache is warm again.
-    let repo = match state.db.get_repo_by_id(&req.repo_id).await? {
-        Some(r) => r,
-        None => {
-            return Ok(EffectsOutcome::Retry {
-                last_error: format!("repo {} not found", req.repo_id),
-            });
-        }
-    };
     if state.db.archive_publication_pending(request_id).await? {
         if !archive_proves_publication(state, &repo, req, accepted_children).await? {
             return Ok(EffectsOutcome::Retry {
@@ -1677,10 +1667,15 @@ async fn run_effect_bundle(
         tracing::warn!(
             err = %e,
             request_id = %request_id,
-            "apply_request_effects: child cleanup failed; idempotent retry will pick them up on next pass"
+            "apply_request_effects: child cleanup failed; request left for retry"
         );
-        // Don't fail the request — the artifacts are in place and a
-        // future pass is harmless.
+        // The sibling-wait branch announces exactly the refs this pass deleted.
+        // Leaving an accepted child in place would announce it again on every
+        // drain pass, so keep the request retryable (and the claim owed) until
+        // cleanup succeeds.
+        return Ok(EffectsOutcome::Retry {
+            last_error: format!("child cleanup: {e}"),
+        });
     }
 
     Ok(EffectsOutcome::Done)
@@ -1798,9 +1793,27 @@ pub async fn apply_request_effects(
     // before their webhooks fire, drops webhook delivery on partial
     // completion and turns `partial_sibling_does_not_complete_without_webhooks` red.
     let bundle_owed = !accepted_children.is_empty();
+    // Resolve the repo once, before any destructive step: `run_effect_bundle`
+    // deletes the accepted children, and neither the bundle nor the deferred
+    // tail may do a fallible lookup after that cleanup or after the claim. A
+    // failed resolve here leaves the request retryable with everything still
+    // owed (a repeated announcement is harmless; a lost one is not).
+    let repo = if bundle_owed {
+        match state.db.get_repo_by_id(&req.repo_id).await {
+            Ok(Some(r)) => Some(r),
+            Ok(None) => {
+                return Ok(EffectsOutcome::Retry {
+                    last_error: format!("repo {} not found", req.repo_id),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     // `Done` from the bundle is a proceed-to-gate sentinel, not the final
     // outcome: request completion is decided by the phase-2 gate below.
-    if bundle_owed {
+    if let Some(repo) = &repo {
         match run_effect_bundle(
             state,
             &req,
@@ -1809,6 +1822,7 @@ pub async fn apply_request_effects(
             &accepted_children,
             &ok_ref_names,
             accepted_ordinal,
+            repo.clone(),
         )
         .await
         {
@@ -1835,6 +1849,13 @@ pub async fn apply_request_effects(
         .iter()
         .any(|c| crate::db::pending_state::is_reconcilable(&c.state))
     {
+        // The refs this pass accounted for are deleted, so no later pass can
+        // announce them. Leave the claim: the siblings may still land.
+        if let Some(repo) = &repo {
+            if state.db.announce_pending(request_id).await.unwrap_or(true) {
+                spawn_deferred_tail(state, &req, &accepted_children, repo.clone());
+            }
+        }
         return Ok(EffectsOutcome::AwaitingSiblings);
     }
     if remaining
@@ -1845,34 +1866,33 @@ pub async fn apply_request_effects(
             last_error: "divergent applied children need operator review".to_string(),
         });
     }
-    if bundle_owed {
-        // Deferred replication: a no-report aggregate reaching Done via
-        // reconcile promotion never had a live tail (the live handler only
-        // spawns for proven landings). Spawn it now that the landing is
-        // proved; reported aggregates (live tail already ran) are excluded
-        // by the predicate. Exactly-once: accepted children are deleted and
-        // the parent completes, so no later pass re-fires.
-        spawn_deferred_tail_after_proof(state, &req, &accepted_children);
+    if let Some(repo) = repo {
+        // A push the live handler did not announce: git's answer was missing
+        // or incomplete, the request was interrupted, or the process died
+        // first. The claim is what the live tail takes too, so only one of
+        // them sends. The repo is resolved before the claim, so the tail has
+        // no fallible lookup that could lose the announcement afterward.
+        if claim_announcement(&state.db, request_id).await {
+            spawn_deferred_tail(state, &req, &accepted_children, repo);
+        }
         Ok(EffectsOutcome::Done)
     } else {
         Ok(EffectsOutcome::Nothing)
     }
 }
 
-/// Spawn the deferred replication tail for an aggregate completing without
-/// ever having a live one ([`tail_owed_after_proof`]). Accepted children
-/// are passed by value (rebuilt from the in-memory rows before deletion,
-/// so no landing-history query is needed). Best-effort fire-and-forget
-/// like the live spawn: replication must not fail accounting.
-fn spawn_deferred_tail_after_proof(
+/// Spawn the replication tail for refs the live handler never announced. The
+/// caller decides that it is owed and resolves the repo before the claim, so
+/// the tail does no fallible lookup after the announcement is consumed.
+/// Accepted children are passed by value (rebuilt from the in-memory rows
+/// before deletion, so no landing-history query is needed). Best-effort
+/// fire-and-forget like the live spawn: replication must not fail accounting.
+fn spawn_deferred_tail(
     state: &AppState,
     req: &crate::db::ReceivePackRequest,
     accepted: &[&PendingRefTransition],
+    repo: crate::db::RepoRecord,
 ) {
-    if !tail_owed_after_proof(req) || accepted.is_empty() {
-        return;
-    }
-    let repo_id = req.repo_id.clone();
     let pusher_did = req.pusher_did.clone();
     // The truest landing instant available: the applied_at stamp on the
     // accepted transitions (written when the refs actually moved), with the
@@ -1889,24 +1909,6 @@ fn spawn_deferred_tail_after_proof(
         .collect();
     let state_clone = state.clone();
     tokio::spawn(async move {
-        let repo = match state_clone.db.get_repo_by_id(&repo_id).await {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                tracing::warn!(
-                    repo_id = %repo_id,
-                    "deferred tail: repo row missing, skipping replication"
-                );
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    err = %e,
-                    repo_id = %repo_id,
-                    "deferred tail: repo lookup failed, skipping replication"
-                );
-                return;
-            }
-        };
         let ref_updates: Vec<crate::api::repos::RefUpdate> = landed
             .into_iter()
             .map(
@@ -3970,66 +3972,300 @@ mod drain_tests {
         );
     }
 
-    /// A no-report aggregate that reconcile promotes still owes its
-    /// replication tail (the live handler only spawns for proven landings).
-    /// Drive startup recovery to completion on a real repo and assert the
-    /// deferred tail broadcasts the proved ref: deleting the drain-side
-    /// spawn leaves accounting complete with no broadcast and turns this
-    /// red. Best-effort delivery like the live spawn — the assertion is the
-    /// broadcast, not the network sends (no peers/pinata in test).
-    #[sqlx::test]
-    async fn deferred_tail_broadcasts_once_landing_proved(pool: sqlx::PgPool) {
+    /// Stage a push whose ref is on disk, as the named failure left it, and run
+    /// startup reconcile. `unproved` adds a second ref that never landed.
+    async fn recovered_push(
+        pool: sqlx::PgPool,
+        tmp: &std::path::Path,
+        parent: (&str, Option<&str>),
+        unproved: bool,
+    ) -> (AppState, String) {
         let state = crate::test_support::test_state(pool).await;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let bare = tmp.path().join("repo.git");
+        let bare = tmp.join("repo.git");
         crate::git::store::init_bare(&bare).expect("init_bare");
-        let on_disk_sha = seed_ref_on_bare(&bare, "refs/heads/main");
-
+        let sha = seed_ref_on_bare(&bare, "refs/heads/main");
         let repo_id = seed_repo_row(&state, bare.to_str().unwrap()).await;
-        let request_id = "req-no-report-tail";
-        seed_parent_request(&state.db, request_id, &repo_id, vec![0xb7; 32]).await;
-        // Indeterminate no-report marker reason: the live path spawned no
-        // tail for this aggregate.
-        sqlx::query("UPDATE receive_pack_requests SET last_error = $1 WHERE id = $2")
-            .bind(crate::durable_outbox::NO_REPORT_AWAITING_EVIDENCE)
-            .bind(request_id)
-            .execute(state.db.pool())
+        seed_parent_request(&state.db, RECOVERED, &repo_id, vec![0xb7; 32]).await;
+        sqlx::query(
+            "UPDATE receive_pack_requests
+             SET state = $2, last_error = $3, announce_pending = TRUE WHERE id = $1",
+        )
+        .bind(RECOVERED)
+        .bind(parent.0)
+        .bind(parent.1)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let mut refs = vec![("refs/heads/main", sha.clone())];
+        if unproved {
+            refs.push(("refs/heads/lost", "d".repeat(40)));
+        }
+        for (ordinal, (name, new_sha)) in refs.iter().enumerate() {
+            let mut row = make_row(&repo_id, name, &"0".repeat(40), new_sha);
+            row.request_id = RECOVERED.to_string();
+            row.ordinal = ordinal as i32;
+            row.state = if parent.0 == request_state::RECEIVED {
+                pending_state::PREPARED
+            } else {
+                pending_state::UNCERTAIN
+            }
+            .to_string();
+            row.applied_at = None;
+            state
+                .db
+                .insert_pending_ref_transition_for_test(&row)
+                .await
+                .unwrap();
+        }
+        stage_marker(&bare, RECOVERED, &[0xb7; 32]).await;
+        let promoted = reconcile_prepared_from_disk(state.clone(), 100)
             .await
             .unwrap();
-        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &on_disk_sha);
-        row.request_id = request_id.to_string();
-        row.state = pending_state::PREPARED.to_string();
-        row.applied_at = None;
-        state
-            .db
-            .insert_pending_ref_transition_for_test(&row)
-            .await
-            .unwrap();
-        stage_marker(&bare, request_id, &[0xb7; 32]).await;
+        assert_eq!(promoted, 1, "reconcile promotes the ref that landed");
+        (state, sha)
+    }
 
-        // Startup recovery proves the landing and promotes the aggregate.
-        let n = reconcile_prepared_from_disk(state.clone(), 100)
+    const RECOVERED: &str = "req-recovered-push";
+
+    async fn next_announcement(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::state::RefUpdateBroadcast>,
+        wait_secs: u64,
+    ) -> Option<(String, String)> {
+        tokio::time::timeout(std::time::Duration::from_secs(wait_secs), rx.recv())
+            .await
+            .ok()
+            .map(|event| event.expect("broadcast channel live"))
+            .map(|event| (event.ref_name, event.new_sha))
+    }
+
+    /// However the live handler came to miss it, a push that recovery proves
+    /// landed is announced, once.
+    async fn recovered_push_is_announced(
+        pool: sqlx::PgPool,
+        parent: (&str, Option<&str>),
+        retry_first: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, sha) = recovered_push(pool, tmp.path(), parent, false).await;
+        if retry_first {
+            drain_receive_pack_requests_with(state.clone(), 100, |_, _| async {
+                Ok(EffectsOutcome::Retry {
+                    last_error: "push event: transient".into(),
+                })
+            })
             .await
             .unwrap();
-        assert_eq!(n, 1, "reconcile promotes the disk-proved child");
-
-        // Subscribe before the drain completes: the deferred tail
-        // broadcasts the proved ref exactly like the live tail would.
+            sqlx::query("UPDATE receive_pack_requests SET next_attempt_at = NULL")
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+        }
         let mut rx = state.ref_update_tx.subscribe();
         let (processed, _) = drain_receive_pack_requests(state.clone(), 100)
             .await
             .unwrap();
         assert_eq!(processed, 1, "drain completes the repaired request");
-        let evt = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
-            .await
-            .expect("deferred tail must broadcast the proved ref")
-            .expect("broadcast channel live");
         assert_eq!(
-            evt.ref_name, "refs/heads/main",
-            "broadcast names the proved ref"
+            next_announcement(&mut rx, 20).await,
+            Some(("refs/heads/main".to_string(), sha))
         );
-        assert_eq!(evt.new_sha, on_disk_sha, "broadcast carries the landed tip");
+        drain_receive_pack_requests(state.clone(), 100)
+            .await
+            .unwrap();
+        assert_eq!(next_announcement(&mut rx, 1).await, None, "announced twice");
+    }
+
+    #[sqlx::test]
+    async fn a_recovered_push_without_a_report_is_announced(pool: sqlx::PgPool) {
+        let parent = (
+            request_state::REJECTED_AT_GIT,
+            Some(NO_REPORT_AWAITING_EVIDENCE),
+        );
+        recovered_push_is_announced(pool, parent, false).await;
+    }
+
+    #[sqlx::test]
+    async fn a_recovered_push_with_a_partial_report_is_announced(pool: sqlx::PgPool) {
+        let parent = (
+            request_state::REJECTED_AT_GIT,
+            Some("incomplete report-status: omitted declared refs"),
+        );
+        recovered_push_is_announced(pool, parent, false).await;
+    }
+
+    #[sqlx::test]
+    async fn a_recovered_push_that_was_interrupted_is_announced(pool: sqlx::PgPool) {
+        let parent = (
+            request_state::REJECTED_AT_GIT,
+            Some("receive-pack interrupted before outcome commit"),
+        );
+        recovered_push_is_announced(pool, parent, false).await;
+    }
+
+    #[sqlx::test]
+    async fn a_recovered_push_that_crashed_is_announced(pool: sqlx::PgPool) {
+        recovered_push_is_announced(pool, (request_state::RECEIVED, None), false).await;
+    }
+
+    #[sqlx::test]
+    async fn a_recovered_push_is_announced_after_a_retry(pool: sqlx::PgPool) {
+        let parent = (
+            request_state::REJECTED_AT_GIT,
+            Some(NO_REPORT_AWAITING_EVIDENCE),
+        );
+        recovered_push_is_announced(pool, parent, true).await;
+    }
+
+    /// The live handler got there first, so the drain stays quiet.
+    #[sqlx::test]
+    async fn a_push_already_announced_is_not_announced_by_the_drain(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _) =
+            recovered_push(pool, tmp.path(), (request_state::RECEIVED, None), false).await;
+        assert!(state.db.claim_announcement(RECOVERED).await.unwrap());
+        let mut rx = state.ref_update_tx.subscribe();
+        let (processed, _) = drain_receive_pack_requests(state.clone(), 100)
+            .await
+            .unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(next_announcement(&mut rx, 3).await, None);
+    }
+
+    /// One ref landed and another cannot be proved, so the request never
+    /// completes. The landed ref is announced anyway, and the announcement stays
+    /// owed for the other one.
+    #[sqlx::test]
+    async fn a_landed_ref_is_announced_while_a_sibling_is_unresolved(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, sha) =
+            recovered_push(pool, tmp.path(), (request_state::RECEIVED, None), true).await;
+        let mut rx = state.ref_update_tx.subscribe();
+        for expected in [Some(("refs/heads/main".to_string(), sha)), None] {
+            assert!(matches!(
+                apply_request_effects(&state, RECOVERED).await.unwrap(),
+                EffectsOutcome::AwaitingSiblings
+            ));
+            let wait = if expected.is_some() { 20 } else { 1 };
+            assert_eq!(next_announcement(&mut rx, wait).await, expected);
+        }
+        assert!(state.db.announce_pending(RECOVERED).await.unwrap());
+    }
+
+    #[sqlx::test]
+    async fn an_announced_push_with_an_unresolved_sibling_stays_quiet(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _) =
+            recovered_push(pool, tmp.path(), (request_state::RECEIVED, None), true).await;
+        assert!(state.db.claim_announcement(RECOVERED).await.unwrap());
+        let mut rx = state.ref_update_tx.subscribe();
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::AwaitingSiblings
+        ));
+        assert_eq!(next_announcement(&mut rx, 3).await, None);
+    }
+
+    /// The deferred tail takes the resolved repo record by value: no
+    /// `get_repo_by_id` runs after child cleanup or after the claim. With the
+    /// repo row gone, a tail that still looked the repo up would log "repo row
+    /// missing" and skip the broadcast, so re-adding that lookup turns this red.
+    #[sqlx::test]
+    async fn deferred_tail_announces_from_the_resolved_repo_record(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, sha) =
+            recovered_push(pool, tmp.path(), (request_state::RECEIVED, None), false).await;
+        let req = state
+            .db
+            .get_receive_pack_request(RECOVERED)
+            .await
+            .unwrap()
+            .unwrap();
+        let repo = state
+            .db
+            .get_repo_by_id(&req.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let children = state
+            .db
+            .list_pending_ref_transitions_for_request(RECOVERED)
+            .await
+            .unwrap();
+        let accepted: Vec<&PendingRefTransition> = children
+            .iter()
+            .filter(|c| c.state == pending_state::APPLIED)
+            .collect();
+        // Any repo lookup inside the tail now fails.
+        sqlx::query("DELETE FROM repos WHERE id = $1")
+            .bind(&req.repo_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let mut rx = state.ref_update_tx.subscribe();
+        spawn_deferred_tail(&state, &req, &accepted, repo);
+        assert_eq!(
+            next_announcement(&mut rx, 20).await,
+            Some(("refs/heads/main".to_string(), sha))
+        );
+    }
+
+    /// A failed child cleanup must not reach the sibling-wait branch: that
+    /// branch relies on the accepted refs having been deleted, so keeping them
+    /// would announce the same ref again on every drain pass.
+    #[sqlx::test]
+    async fn a_failed_child_cleanup_does_not_repeat_an_announcement(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, sha) = recovered_push(
+            pool.clone(),
+            tmp.path(),
+            (request_state::RECEIVED, None),
+            true,
+        )
+        .await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION fail_child_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'transient child cleanup failure';
+             END;
+             $$;
+             CREATE TRIGGER fail_child_cleanup BEFORE DELETE ON pending_ref_transitions
+             FOR EACH ROW EXECUTE FUNCTION fail_child_cleanup();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut rx = state.ref_update_tx.subscribe();
+
+        // Cleanup failed: retry, and leave the announcement owed.
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::Retry { .. }
+        ));
+        assert_eq!(
+            next_announcement(&mut rx, 1).await,
+            None,
+            "an accepted child that survived cleanup must not be announced"
+        );
+        assert!(state.db.announce_pending(RECOVERED).await.unwrap());
+
+        // Once cleanup succeeds, the landed ref is announced exactly once.
+        sqlx::raw_sql("DROP TRIGGER fail_child_cleanup ON pending_ref_transitions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::AwaitingSiblings
+        ));
+        assert_eq!(
+            next_announcement(&mut rx, 20).await,
+            Some(("refs/heads/main".to_string(), sha))
+        );
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::AwaitingSiblings
+        ));
+        assert_eq!(next_announcement(&mut rx, 1).await, None, "announced twice");
     }
 
     /// Proof is acked on success and blocks purge until acked. Removing
@@ -5747,6 +5983,12 @@ mod drain_tests {
         let accepted: Vec<&PendingRefTransition> = children.iter().collect();
         let ok_ref_names: std::collections::HashSet<String> =
             ["refs/heads/main".to_string()].into_iter().collect();
+        let repo = state
+            .db
+            .get_repo_by_id(&req.repo_id)
+            .await
+            .unwrap()
+            .expect("repo row exists");
 
         // Pass 1 records the push event (count 0 → 1) and adds 0.05 to the
         // trust already earned.
@@ -5758,6 +6000,7 @@ mod drain_tests {
             &accepted,
             &ok_ref_names,
             0,
+            repo.clone(),
         )
         .await
         .expect("first bundle");
@@ -5791,6 +6034,7 @@ mod drain_tests {
             &accepted,
             &ok_ref_names,
             0,
+            repo.clone(),
         )
         .await
         .expect("second bundle");
