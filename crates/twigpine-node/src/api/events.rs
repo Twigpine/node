@@ -315,7 +315,7 @@ pub async fn list_repo_events(
         })
         .collect();
 
-    // Fetch gossipsub received ref updates for this repo (uses the normalize_owner_key
+    // Fetch ref updates received from peers for this repo (uses the normalize_owner_key
     // slug built above), filtered per row by the SAME shared gate the cross-repo feeds
     // use. The stored slug is an UNTRUSTED, non-unique wire form: the exact-match
     // `WHERE repo = slug` narrows to this repo's canonical slug, but a peer can plant a
@@ -348,7 +348,7 @@ pub async fn list_repo_events(
         .map(|(i, u)| {
             let owner_did = gossip_owner_dids[i].clone();
             serde_json::json!({
-                "type":        "gossipsub",
+                "type":        u.transport(),
                 "id":          u.id,
                 "repo":        u.repo,
                 "ref_name":    u.ref_name,
@@ -361,7 +361,7 @@ pub async fn list_repo_events(
                 "received_at": u.received_at,
                 "from_peer":   u.from_peer,
                 "owner_did":   owner_did,
-                "source":      "gossipsub",
+                "source":      u.transport(),
             })
         })
         .collect();
@@ -1525,6 +1525,51 @@ mod ref_updates_feed_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(count(&body_json(resp).await), 1);
+    }
+
+    /// A peer's update can arrive over gossip or as a signed HTTP notify. The
+    /// feed names the one that delivered it.
+    #[sqlx::test]
+    async fn repo_events_name_the_transport_that_delivered_an_update(pool: PgPool) {
+        let state = test_state(pool).await;
+        state
+            .db
+            .create_repo(&repo("pub", OWNER, "openrepo", true))
+            .await
+            .unwrap();
+        let mut gossip = ref_row("gossip", "z6MkOwner/openrepo");
+        gossip.from_peer = "12D3KooWTest".into();
+        let mut http = ref_row("http", "z6MkOwner/openrepo");
+        http.from_peer = "http:did:key:z6MkPeer".into();
+        for row in [&gossip, &http] {
+            state.db.insert_ref_update(row).await.unwrap();
+        }
+
+        let resp = repo_events_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/repos/z6MkOwner/openrepo/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let mut labels: Vec<_> = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| ["id", "type", "source"].map(|k| e[k].as_str().unwrap().to_string()))
+            .collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            [
+                ["gossip", "gossipsub", "gossipsub"],
+                ["http", "http", "http"]
+            ]
+        );
     }
 
     // did:web OWNER reads their own private repo → 200 with both datasets. The gossip

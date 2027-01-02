@@ -910,6 +910,21 @@ pub struct ReceivedRefUpdate {
     pub owner_did: Option<String>,
 }
 
+/// Starts `from_peer` on an update that came as a signed HTTP notify. Over
+/// gossip, `from_peer` is a bare libp2p peer id, which never contains a colon.
+pub const HTTP_FROM_PEER_PREFIX: &str = "http:";
+
+impl ReceivedRefUpdate {
+    /// How this update reached the node, as the event feed names it.
+    pub fn transport(&self) -> &'static str {
+        if self.from_peer.starts_with(HTTP_FROM_PEER_PREFIX) {
+            "http"
+        } else {
+            "gossipsub"
+        }
+    }
+}
+
 /// The peer-supplied fields one ref-update notification carries before either
 /// transport writes anything. References rather than clones: validation runs
 /// before storage precisely so an oversized field never gets copied into a row.
