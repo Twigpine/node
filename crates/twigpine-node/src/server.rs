@@ -1080,7 +1080,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ready", get(ready))
         .route("/api/v1/p2p/info", get(p2p_info))
         .route("/api/v1/stats", get(stats))
-        .route("/api/v1/contracts", get(contracts_info));
+        .route(
+            "/api/v1/contracts",
+            get(contracts_info).layer(axum::Extension(ChainIdCache::default())),
+        );
 
     Router::new()
         .merge(graphql_routes)
@@ -1241,20 +1244,83 @@ pub(crate) async fn stats(State(state): State<AppState>) -> Json<serde_json::Val
     }))
 }
 
-async fn contracts_info(State(state): State<AppState>) -> Json<serde_json::Value> {
+const CHAIN_ID_TIMEOUT: Duration = Duration::from_secs(3);
+const CHAIN_ID_RETRY: Duration = Duration::from_secs(60);
+
+/// The chain id the configured RPC reported, and when it was asked. An answer
+/// is kept for the life of the process, a failure for [`CHAIN_ID_RETRY`].
+#[derive(Clone, Default)]
+struct ChainIdCache(std::sync::Arc<tokio::sync::Mutex<Option<ChainIdAnswer>>>);
+
+type ChainIdAnswer = (std::time::Instant, Option<u64>);
+
+impl ChainIdCache {
+    async fn get(&self, rpc_url: &str) -> Option<u64> {
+        let mut cached = self.0.clone().lock_owned().await;
+        if let Some((asked, chain_id)) = *cached {
+            if chain_id.is_some() || asked.elapsed() < CHAIN_ID_RETRY {
+                return chain_id;
+            }
+        }
+        let rpc_url = rpc_url.to_string();
+        // A task, so a caller that hangs up does not discard the answer and
+        // leave the next caller to ask again.
+        tokio::spawn(async move {
+            let chain_id = match fetch_chain_id(&rpc_url).await {
+                Ok(chain_id) => Some(chain_id),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the chain id from the chain RPC");
+                    None
+                }
+            };
+            *cached = Some((std::time::Instant::now(), chain_id));
+            chain_id
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+async fn fetch_chain_id(rpc_url: &str) -> anyhow::Result<u64> {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []});
+    let reply: serde_json::Value = async {
+        crate::operator_http_client()
+            .post(rpc_url)
+            .timeout(CHAIN_ID_TIMEOUT)
+            .json(&call)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
+    .await
+    // RPC URLs often carry an API key.
+    .map_err(reqwest::Error::without_url)?;
+    reply["result"]
+        .as_str()
+        .and_then(|id| u64::from_str_radix(id.strip_prefix("0x")?, 16).ok())
+        .ok_or_else(|| anyhow::anyhow!("the reply carries no chain id"))
+}
+
+async fn contracts_info(
+    State(state): State<AppState>,
+    axum::Extension(chain_ids): axum::Extension<ChainIdCache>,
+) -> Json<serde_json::Value> {
     let chain_enabled = cfg!(feature = "chain");
     let did_registry = state.config.contract_did_registry.as_str();
     let name_registry = state.config.contract_name_registry.as_str();
     let rpc_url = chain_enabled.then_some(state.config.chain_rpc_url.as_str());
-    let (chain, chain_id) = rpc_url
-        .map(|url| {
-            if url.contains("sepolia") {
-                ("base-sepolia", 84532)
-            } else {
-                ("base", 8453)
-            }
-        })
-        .unzip();
+    let chain_id = match rpc_url {
+        Some(url) if !url.is_empty() => chain_ids.get(url).await,
+        _ => None,
+    };
+    let chain = match chain_id {
+        Some(8453) => Some("base"),
+        Some(84532) => Some("base-sepolia"),
+        _ => None,
+    };
     Json(serde_json::json!({
         "chain": chain,
         "chain_id": chain_id,
@@ -1302,20 +1368,60 @@ mod tests {
     use sqlx::PgPool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn contracts_info_only_advertises_enabled_integrations() {
+    /// An RPC endpoint that answers every call with `reply`, and its call count.
+    async fn fake_chain_rpc(
+        reply: serde_json::Value,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(call): Json<serde_json::Value>| async move {
+                assert_eq!(call["method"], "eth_chainId");
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Long enough for concurrent requests to overlap.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Json(reply)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, calls)
+    }
+
+    fn contracts_router(rpc_url: &str) -> Router {
         let mut state = crate::test_support::test_state_lazy();
         let config = std::sync::Arc::make_mut(&mut state.config);
         config.irys_url = "https://devnet.irys.xyz".into();
-        config.chain_rpc_url = "https://sepolia.base.org".into();
+        config.chain_rpc_url = rpc_url.into();
         config.contract_did_registry = "0x1".into();
         config.contract_name_registry = "0x2".into();
-        let Json(info) = contracts_info(State(state)).await;
+        build_router(state)
+    }
+
+    async fn get_contracts(router: &Router) -> serde_json::Value {
+        use tower::ServiceExt as _;
+        let request = axum::http::Request::get("/api/v1/contracts")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn contracts_info_only_advertises_enabled_integrations() {
+        let (url, calls) = fake_chain_rpc(json!({"result": "0x14a34"})).await;
+        let info = get_contracts(&contracts_router(&url)).await;
         let expected = if cfg!(feature = "chain") {
             json!({
                 "chain": "base-sepolia",
                 "chain_id": 84532,
-                "rpc_url": "https://sepolia.base.org",
+                "rpc_url": url,
                 "contracts": {"did_registry": "0x1", "name_registry": "0x2"},
             })
         } else {
@@ -1333,6 +1439,103 @@ mod tests {
             info["arweave"],
             json!({"enabled": true, "irys_url": "https://devnet.irys.xyz"})
         );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(cfg!(feature = "chain"))
+        );
+    }
+
+    #[cfg(feature = "chain")]
+    #[tokio::test]
+    async fn contracts_info_reports_the_chain_its_rpc_answers_for() {
+        let unknown = (json!(null), json!(null));
+        for (reply, expected) in [
+            (json!({"result": "0x2105"}), (json!("base"), json!(8453))),
+            (json!({"result": "0x7a69"}), (json!(null), json!(31337))),
+            (json!({"result": "2105"}), unknown.clone()),
+            (json!({"result": 8453}), unknown.clone()),
+            (json!({"result": "0xzz"}), unknown.clone()),
+            (
+                json!({"error": {"code": -32601, "message": "no"}}),
+                unknown.clone(),
+            ),
+        ] {
+            let (url, _) = fake_chain_rpc(reply.clone()).await;
+            // The URL text must not decide the answer.
+            let info = get_contracts(&contracts_router(&format!("{url}?sepolia"))).await;
+            assert_eq!(
+                (info["chain"].clone(), info["chain_id"].clone()),
+                expected,
+                "{reply}"
+            );
+        }
+        // Unset, malformed, and nothing listening.
+        for url in ["", "not a url", "http://127.0.0.1:1/sepolia"] {
+            let info = get_contracts(&contracts_router(url)).await;
+            assert_eq!(
+                (info["chain"].clone(), info["chain_id"].clone()),
+                unknown,
+                "{url:?}"
+            );
+        }
+    }
+
+    /// The route is public, so its callers must not be able to spend the
+    /// operator's RPC quota, whether the RPC works or not.
+    #[cfg(feature = "chain")]
+    #[tokio::test]
+    async fn contracts_info_requests_share_one_rpc_call() {
+        for reply in [json!({"result": "0x2105"}), json!({"error": {}})] {
+            let (url, calls) = fake_chain_rpc(reply.clone()).await;
+            let router = contracts_router(&url);
+            // A caller that hangs up mid-call must not buy another one.
+            let hung_up =
+                tokio::time::timeout(Duration::from_millis(20), get_contracts(&router)).await;
+            assert!(hung_up.is_err());
+            futures::future::join_all((0..20).map(|_| get_contracts(&router))).await;
+            let info = get_contracts(&router).await;
+            let expected = if reply.get("result").is_some() {
+                json!(8453)
+            } else {
+                json!(null)
+            };
+            assert_eq!(info["chain_id"], expected, "{reply}");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{reply}"
+            );
+        }
+    }
+
+    #[cfg(feature = "chain")]
+    #[tokio::test]
+    async fn chain_id_is_asked_again_once_a_failure_is_old() {
+        let (url, calls) = fake_chain_rpc(json!({"result": "0x2105"})).await;
+        let old = std::time::Instant::now() - CHAIN_ID_RETRY;
+        let cache = ChainIdCache::default();
+        *cache.0.lock().await = Some((std::time::Instant::now(), None));
+        assert_eq!(cache.get(&url).await, None);
+        *cache.0.lock().await = Some((old, None));
+        assert_eq!(cache.get(&url).await, Some(8453));
+        // An answer does not expire.
+        *cache.0.lock().await = Some((old, Some(1)));
+        assert_eq!(cache.get(&url).await, Some(1));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The key in an RPC URL stays out of the error that gets logged, and an
+    /// RPC that never replies is given up on.
+    #[cfg(feature = "chain")]
+    #[tokio::test]
+    async fn chain_id_lookup_gives_up_without_naming_the_url() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v2/secret-key", silent.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let error = fetch_chain_id(&url).await.unwrap_err();
+        assert!(started.elapsed() < CHAIN_ID_TIMEOUT * 2);
+        let logged = format!("{error} {error:?}");
+        assert!(!logged.contains("secret-key"), "{logged}");
     }
 
     async fn ws_send_text(stream: &mut tokio::net::TcpStream, text: &str) {
