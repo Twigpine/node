@@ -832,7 +832,7 @@ pub async fn notify_sync(
         timestamp: effective_timestamp.to_string(),
         cert_id: req.cert_id.clone(),
         received_at: now,
-        from_peer: format!("http:{}", req.node_did),
+        from_peer: format!("{}{}", crate::db::HTTP_FROM_PEER_PREFIX, req.node_did),
     };
     if let Err(e) = state.db.insert_ref_update(&update).await {
         tracing::warn!(err = %e, repo = %req.repo, "failed to insert ref-update from sync notify");
@@ -2502,15 +2502,16 @@ mod tests {
         let queued = db.dequeue_pending_syncs(100).await.unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].repo, "z6Mkfoo/hello");
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM received_ref_updates WHERE repo = $1")
+        let senders: Vec<String> =
+            sqlx::query_scalar("SELECT from_peer FROM received_ref_updates WHERE repo = $1")
                 .bind("z6Mkfoo/hello")
-                .fetch_one(&pool)
+                .fetch_all(&pool)
                 .await
                 .unwrap();
         assert_eq!(
-            count, 1,
-            "the valid path must still write the ref-update row"
+            senders,
+            [format!("http:{peer_did}")],
+            "the valid path must still write the ref-update row, marked as HTTP"
         );
     }
 
