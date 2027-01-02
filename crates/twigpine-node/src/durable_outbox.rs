@@ -2434,6 +2434,12 @@ mod drain_tests {
             parsed_report_ok(&[(&row.ref_name, true)]),
         )
         .await;
+        state.db.register_agent(&row.pusher_did, &[]).await.unwrap();
+        state
+            .db
+            .update_trust_score(&row.pusher_did, 0.6)
+            .await
+            .unwrap();
         sqlx::query("UPDATE receive_pack_requests SET archive_pending = TRUE WHERE id = $1")
             .bind(&row.request_id)
             .execute(&pool)
@@ -2453,6 +2459,29 @@ mod drain_tests {
                 .unwrap(),
             EffectsOutcome::Retry { .. }
         ));
+        assert_eq!(
+            state
+                .db
+                .count_push_events(&row.repo_id, &row.new_sha, &row.pusher_did)
+                .await
+                .unwrap(),
+            0,
+            "an unpublished push records no push event"
+        );
+        assert!(
+            state
+                .db
+                .list_ref_certificates(&row.repo_id, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an unpublished push earns no certificate"
+        );
+        assert_eq!(
+            state.db.get_trust_score(&row.pusher_did).await.unwrap(),
+            0.6,
+            "an unpublished push earns no trust"
+        );
         archive
             .upload(
                 &repo_store_tests::owner_slug_of(&row.pusher_did),
@@ -2474,6 +2503,29 @@ mod drain_tests {
             .archive_publication_pending(&row.request_id)
             .await
             .unwrap());
+        assert_eq!(
+            state
+                .db
+                .count_push_events(&row.repo_id, &row.new_sha, &row.pusher_did)
+                .await
+                .unwrap(),
+            1,
+            "the published push records exactly one push event"
+        );
+        let certs = state
+            .db
+            .list_ref_certificates(&row.repo_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(certs.len(), 1, "the published push earns one certificate");
+        assert_eq!(
+            certs[0].pusher_did, row.pusher_did,
+            "the certificate carries the original pusher DID"
+        );
+        assert!(
+            (state.db.get_trust_score(&row.pusher_did).await.unwrap() - 0.65).abs() < 1e-9,
+            "the published push credits trust once"
+        );
         assert_eq!(
             state
                 .db
