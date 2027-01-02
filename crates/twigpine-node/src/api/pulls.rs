@@ -300,6 +300,7 @@ pub async fn merge_pr(
     // trust boundary as owner-only push; it subsumes branch protection (a
     // non-owner cannot merge to any branch, protected or not).
     crate::api::require_repo_owner(&record, &auth.0)?;
+    crate::api::refuse_mirror_write(&record)?;
 
     let pr = state
         .db

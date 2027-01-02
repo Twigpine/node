@@ -31,6 +31,33 @@ use crate::state::AppState;
 #[path = "test_git_shim.rs"]
 pub(crate) mod git_shim;
 
+/// Insert a public repo row this node hosts, with `owner_did` stored exactly as
+/// given. For tests of writes, which a mirror row refuses.
+#[cfg(test)]
+pub(crate) async fn seed_hosted_row(
+    db: &crate::db::Db,
+    owner_did: &str,
+    name: &str,
+    disk_path: &str,
+) {
+    let now = chrono::Utc::now();
+    db.create_repo(&crate::db::RepoRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        owner_did: owner_did.to_string(),
+        description: None,
+        is_public: true,
+        default_branch: "main".to_string(),
+        created_at: now,
+        updated_at: now,
+        disk_path: disk_path.to_string(),
+        forked_from: None,
+        machine_id: None,
+    })
+    .await
+    .expect("seed hosted repo row");
+}
+
 /// Build an [`AppState`] over a real, migrated Postgres pool (from `#[sqlx::test]`).
 /// Runs the schema migrations first, because the per-test database starts empty.
 ///

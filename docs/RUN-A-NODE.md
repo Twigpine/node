@@ -151,6 +151,10 @@ The peer's announced URL must be on the list, that URL must answer with the peer
 
 When upgrading, add any other node whose new repos you want to mirror. A refused sync is logged with `peer is not a configured mirror origin` and is not retried by itself; after listing the node, run a sync trigger or wait for its next push. Mirrors that already have a recorded origin keep syncing from it, and the list does not correct an origin that was recorded wrongly before the upgrade.
 
+### Mirrors are read-only
+
+A node refuses pushes, pull request merges, and opening or closing issues on a repo it only mirrors, with a `409`. Each sync replaces the mirror's refs with the origin's, so those changes would be lost. Make them on the node that hosts the repo.
+
 ### Peer mirror visibility
 
 When an upgraded mirror verifies that its recorded origin no longer serves a repo publicly or now has withheld paths, the mirror stops serving the whole repo. A later signed confirmation that the repo is fully public lifts that hold, but does not override local quarantine. Checks run during sync and in the background, including without a ref update or with auto-sync disabled. Larger mirror sets take more than one sweep tick to check.
