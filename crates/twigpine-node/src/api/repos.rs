@@ -24012,7 +24012,8 @@ exit 0
                 f2a_log(&log)
                     .lines()
                     .any(|l| l.starts_with("log --all --raw"))
-                    && pid_file.exists()
+                    // The shell creates the file before it writes the pid.
+                    && std::fs::read_to_string(&pid_file).is_ok_and(|pid| !pid.is_empty())
             },
             "the re-derivation's walk, under the pin permit",
         )
@@ -26745,7 +26746,7 @@ mod commits_tags_tests {
 
         let uri = tags_uri("slow");
         let mut fut = Box::pin(call(&fx.state, None, Some(PEER), &uri));
-        let mut spawned = false;
+        let mut spawned = None;
         for _ in 0..500 {
             if tokio::time::timeout(Duration::from_millis(20), &mut fut)
                 .await
@@ -26753,17 +26754,15 @@ mod commits_tags_tests {
             {
                 panic!("the request finished before the git child could be observed");
             }
-            if pid_file.exists() {
-                spawned = true;
+            // The shell creates the file before it writes the pid.
+            spawned = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok());
+            if spawned.is_some() {
                 break;
             }
         }
-        assert!(spawned, "the fake git child must have started");
-        let pid: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let pid = spawned.expect("the fake git child must have started");
         assert_eq!(fx.state.git_read_semaphore.available_permits(), 0);
         assert!(caller_slot_is_taken(&fx));
 
