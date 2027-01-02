@@ -348,8 +348,9 @@ pub fn parse_report_status(output: &[u8]) -> Option<(bool, Vec<(String, bool)>)>
     };
 
     let mut results = Vec::new();
+    // No trimming: a ref name may end in a Unicode space, and only an ASCII
+    // space separates it from the reason.
     for line in &lines[1..] {
-        let line = line.trim();
         if line.is_empty() {
             break;
         }
@@ -357,7 +358,7 @@ pub fn parse_report_status(output: &[u8]) -> Option<(bool, Vec<(String, bool)>)>
             results.push((rest.to_string(), true));
         } else if let Some(rest) = line.strip_prefix("ng ") {
             // "ng <refname> <reason>" — skip the reason
-            let ref_name = rest.split_whitespace().next()?.to_string();
+            let ref_name = rest.split(' ').next()?.to_string();
             results.push((ref_name, false));
         }
     }
@@ -1288,6 +1289,23 @@ mod tests {
                 ("refs/heads/third".to_string(), true),
             ],
             "the rejected ref must be distinguished from the accepted one"
+        );
+    }
+
+    /// Git allows Unicode spaces in a ref name, so only ASCII framing ends one.
+    #[test]
+    fn report_status_keeps_unicode_spaces_in_ref_names() {
+        let report = "unpack ok\nok refs/heads/end\u{3000}\nng refs/heads/mid\u{a0}dle non-fast-forward\nng refs/heads/end\u{85} refused\n";
+        let framed = format!("{:04x}\x01{report}0000", report.len() + 5);
+        let (unpack_ok, results) = parse_report_status(framed.as_bytes()).unwrap();
+        assert!(unpack_ok);
+        assert_eq!(
+            results,
+            [
+                ("refs/heads/end\u{3000}".to_string(), true),
+                ("refs/heads/mid\u{a0}dle".to_string(), false),
+                ("refs/heads/end\u{85}".to_string(), false),
+            ]
         );
     }
 
