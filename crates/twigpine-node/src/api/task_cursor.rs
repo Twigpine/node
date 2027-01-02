@@ -358,7 +358,9 @@ mod tests {
         let body = token.split('.').nth(2).expect("token has a body part");
         let raw = URL_SAFE_NO_PAD.decode(body).unwrap();
         let as_text = String::from_utf8_lossy(&raw);
-        for secret in ["denied-task-id", "2026-01-03", "\"t\"", "\"i\""] {
+        // Long strings only: the body is random bytes, and a three-byte key such
+        // as `"i"` turns up in them by chance.
+        for secret in ["denied-task-id", "2026-01-03"] {
             assert!(
                 !as_text.contains(secret),
                 "token body must not carry {secret:?} in the clear: {as_text:?}"
