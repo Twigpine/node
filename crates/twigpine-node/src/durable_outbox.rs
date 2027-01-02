@@ -1308,6 +1308,7 @@ async fn heads_still_at_tip_bounded(
 /// leftover, and `Done` / `Nothing` only when every sibling is cancelled
 /// or gone. `Ok(Retry{..})` retries the bundle; `Err` propagates hard
 /// errors (e.g. proof-table failure) for the drain's `Err` retry arm.
+#[allow(clippy::too_many_arguments)]
 async fn run_effect_bundle(
     state: &AppState,
     req: &crate::db::ReceivePackRequest,
@@ -1316,18 +1317,10 @@ async fn run_effect_bundle(
     accepted_children: &[&PendingRefTransition],
     ok_ref_names: &std::collections::HashSet<String>,
     accepted_ordinal: i32,
+    // Resolved before any child is deleted, so neither the bundle nor the
+    // deferred tail does a fallible repo lookup after the cleanup.
+    repo: crate::db::RepoRecord,
 ) -> anyhow::Result<EffectsOutcome> {
-    // 5. Look up the repo for cert/webhook payload construction. If
-    //    the row is missing (deleted under us), bail with Retry so
-    //    the drain re-runs later when the cache is warm again.
-    let repo = match state.db.get_repo_by_id(&req.repo_id).await? {
-        Some(r) => r,
-        None => {
-            return Ok(EffectsOutcome::Retry {
-                last_error: format!("repo {} not found", req.repo_id),
-            });
-        }
-    };
     if state.db.archive_publication_pending(request_id).await? {
         if !archive_proves_publication(state, &repo, req, accepted_children).await? {
             return Ok(EffectsOutcome::Retry {
@@ -1800,30 +1793,11 @@ pub async fn apply_request_effects(
     // before their webhooks fire, drops webhook delivery on partial
     // completion and turns `partial_sibling_does_not_complete_without_webhooks` red.
     let bundle_owed = !accepted_children.is_empty();
-    // `Done` from the bundle is a proceed-to-gate sentinel, not the final
-    // outcome: request completion is decided by the phase-2 gate below.
-    if bundle_owed {
-        match run_effect_bundle(
-            state,
-            &req,
-            request_id,
-            &children,
-            &accepted_children,
-            &ok_ref_names,
-            accepted_ordinal,
-        )
-        .await
-        {
-            Ok(EffectsOutcome::Done) => {}
-            Ok(other) => return Ok(other),
-            Err(e) => return Err(e),
-        }
-    }
-
-    // Resolve the repo before the announcement claim is consumed. The
-    // deferred tail takes this record by value and does no further lookup,
-    // so a lookup failure here can still leave the announcement owed (a
-    // repeated announcement is harmless; a lost one is not).
+    // Resolve the repo once, before any destructive step: `run_effect_bundle`
+    // deletes the accepted children, and neither the bundle nor the deferred
+    // tail may do a fallible lookup after that cleanup or after the claim. A
+    // failed resolve here leaves the request retryable with everything still
+    // owed (a repeated announcement is harmless; a lost one is not).
     let repo = if bundle_owed {
         match state.db.get_repo_by_id(&req.repo_id).await {
             Ok(Some(r)) => Some(r),
@@ -1837,6 +1811,26 @@ pub async fn apply_request_effects(
     } else {
         None
     };
+    // `Done` from the bundle is a proceed-to-gate sentinel, not the final
+    // outcome: request completion is decided by the phase-2 gate below.
+    if let Some(repo) = &repo {
+        match run_effect_bundle(
+            state,
+            &req,
+            request_id,
+            &children,
+            &accepted_children,
+            &ok_ref_names,
+            accepted_ordinal,
+            repo.clone(),
+        )
+        .await
+        {
+            Ok(EffectsOutcome::Done) => {}
+            Ok(other) => return Ok(other),
+            Err(e) => return Err(e),
+        }
+    }
 
     // Phase 2 — request completion gate. Wait (without retry accounting)
     // while a reconcile-resolvable sibling remains (`prepared`/`uncertain`
@@ -4171,6 +4165,50 @@ mod drain_tests {
         assert_eq!(next_announcement(&mut rx, 3).await, None);
     }
 
+    /// The deferred tail takes the resolved repo record by value: no
+    /// `get_repo_by_id` runs after child cleanup or after the claim. With the
+    /// repo row gone, a tail that still looked the repo up would log "repo row
+    /// missing" and skip the broadcast, so re-adding that lookup turns this red.
+    #[sqlx::test]
+    async fn deferred_tail_announces_from_the_resolved_repo_record(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, sha) =
+            recovered_push(pool, tmp.path(), (request_state::RECEIVED, None), false).await;
+        let req = state
+            .db
+            .get_receive_pack_request(RECOVERED)
+            .await
+            .unwrap()
+            .unwrap();
+        let repo = state
+            .db
+            .get_repo_by_id(&req.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let children = state
+            .db
+            .list_pending_ref_transitions_for_request(RECOVERED)
+            .await
+            .unwrap();
+        let accepted: Vec<&PendingRefTransition> = children
+            .iter()
+            .filter(|c| c.state == pending_state::APPLIED)
+            .collect();
+        // Any repo lookup inside the tail now fails.
+        sqlx::query("DELETE FROM repos WHERE id = $1")
+            .bind(&req.repo_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let mut rx = state.ref_update_tx.subscribe();
+        spawn_deferred_tail(&state, &req, &accepted, repo);
+        assert_eq!(
+            next_announcement(&mut rx, 20).await,
+            Some(("refs/heads/main".to_string(), sha))
+        );
+    }
+
     /// A failed child cleanup must not reach the sibling-wait branch: that
     /// branch relies on the accepted refs having been deleted, so keeping them
     /// would announce the same ref again on every drain pass.
@@ -5945,6 +5983,12 @@ mod drain_tests {
         let accepted: Vec<&PendingRefTransition> = children.iter().collect();
         let ok_ref_names: std::collections::HashSet<String> =
             ["refs/heads/main".to_string()].into_iter().collect();
+        let repo = state
+            .db
+            .get_repo_by_id(&req.repo_id)
+            .await
+            .unwrap()
+            .expect("repo row exists");
 
         // Pass 1 records the push event (count 0 → 1) and adds 0.05 to the
         // trust already earned.
@@ -5956,6 +6000,7 @@ mod drain_tests {
             &accepted,
             &ok_ref_names,
             0,
+            repo.clone(),
         )
         .await
         .expect("first bundle");
@@ -5989,6 +6034,7 @@ mod drain_tests {
             &accepted,
             &ok_ref_names,
             0,
+            repo.clone(),
         )
         .await
         .expect("second bundle");
