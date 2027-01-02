@@ -1433,6 +1433,10 @@ mod tests {
         for key in ["chain", "chain_id", "contracts"] {
             assert_eq!(info.get(key), expected.get(key), "{key}");
         }
+        assert!(
+            info.get("rpc_url").is_none(),
+            "the RPC URL must be omitted, not published as null: {info}"
+        );
         assert_eq!(
             info["arweave"],
             json!({"enabled": true, "irys_url": "https://devnet.irys.xyz"})
