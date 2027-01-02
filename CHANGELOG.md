@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.10.2](https://github.com/Twigpine/node/compare/v0.10.1...v0.10.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cli:** sign status, tree and ref reads, and bound the pins error body ([#930](https://github.com/Twigpine/node/issues/930)) ([918cce4](https://github.com/Twigpine/node/commit/918cce442fdea54886619328aa7535256407d146))
+* **node:** accept SHA-256 commit ids in the status API ([#973](https://github.com/Twigpine/node/issues/973)) ([3add37d](https://github.com/Twigpine/node/commit/3add37d25fbec2f8612f6f517bc43bc102fbdca5))
+* **node:** announce every push that recovery proves landed ([#975](https://github.com/Twigpine/node/issues/975)) ([8c5542f](https://github.com/Twigpine/node/commit/8c5542fbc908c574ab6b4b2ea1bd19ad9b5de3e2))
+* **node:** ask the chain RPC which chain it serves ([#969](https://github.com/Twigpine/node/issues/969)) ([54e47be](https://github.com/Twigpine/node/commit/54e47be6f28d3e9719837886c3e19d7e471d15a1))
+* **node:** bound the author check in close_issue ([#933](https://github.com/Twigpine/node/issues/933)) ([201bc99](https://github.com/Twigpine/node/commit/201bc99c605fe8e739b4564368d989d3ab5f55e3))
+* **node:** build a filtered fetch from one reading of the refs ([#949](https://github.com/Twigpine/node/issues/949)) ([4d5f842](https://github.com/Twigpine/node/commit/4d5f84274de0b85be3016153faf2c0471e533fea))
+* **node:** deduplicate HTTP ref-update notifications ([#941](https://github.com/Twigpine/node/issues/941)) ([a733e03](https://github.com/Twigpine/node/commit/a733e03b1514a7b679d441c948487e5cf5ab733c))
+* **node:** do not reject model releases over storage trouble ([#935](https://github.com/Twigpine/node/issues/935)) ([dc988a7](https://github.com/Twigpine/node/commit/dc988a78b615e70bb048bb97e6a0301988b8fc0b))
+* **node:** do not serve or certify a push the node died uploading ([#974](https://github.com/Twigpine/node/issues/974)) ([4c2f788](https://github.com/Twigpine/node/commit/4c2f78809429f53f3639f63d59ca805f707da4fa))
+* **node:** find an object by its CID when Pinata returned that same CID ([#956](https://github.com/Twigpine/node/issues/956)) ([81594a6](https://github.com/Twigpine/node/commit/81594a615601f9f96d07e7efbcc2b4aa6d91f097))
+* **node:** finish an unresolved fork on retry instead of deleting it ([#945](https://github.com/Twigpine/node/issues/945)) ([eea1f05](https://github.com/Twigpine/node/commit/eea1f052ccc06737806cfe25e5dcab5060d3561a))
+* **node:** free a purged repo's pin-source slots ([#972](https://github.com/Twigpine/node/issues/972)) ([8882848](https://github.com/Twigpine/node/commit/88828482837d96f826e6928fe7d35685cf695246))
+* **node:** give push notifications their own name lookup slots ([#959](https://github.com/Twigpine/node/issues/959)) ([1def990](https://github.com/Twigpine/node/commit/1def990170a05e1f71288380bfdaf8a36dcb24b9))
+* **node:** keep a bounty's escrow transaction hash ([#966](https://github.com/Twigpine/node/issues/966)) ([c078c7e](https://github.com/Twigpine/node/commit/c078c7eee77a99bf707a110ef14478644eb06e19))
+* **node:** keep comments posted by a short issue id ([#955](https://github.com/Twigpine/node/issues/955)) ([d768847](https://github.com/Twigpine/node/commit/d7688475e33bd045c8ced69119c76f657430eadb))
+* **node:** keep DHT DID records monotonic across expiry ([#940](https://github.com/Twigpine/node/issues/940)) ([f7620d0](https://github.com/Twigpine/node/commit/f7620d0ba5c7de1edb7ee2d24af52e731244b1ba))
+* **node:** label updates that arrived over HTTP in the event feed ([#977](https://github.com/Twigpine/node/issues/977)) ([c80bced](https://github.com/Twigpine/node/commit/c80bced668852dd458cb9a96715c06d4e21137a8))
+* **node:** let a reader named by bare key read the repo ([#952](https://github.com/Twigpine/node/issues/952)) ([ad92cbb](https://github.com/Twigpine/node/commit/ad92cbb508ee0465c7b4a155553235838570d6c3))
+* **node:** let a repo with hidden paths be mirrored once it has an issue ([#968](https://github.com/Twigpine/node/issues/968)) ([199ccab](https://github.com/Twigpine/node/commit/199ccab816d8aa6f4098e25d4a07112e00920c85))
+* **node:** list a repo's bounties for either spelling of its owner ([#954](https://github.com/Twigpine/node/issues/954)) ([402e62a](https://github.com/Twigpine/node/commit/402e62acb89c716c8191ef7b55ae84bc9a99164e))
+* **node:** make git HEAD follow the repo's default branch ([#950](https://github.com/Twigpine/node/issues/950)) ([fc989c9](https://github.com/Twigpine/node/commit/fc989c9287bffdd5bce6d6b6050e4eac81deee62))
+* **node:** match the refUpdates subscription filter in either owner spelling ([#958](https://github.com/Twigpine/node/issues/958)) ([745efc4](https://github.com/Twigpine/node/commit/745efc4d5ac62249bb6a046167d10a9867c4b8e5))
+* **node:** recheck push authorization after acquiring write lock ([#942](https://github.com/Twigpine/node/issues/942)) ([fc0129b](https://github.com/Twigpine/node/commit/fc0129ba536bbe417679eedc6a928d48ebca434f))
+* **node:** record a mirror's real default branch ([#957](https://github.com/Twigpine/node/issues/957)) ([7d9ea84](https://github.com/Twigpine/node/commit/7d9ea846f35a40e57660c5f69a9cc9a86fd0c8a4))
+* **node:** refuse a fork whose source changed visibility while it was copied ([#948](https://github.com/Twigpine/node/issues/948)) ([8e1d3da](https://github.com/Twigpine/node/commit/8e1d3da3f8f7dc4be0d06d532ab3efab2aed855e))
+* **node:** report peer lookup errors, count label characters, warn on a bad close limit ([#931](https://github.com/Twigpine/node/issues/931)) ([9d1f570](https://github.com/Twigpine/node/commit/9d1f5707c40b9a7520951b2fa4b7aee63564e5ff))
+* **node:** send nothing to a webhook whose event list is unreadable ([#964](https://github.com/Twigpine/node/issues/964)) ([56f640a](https://github.com/Twigpine/node/commit/56f640aaca55025289d9974981e8b5a0417329bf))
+* **node:** stop an unanswering peer from stalling push notifications ([#928](https://github.com/Twigpine/node/issues/928)) ([40d2f5e](https://github.com/Twigpine/node/commit/40d2f5e0683f64b2594f233c808faaa943adff0e))
+* **node:** stop publishing the chain RPC URL ([#970](https://github.com/Twigpine/node/issues/970)) ([35caad9](https://github.com/Twigpine/node/commit/35caad9ef4030b9250346e46db05d303c1fa0e27))
+* **node:** stop unsigned gossip events from queueing a sync ([#943](https://github.com/Twigpine/node/issues/943)) ([cd1fb08](https://github.com/Twigpine/node/commit/cd1fb08810e895fe99862ac944c74dfd7574c5d4))
+* **node:** stop unsigned sync notifies from queueing a sync ([#944](https://github.com/Twigpine/node/issues/944)) ([0a95ecf](https://github.com/Twigpine/node/commit/0a95ecf6cc610889141822dbecd8f642401f4226))
+* **node:** store a push whose report leaves out a ref ([#976](https://github.com/Twigpine/node/issues/976)) ([0451fae](https://github.com/Twigpine/node/commit/0451fae42c3282bae880ed21705e966bcc031084))
+* **node:** treat local gossip and mirror config failures as retryable ([#932](https://github.com/Twigpine/node/issues/932)) ([a243844](https://github.com/Twigpine/node/commit/a2438442b5c1d0df88343974cd692da65a4552f3))
+
+
+### Performance Improvements
+
+* **node:** check pushed branch tips with one git process ([#929](https://github.com/Twigpine/node/issues/929)) ([11415ff](https://github.com/Twigpine/node/commit/11415ff8c6f4c3bf85cd3498c079cd39bba5a306))
+* **node:** drain the sync queue instead of ten repos per poll ([#953](https://github.com/Twigpine/node/issues/953)) ([294b946](https://github.com/Twigpine/node/commit/294b946153055467cd513c5cd775b218a0204496))
+* **node:** probe peers concurrently in the gossip round ([#951](https://github.com/Twigpine/node/issues/951)) ([9aa5c6b](https://github.com/Twigpine/node/commit/9aa5c6ba1b32382ecdee5ef27c7caaed794dee36))
+* **node:** skip tag chain reads when only blob paths are needed ([#934](https://github.com/Twigpine/node/issues/934)) ([7f8139f](https://github.com/Twigpine/node/commit/7f8139f68cfd3139b337c93a26bc115e9d7142bc))
+
 ## [0.10.1](https://github.com/Twigpine/node/compare/v0.10.0...v0.10.1) (2026-12-28)
 
 
