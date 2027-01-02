@@ -198,6 +198,21 @@ async fn reconcile_prepared_page(
             }
         };
         let disk_path = std::path::Path::new(&repo.disk_path);
+        // The refs below are read straight from disk. A tree whose write was
+        // never confirmed has to go back to the stored archive first, or a push
+        // that was never published would count as landed.
+        if crate::git::repo_store::live_tree_publish_unresolved(disk_path) {
+            if let Err(e) = state.repo_store.acquire(&repo.owner_did, &repo.name).await {
+                tracing::warn!(
+                    err = %e,
+                    repo_id = %repo_id,
+                    row_count = repo_rows.len(),
+                    "reconcile: local tree is unconfirmed and could not be refreshed; \
+                     leaving prepared rows untouched"
+                );
+                continue;
+            }
+        }
         // Bounded: startup awaits reconcile before serving, so a hung
         // `for-each-ref` would hold the boot past the nonfatal error arm
         // below. Expiry fails the same way (rows untouched) as any other
@@ -1316,9 +1331,7 @@ async fn run_effect_bundle(
             });
         }
     };
-    if !state.config.bundler_url.is_empty()
-        && state.db.archive_publication_pending(request_id).await?
-    {
+    if state.db.archive_publication_pending(request_id).await? {
         if !archive_proves_publication(state, &repo, req, accepted_children).await? {
             return Ok(EffectsOutcome::Retry {
                 last_error: "repo archive publication not confirmed".into(),
@@ -2378,10 +2391,24 @@ mod drain_tests {
     #[cfg(feature = "s3")]
     #[sqlx::test]
     async fn signed_anchor_recovers_publication_from_the_archive(pool: sqlx::PgPool) {
+        effects_wait_for_the_archive(pool, "https://bundler.example").await;
+    }
+
+    /// A process killed between committing the outcome and uploading the repo
+    /// leaves a push nobody published. It must earn no certificate, push event
+    /// or trust until the archive holds it, whether or not anchoring is on.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn effects_wait_for_the_archive_without_a_bundler(pool: sqlx::PgPool) {
+        effects_wait_for_the_archive(pool, "").await;
+    }
+
+    #[cfg(feature = "s3")]
+    async fn effects_wait_for_the_archive(pool: sqlx::PgPool, bundler_url: &str) {
         use crate::git::repo_store::{tests as repo_store_tests, RepoStore};
 
         let mut state = crate::test_support::test_state_with(pool.clone(), |cfg| {
-            cfg.bundler_url = "https://bundler.example".into();
+            cfg.bundler_url = bundler_url.into();
         })
         .await;
         let tmp = tempfile::tempdir().unwrap();
@@ -2407,6 +2434,12 @@ mod drain_tests {
             parsed_report_ok(&[(&row.ref_name, true)]),
         )
         .await;
+        state.db.register_agent(&row.pusher_did, &[]).await.unwrap();
+        state
+            .db
+            .update_trust_score(&row.pusher_did, 0.6)
+            .await
+            .unwrap();
         sqlx::query("UPDATE receive_pack_requests SET archive_pending = TRUE WHERE id = $1")
             .bind(&row.request_id)
             .execute(&pool)
@@ -2426,6 +2459,29 @@ mod drain_tests {
                 .unwrap(),
             EffectsOutcome::Retry { .. }
         ));
+        assert_eq!(
+            state
+                .db
+                .count_push_events(&row.repo_id, &row.new_sha, &row.pusher_did)
+                .await
+                .unwrap(),
+            0,
+            "an unpublished push records no push event"
+        );
+        assert!(
+            state
+                .db
+                .list_ref_certificates(&row.repo_id, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an unpublished push earns no certificate"
+        );
+        assert_eq!(
+            state.db.get_trust_score(&row.pusher_did).await.unwrap(),
+            0.6,
+            "an unpublished push earns no trust"
+        );
         archive
             .upload(
                 &repo_store_tests::owner_slug_of(&row.pusher_did),
@@ -2450,11 +2506,34 @@ mod drain_tests {
         assert_eq!(
             state
                 .db
+                .count_push_events(&row.repo_id, &row.new_sha, &row.pusher_did)
+                .await
+                .unwrap(),
+            1,
+            "the published push records exactly one push event"
+        );
+        let certs = state
+            .db
+            .list_ref_certificates(&row.repo_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(certs.len(), 1, "the published push earns one certificate");
+        assert_eq!(
+            certs[0].pusher_did, row.pusher_did,
+            "the certificate carries the original pusher DID"
+        );
+        assert!(
+            (state.db.get_trust_score(&row.pusher_did).await.unwrap() - 0.65).abs() < 1e-9,
+            "the published push credits trust once"
+        );
+        assert_eq!(
+            state
+                .db
                 .pending_signed_anchors(&state.node_did.to_string())
                 .await
                 .unwrap()
                 .len(),
-            1
+            usize::from(!bundler_url.is_empty())
         );
     }
 
@@ -4274,6 +4353,72 @@ mod drain_tests {
             .await
             .expect("create_repo");
         repo_id
+    }
+
+    /// Startup after a process was killed mid-push: the ref is on disk behind an
+    /// unconfirmed marker. Only the stored archive says whether it landed.
+    #[cfg(feature = "s3")]
+    async fn reconcile_a_killed_push(pool: sqlx::PgPool, uploaded: bool) {
+        use crate::git::repo_store::{self, tests as repo_store_tests, RepoStore};
+
+        let mut state = crate::test_support::test_state(pool.clone()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = repo_store_tests::S3Mock::start().await;
+        let archive = repo_store_tests::mock_tigris(&mock);
+        state.repo_store =
+            RepoStore::for_testing_with_tigris(tmp.path().to_path_buf(), pool, archive.clone());
+        let (owner, name) = ("did:key:z6owner", "reconcile-test");
+        let live = repo_store::validated_repo_disk_path(tmp.path(), owner, name).unwrap();
+        crate::git::store::init_bare(&live).unwrap();
+        let slug = repo_store_tests::owner_slug_of(owner);
+        let upload = || {
+            archive.upload(
+                &slug,
+                name,
+                &live,
+                crate::git::publish::UploadPrecondition::Unconditional,
+            )
+        };
+        upload().await.unwrap();
+
+        let request_id = "req-killed-push";
+        let sha = seed_ref_on_bare(&live, "refs/heads/main");
+        let repo_id = seed_repo_row(&state, live.to_str().unwrap()).await;
+        seed_parent_request(&state.db, request_id, &repo_id, vec![0xb7; 32]).await;
+        let mut row = make_row(&repo_id, "refs/heads/main", &"0".repeat(40), &sha);
+        row.request_id = request_id.to_string();
+        row.state = pending_state::PREPARED.to_string();
+        row.applied_at = None;
+        state
+            .db
+            .insert_pending_ref_transition_for_test(&row)
+            .await
+            .unwrap();
+        stage_marker(&live, request_id, &[0xb7; 32]).await;
+        if uploaded {
+            upload().await.unwrap();
+        }
+        repo_store::quarantine_local_tree(&live, name, None);
+
+        let promoted = reconcile_prepared_from_disk(state.clone(), 100)
+            .await
+            .unwrap();
+        assert_eq!(promoted, usize::from(uploaded));
+        let tip = crate::git::store::read_ref(&live, "refs/heads/main").unwrap();
+        assert_eq!(tip, uploaded.then_some(sha));
+        mock.shutdown();
+    }
+
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn reconcile_ignores_a_killed_push_that_was_never_uploaded(pool: sqlx::PgPool) {
+        reconcile_a_killed_push(pool, false).await;
+    }
+
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn reconcile_promotes_a_killed_push_that_was_uploaded(pool: sqlx::PgPool) {
+        reconcile_a_killed_push(pool, true).await;
     }
 
     #[sqlx::test]
