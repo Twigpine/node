@@ -5376,6 +5376,23 @@ impl Db {
             .await?;
         }
 
+        // A full pin-source set may have turned a live repo away, and being full is
+        // what keeps the resolver's scan fallback on. Freeing a slot below would end
+        // that, so leave the unknown-repo marker that keeps it on.
+        sqlx::query(
+            "INSERT INTO pin_source_failures (sha256_hex, repo_id)
+             SELECT s.sha256_hex, '' FROM pin_repo_sources s
+             JOIN pinned_cids p ON p.sha256_hex = s.sha256_hex
+             WHERE s.repo_id = $1
+               AND (SELECT count(*) FROM pin_repo_sources c
+                    WHERE c.sha256_hex = s.sha256_hex) >= $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(MAX_PIN_SOURCES)
+        .execute(&mut *tx)
+        .await?;
+
         // Direct children keyed on repos.id.
         for table in [
             "push_events",
@@ -5393,6 +5410,8 @@ impl Db {
             "repo_icaptcha_proofs",
             "status_claims",
             "repo_push_events",
+            "pin_repo_sources",
+            "pin_source_failures",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE repo_id = $1"
@@ -10726,32 +10745,51 @@ impl Db {
     /// insert (U3, #173), so the clear cannot drift across the four call sites or land
     /// without the row it describes.
     ///
-    /// The clear is gated on `rows_affected() > 0` because the INSERT is a no-op in two
+    /// The clear is gated on the insert actually adding a row because the INSERT is a no-op in two
     /// ordinary cases: the `(oid, repo)` pair already exists (`ON CONFLICT DO NOTHING`)
     /// and the source set is at cap (the count guard). The skip path calls this for
     /// EVERY already-pinned object, and on a requeue pass that list is the whole-repo
     /// enumeration, so an unconditional clear meant the next coalesced push from a repo
     /// already in the set wiped the marker for every object in the repo without
-    /// recording anything (round 11 regression). The residual, which the gate does not
-    /// close: the marker is per-object, not per-(object, repo), so a GENUINE record from
-    /// a third repo C still clears a marker that repo A's failed record set. That is the
-    /// deliberate cost of a single boolean; closing it needs a per-(oid, repo) marker
-    /// table, and it fails in the safe direction (the marker only ever ADDS the scan
-    /// fallback, never removes a source the resolver already tries).
+    /// recording anything (round 11 regression).
+    ///
+    /// A record the cap REFUSES is the opposite: it leaves a marker naming this
+    /// `(oid, repo)` pair, so the refusal stays known when a later purge frees a slot
+    /// and the source set drops below the cap. Without it, a purge racing a refusal
+    /// could leave the set below-cap and unmarked, and the resolver would treat it as
+    /// complete and 404 the refused repo's public copy. The markers are per-pair (v24),
+    /// so only a later successful record from the same repo clears this one, and a purge
+    /// of that repo deletes it.
     pub async fn record_pin_source(&self, sha256_hex: &str, repo_id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let inserted = sqlx::query(
-            "INSERT INTO pin_repo_sources (sha256_hex, repo_id)
-             SELECT $1, $2
-             WHERE (SELECT count(*) FROM pin_repo_sources WHERE sha256_hex = $1) < $3
-             ON CONFLICT DO NOTHING",
+        let row = sqlx::query(
+            "WITH prior AS (
+                 SELECT count(*) AS n FROM pin_repo_sources WHERE sha256_hex = $1
+             ),
+             present AS (
+                 SELECT EXISTS (
+                     SELECT 1 FROM pin_repo_sources
+                     WHERE sha256_hex = $1 AND repo_id = $2
+                 ) AS already
+             ),
+             ins AS (
+                 INSERT INTO pin_repo_sources (sha256_hex, repo_id)
+                 SELECT $1, $2 FROM prior WHERE prior.n < $3
+                 ON CONFLICT DO NOTHING
+                 RETURNING 1
+             )
+             SELECT (SELECT count(*) FROM ins) AS inserted,
+                    (SELECT n FROM prior) AS source_count,
+                    (SELECT already FROM present) AS already",
         )
         .bind(sha256_hex)
         .bind(repo_id)
         .bind(MAX_PIN_SOURCES)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_one(&mut *tx)
+        .await?;
+        let inserted: i64 = row.get("inserted");
+        let source_count: i64 = row.get("source_count");
+        let already: bool = row.get("already");
         if inserted > 0 {
             // Clears THIS repo's failure only (#173 round 12). A boolean per object meant
             // repo C's genuine record wiped the marker repo B's failure set, and the
@@ -10761,6 +10799,23 @@ impl Db {
                 .bind(repo_id)
                 .execute(&mut *tx)
                 .await?;
+        } else if !already && source_count >= MAX_PIN_SOURCES {
+            // The cap refused this source, so record that its copy is missing. Being at
+            // the cap hides this refusal while the set stays full, but a later purge can
+            // free a slot: without this marker the set then looks complete and the
+            // resolver drops the scan fallback that finds this repo's copy. A marker names
+            // the pair, so a later successful record from this repo clears it, and a purge
+            // of it deletes it.
+            sqlx::query(
+                "INSERT INTO pin_source_failures (sha256_hex, repo_id)
+                 SELECT $1, $2
+                 WHERE EXISTS (SELECT 1 FROM pinned_cids WHERE sha256_hex = $1)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(sha256_hex)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -10841,18 +10896,34 @@ impl Db {
         .bind(repo_id)
         .execute(&mut *tx)
         .await?;
-        let inserted = sqlx::query(
-            "INSERT INTO pin_repo_sources (sha256_hex, repo_id)
-             SELECT $1, $2
-             WHERE (SELECT count(*) FROM pin_repo_sources WHERE sha256_hex = $1) < $3
-             ON CONFLICT DO NOTHING",
+        let row = sqlx::query(
+            "WITH prior AS (
+                 SELECT count(*) AS n FROM pin_repo_sources WHERE sha256_hex = $1
+             ),
+             present AS (
+                 SELECT EXISTS (
+                     SELECT 1 FROM pin_repo_sources
+                     WHERE sha256_hex = $1 AND repo_id = $2
+                 ) AS already
+             ),
+             ins AS (
+                 INSERT INTO pin_repo_sources (sha256_hex, repo_id)
+                 SELECT $1, $2 FROM prior WHERE prior.n < $3
+                 ON CONFLICT DO NOTHING
+                 RETURNING 1
+             )
+             SELECT (SELECT count(*) FROM ins) AS inserted,
+                    (SELECT n FROM prior) AS source_count,
+                    (SELECT already FROM present) AS already",
         )
         .bind(sha256_hex)
         .bind(repo_id)
         .bind(MAX_PIN_SOURCES)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_one(&mut *tx)
+        .await?;
+        let inserted: i64 = row.get("inserted");
+        let source_count: i64 = row.get("source_count");
+        let already: bool = row.get("already");
         if inserted > 0 {
             // Clears THIS repo's failure only (#173 round 12). A boolean per object meant
             // repo C's genuine record wiped the marker repo B's failure set, and the
@@ -10862,6 +10933,19 @@ impl Db {
                 .bind(repo_id)
                 .execute(&mut *tx)
                 .await?;
+        } else if !already && source_count >= MAX_PIN_SOURCES {
+            // A capped refusal leaves this repo's pair marked, so a later purge freeing a
+            // slot cannot make the set look complete while this copy is still missing.
+            sqlx::query(
+                "INSERT INTO pin_source_failures (sha256_hex, repo_id)
+                 SELECT $1, $2
+                 WHERE EXISTS (SELECT 1 FROM pinned_cids WHERE sha256_hex = $1)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(sha256_hex)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -10969,24 +11053,53 @@ impl Db {
         .bind(repo_id)
         .execute(&mut *tx)
         .await?;
-        let inserted = sqlx::query(
-            "INSERT INTO pin_repo_sources (sha256_hex, repo_id)
-             SELECT $1, $2
-             WHERE (SELECT count(*) FROM pin_repo_sources WHERE sha256_hex = $1) < $3
-             ON CONFLICT DO NOTHING",
+        let row = sqlx::query(
+            "WITH prior AS (
+                 SELECT count(*) AS n FROM pin_repo_sources WHERE sha256_hex = $1
+             ),
+             present AS (
+                 SELECT EXISTS (
+                     SELECT 1 FROM pin_repo_sources
+                     WHERE sha256_hex = $1 AND repo_id = $2
+                 ) AS already
+             ),
+             ins AS (
+                 INSERT INTO pin_repo_sources (sha256_hex, repo_id)
+                 SELECT $1, $2 FROM prior WHERE prior.n < $3
+                 ON CONFLICT DO NOTHING
+                 RETURNING 1
+             )
+             SELECT (SELECT count(*) FROM ins) AS inserted,
+                    (SELECT n FROM prior) AS source_count,
+                    (SELECT already FROM present) AS already",
         )
         .bind(sha256_hex)
         .bind(repo_id)
         .bind(MAX_PIN_SOURCES)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_one(&mut *tx)
+        .await?;
+        let inserted: i64 = row.get("inserted");
+        let source_count: i64 = row.get("source_count");
+        let already: bool = row.get("already");
         if inserted > 0 {
             sqlx::query("DELETE FROM pin_source_failures WHERE sha256_hex = $1 AND repo_id = $2")
                 .bind(sha256_hex)
                 .bind(repo_id)
                 .execute(&mut *tx)
                 .await?;
+        } else if !already && source_count >= MAX_PIN_SOURCES {
+            // A capped refusal leaves this repo's pair marked, so a later purge freeing a
+            // slot cannot make the set look complete while this copy is still missing.
+            sqlx::query(
+                "INSERT INTO pin_source_failures (sha256_hex, repo_id)
+                 SELECT $1, $2
+                 WHERE EXISTS (SELECT 1 FROM pinned_cids WHERE sha256_hex = $1)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(sha256_hex)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -19131,6 +19244,135 @@ mod dedup_db_tests {
                 "repo_id-keyed child ({table}) must be deleted"
             );
         }
+    }
+
+    /// A purged repo gives back its source slots. Only an object whose set was full
+    /// is marked incomplete by that: a later source may have been turned away.
+    #[sqlx::test]
+    async fn delete_repo_by_id_frees_its_pin_source_slots(pool: PgPool) {
+        let db = db(pool).await;
+        let at = "2026-01-01T00:00:00Z";
+        for id in ["gone", "kept"] {
+            db.create_repo(&rec(id, "did:key:z6MkPinSourceOwner", id, "d", at, at))
+                .await
+                .unwrap();
+        }
+        for oid in ["full", "roomy", "failed"] {
+            db.record_pinned_cid(oid, oid, Some("kept")).await.unwrap();
+            db.record_pin_source(oid, "kept").await.unwrap();
+        }
+        for oid in ["full", "roomy"] {
+            db.record_pin_source(oid, "gone").await.unwrap();
+        }
+        db.mark_pin_sources_incomplete("failed", "gone")
+            .await
+            .unwrap();
+        for i in 2..super::MAX_PIN_SOURCES {
+            db.record_pin_source("full", &format!("other-{i}"))
+                .await
+                .unwrap();
+        }
+        assert!(db.pin_sources_at_cap("full").await.unwrap());
+
+        assert_eq!(db.delete_repo_by_id("gone").await.unwrap(), 1);
+
+        assert_eq!(db.pin_sources_for_oid("roomy").await.unwrap(), ["kept"]);
+        assert!(!db.pin_sources_at_cap("full").await.unwrap());
+        for (oid, incomplete) in [("full", true), ("roomy", false), ("failed", false)] {
+            assert_eq!(
+                db.pin_sources_incomplete(oid).await.unwrap(),
+                incomplete,
+                "{oid}"
+            );
+        }
+        // The freed slot is usable, and filling it does not hide the missing source.
+        db.record_pin_source("full", "new").await.unwrap();
+        assert!(db
+            .pin_sources_for_oid("full")
+            .await
+            .unwrap()
+            .contains(&"new".to_string()));
+        assert!(db.pin_sources_incomplete("full").await.unwrap());
+    }
+
+    /// A record the cap refuses leaves a marker for its `(oid, repo)` pair, so a later
+    /// shrink of the source set (a purge freeing a slot) cannot make the set look
+    /// complete and 404 that repo's copy. A duplicate record from a repo already in a
+    /// full set is not a refusal and leaves no marker.
+    #[sqlx::test]
+    async fn record_pin_source_marks_a_capped_refusal(pool: PgPool) {
+        let db = db(pool).await;
+        let at = "2026-01-01T00:00:00Z";
+        db.create_repo(&rec(
+            "kept",
+            "did:key:z6MkPinSourceOwner",
+            "kept",
+            "d",
+            at,
+            at,
+        ))
+        .await
+        .unwrap();
+        db.record_pinned_cid("capped", "capped", Some("kept"))
+            .await
+            .unwrap();
+        for i in 0..super::MAX_PIN_SOURCES {
+            db.record_pin_source("capped", &format!("source-{i}"))
+                .await
+                .unwrap();
+        }
+        assert!(db.pin_sources_at_cap("capped").await.unwrap());
+        assert!(
+            !db.pin_sources_incomplete("capped").await.unwrap(),
+            "a full set with every source recorded is complete"
+        );
+
+        // A re-push from a repo already in the set is a no-op, not a refusal.
+        db.record_pin_source("capped", "source-0").await.unwrap();
+        assert!(
+            !db.pin_sources_incomplete("capped").await.unwrap(),
+            "an already-recorded source is not a refused one"
+        );
+
+        // A new repo at the cap is refused; the refusal is recorded durably.
+        db.record_pin_source("capped", "refused").await.unwrap();
+        assert!(
+            !db.pin_sources_for_oid("capped")
+                .await
+                .unwrap()
+                .contains(&"refused".to_string()),
+            "the refused source is not in the capped set"
+        );
+        assert!(
+            db.pin_sources_incomplete("capped").await.unwrap(),
+            "the refused source leaves a marker"
+        );
+
+        // Freeing a slot outside the purge path (which writes its own marker) must keep
+        // the signal: the set is below cap again but still missing `refused`.
+        sqlx::query(
+            "DELETE FROM pin_repo_sources WHERE sha256_hex = 'capped' AND repo_id = 'source-0'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(!db.pin_sources_at_cap("capped").await.unwrap());
+        assert!(
+            db.pin_sources_incomplete("capped").await.unwrap(),
+            "freeing a slot does not hide the earlier refusal"
+        );
+
+        // Once the refused repo records into the freed slot, its marker clears.
+        db.record_pin_source("capped", "refused").await.unwrap();
+        assert!(db
+            .pin_sources_for_oid("capped")
+            .await
+            .unwrap()
+            .contains(&"refused".to_string()));
+        assert!(
+            !db.pin_sources_incomplete("capped").await.unwrap(),
+            "the marker clears when the refused repo records"
+        );
     }
 
     fn fork_of(source: &RepoRecord, id: &str) -> RepoRecord {
