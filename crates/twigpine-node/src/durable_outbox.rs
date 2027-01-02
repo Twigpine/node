@@ -1674,10 +1674,15 @@ async fn run_effect_bundle(
         tracing::warn!(
             err = %e,
             request_id = %request_id,
-            "apply_request_effects: child cleanup failed; idempotent retry will pick them up on next pass"
+            "apply_request_effects: child cleanup failed; request left for retry"
         );
-        // Don't fail the request — the artifacts are in place and a
-        // future pass is harmless.
+        // The sibling-wait branch announces exactly the refs this pass deleted.
+        // Leaving an accepted child in place would announce it again on every
+        // drain pass, so keep the request retryable (and the claim owed) until
+        // cleanup succeeds.
+        return Ok(EffectsOutcome::Retry {
+            last_error: format!("child cleanup: {e}"),
+        });
     }
 
     Ok(EffectsOutcome::Done)
@@ -4160,6 +4165,65 @@ mod drain_tests {
             EffectsOutcome::AwaitingSiblings
         ));
         assert_eq!(next_announcement(&mut rx, 3).await, None);
+    }
+
+    /// A failed child cleanup must not reach the sibling-wait branch: that
+    /// branch relies on the accepted refs having been deleted, so keeping them
+    /// would announce the same ref again on every drain pass.
+    #[sqlx::test]
+    async fn a_failed_child_cleanup_does_not_repeat_an_announcement(pool: sqlx::PgPool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, sha) = recovered_push(
+            pool.clone(),
+            tmp.path(),
+            (request_state::RECEIVED, None),
+            true,
+        )
+        .await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION fail_child_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'transient child cleanup failure';
+             END;
+             $$;
+             CREATE TRIGGER fail_child_cleanup BEFORE DELETE ON pending_ref_transitions
+             FOR EACH ROW EXECUTE FUNCTION fail_child_cleanup();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut rx = state.ref_update_tx.subscribe();
+
+        // Cleanup failed: retry, and leave the announcement owed.
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::Retry { .. }
+        ));
+        assert_eq!(
+            next_announcement(&mut rx, 1).await,
+            None,
+            "an accepted child that survived cleanup must not be announced"
+        );
+        assert!(state.db.announce_pending(RECOVERED).await.unwrap());
+
+        // Once cleanup succeeds, the landed ref is announced exactly once.
+        sqlx::raw_sql("DROP TRIGGER fail_child_cleanup ON pending_ref_transitions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::AwaitingSiblings
+        ));
+        assert_eq!(
+            next_announcement(&mut rx, 20).await,
+            Some(("refs/heads/main".to_string(), sha))
+        );
+        assert!(matches!(
+            apply_request_effects(&state, RECOVERED).await.unwrap(),
+            EffectsOutcome::AwaitingSiblings
+        ));
+        assert_eq!(next_announcement(&mut rx, 1).await, None, "announced twice");
     }
 
     /// Proof is acked on success and blocks purge until acked. Removing

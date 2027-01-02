@@ -5051,11 +5051,18 @@ pub async fn git_receive_pack(
                     .ok()
                     .flatten()
                     .unwrap_or(fallback);
-                // Claimed only once the push is durable. A process that dies
-                // before then leaves the announcement to the recovery drain.
+                // One confirmation-and-claim gate before the tail. An
+                // unconfirmed verdict is left to the recovery drain: the tail
+                // waits for the verdict again and must not be able to announce
+                // later without ever owning the claim.
                 let durability = Some(durability_slot);
-                if publish_durability_confirmed(&durability, durability_wait(&state)).await
-                    && !crate::durable_outbox::claim_announcement(&state.db, &request_id).await
+                if !tail_announcement_claimed(
+                    &durability,
+                    durability_wait(&state),
+                    &state.db,
+                    &request_id,
+                )
+                .await
                 {
                     return;
                 }
@@ -5406,6 +5413,22 @@ async fn publish_durability_confirmed(
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+/// May this live tail announce? Only when the publish is confirmed AND this
+/// caller owns the announcement. One gate for both: `post_receive_replication_tail`
+/// waits for the verdict on its own, so an unconfirmed verdict that still
+/// reached the tail could turn into an announcement with no claim behind it.
+async fn tail_announcement_claimed(
+    slot: &Option<Arc<std::sync::Mutex<Option<crate::git::repo_store::ReleaseOutcome>>>>,
+    wait: std::time::Duration,
+    db: &crate::db::Db,
+    request_id: &str,
+) -> bool {
+    if !publish_durability_confirmed(slot, wait).await {
+        return false;
+    }
+    crate::durable_outbox::claim_announcement(db, request_id).await
 }
 
 /// Chunk size for the batched post-receive writers below: bounded per
@@ -8179,6 +8202,45 @@ mod tests {
                 "{refused:?} is not a confirmed publish and must not admit the tail"
             );
         }
+    }
+
+    /// A live tail needs BOTH a confirmed publish and the announcement claim.
+    /// An unconfirmed verdict must leave the announcement owed for the recovery
+    /// drain rather than reach a tail that re-checks durability on its own.
+    #[sqlx::test]
+    async fn tail_announcement_claim_requires_a_confirmed_publish(pool: sqlx::PgPool) {
+        let state = crate::test_support::test_state(pool.clone()).await;
+        sqlx::query(
+            "INSERT INTO receive_pack_requests
+             (id, repo_id, pusher_did, node_did, request_bytes, request_bytes_hash,
+              state, attempt_count, last_error, created_at, announce_pending)
+             VALUES ('req-tail-gate', 'r', 'p', 'n', '', '', 'outcomes_committed', 0, NULL,
+                     '2026-12-01T00:00:00Z', TRUE)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let short = std::time::Duration::from_millis(30);
+
+        // No verdict within the bounded wait: no tail, and the claim stays owed.
+        let empty = Some(Arc::new(std::sync::Mutex::new(None)));
+        assert!(!tail_announcement_claimed(&empty, short, &state.db, "req-tail-gate").await);
+        assert!(state.db.announce_pending("req-tail-gate").await.unwrap());
+
+        // A refused verdict is the same.
+        let refused = Some(Arc::new(std::sync::Mutex::new(Some(
+            ReleaseOutcome::UploadUnknowable,
+        ))));
+        assert!(!tail_announcement_claimed(&refused, short, &state.db, "req-tail-gate").await);
+        assert!(state.db.announce_pending("req-tail-gate").await.unwrap());
+
+        // A confirmed publish takes the claim exactly once.
+        let released = Some(Arc::new(std::sync::Mutex::new(Some(
+            ReleaseOutcome::Released,
+        ))));
+        assert!(tail_announcement_claimed(&released, short, &state.db, "req-tail-gate").await);
+        assert!(!state.db.announce_pending("req-tail-gate").await.unwrap());
+        assert!(!tail_announcement_claimed(&released, short, &state.db, "req-tail-gate").await);
     }
 
     #[sqlx::test]
