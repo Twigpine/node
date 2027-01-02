@@ -897,10 +897,11 @@ impl RepoStore {
     ///
     /// The sidecar distinguishes these cases:
     ///
-    /// - no marker: the tree is a confirmed generation, hand it out;
+    /// - no marker, or this process's own running write: hand the tree out;
     /// - a marker naming an ATTEMPT: unresolved, reconcile it against the store
     ///   and refuse unless the store holds that attempt;
-    /// - a marker naming NO attempt: the write never reached object storage.
+    /// - a marker naming NO attempt: the write never reached object storage, or
+    ///   its process died before anything could say whether it did.
     ///   Refuse the live tree until it is replaced under the write lock;
     /// - an UNREADABLE sidecar: fail shut. That is the corrupt-marker case the
     ///   shape exists for, and it must not be the routine outcome of a
@@ -1507,7 +1508,29 @@ impl RepoStore {
                 "local tree for {owner_slug}/{repo_name} is quarantined and the refresh installed no confirmed replacement"
             )));
         }
-        Ok(guard)
+
+        // Only when there is a stored archive to go back to. Without one this
+        // tree is the only copy, and the next read uploads it, so refusing it
+        // after a crash would take the repo offline and protect nothing.
+        if !matches!(guard.publish_fence, UploadPrecondition::IfMatch(_)) {
+            return Ok(guard);
+        }
+        // On the blocking pool with the guard inside, so a cancelled acquire
+        // cannot leave a marker behind: the guard drops there and removes it.
+        let deadline = guard.lock_hold_deadline;
+        let (guard, marked) = guard
+            .run_blocking(deadline, |guard| mark_write_started(&guard.local_path))
+            .await
+            .context("write marker task failed")?;
+        match marked {
+            Some(Ok(())) => Ok(guard),
+            Some(Err(e)) => Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                "could not record the start of a write to {owner_slug}/{repo_name}: {e:#}"
+            ))),
+            None => Err(anyhow::Error::new(RepoUnavailable).context(format!(
+                "the lock-hold deadline passed before a write to {owner_slug}/{repo_name} started"
+            ))),
+        }
     }
 
     /// Test-only convenience for callers that do not insert a row.
@@ -2413,6 +2436,56 @@ struct QuarantineMarker {
     /// than quarantine, kept representable so a marker is never unparseable).
     attempt: Option<String>,
     at: chrono::DateTime<chrono::Utc>,
+    /// Set while a write is running: the process doing the writing. That process
+    /// keeps serving the tree and settles the marker itself when the write ends.
+    /// To any other process the writer died mid-write, and no code of its own
+    /// ran to say what it left behind, so the tree is unconfirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<String>,
+}
+
+/// Identifies this process in [`QuarantineMarker::writer`]. Random rather than a
+/// pid, which a restarted container gets again.
+fn this_process() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Record on disk that this process is about to write to the live tree, so a
+/// process killed before the write is settled leaves a marker behind. Nothing
+/// else can: `Drop` does not run on a kill.
+///
+/// Renamed into place because reads of the same tree go on during the write and
+/// a half-written marker would refuse them. Synced so that it also survives the
+/// machine going down.
+fn mark_write_started(local_path: &Path) -> Result<()> {
+    let path = quarantine_path(local_path).context("repository path has no parent")?;
+    let parent = path.parent().context("marker path has no parent")?;
+    let body = serde_json::to_vec(&QuarantineMarker {
+        attempt: None,
+        at: chrono::Utc::now(),
+        writer: Some(this_process().to_string()),
+    })?;
+    let staged = path.with_extension("quarantine.tmp");
+    let mut file = std::fs::File::create(&staged).context("creating the write marker")?;
+    std::io::Write::write_all(&mut file, &body).context("writing the write marker")?;
+    file.sync_all().context("syncing the write marker")?;
+    std::fs::rename(&staged, &path).context("installing the write marker")?;
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .context("syncing the repository directory")
+}
+
+/// Remove the marker [`mark_write_started`] left, and only that one: a marker
+/// that records an unresolved publish stays.
+fn clear_write_started(local_path: &Path, repo_name: &str) {
+    let ours = quarantine_path(local_path)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|body| serde_json::from_slice::<QuarantineMarker>(&body).ok())
+        .is_some_and(|marker| marker.writer.as_deref() == Some(this_process()));
+    if ours {
+        clear_quarantine(local_path, repo_name);
+    }
 }
 
 /// What the sidecar says about a live tree, when it says anything.
@@ -2467,6 +2540,7 @@ pub(crate) fn quarantine_local_tree(
     let marker = QuarantineMarker {
         attempt: attempt.map(|a| a.as_str().to_string()),
         at: chrono::Utc::now(),
+        writer: None,
     };
     let written = serde_json::to_vec(&marker)
         .map_err(|e| e.to_string())
@@ -2532,20 +2606,26 @@ pub(crate) fn clear_quarantine(local_path: &Path, repo_name: &str) {
 /// in-memory shadow for the markers that could not be written.
 fn read_quarantine(local_path: &Path) -> Option<Quarantine> {
     let path = quarantine_path(local_path)?;
-    match std::fs::read(&path) {
-        // An unparseable marker still means quarantined, and it means something
-        // NARROWER than "no attempt": nothing can say what it is waiting on, so
-        // it fails shut rather than resolving as a definite non-publication.
-        Ok(body) => Some(match serde_json::from_slice::<QuarantineMarker>(&body) {
-            Ok(marker) => Quarantine::Marker(marker),
-            Err(_) => Quarantine::Unreadable,
-        }),
-        Err(_) => unwritten_quarantines()
+    let unwritten = || {
+        unwritten_quarantines()
             .lock()
             .expect("quarantine map poisoned")
             .get(&path)
             .cloned()
-            .map(Quarantine::Marker),
+            .map(Quarantine::Marker)
+    };
+    match std::fs::read(&path) {
+        // An unparseable marker still means quarantined, and it means something
+        // NARROWER than "no attempt": nothing can say what it is waiting on, so
+        // it fails shut rather than resolving as a definite non-publication.
+        Ok(body) => match serde_json::from_slice::<QuarantineMarker>(&body) {
+            // This process's own write is not a quarantine. One it failed to
+            // write over this marker still is.
+            Ok(marker) if marker.writer.as_deref() == Some(this_process()) => unwritten(),
+            Ok(marker) => Some(Quarantine::Marker(marker)),
+            Err(_) => Some(Quarantine::Unreadable),
+        },
+        Err(_) => unwritten(),
     }
 }
 
@@ -3577,6 +3657,7 @@ impl RepoWriteGuard {
             }
         } else {
             warn!(repo = %self.repo_name, "write failed — skipping tigris upload to avoid propagating an inconsistent repo");
+            clear_write_started(&self.local_path, &self.repo_name);
         }
 
         if success {
@@ -3809,6 +3890,8 @@ impl TreeSettlement {
                 // If it was never handed out, nothing touched the tree.
                 if self.path_handed_out.load(Ordering::Acquire) {
                     quarantine_local_tree(&self.local_path, &self.repo_name, None);
+                } else {
+                    clear_write_started(&self.local_path, &self.repo_name);
                 }
             }
             // A definite non-publication after a successful write. The marker
@@ -9848,6 +9931,166 @@ pub(crate) mod tests {
 
         mock.open_gate();
         mock.shutdown();
+    }
+
+    /// Leave the tree the way a killed process does: no `Drop`, its database
+    /// session gone, and a marker written by a process that is not this one.
+    #[cfg(feature = "s3")]
+    async fn kill_writer(guard: RepoWriteGuard, pool: &PgPool) {
+        let live = guard.local_path.to_path_buf();
+        std::mem::forget(guard);
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let sidecar = quarantine_path(&live).unwrap();
+        if let Ok(body) = std::fs::read(&sidecar) {
+            let mut marker: QuarantineMarker = serde_json::from_slice(&body).unwrap();
+            assert_eq!(marker.writer.as_deref(), Some(this_process()));
+            marker.writer = Some("a process that is gone".into());
+            std::fs::write(&sidecar, serde_json::to_vec(&marker).unwrap()).unwrap();
+        }
+    }
+
+    /// A process killed after git moved the refs and before the upload leaves
+    /// refs nobody published. The next process must serve the stored archive.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_write_killed_before_its_upload_is_not_served(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let opts = (*pool.connect_options()).clone();
+        let repos = TempDir::new().unwrap();
+        let bound = std::time::Duration::from_secs(5);
+        let owner = "did:key:z6MkKilledWriter";
+        let repo = "killed-writer-repo";
+        let seed = TempDir::new().unwrap();
+        marked_repo(seed.path(), "seed");
+        mock_tigris(&mock)
+            .upload(
+                &owner_slug_of(owner),
+                repo,
+                seed.path(),
+                UploadPrecondition::Unconditional,
+            )
+            .await
+            .expect("seeding the archive");
+
+        let store = fenced_store_with_bound(&mock, &opts, repos.path(), bound).await;
+        let guard = store.acquire_write(owner, repo).await.expect("acquire");
+        let live = guard.path().to_path_buf();
+        std::fs::write(live.join("MARKER"), "unpublished").unwrap();
+        assert_eq!(
+            store.acquire(owner, repo).await.expect("read mid-write"),
+            live,
+            "a running write must not refuse this process's own reads"
+        );
+        kill_writer(guard, &pool).await;
+
+        let restarted = fenced_store_with_bound(&mock, &opts, repos.path(), bound).await;
+        assert!(
+            live_tree_publish_unresolved(&live),
+            "readers that only check the path must refuse the tree too"
+        );
+        let served = restarted.acquire(owner, repo).await.expect("read");
+        assert_eq!(
+            std::fs::read_to_string(served.join("MARKER")).unwrap(),
+            "seed"
+        );
+        assert!(!quarantine_path(&live).unwrap().exists());
+        mock.shutdown();
+    }
+
+    /// With nothing in object storage the local tree is the only copy, so a
+    /// killed write must not take the repo offline.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_killed_write_with_no_stored_archive_stays_readable(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let opts = (*pool.connect_options()).clone();
+        let repos = TempDir::new().unwrap();
+        let bound = std::time::Duration::from_secs(5);
+        let (owner, repo) = ("did:key:z6MkKilledFirst", "killed-first-repo");
+        let store = fenced_store_with_bound(&mock, &opts, repos.path(), bound).await;
+        let guard = store.acquire_write(owner, repo).await.expect("acquire");
+        marked_repo(guard.path(), "only copy");
+        kill_writer(guard, &pool).await;
+
+        let restarted = fenced_store_with_bound(&mock, &opts, repos.path(), bound).await;
+        let served = restarted.acquire(owner, repo).await.expect("read");
+        assert_eq!(
+            std::fs::read_to_string(served.join("MARKER")).unwrap(),
+            "only copy"
+        );
+        mock.shutdown();
+    }
+
+    /// Every ordinary end of a write leaves no start marker: published, failed,
+    /// and dropped before the tree was touched. A write dropped after it took
+    /// the tree leaves the quarantine instead, for this process as well.
+    #[cfg(feature = "s3")]
+    #[sqlx::test]
+    async fn a_finished_write_removes_its_start_marker(pool: PgPool) {
+        let mock = S3Mock::start().await;
+        let opts = (*pool.connect_options()).clone();
+        let repos = TempDir::new().unwrap();
+        let bound = std::time::Duration::from_secs(5);
+        let (owner, repo) = ("did:key:z6MkFinishedWriter", "finished-writer-repo");
+        let seed = TempDir::new().unwrap();
+        marked_repo(seed.path(), "seed");
+        mock_tigris(&mock)
+            .upload(
+                &owner_slug_of(owner),
+                repo,
+                seed.path(),
+                UploadPrecondition::Unconditional,
+            )
+            .await
+            .expect("seeding the archive");
+        let store = fenced_store_with_bound(&mock, &opts, repos.path(), bound).await;
+
+        for success in [true, false] {
+            let guard = store.acquire_write(owner, repo).await.expect("acquire");
+            let sidecar = quarantine_path(guard.path()).unwrap();
+            assert!(sidecar.exists(), "marked while the write runs");
+            guard.release(success).await.into_result().unwrap();
+            assert!(!sidecar.exists(), "release({success}) left the marker");
+        }
+
+        let guard = store.acquire_write(owner, repo).await.expect("acquire");
+        let live = guard.local_path.to_path_buf();
+        drop(guard);
+        assert!(!quarantine_path(&live).unwrap().exists());
+
+        let guard = store.acquire_write(owner, repo).await.expect("acquire");
+        let _ = guard.path();
+        drop(guard);
+        assert!(live_tree_publish_unresolved(&live));
+        mock.shutdown();
+    }
+
+    /// A quarantine that could not be written over the start marker is held in
+    /// memory, and the start marker must not hide it.
+    #[test]
+    fn a_start_marker_does_not_hide_an_unwritten_quarantine() {
+        let dir = TempDir::new().unwrap();
+        let live = dir.path().join("repo.git");
+        mark_write_started(&live).unwrap();
+        assert!(!live_tree_publish_unresolved(&live));
+        let sidecar = quarantine_path(&live).unwrap();
+        unwritten_quarantines().lock().unwrap().insert(
+            sidecar,
+            QuarantineMarker {
+                attempt: None,
+                at: chrono::Utc::now(),
+                writer: None,
+            },
+        );
+        assert!(live_tree_publish_unresolved(&live));
+        clear_quarantine(&live, "repo");
+        assert!(!live_tree_publish_unresolved(&live));
     }
 
     /// The release valve, and what keeps the quarantine from being a permanent
