@@ -315,6 +315,16 @@ async fn malformed_claims_are_rejected_with_400(pool: PgPool) {
             r#"{"state":"success","context":"ci"}"#.into(),
         ),
         (
+            "sha of 41 characters",
+            uri(OWNER, "valid-repo", &"1".repeat(41)),
+            r#"{"state":"success","context":"ci"}"#.into(),
+        ),
+        (
+            "64 characters with one that is not hex",
+            uri(OWNER, "valid-repo", &format!("{}z", "1".repeat(63))),
+            r#"{"state":"success","context":"ci"}"#.into(),
+        ),
+        (
             "sha with a non-hex character",
             uri(OWNER, "valid-repo", &format!("{}z", "1".repeat(39))),
             r#"{"state":"success","context":"ci"}"#.into(),
@@ -360,6 +370,38 @@ async fn malformed_claims_are_rejected_with_400(pool: PgPool) {
                 .is_empty(),
             "a rejected claim must leave no row"
         );
+    }
+}
+
+/// A SHA-256 repo names its commits with 64 characters. All three surfaces take
+/// them: the write, the commit read and the pull request rollup.
+#[sqlx::test]
+async fn a_sha256_commit_takes_a_status(pool: PgPool) {
+    let _counting = resolve_count_guard().await;
+    let state = test_state(pool).await;
+    let repo = seed_repo(OWNER, "sha256-repo", true);
+    state.db.create_repo(&repo).await.unwrap();
+    state
+        .db
+        .create_pr(&seed_pr(&repo.id, 1, "feature"))
+        .await
+        .unwrap();
+    let sha = "ab".repeat(32);
+    seed_branch_head(&state, &repo, "feature", &sha).await;
+
+    let target = uri(OWNER, "sha256-repo", &sha.to_uppercase());
+    let resp = post_as(&state, OWNER, &target, body_of("success", "ci")).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(body_json(resp).await["commit_sha"], sha);
+
+    let commit = get_status(&state, None, &status_uri(OWNER, "sha256-repo", &sha)).await;
+    let rollup = get_rollup(&state, None, &rollup_uri(OWNER, "sha256-repo", 1)).await;
+    for resp in [commit, rollup] {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["sha"], sha);
+        assert_eq!(body["state"], "success");
+        assert_eq!(body["total_count"], 1);
     }
 }
 

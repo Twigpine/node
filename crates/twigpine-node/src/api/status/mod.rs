@@ -585,14 +585,14 @@ fn combined_state(statuses: &[StatusEntry]) -> &'static str {
     }
 }
 
-/// 40 hex characters, lowercased. The SHA is never existence-checked (KTD-7):
+/// 40 or 64 hex characters, lowercased. The SHA is never existence-checked (KTD-7):
 /// a claim describes a commit object, and the object may not have arrived yet.
 fn normalize_sha(sha: &str) -> Result<String> {
-    if crate::api::repos::is_hex_sha(sha) {
+    if twigpine_core::cid::is_hex_oid(sha) {
         Ok(sha.to_ascii_lowercase())
     } else {
         Err(AppError::BadRequest(
-            "commit sha must be exactly 40 hexadecimal characters".into(),
+            "commit sha must be 40 or 64 hexadecimal characters".into(),
         ))
     }
 }

@@ -499,6 +499,27 @@ pub(crate) fn write_fake_git(path: &std::path::Path, body: &str) {
     );
 }
 
+/// Enumerate exactly the objects a repo physically holds, so tests assert on
+/// what bytes actually crossed the wire.
+///
+/// Reads the local object store only: `git cat-file -e` lazily fetches a
+/// missing object from the promisor remote, and `GIT_NO_LAZY_FETCH` does not
+/// exist before Git 2.45 while the node supports Git 2.37+.
+#[cfg(test)]
+pub(crate) fn local_object_ids(repo: &std::path::Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["cat-file", "--batch-all-objects", "--batch-check"])
+        .current_dir(repo)
+        .output()
+        .expect("git cat-file --batch-all-objects runs");
+    assert!(
+        out.status.success(),
+        "git cat-file --batch-all-objects: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8879,14 +8900,24 @@ mod tests {
 
         // Attacker fills the ENTIRE MAX_PIN_SOURCES window with deny-anon (non-existent)
         // sources BEFORE the public repo registers, so the cap is full.
+        // The last one is a real row, so it can be purged below.
+        let mut purged = seed_repo(&owner_did, "purged");
+        purged.is_public = false;
+        state.db.create_repo(&purged).await.unwrap();
         let cap = crate::db::MAX_PIN_SOURCES;
-        for i in 0..cap {
+        for i in 0..cap - 1 {
             state
                 .db
                 .record_pin_source(&fx.public_oid, &format!("00-attacker-{i:02}"))
                 .await
                 .expect("attacker source");
         }
+        state
+            .db
+            .record_pin_source(&fx.public_oid, &purged.id)
+            .await
+            .unwrap();
+        assert!(state.db.pin_sources_at_cap(&fx.public_oid).await.unwrap());
 
         // A PUBLIC repo pushes the SAME object through the real pin path. Already pinned
         // (skip branch), so it only tries record_pin_source — which NO-OPS because the
@@ -8932,6 +8963,13 @@ mod tests {
             body.contains("public bytes"),
             "the served body is the buried public object's bytes"
         );
+
+        // Purging a source takes the set below the cap, which must not make it look
+        // complete: pubburied is still missing from it.
+        assert_eq!(state.db.delete_repo_by_id(&purged.id).await.unwrap(), 1);
+        assert!(!state.db.pin_sources_at_cap(&fx.public_oid).await.unwrap());
+        let (st, _) = cid_parts(cid_router(&state).oneshot(cid_anon(&cid)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::OK, "after the purge");
     }
 
     /// #173 (jatmn round 8, F1 — bound, R2): the per-object source set is capped at
@@ -26290,6 +26328,100 @@ mod tests {
             bare,
             _guards: guards,
         }
+    }
+
+    /// Anyone who may read a repo may read its issues, so a path rule must not
+    /// strip them from a clone. Git refuses a clone that is missing a ref's
+    /// object, so one issue would stop every peer from mirroring the repo.
+    /// Uses the flags a mirroring peer uses.
+    #[sqlx::test]
+    async fn a_mirror_of_a_path_ruled_repo_carries_its_issues(pool: PgPool) {
+        use std::process::Command;
+
+        let owner = "did:key:zISSUECLONEAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let dir = tempfile::TempDir::new().unwrap();
+        let repos_dir = dir.path().join("repos");
+        let mut state = test_state_with(pool.clone(), |c| c.repos_dir = repos_dir.clone()).await;
+        state.repo_store =
+            crate::git::repo_store::RepoStore::for_testing(repos_dir.clone(), pool.clone());
+        let bare = crate::git::store::repo_disk_path(&repos_dir, owner, "issues");
+        let mut repo = seed_repo(owner, "issues");
+        repo.disk_path = bare.to_string_lossy().into_owned();
+        state.db.create_repo(&repo).await.unwrap();
+        state
+            .db
+            .set_visibility_rule(
+                &repo.id,
+                "/secret/**",
+                crate::db::VisibilityMode::B,
+                &[],
+                owner,
+            )
+            .await
+            .unwrap();
+
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "git {args:?}: {err}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join("secret")).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(work.join("secret/a.txt"), "SECRET").unwrap();
+        git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["add", "secret"]);
+        git(&work, &["commit", "-qm", "c"]);
+        git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+        let secret = git(&bare, &["rev-parse", "main:secret/a.txt"]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = crate::server::build_router(state)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let has = |dest: &std::path::Path, oid: &str| {
+            local_object_ids(dest)
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(oid))
+        };
+
+        for with_issue in [false, true] {
+            let issue = with_issue.then(|| {
+                let id = "3f1c2b4a-1111-4222-8333-444455556666";
+                crate::git::issues::create_issue(&bare, id, r#"{"title":"public"}"#).unwrap();
+                git(&bare, &["rev-parse", &format!("refs/gitlawb/issues/{id}")])
+            });
+            let url = format!("http://{addr}/{owner}/issues.git");
+            let dest = dir.path().join(format!("mirror-{with_issue}.git"));
+            let to = dest.clone();
+            let out = tokio::task::spawn_blocking(move || {
+                Command::new("git")
+                    .args(["clone", "-q", "--mirror", "--filter=blob:limit=10g", "--"])
+                    .arg(url)
+                    .arg(to)
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "with_issue={with_issue}: {err}");
+            let main = git(&dest, &["rev-parse", "refs/heads/main"]);
+            assert!(has(&dest, &main), "the commit arrives");
+            assert!(!has(&dest, &secret), "the hidden file stays withheld");
+            if let Some(issue) = issue {
+                assert!(has(&dest, &issue), "the issue arrives");
+            }
+        }
+        server.abort();
     }
 
     /// Read a ref out of a bare repo, or `None` when it does not exist.
